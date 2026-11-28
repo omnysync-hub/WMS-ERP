@@ -85,8 +85,8 @@ export default function SurveillanceDashboardPage() {
 
   // Filter settings
   const [datePreset, setDatePreset] = useState<"today" | "yesterday" | "week">("today");
-  const [startDate, setStartDate] = useState<string>("");
-  const [endDate, setEndDate] = useState<string>("");
+  const [startDate, setStartDate] = useState<string>(() => `${pktDateString(new Date())}T00:00`);
+  const [endDate, setEndDate] = useState<string>(() => `${pktDateString(new Date())}T23:59`);
   const [scope, setScope] = useState<"all" | "on_job" | "on_shift">("all");
 
   // Telemetry data
@@ -109,12 +109,9 @@ export default function SurveillanceDashboardPage() {
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [confirmPurgeStep, setConfirmPurgeStep] = useState(false);
 
-  // Initialize dates (Pakistan calendar day, not UTC)
-  useEffect(() => {
-    const todayStr = pktDateString(new Date());
-    setStartDate(`${todayStr}T00:00`);
-    setEndDate(`${todayStr}T23:59`);
-  }, []);
+  // Dates initialise to the Pakistan calendar day (see the useState lazy
+  // initialisers above) — never an empty string: the empty-range helper text
+  // formats them during render, and an unset value must not reach a formatter.
 
   // 1. Load Technician list
   const loadTechnicians = async () => {

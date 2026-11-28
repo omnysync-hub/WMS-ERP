@@ -77,8 +77,10 @@ export function pktDateTimeLocalToInstant(value: string): Date {
 
 export const PKT_TIME_ZONE = "Asia/Karachi";
 
-function asDate(value: Date | string | number): Date {
-  return value instanceof Date ? value : new Date(value);
+function asDate(value: Date | string | number | null | undefined): Date | null {
+  if (value === null || value === undefined || value === "") return null;
+  const d = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(d.getTime()) ? null : d;
 }
 
 const pktTimeFormat = new Intl.DateTimeFormat("en-US", {
@@ -95,17 +97,24 @@ const pktDateFormat = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
 });
 
-/** "9:02 AM" in Pakistan time. */
-export function formatPktTime(value: Date | string | number): string {
-  return pktTimeFormat.format(asDate(value));
+/**
+ * "9:02 AM" in Pakistan time. Returns "—" for a missing/unparseable value:
+ * Intl.DateTimeFormat.format() throws RangeError on an Invalid Date, and a
+ * single bad timestamp must never take a whole page down.
+ */
+export function formatPktTime(value: Date | string | number | null | undefined): string {
+  const d = asDate(value);
+  return d ? pktTimeFormat.format(d) : "—";
 }
 
-/** "Nov 28, 2026" in Pakistan time. */
-export function formatPktDate(value: Date | string | number): string {
-  return pktDateFormat.format(asDate(value));
+/** "Nov 28, 2026" in Pakistan time. "—" for a missing/unparseable value. */
+export function formatPktDate(value: Date | string | number | null | undefined): string {
+  const d = asDate(value);
+  return d ? pktDateFormat.format(d) : "—";
 }
 
-/** "Nov 28, 2026, 9:02 AM" in Pakistan time. */
-export function formatPktDateTime(value: Date | string | number): string {
-  return `${formatPktDate(value)}, ${formatPktTime(value)}`;
+/** "Nov 28, 2026, 9:02 AM" in Pakistan time. "—" for a missing/unparseable value. */
+export function formatPktDateTime(value: Date | string | number | null | undefined): string {
+  const d = asDate(value);
+  return d ? `${pktDateFormat.format(d)}, ${pktTimeFormat.format(d)}` : "—";
 }
