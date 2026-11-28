@@ -50,6 +50,7 @@ export default function CandidateDetailPage() {
   );
   const [interviewer, setInterviewer] = useState("");
   const [interviewNotes, setInterviewNotes] = useState("");
+  const [interviewError, setInterviewError] = useState("");
 
   // Offer modal
   const [showOfferModal, setShowOfferModal] = useState(false);
@@ -104,6 +105,12 @@ export default function CandidateDetailPage() {
   // Schedule interview
   const handleScheduleInterview = async (e: React.FormEvent) => {
     e.preventDefault();
+    const scheduledInstant = pktDateTimeLocalToInstant(interviewDate);
+    if (Number.isNaN(scheduledInstant.getTime())) {
+      setInterviewError("Please pick a valid interview date and time.");
+      return;
+    }
+    setInterviewError("");
     try {
       const res = await fetch("/api/hrm/recruitment", {
         method: "POST",
@@ -111,7 +118,7 @@ export default function CandidateDetailPage() {
         body: JSON.stringify({
           action: "schedule_interview",
           candidateId,
-          scheduledAt: pktDateTimeLocalToInstant(interviewDate).toISOString(),
+          scheduledAt: scheduledInstant.toISOString(),
           interviewer,
           notes: interviewNotes,
         }),
@@ -436,6 +443,9 @@ export default function CandidateDetailPage() {
                   onChange={(e) => setInterviewDate(e.target.value)}
                   className="w-full h-9 px-3 font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg"
                 />
+                {interviewError && (
+                  <p className="mt-1 text-[11px] font-semibold text-red-600">{interviewError}</p>
+                )}
               </div>
 
               <div>

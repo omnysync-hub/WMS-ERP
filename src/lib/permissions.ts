@@ -385,7 +385,7 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
       {
         key: "procurement.view_pr",
         label: "View Purchase Requisitions (legacy)",
-        description: "Legacy view key â€” prefer fine-grained procurement.* keys",
+        description: "Legacy view key — prefer fine-grained procurement.* keys",
         module: "procurement",
       },
       {
@@ -1095,7 +1095,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_financials": false,
     "inventory.view_stock": true,
     "inventory.view_costs": true,
-    // Procurement â€” PR create/submit (Muhammad, 2026-11-23), RFQ/PO/vendor; no PR approve, payment, or GRN mutate
+    // Procurement — PR create/submit (Muhammad, 2026-11-23), RFQ/PO/vendor; no PR approve, payment, or GRN mutate
     "procurement.view_pr": false,
     "procurement.create_pr": false,
     "procurement.approve_po": false,
@@ -1161,7 +1161,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     ...JOBS_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {} as Record<string, boolean>),
     "inventory.view_stock": true,
     "inventory.view_costs": true,
-    // Procurement â€” approvals + reports; limited create
+    // Procurement — approvals + reports; limited create
     "procurement.view_pr": true,
     "procurement.create_pr": false,
     "procurement.approve_po": true,

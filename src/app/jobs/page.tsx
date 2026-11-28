@@ -1499,7 +1499,7 @@ export default function JobsListPage() {
                         Care-Of Party & Billing Entity
                       </span>
                       <span className="text-[#18181B]">
-                        {row.careOfParty?.companyName ? `c/o ${row.careOfParty.companyName} (${row.careOfParty.partyType})` : "Direct Customer Work Order"}
+                        {row.careOfParty?.companyName ? `c/o ${row.careOfParty.companyName}${row.careOfParty.personName ? ` (${row.careOfParty.personName})` : ""}` : "Direct Customer Work Order"}
                       </span>
                     </>
                   )}
@@ -1513,7 +1513,7 @@ export default function JobsListPage() {
                         onClick={() => setReassignJob(row)}
                         className="text-[11px] font-bold text-[#0D7A5F] hover:underline"
                       >
-                        {row.assignedTechnician ? "Change Tech Ã¢â€ â€™" : "+ Assign Tech Ã¢â€ â€™"}
+                        {row.assignedTechnician ? "Change Tech →" : "+ Assign Tech →"}
                       </button>
                     ) : activeTab === "returnable" && canStockReturn ? (
                       <button
