@@ -1154,8 +1154,8 @@ export default function FastJobIntakePage() {
                       </label>
                       <input
                         type="number"
-                        min="1"
-                        step="1"
+                        min="0.01"
+                        step="any"
                         required
                         placeholder="Qty"
                         value={row.qty}
@@ -1165,7 +1165,7 @@ export default function FastJobIntakePage() {
                             "qty",
                             e.target.value === ""
                               ? ""
-                              : Math.max(0, parseInt(e.target.value) || 0)
+                              : Math.max(0, parseFloat(e.target.value) || 0)
                           )
                         }
                         className="w-full h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 transition font-mono font-bold"

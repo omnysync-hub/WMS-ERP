@@ -301,7 +301,8 @@ export default function AddServiceDrawer({
                     </label>
                     <input
                       type="number"
-                      min="1"
+                      min="0.01"
+                      step="any"
                       required
                       value={row.quantity}
                       onChange={(e) => updateRow(row.id, { quantity: e.target.value })}

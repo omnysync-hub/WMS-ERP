@@ -56,13 +56,21 @@ export async function POST(
       );
     }
 
+    const numQty = parseFloat(String(qtyRequested));
+    if (!Number.isFinite(numQty) || numQty <= 0) {
+      return NextResponse.json(
+        { error: "Quantity requested must be a positive number", code: "INVALID_QTY" },
+        { status: 400 }
+      );
+    }
+
     const request = await prisma.inventoryRequest.create({
       data: {
         jobId: params.id,
         technicianId: techId,
         item,
         productId: productId || null,
-        qtyRequested: Number(qtyRequested) || 1,
+        qtyRequested: numQty,
         qtyIssued: 0,
         status: "pending",
       },

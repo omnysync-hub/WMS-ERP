@@ -78,13 +78,13 @@ export default function IssueWarehouseStockDrawer({
             const canIssue = remainingNeeded > 0
               ? Math.min(matched.stockQuantity || 0, remainingNeeded)
               : matched.stockQuantity || 1;
-            setIssueQuantity(String(Math.max(1, canIssue || 1)));
+            setIssueQuantity(String(canIssue > 0 ? canIssue : 1));
           } else if (data.length > 0) {
             setSelectedProductId(data[0].id);
             const canIssue = remainingNeeded > 0
               ? Math.min(data[0].stockQuantity || 0, remainingNeeded)
               : data[0].stockQuantity || 1;
-            setIssueQuantity(String(Math.max(1, canIssue || 1)));
+            setIssueQuantity(String(canIssue > 0 ? canIssue : 1));
           }
         }
       } catch (err: any) {
@@ -303,7 +303,8 @@ export default function IssueWarehouseStockDrawer({
               </div>
               <input
                 type="number"
-                min="1"
+                min="0.01"
+                step="any"
                 max={remainingNeeded > 0 ? remainingNeeded : undefined}
                 required
                 value={issueQuantity}

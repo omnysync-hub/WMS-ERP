@@ -3195,14 +3195,20 @@ export default function MobileCompanionPage() {
                 <div className="flex items-center gap-3">
                   <button
                     type="button"
-                    onClick={() => setReqQty(String(Math.max(1, (Number(reqQty) || 1) - 1)))}
+                    onClick={() => {
+                      const cur = parseFloat(reqQty) || 1;
+                      const step = cur <= 1 ? 0.5 : 1;
+                      const next = Math.max(0.1, Math.round((cur - step) * 100) / 100);
+                      setReqQty(String(next));
+                    }}
                     className="w-10 h-10 rounded-xl bg-zinc-100 hover:bg-zinc-200 active:scale-95 text-zinc-700 font-bold text-base flex items-center justify-center transition shrink-0"
                   >
                     <Minus className="w-4 h-4" />
                   </button>
                   <input
                     type="number"
-                    min="1"
+                    min="0.01"
+                    step="any"
                     required
                     value={reqQty}
                     onChange={(e) => setReqQty(e.target.value)}
@@ -3212,8 +3218,11 @@ export default function MobileCompanionPage() {
                     type="button"
                     onClick={() => {
                       const selectedProd = warehouseProducts.find((p) => p.id === selectedProductId) || warehouseProducts[0];
-                      const maxQty = selectedProd?.stockQuantity || 99;
-                      setReqQty(String(Math.min(maxQty, (Number(reqQty) || 1) + 1)));
+                      const maxQty = selectedProd?.stockQuantity || 9999;
+                      const cur = parseFloat(reqQty) || 0;
+                      const step = cur < 1 ? 0.5 : 1;
+                      const next = Math.min(maxQty, Math.round((cur + step) * 100) / 100);
+                      setReqQty(String(next));
                     }}
                     className="w-10 h-10 rounded-xl bg-zinc-100 hover:bg-zinc-200 active:scale-95 text-zinc-700 font-bold text-base flex items-center justify-center transition shrink-0"
                   >
@@ -3248,7 +3257,8 @@ export default function MobileCompanionPage() {
                     </select>
                     <input
                       type="number"
-                      min="1"
+                      min="0.01"
+                      step="any"
                       value={row.quantity}
                       onChange={(event) => setInventoryRequestRows((rows) => rows.map((item, index) => index === actualIndex ? { ...item, quantity: event.target.value } : item))}
                       placeholder="Quantity"
