@@ -101,6 +101,10 @@ export default function FastJobIntakePage() {
   const [technicians, setTechnicians] = useState<any[]>([]);
   const [careOfParties, setCareOfParties] = useState<any[]>([]);
   const [jobTypes, setJobTypes] = useState<string[]>(DEFAULT_JOB_TYPES);
+  // Services catalog from Inventory (Products flagged isService: the
+  // predefined services + the AC tariff extra-material items). Their names
+  // join the Type Of Work options and their rates pre-fill Charges.
+  const [serviceRateByName, setServiceRateByName] = useState<Map<string, number>>(new Map());
   const [equipmentTypes, setEquipmentTypes] = useState<string[]>(DEFAULT_EQUIPMENT_TYPES);
   const [brands, setBrands] = useState<string[]>(DEFAULT_BRANDS);
   const [loading, setLoading] = useState(true);
@@ -179,10 +183,11 @@ export default function FastJobIntakePage() {
         setEquipmentTypes(getSavedList("custom_equipment_types", DEFAULT_EQUIPMENT_TYPES));
         setBrands(getSavedList("custom_hvac_brands", DEFAULT_BRANDS));
 
-        const [custRes, techRes, careOfRes] = await Promise.all([
+        const [custRes, techRes, careOfRes, invRes] = await Promise.all([
           fetch("/api/customers"),
           fetch("/api/technicians"),
           fetch("/api/care-of-parties"),
+          fetch("/api/inventory"),
         ]);
 
         if (!cancelled) {
@@ -195,6 +200,29 @@ export default function FastJobIntakePage() {
 
           const careOfData = await careOfRes.json();
           if (Array.isArray(careOfData?.careOfParties)) setCareOfParties(careOfData.careOfParties);
+
+          const invData = await invRes.json().catch(() => null);
+          if (Array.isArray(invData)) {
+            const services = invData.filter((p: any) => p && p.isService && p.name);
+            if (services.length > 0) {
+              setServiceRateByName(
+                new Map(
+                  services.map((p: any) => [
+                    String(p.name).trim().toLowerCase(),
+                    Number(p.unitPrice) || 0,
+                  ])
+                )
+              );
+              setJobTypes((current) => {
+                const merged = [...current];
+                for (const p of services) {
+                  const name = String(p.name).trim();
+                  if (name && !merged.includes(name)) merged.push(name);
+                }
+                return merged;
+              });
+            }
+          }
         }
       } catch (err) {
         console.error("Error loading job intake data", err);
@@ -322,7 +350,17 @@ export default function FastJobIntakePage() {
     setRows((prev) =>
       prev.map((r) => {
         if (r.id !== id) return r;
-        return { ...r, [field]: value };
+        const next = { ...r, [field]: value };
+        // Services catalog (2026-11-30): picking a catalog service (or a
+        // tariff extra-material item) as the Type Of Work pre-fills its
+        // catalog rate into Charges. The dispatcher can still edit the
+        // charges freely — the catalog rate is a starting point, and a
+        // typed custom service keeps whatever charges they enter.
+        if (field === "typeOfWork" && typeof value === "string") {
+          const rate = serviceRateByName.get(value.trim().toLowerCase());
+          if (rate != null) next.charges = rate;
+        }
+        return next;
       })
     );
   }

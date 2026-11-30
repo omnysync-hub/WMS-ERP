@@ -16,6 +16,7 @@ import {
   Building,
   Cpu,
   Briefcase,
+  Wallet,
 } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
 
@@ -34,6 +35,18 @@ export default function SettingsHubPage() {
       badgeColor: "bg-amber-50 text-amber-800 border-amber-200",
       enabled: true,
       statText: "Configurable Job Natures",
+    },
+    {
+      title: "Auto Expenses (Food & Petrol)",
+      subtitle: "Attendance Food Rate & Per-Km Petrol Rate",
+      description:
+        "Set the daily food amount added automatically for every employee marked present, and the per-kilometre petrol rate applied to bike meter readings (ending − starting). Both land as pending claims in the expense clearance queue.",
+      href: "/settings/auto-expenses",
+      icon: Wallet,
+      badge: "Technician Expenses",
+      badgeColor: "bg-emerald-50 text-emerald-800 border-emerald-200",
+      enabled: hasPermission("settings.accounting") || hasPermission("jobs.manage"),
+      statText: "Auto Food & Petrol",
     },
     {
       title: "User Accounts & Role Permissions",

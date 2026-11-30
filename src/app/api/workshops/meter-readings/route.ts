@@ -9,6 +9,10 @@ import {
   workshopReportsGate,
 } from "@/lib/auth/workshopGate";
 import { pktParts } from "@/lib/pktTime";
+import {
+  AutoExpenseService,
+  getAutoExpenseSettings,
+} from "@/lib/services/AutoExpenseService";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -173,6 +177,17 @@ export async function POST(req: NextRequest) {
         data: { bikeRegNo, employeeId, readingDate, period, odometerKm, photo },
         include: { employee: { select: { id: true, name: true } } },
       });
+      // Auto petrol expense (2026-11-30): a new/changed reading reconciles
+      // this bike+day's petrol claim, and — because today's ending reading
+      // is tomorrow's starting reading — tomorrow's as well. A sync failure
+      // must never fail the reading submission itself.
+      try {
+        await AutoExpenseService.syncPetrolForBikeDay(bikeRegNo, dateKey(readingDate));
+        const nextDay = new Date(readingDate.getTime() + 24 * 60 * 60 * 1000);
+        await AutoExpenseService.syncPetrolForBikeDay(bikeRegNo, dateKey(nextDay));
+      } catch (syncErr) {
+        console.error("Meter reading saved but petrol sync failed:", syncErr);
+      }
       return NextResponse.json({ success: true, data: created }, { status: 201 });
     } catch (err: any) {
       if (err?.code === "P2002") {
@@ -251,13 +266,42 @@ export async function GET(req: NextRequest) {
       byBike.set(r.bikeRegNo, entry);
     }
 
+    // Carry-forward (2026-11-30): when a bike has no morning reading, its
+    // starting reading is yesterday's afternoon (ending) reading. The
+    // rider can still submit an explicit morning reading to override it —
+    // the morning record always wins when present.
+    const { petrolPerKm } = await getAutoExpenseSettings();
+    const suggestedStarts = await AutoExpenseService.suggestedStarts(
+      dateKey(readingDate),
+      isReviewer ? null : await resolveEmployeeId(actor)
+    );
+
     const bikes = Array.from(byBike.entries()).map(([bikeRegNo, entry]) => {
       const missing = PERIODS.filter((p) => !entry[p]);
-      const distanceKm =
-        entry.morning && entry.afternoon
-          ? Math.round((entry.afternoon.odometerKm - entry.morning.odometerKm) * 10) / 10
+      const carriedStartKm =
+        !entry.morning && suggestedStarts[bikeRegNo] != null
+          ? suggestedStarts[bikeRegNo]
           : null;
-      return { bikeRegNo, morning: entry.morning, afternoon: entry.afternoon, distanceKm, missing };
+      const startKm = entry.morning?.odometerKm ?? carriedStartKm;
+      const distanceKm =
+        entry.afternoon && startKm != null && entry.afternoon.odometerKm >= startKm
+          ? Math.round((entry.afternoon.odometerKm - startKm) * 10) / 10
+          : null;
+      const petrolAmount =
+        distanceKm != null && distanceKm > 0 && petrolPerKm > 0
+          ? Math.round(distanceKm * petrolPerKm * 100) / 100
+          : null;
+      return {
+        bikeRegNo,
+        morning: entry.morning,
+        afternoon: entry.afternoon,
+        startKm,
+        carriedStartKm,
+        distanceKm,
+        petrolRatePerKm: petrolPerKm || null,
+        petrolAmount,
+        missing,
+      };
     });
 
     const missing = bikes
@@ -271,11 +315,74 @@ export async function GET(req: NextRequest) {
       data: readings,
       bikes,
       missing,
+      suggestedStarts,
+      petrolRatePerKm: petrolPerKm || null,
     });
   } catch (err: any) {
     console.error("GET /api/workshops/meter-readings error:", err);
     return NextResponse.json(
       { error: err.message || "Failed to load meter readings" },
+      { status: 500 }
+    );
+  }
+}
+
+/**
+ * Manager correction of a submitted reading (2026-11-30). Readings stay
+ * immutable for riders (duplicates are rejected at POST); reviewers
+ * (admin / manager / jobs.reports — the same gate as the review page)
+ * may correct a wrong odometer value here. Correcting a reading
+ * reconciles the auto petrol expense for that bike+day — and the next
+ * day, whose starting reading this one may feed — unless the expense
+ * is already paid, in which case AutoExpenseService leaves it locked.
+ */
+export async function PATCH(req: NextRequest) {
+  try {
+    const resolved = await resolveJobsActor(req);
+    if (resolved.error) return resolved.error;
+    const actor = resolved.actor;
+
+    const gate = workshopReportsGate(actor);
+    if (gate) return gate;
+
+    const body = await req.json().catch(() => ({} as any));
+    const id = typeof body.id === "string" ? body.id : "";
+    if (!id) {
+      return NextResponse.json({ error: "Reading id is required." }, { status: 400 });
+    }
+    const odometerKm = Number(body.odometerKm);
+    if (!Number.isFinite(odometerKm) || odometerKm < 0) {
+      return NextResponse.json(
+        { error: "Odometer reading (km) must be a number of 0 or more." },
+        { status: 400 }
+      );
+    }
+
+    const existing = await prisma.bikeMeterReading.findUnique({ where: { id } });
+    if (!existing) {
+      return NextResponse.json({ error: "Reading not found." }, { status: 404 });
+    }
+
+    const updated = await prisma.bikeMeterReading.update({
+      where: { id },
+      data: { odometerKm },
+      include: { employee: { select: { id: true, name: true } } },
+    });
+
+    try {
+      const day = dateKey(existing.readingDate);
+      await AutoExpenseService.syncPetrolForBikeDay(existing.bikeRegNo, day);
+      const nextDay = new Date(existing.readingDate.getTime() + 24 * 60 * 60 * 1000);
+      await AutoExpenseService.syncPetrolForBikeDay(existing.bikeRegNo, dateKey(nextDay));
+    } catch (syncErr) {
+      console.error("Reading corrected but petrol sync failed:", syncErr);
+    }
+
+    return NextResponse.json({ success: true, data: updated });
+  } catch (err: any) {
+    console.error("PATCH /api/workshops/meter-readings error:", err);
+    return NextResponse.json(
+      { error: err.message || "Failed to correct the meter reading" },
       { status: 500 }
     );
   }

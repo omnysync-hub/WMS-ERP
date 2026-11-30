@@ -8,6 +8,7 @@ import {
   type UnifiedPunch,
 } from "@/lib/services/UnifiedAttendanceService";
 import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 
 /**
  * GET /api/hrm/attendance-sheet
@@ -43,6 +44,16 @@ export async function GET(req: NextRequest) {
     }
 
     const isToday = pktDateString(new Date()) === pktDateString(startDate);
+
+    // Auto food expense (2026-11-30): viewing a day's sheet reconciles that
+    // day's attendance-based food claims — present employees get the day's
+    // amount, anyone no longer present loses the pending claim. Idempotent;
+    // failures here must never break the sheet itself.
+    try {
+      await AutoExpenseService.syncFoodForDay(pktDateString(startDate));
+    } catch (err) {
+      console.error("Attendance sheet: auto food sync failed:", err);
+    }
 
     // Query all active employees
     const employeeWhere: any = {

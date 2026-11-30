@@ -8,6 +8,7 @@ import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { isJobCompleted } from "@/lib/jobStatus";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 
 function pakistanDayRange(dateText?: unknown) {
   const value =
@@ -57,6 +58,13 @@ export async function GET(req: NextRequest) {
     // includes — just what the accountant needs to decide. Capped so an "all dates"
     // backlog can't produce an unbounded payload; `truncated` flags the cap.
     if (searchParams.get("queue") === "1") {
+      // Auto food/petrol expenses (2026-11-30) reconcile into the same
+      // pending queue: sync today + yesterday (late punches / readings)
+      // before reading the queue so the accountant sees them. The service
+      // never throws.
+      await AutoExpenseService.syncAutoExpensesForTodayAndYesterday();
+      // Same for auto commission on jobs completed/edited in that window.
+      await AutoExpenseService.syncCommissionForRecentJobs();
       const QUEUE_CAP = 500;
       const technicianFilter = searchParams.get("technicianId") || undefined;
       const rows = await prisma.jobExpenseClaim.findMany({
@@ -75,6 +83,7 @@ export async function GET(req: NextRequest) {
           category: true,
           createdAt: true,
           accruedAt: true,
+          source: true,
           receiptUrl: true,
           receiptUrls: true,
           job: {
@@ -119,6 +128,7 @@ export async function GET(req: NextRequest) {
           category: c.category || "General",
           createdAt: c.createdAt,
           accruedAt: c.accruedAt,
+          source: c.source || null,
           hasReceipt: receiptCount > 0,
           receiptCount,
           isJobCompleted: c.job ? isJobCompleted(c.job) : false,
@@ -267,6 +277,7 @@ export async function GET(req: NextRequest) {
             paidAt: c.paidAt,
             createdAt: c.createdAt,
             allocationGroupId: c.allocationGroupId,
+            source: (c as any).source || null,
             isPartial:
               c.note?.includes("[Partially Cleared") ||
               c.note?.includes("[Remaining Balance"),

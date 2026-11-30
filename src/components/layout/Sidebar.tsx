@@ -512,6 +512,13 @@ export default function Sidebar({
       perm: "settings.accounting|jobs.manage",
     },
     {
+      label: "Auto Expenses",
+      href: "/settings/auto-expenses",
+      icon: Wallet,
+      roles: ["admin", "manager"],
+      perm: "settings.accounting|jobs.manage",
+    },
+    {
       label: "Users & Role Settings",
       href: "/settings/users-roles",
       icon: ShieldCheck,

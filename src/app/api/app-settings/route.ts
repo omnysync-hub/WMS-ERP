@@ -68,6 +68,34 @@ function validateScalar(key: string, value: unknown): string | null {
       return "Enter a phone number (digits, spaces, dashes, leading + only).";
     }
   }
+  if (key === "food_expense_per_day" || key === "petrol_rate_per_km") {
+    if (!trimmed) return null; // empty clears the setting (feature off)
+    const amount = Number(trimmed);
+    if (!Number.isFinite(amount) || amount < 0) return "Enter an amount of 0 or more.";
+    if (Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-8) {
+      return "Amounts can have at most two decimal places.";
+    }
+    const max = key === "food_expense_per_day" ? 100_000 : 10_000;
+    if (amount > max) return `That amount is too large (max ${max.toLocaleString()}).`;
+  }
+  if (key === "tech_commission_rates") {
+    if (!trimmed) return null; // empty clears back to the seeded defaults
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return "Commission rates must be a valid rates object.";
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return "Commission rates must be a valid rates object.";
+    }
+    for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0 || n > 1_000_000) {
+        return `Commission rate '${name}' must be a number between 0 and 1,000,000.`;
+      }
+    }
+  }
   return null;
 }
 

@@ -1,5 +1,6 @@
 import { pktTodayStart } from "@/lib/pktTime";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { goodsShareOfItems, jobRevenueRole } from "@/lib/jobRevenue";
 import { prisma } from "../prisma";
 import { AccountsPostingService } from "./AccountsPostingService";
@@ -1084,6 +1085,10 @@ export class JobsService {
         },
       }
     );
+
+    // Auto commission (2026-11-30 client batch): the job is now completed,
+    // so reconcile its Tech Commission List claim. Never throws.
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return prisma.job.findUnique({
       where: { id: jobId },
@@ -2183,6 +2188,10 @@ export class JobsService {
       finalAmount,
     });
 
+    // Items are locked at finalize — last chance to correct the pending
+    // auto commission to the final line set. Never throws.
+    await AutoExpenseService.syncCommissionForJob(jobId);
+
     return result!;
   }
 
@@ -2236,6 +2245,8 @@ export class JobsService {
       checklist,
       action: "auditor_approved",
     });
+
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return updated;
   }
@@ -2328,6 +2339,10 @@ export class JobsService {
       note: reason,
       supervisorOverride: true,
     });
+
+    // A job sent back to InProgress is no longer completed — the sync
+    // removes its pending auto commission (paid claims stay locked).
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return updated;
   }
@@ -2489,6 +2504,7 @@ export class JobsService {
               receiptUrl: claim.receiptUrl,
               status: "pending",
               accruedAt: claim.accruedAt,
+              expenseDate: claim.expenseDate,
             },
           });
           remainingClaimId = remainingClaim.id;
@@ -2637,6 +2653,7 @@ export class JobsService {
                 receiptUrl: claim.receiptUrl,
                 status: "pending",
                 accruedAt: claim.accruedAt,
+                expenseDate: claim.expenseDate,
               },
             });
             remainingToAllocate = 0;
@@ -2923,6 +2940,10 @@ export class JobsService {
       quantity: qty,
       unitRate: rate,
     });
+
+    // Lines can still be added while a job awaits verification — keep its
+    // pending auto commission in step. Never throws.
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return newItem;
   }

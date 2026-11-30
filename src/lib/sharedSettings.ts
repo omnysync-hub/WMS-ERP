@@ -21,11 +21,23 @@ export const SHARED_SETTING_KEYS = Object.keys(SHARED_SETTING_PERMISSIONS);
  */
 export const SCALAR_SETTING_PERMISSIONS: Record<string, string[]> = {
   storekeeper_phone: ["settings.accounting", "jobs.manage"],
+  // Auto-expense rates (2026-11-30 client batch). Stored as numeric text;
+  // empty / "0" = the feature is off. Read server-side by AutoExpenseService.
+  food_expense_per_day: ["settings.accounting", "jobs.manage"],
+  petrol_rate_per_km: ["settings.accounting", "jobs.manage"],
+  // Technician commission rates (2026-11-30 client batch, item 4). One JSON
+  // object holding the 13 Tech Commission List rates + thresholds; read
+  // server-side by AutoExpenseService/CommissionCalculator. Seeded with the
+  // Excel values by the deploy SQL; empty = the seeded defaults apply.
+  tech_commission_rates: ["settings.accounting", "jobs.manage"],
 };
 
 export const SCALAR_SETTING_KEYS = Object.keys(SCALAR_SETTING_PERMISSIONS);
 
 export const STOREKEEPER_PHONE_KEY = "storekeeper_phone";
+export const FOOD_EXPENSE_PER_DAY_KEY = "food_expense_per_day";
+export const PETROL_RATE_PER_KM_KEY = "petrol_rate_per_km";
+export const TECH_COMMISSION_RATES_KEY = "tech_commission_rates";
 
 function broadcast(key: string, value: unknown) {
   window.dispatchEvent(new Event("storage"));

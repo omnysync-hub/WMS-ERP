@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { validateReceiptPhotos } from "@/lib/receiptUrl";
+import { pktDateString } from "@/lib/pktTime";
 
 export async function POST(
   req: NextRequest,
@@ -92,6 +93,10 @@ export async function POST(
         receiptUrl: receipt.values[0] || null,
         receiptUrls: receipt.values,
         status: "pending",
+        // Desk-entered claims belong to the day they are logged (PKT);
+        // the stamp lets AutoExpenseService match them as manual
+        // Food/Fuel replacements for that day's auto expenses.
+        expenseDate: pktDateString(new Date()),
       },
     });
 

@@ -5,10 +5,16 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { validateReceiptUrl, validateReceiptPhotos } from "@/lib/receiptUrl";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 
 const EXPENSE_CATEGORIES = [
   "Food",
   "Fuel",
+  // "Commission" exists for the two Tech Commission List rules that have
+  // no structured source on a job — in-warranty (Rs 50) and out-of-warranty
+  // (Rs 100) complaint commission — which technicians claim manually with
+  // the complaint noted. Job-derived commission is auto-created instead.
+  "Commission",
   "Parking & Tolls",
   "Transport",
   "Materials",
@@ -77,6 +83,30 @@ export async function POST(req: NextRequest) {
     }
 
     const day = pakistanDayRange(body.expenseDate);
+
+    // Manual replacement of auto food/petrol (Muhammad's decision,
+    // 2026-11-30): a manual Food/Fuel claim REPLACES that day's auto
+    // amount for this technician — but if the auto expense for the day
+    // is already paid or hisaab-accrued, the money has moved and a
+    // second payable claim would pay the day twice. Refuse the filing
+    // and point the technician at the accountant instead.
+    if (category === "Food" || category === "Fuel") {
+      const block = await AutoExpenseService.manualReplacementBlock(
+        technicianId,
+        day.value,
+        category
+      );
+      if (block) {
+        const label = category === "Food" ? "Food" : "Petrol";
+        return NextResponse.json(
+          {
+            error: `${label} for ${day.value} was already paid as an auto expense (Rs ${block.amount}). Ask the accountant to adjust it.`,
+          },
+          { status: 409 }
+        );
+      }
+    }
+
     const assignedToTechnician = {
       OR: [
         { assignedTechnicianId: technicianId },
@@ -141,10 +171,24 @@ export async function POST(req: NextRequest) {
             receiptUrl: primaryReceiptUrl,
             receiptUrls: photosCheck.values,
             status: "pending",
+            expenseDate: day.value,
           },
         })
       )
     );
+
+    // The manual claim replaces the day's auto Food/Fuel amount for this
+    // technician: remove its pending auto rows now, in the same request,
+    // so the expense list never shows both. (Paid auto rows can't exist
+    // here — the filing was refused above in that case.)
+    if (category === "Food" || category === "Fuel") {
+      await AutoExpenseService.applyManualReplacement(technicianId, day.value, category);
+    }
+
+    // A manual expense proves this technician has eligible jobs today, so
+    // reconcile their auto food/petrol expenses for the day too (they may
+    // have been waiting for a job to exist). Never throws.
+    await AutoExpenseService.syncAutoExpensesForDay(day.value);
 
     return NextResponse.json(
       {
