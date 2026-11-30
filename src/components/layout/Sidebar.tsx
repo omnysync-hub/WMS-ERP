@@ -50,6 +50,7 @@ import {
   Wrench,
   Percent,
   Fingerprint,
+  Phone,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
@@ -434,12 +435,6 @@ export default function Sidebar({
     ["/inventory", "/workshops"].includes(item.href)
   );
 
-  // Temporary Vouchers tab: visible to voucher creators, voucher posters, or ledger viewers
-  const canAccessVouchers =
-    hasPermission("accounts.vouchers") ||
-    hasPermission("accounts.post_voucher") ||
-    hasPermission("accounts.general_ledger");
-
   // Dedicated Accounts & Ledgers Accordion Sub-Items
   const accountingSubItems = [
     { label: "Statements of Account", tab: "statements", icon: FileText },
@@ -451,9 +446,6 @@ export default function Sidebar({
     { label: "Chart of Accounts (COA)", tab: "chart", icon: BookOpen },
     { label: "Account Mapping", tab: "mapping", icon: Sliders },
     { label: "General Journal", tab: "journal", icon: Scale },
-    ...(canAccessVouchers
-      ? [{ label: "Temporary Vouchers", tab: "vouchers", icon: Receipt }]
-      : []),
     { label: "Financial Statements", tab: "reports", icon: FileText },
     { label: "Bank Reconciliation", tab: "bankrec", icon: Building },
     { label: "Fixed Assets & Depr", tab: "fixedassets", icon: Layers },
@@ -462,11 +454,20 @@ export default function Sidebar({
     { label: "Returns (Credit / Debit Notes)", tab: "returns", icon: ArrowLeftRight },
   ];
 
+  // Owner rule: the accountant's Accounts view excludes these four tabs entirely.
+  // No permission key separates accountant from admin/manager for them (accountant
+  // holds accounts.pos, settings.accounting and every other accounts.* key), so this
+  // is an explicit role gate — mirrored by the section render guards in
+  // src/app/accounts/page.tsx so a stale ?tab= URL cannot surface them either.
+  const ACCOUNTANT_HIDDEN_ACCOUNT_TABS = ["pos", "mapping", "bankrec", "fixedassets"];
+  const visibleAccountingSubItems =
+    activeRole === "accountant"
+      ? accountingSubItems.filter((sub) => !ACCOUNTANT_HIDDEN_ACCOUNT_TABS.includes(sub.tab))
+      : accountingSubItems;
+
   const hasAccountsAccess =
     ["admin", "accountant", "cashier", "auditor"].includes(activeRole) ||
-    hasPermission("accounts.general_ledger") ||
-    hasPermission("accounts.vouchers") ||
-    hasPermission("accounts.post_voucher");
+    hasPermission("accounts.general_ledger");
 
   // Dedicated Settings Accordion Sub-Items
   const allSettingsSubItems = [
@@ -502,6 +503,20 @@ export default function Sidebar({
       icon: Layers,
       roles: ["admin", "storekeeper", "accountant"],
       perm: "inventory.stock_units",
+    },
+    {
+      label: "Storekeeper Contact",
+      href: "/settings/storekeeper-contact",
+      icon: Phone,
+      roles: ["admin", "manager"],
+      perm: "settings.accounting|jobs.manage",
+    },
+    {
+      label: "Auto Expenses",
+      href: "/settings/auto-expenses",
+      icon: Wallet,
+      roles: ["admin", "manager"],
+      perm: "settings.accounting|jobs.manage",
     },
     {
       label: "Users & Role Settings",
@@ -841,7 +856,7 @@ export default function Sidebar({
               {/* Accounts Sub-Items List */}
               {isAccountsOpen && !isCollapsed && (
                 <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
-                  {accountingSubItems.map((sub) => {
+                  {visibleAccountingSubItems.map((sub) => {
                     const SubIcon = sub.icon;
                     const isSubActive =
                       pathname === "/accounts" &&

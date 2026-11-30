@@ -1,5 +1,6 @@
 import { pktTodayStart } from "@/lib/pktTime";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { goodsShareOfItems, jobRevenueRole } from "@/lib/jobRevenue";
 import { prisma } from "../prisma";
 import { AccountsPostingService } from "./AccountsPostingService";
@@ -1084,6 +1085,10 @@ export class JobsService {
         },
       }
     );
+
+    // Auto commission (2026-11-30 client batch): the job is now completed,
+    // so reconcile its Tech Commission List claim. Never throws.
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return prisma.job.findUnique({
       where: { id: jobId },
@@ -2183,6 +2188,10 @@ export class JobsService {
       finalAmount,
     });
 
+    // Items are locked at finalize — last chance to correct the pending
+    // auto commission to the final line set. Never throws.
+    await AutoExpenseService.syncCommissionForJob(jobId);
+
     return result!;
   }
 
@@ -2236,6 +2245,8 @@ export class JobsService {
       checklist,
       action: "auditor_approved",
     });
+
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return updated;
   }
@@ -2328,6 +2339,10 @@ export class JobsService {
       note: reason,
       supervisorOverride: true,
     });
+
+    // A job sent back to InProgress is no longer completed — the sync
+    // removes its pending auto commission (paid claims stay locked).
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return updated;
   }
@@ -2489,6 +2504,7 @@ export class JobsService {
               receiptUrl: claim.receiptUrl,
               status: "pending",
               accruedAt: claim.accruedAt,
+              expenseDate: claim.expenseDate,
             },
           });
           remainingClaimId = remainingClaim.id;
@@ -2637,6 +2653,7 @@ export class JobsService {
                 receiptUrl: claim.receiptUrl,
                 status: "pending",
                 accruedAt: claim.accruedAt,
+                expenseDate: claim.expenseDate,
               },
             });
             remainingToAllocate = 0;
@@ -2762,6 +2779,28 @@ export class JobsService {
 
     // Execute stock deduction, inventory request update, and job item creation atomically
     const { updatedRequest, newItem } = await prisma.$transaction(async (tx) => {
+      // 0. Assignment gate, inside the transaction before any stock moves:
+      // stock is never issued to a job with no technician — neither a lead
+      // assignedTechnicianId nor a live JobAssignment.
+      const jobForGate = await tx.job.findUnique({
+        where: { id: jobId },
+        select: {
+          assignedTechnicianId: true,
+          assignments: {
+            where: { status: { not: "Removed" } },
+            select: { id: true },
+            take: 1,
+          },
+        },
+      });
+      if (!jobForGate?.assignedTechnicianId && !jobForGate?.assignments.length) {
+        const gateError: any = new Error(
+          "Assign a technician before issuing stock to this job"
+        );
+        gateError.code = "JOB_NOT_ASSIGNED";
+        throw gateError;
+      }
+
       // 1. Consume stock through InventoryService (handles ledger and COGS journal entry)
       await InventoryService.consumeStock(
         productId,
@@ -2792,7 +2831,7 @@ export class JobsService {
       const item = await tx.jobItem.create({
         data: {
           jobId,
-          description: `${product.name}${product.sku ? ` - ${product.sku}` : ""}${product.unit ? ` [${product.unit}]` : ""} - Issued by Storekeeper`,
+          description: `${product.name}${product.sku ? ` - ${product.sku}` : ""} - Issued by Storekeeper`,
           quantityPlanned: qty,
           quantityActual: qty,
           unitRate: product.unitPrice,
@@ -2901,6 +2940,10 @@ export class JobsService {
       quantity: qty,
       unitRate: rate,
     });
+
+    // Lines can still be added while a job awaits verification — keep its
+    // pending auto commission in step. Never throws.
+    await AutoExpenseService.syncCommissionForJob(jobId);
 
     return newItem;
   }
@@ -3024,6 +3067,8 @@ export class JobsService {
     cashCollection?: {
       amount: number;
       notes?: string;
+      /** COA code the collected cash is received into. Absent = mapped default (11105). */
+      accountCode?: string;
     }
   ) {
     const job = await prisma.job.findUnique({ where: { id: jobId } });
@@ -3033,13 +3078,27 @@ export class JobsService {
     const techId = technicianId || job.assignedTechnicianId;
 
     let cashRecoveryResult = null;
+    let receivedIntoAccountCode: string | null = null;
     if (cashCollection && cashCollection.amount > 0 && techId) {
       const recoveredAmt = Number(cashCollection.amount);
       // The collected cash must reach the GL, not only the technician sub-ledger:
-      // Dr settlement collection vault (11105) / Cr job revenue receivable (11201),
-      // posted in the SAME transaction as the ledger entry. If the GL post fails the
-      // whole recording fails with that error — the money is never silently lost.
+      // Dr receiving account (the account the recorder chose; the mapped settlement
+      // collection vault 11105 when none was chosen) / Cr job revenue receivable
+      // (11201), posted in the SAME transaction as the ledger entry. If the GL post
+      // fails the whole recording fails with that error — the money is never
+      // silently lost.
       await prisma.$transaction(async (tx) => {
+        // Resolve the receiving account FIRST: a caller-chosen account must be a
+        // valid posting account (active, level-4 leaf) — getAccountByCode throws
+        // otherwise, the transaction rolls back, and nothing is recorded.
+        const receivingAccount = cashCollection.accountCode
+          ? await AccountsPostingService.getAccountByCode(cashCollection.accountCode, tx)
+          : await AccountMappingService.resolveAccount({
+              transactionType: "settlement_collection_vault",
+              prismaClient: tx,
+            });
+        receivedIntoAccountCode = receivingAccount.code;
+
         const ledgerEntry = await tx.technicianLedgerEntry.create({
           data: {
             technicianId: techId,
@@ -3050,10 +3109,6 @@ export class JobsService {
           },
         });
 
-        const vaultAccount = await AccountMappingService.resolveAccount({
-          transactionType: "settlement_collection_vault",
-          prismaClient: tx,
-        });
         const receivableAccount = await AccountMappingService.resolveAccount({
           transactionType: "job_revenue_receivable",
           prismaClient: tx,
@@ -3065,7 +3120,7 @@ export class JobsService {
           refId: ledgerEntry.id,
           postedBy: reportedBy,
           lines: [
-            { accountId: vaultAccount.id, debit: recoveredAmt, credit: 0 },
+            { accountId: receivingAccount.id, debit: recoveredAmt, credit: 0 },
             {
               accountId: receivableAccount.id,
               debit: 0,
@@ -3081,6 +3136,7 @@ export class JobsService {
         amount: recoveredAmt,
         receivedBy: reportedBy,
         notes: cashCollection.notes,
+        receivedIntoAccountCode,
       };
     }
 

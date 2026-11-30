@@ -341,9 +341,24 @@ model JobExpenseClaim {
   paidAt            DateTime?
   accruedAt         DateTime? // set when carried forward at hisaab: expensed Dr category / Cr 2100
   createdAt         DateTime  @default(now())
+  /// Auto-expense provenance (2026-11-30 client batch): NULL for manual claims.
+  /// source = "auto_food" | "auto_petrol" | "auto_commission"; sourceKey is the
+  /// idempotency key ("food:<employeeId>:<PKT date>" / "petrol:<bikeRegNo>:<PKT
+  /// date>" / "commission:<jobId>") shared by every allocation row of one
+  /// auto expense.
+  source            String?
+  sourceKey         String?
+  /// PKT day (YYYY-MM-DD) the expense belongs to — the mobile flow's
+  /// expenseDate, stamped at claim creation (mobile + desk routes).
+  /// NULL on rows created before this column existed; readers fall back
+  /// to the PKT day of createdAt for those. Used by AutoExpenseService
+  /// to match a manual Food/Fuel claim to the auto expense it replaces.
+  expenseDate       String?
 
+  @@unique([sourceKey, jobId])
   @@index([allocationGroupId])
   @@index([technicianId, createdAt])
+  @@index([sourceKey])
 }
 
 model HisaabSettlement {
@@ -1105,6 +1120,11 @@ model Employee {
   lat                    Float?
   lng                    Float?
   lastPingAt             DateTime?
+  // Accuracy radius (m) of the fix that produced lat/lng, and when that
+  // position was set. The telemetry ingest protects a recent pinpoint
+  // position from being overwritten by a sloppy fix (see locationIntegrity).
+  lastPingAccuracy       Float?
+  lastGoodFixAt          DateTime?
   jobs                   Job[]
   jobAssignments         JobAssignment[]
   attendanceLogs         AttendanceLog[]
@@ -1695,6 +1715,28 @@ model ActivityLog {
   createdAt DateTime @default(now())
 }
 
+// Per-user read state for the web notification bell (GET /api/notifications).
+// The feed itself is computed (aggregate notices + audit-derived alerts), so
+// read state is stored against the item's stable id plus a content signature:
+//   - aggregate notices use signature "count:<n>" — marking "5 pending leaves"
+//     read keeps it read until the count next EXCEEDS what was read;
+//   - discrete alerts (blocked-device logins) use "evt:<activityLogId>" and
+//     stay read once read.
+// userId is the ErpUser id from the signed web actor (plain string, no FK —
+// the notifications route degrades gracefully if this table is missing).
+model NotificationRead {
+  id             String   @id @default(uuid())
+  userId         String
+  notificationId String
+  signature      String   @default("")
+  readAt         DateTime @default(now())
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([userId, notificationId])
+  @@index([userId])
+}
+
 model RollbackLog {
   id           String    @id @default(uuid())
   timestamp    DateTime  @default(now())
@@ -1766,6 +1808,9 @@ model TechnicianLocationPing {
   lat           Float
   lng           Float
   accuracy      Float?
+  // OS-reported mock-location flag for this fix. Mocked fixes are stored
+  // (visible audit trail) but NEVER used as the technician's position.
+  mocked        Boolean  @default(false)
   speed         Float? // km/h
   batteryLevel  Float? // percentage 0-100
   isMoving      Boolean  @default(false)

@@ -57,35 +57,76 @@ export async function GET(req: NextRequest) {
   if (gate.error) return gate.error;
   try {
 
-    const technicians = await prisma.employee.findMany({
-      where: {
-        OR: [
-          { role: { equals: "technician", mode: "insensitive" } },
-          { designation: { contains: "technician", mode: "insensitive" } },
-          { department: { equals: "Operations", mode: "insensitive" } },
-        ],
-        AND: [
-          {
-            OR: [
-              { active: true },
-              { status: { equals: "Active", mode: "insensitive" } },
-            ],
+    // The two reads are independent — run them in one parallel batch.
+    // The employee query selects only the scalars the formatter below reads
+    // (the full row carries faceEmbedding and other data this endpoint never
+    // ships); relations are unchanged, so the response is identical.
+    const [technicians, unassignedJobs] = await Promise.all([
+      prisma.employee.findMany({
+        where: {
+          OR: [
+            { role: { equals: "technician", mode: "insensitive" } },
+            { designation: { contains: "technician", mode: "insensitive" } },
+            { department: { equals: "Operations", mode: "insensitive" } },
+          ],
+          AND: [
+            {
+              OR: [
+                { active: true },
+                { status: { equals: "Active", mode: "insensitive" } },
+              ],
+            },
+          ],
+        },
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          lat: true,
+          lng: true,
+          lastPingAt: true,
+          lastPingAccuracy: true,
+          lastGoodFixAt: true,
+          jobs: {
+            where: { status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] } },
+            include: { customer: true },
           },
-        ],
-      },
-      include: {
-        jobs: {
-          where: { status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] } },
-          include: { customer: true },
+          attendanceLogs: {
+            where: { timestamp: { gte: startOfToday } },
+            orderBy: { timestamp: "desc" },
+            take: 10,
+            include: { geofenceZone: true },
+          },
         },
-        attendanceLogs: {
-          where: { timestamp: { gte: startOfToday } },
-          orderBy: { timestamp: "desc" },
-          take: 10,
-          include: { geofenceZone: true },
+        orderBy: { name: "asc" },
+      }),
+      prisma.job.findMany({
+        where: { status: "Created", assignedTechnicianId: null },
+        include: {
+          customer: true,
+          // Same technician sources the jobs data resolves elsewhere:
+          // the lead `assignedTechnician` relation plus active assignments.
+          assignedTechnician: { select: { id: true, name: true } },
+          assignments: {
+            where: { status: { not: "Removed" } },
+            include: { technician: { select: { id: true, name: true } } },
+          },
         },
-      },
-      orderBy: { name: "asc" },
+      }),
+    ]);
+
+    // Additive: resolve a display technician name per job (lead technician
+    // first, then the primary active assignment) so dispatch map markers can
+    // label by person. Null when the job truly has no technician.
+    const unassignedJobsWithTech = unassignedJobs.map((job) => {
+      const primaryAssignment =
+        job.assignments?.find((a) => a.role === "primary") || job.assignments?.[0];
+      return {
+        ...job,
+        assignedTechnicianName:
+          job.assignedTechnician?.name || primaryAssignment?.technician?.name || null,
+      };
     });
 
     // Determine current status based on today's attendance and active jobs
@@ -122,6 +163,11 @@ export async function GET(req: NextRequest) {
         lat: tech.lat || 25.2048,
         lng: tech.lng || 55.2708,
         lastPingAt: tech.lastPingAt,
+        // Accuracy radius (m) of the fix behind lat/lng — the live map
+        // draws it as the pin's accuracy circle and "±N m" label. Null when
+        // the stored position predates accuracy tracking.
+        lastPingAccuracy: tech.lastPingAccuracy ?? null,
+        lastGoodFixAt: tech.lastGoodFixAt || null,
         currentStatus,
         isCheckedIn,
         checkInTime: firstCheckIn?.timestamp || null,
@@ -151,16 +197,11 @@ export async function GET(req: NextRequest) {
     const presentTechnicians = formatted.filter((t) => t.isCheckedIn);
     const outputTechnicians = presentOnly ? presentTechnicians : formatted;
 
-    const unassignedJobs = await prisma.job.findMany({
-      where: { status: "Created", assignedTechnicianId: null },
-      include: { customer: true },
-    });
-
     return NextResponse.json({
       technicians: outputTechnicians,
       presentTechnicians,
       allTechnicians: formatted,
-      unassignedJobs,
+      unassignedJobs: unassignedJobsWithTech,
       totalCount: formatted.length,
       presentCount: presentTechnicians.length,
       offDutyCount: formatted.length - presentTechnicians.length,

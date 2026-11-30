@@ -385,7 +385,7 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
       {
         key: "procurement.view_pr",
         label: "View Purchase Requisitions (legacy)",
-        description: "Legacy view key â€” prefer fine-grained procurement.* keys",
+        description: "Legacy view key — prefer fine-grained procurement.* keys",
         module: "procurement",
       },
       {
@@ -397,7 +397,7 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
       {
         key: "procurement.approve_po",
         label: "Approve PO (legacy)",
-        description: "Legacy alias spanning po.approve / pr.approve",
+        description: "Legacy alias of procurement.po.approve",
         module: "procurement",
       },
       {
@@ -570,18 +570,6 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         description: "Allow viewing Trial Balance, Income Statement (P&L), and Balance Sheet",
         module: "accounts",
       },
-      {
-        key: "accounts.vouchers",
-        label: "Create Temporary Vouchers",
-        description: "Allow creating temporary (unposted) vouchers — expenses, payments, receipts and general vouchers — that take effect only when posted by an authorised poster",
-        module: "accounts",
-      },
-      {
-        key: "accounts.post_voucher",
-        label: "Post / Reject Temporary Vouchers",
-        description: "Allow viewing temporary vouchers and posting them into the live journal (or rejecting them) — the Auditor verification step",
-        module: "accounts",
-      },
     ],
   },
   {
@@ -698,8 +686,6 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "projects.hisaab": true,
     "projects.view": true,
     "hrm.payroll_disburse": true,
-    "accounts.post_voucher": true,
-    "accounts.vouchers": true,
     // Jobs
     "jobs.view_directory": true,
     "jobs.view_financials": true,
@@ -950,7 +936,6 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "projects.hisaab": true,
     "projects.view": true,
     "hrm.payroll_disburse": true,
-    "accounts.vouchers": true,
     // Jobs
     "jobs.view_directory": true,
     "jobs.view_financials": true,
@@ -1110,7 +1095,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_financials": false,
     "inventory.view_stock": true,
     "inventory.view_costs": true,
-    // Procurement â€” PR create/submit (Muhammad, 2026-11-23), RFQ/PO/vendor; no PR approve, payment, or GRN mutate
+    // Procurement — PR create/submit (Muhammad, 2026-11-23), RFQ/PO/vendor; no PR approve, payment, or GRN mutate
     "procurement.view_pr": false,
     "procurement.create_pr": false,
     "procurement.approve_po": false,
@@ -1168,8 +1153,6 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "hrm.advances": true,
     "hrm.payroll_disburse": true,
     "hrm.payroll": true,
-    "accounts.post_voucher": true,
-    "accounts.vouchers": true,
     "projects.approve_change_order": true,
     "jobs.view_directory": true,
     "jobs.view_financials": true,
@@ -1178,7 +1161,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     ...JOBS_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {} as Record<string, boolean>),
     "inventory.view_stock": true,
     "inventory.view_costs": true,
-    // Procurement â€” approvals + reports; limited create
+    // Procurement — approvals + reports; limited create
     "procurement.view_pr": true,
     "procurement.create_pr": false,
     "procurement.approve_po": true,
@@ -1286,9 +1269,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "hrm.advances": false,
     "settings.accounting": false,
     "settings.taxes": false,
-    // Role-spec: auditor verifies & posts vouchers, audits completion, creates the final bill — nothing else mutates.
+    // Role-spec: auditor audits completion and creates the final bill — nothing else mutates.
     "hrm.payroll_disburse": false,
-    "accounts.vouchers": false,
     "projects.tasks": false,
     "projects.delivery_order": false,
     "projects.approve_overrun": false,
@@ -1352,14 +1334,19 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 };
 
-/** Legacy <-> fine-grained procurement permission aliases (bidirectional). */
+/**
+ * Legacy <-> fine-grained procurement permission aliases (bidirectional).
+ * NOTE: procurement.pr.approve is deliberately NOT aliased to the legacy
+ * procurement.approve_po key — PR approval (manager) and PO approval
+ * (manager) are separate rights in the owner's model and must stay
+ * independently grantable/revocable; approve_po maps to po.approve only.
+ */
 export const PROCUREMENT_PERMISSION_ALIASES: Record<string, string[]> = {
   "procurement.pr.create": ["procurement.create_pr"],
   "procurement.create_pr": ["procurement.pr.create"],
   "procurement.pr.submit": ["procurement.create_pr", "procurement.pr.create"],
-  "procurement.pr.approve": ["procurement.approve_po"],
   "procurement.po.approve": ["procurement.approve_po"],
-  "procurement.approve_po": ["procurement.po.approve", "procurement.pr.approve"],
+  "procurement.approve_po": ["procurement.po.approve"],
   "procurement.grn.create": ["procurement.grn"],
   "procurement.grn.quality": ["procurement.grn"],
   "procurement.grn": ["procurement.grn.create", "procurement.grn.quality"],

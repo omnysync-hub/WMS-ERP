@@ -22,6 +22,7 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { formatDateTime } from "@/lib/utils";
+import { pktDateString } from "@/lib/pktTime";
 
 interface AttendanceRecord {
   employee: {
@@ -97,7 +98,7 @@ interface SummaryData {
 }
 
 export default function DetailedAttendanceSheet() {
-  const getTodayStr = () => new Date().toISOString().split("T")[0];
+  const getTodayStr = () => pktDateString();
 
   const [selectedDate, setSelectedDate] = useState(getTodayStr());
   const [departmentFilter, setDepartmentFilter] = useState("all");
@@ -459,6 +460,7 @@ export default function DetailedAttendanceSheet() {
             </h3>
             <span className="text-xs text-zinc-500 font-medium">
               — {new Date(selectedDate).toLocaleDateString("en-US", {
+                timeZone: "Asia/Karachi",
                 weekday: "long",
                 month: "short",
                 day: "numeric",

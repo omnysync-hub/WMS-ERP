@@ -257,7 +257,7 @@ export default function AuditorVerificationPage() {
             className="text-emerald-700 hover:text-emerald-900 font-bold"
             aria-label="Dismiss"
           >
-            Ã—
+            ×
           </button>
         </div>
       )}
@@ -292,7 +292,7 @@ export default function AuditorVerificationPage() {
         </div>
 
         {loading ? (
-          <div className="p-12 text-center text-xs text-[#71717A]">Loading verification queueâ€¦</div>
+          <div className="p-12 text-center text-xs text-[#71717A]">Loading verification queue…</div>
         ) : queue.length === 0 ? (
           <div className="p-12 text-center text-xs text-[#71717A]">
             <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />

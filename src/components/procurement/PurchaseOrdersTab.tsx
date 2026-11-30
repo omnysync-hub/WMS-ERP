@@ -21,7 +21,9 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { formatCurrency, formatDateTime, cn } from "@/lib/utils";
+import { pktDateString } from "@/lib/pktTime";
 import SideDrawer from "@/components/ui/SideDrawer";
+import { FieldErrorText } from "@/components/ui/form";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import { printDocument } from "@/lib/printUtils";
 import {
@@ -77,20 +79,18 @@ export default function PurchaseOrdersTab({
 
   // initialAction sync
   useEffect(() => {
-    if (initialAction === "new") {
+    if (initialAction === "new" && canCreatePo) {
       setShowCreateModal(true);
     }
-  }, [initialAction]);
+  }, [initialAction, canCreatePo]);
   const [poSourceMode, setPoSourceMode] = useState<"blank" | "from_pr">("blank");
   const [selectedPrIdsForPo, setSelectedPrIdsForPo] = useState<string[]>([]);
   const [selectedPrItemKeysForPo, setSelectedPrItemKeysForPo] = useState<string[]>([]);
   const [poType, setPoType] = useState<"standard" | "blanket" | "service">("standard");
   const [vendorId, setVendorId] = useState("");
-  const [expectedDeliveryDate, setExpectedDeliveryDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 7);
-    return d.toISOString().split("T")[0];
-  });
+  const [expectedDeliveryDate, setExpectedDeliveryDate] = useState(() =>
+    pktDateString(new Date(Date.now() + 7 * 86400000))
+  );
   const [paymentTerms, setPaymentTerms] = useState("Net 30");
   const [shippingAddress, setShippingAddress] = useState(
     "Central Warehouse, Main Workshop St, Gulberg III, Lahore, Pakistan"
@@ -138,6 +138,13 @@ export default function PurchaseOrdersTab({
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
+  // Inline vendor validation for the create PO form; formError is reserved
+  // for server errors.
+  const [poSubmitAttempted, setPoSubmitAttempted] = useState(false);
+  useEffect(() => {
+    if (showCreateModal) setPoSubmitAttempted(false);
+  }, [showCreateModal]);
+  const vendorError = !vendorId ? "Please select a vendor." : null;
 
   const handleAddItem = () => {
     setItems([
@@ -299,8 +306,8 @@ export default function PurchaseOrdersTab({
   const handleCreatePo = async (e: React.FormEvent) => {
     if (!canCreatePo) { notify.warning("Missing permission: procurement.po.create", { title: "Permission Denied" }); return; }
     e.preventDefault();
-    if (!vendorId) {
-      setFormError("Please select a vendor.");
+    setPoSubmitAttempted(true);
+    if (vendorError) {
       return;
     }
 
@@ -510,17 +517,19 @@ export default function PurchaseOrdersTab({
           </div>
         </div>
 
-        <button
-          onClick={() => {
-            setVendorId(vendors[0]?.id || "");
-            setShowCreateModal(true);
-            setFormError("");
-          }}
-          className="inline-flex items-center gap-1.5 bg-[#0D7A5F] hover:bg-[#0B6851] text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          Create Purchase Order
-        </button>
+        {canCreatePo && (
+          <button
+            onClick={() => {
+              setVendorId(vendors[0]?.id || "");
+              setShowCreateModal(true);
+              setFormError("");
+            }}
+            className="inline-flex items-center gap-1.5 bg-[#0D7A5F] hover:bg-[#0B6851] text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Create Purchase Order
+          </button>
+        )}
       </div>
 
       {/* PO Table */}
@@ -598,7 +607,7 @@ export default function PurchaseOrdersTab({
                       </td>
 
                       <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
-                        {new Date(po.poDate || po.createdAt).toLocaleDateString()}
+                        {new Date(po.poDate || po.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
                       </td>
 
                       <td className="py-3 px-3 font-mono text-[11px]">
@@ -612,7 +621,7 @@ export default function PurchaseOrdersTab({
                                 : "text-[#71717A]"
                             }
                           >
-                            {new Date(po.expectedDeliveryDate).toLocaleDateString()}
+                            {new Date(po.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
                           </span>
                         ) : (
                           <span className="text-[#A1A1AA]">—</span>
@@ -857,12 +866,16 @@ export default function PurchaseOrdersTab({
 
               {/* Vendor & PO Type */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
+                <div
+                  className="sm:col-span-2"
+                  data-field-invalid={
+                    poSubmitAttempted && vendorError ? "true" : undefined
+                  }
+                >
                   <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                     Select Vendor / Supplier *
                   </label>
                   <SearchableSelect
-                    required
                     value={vendorId}
                     onChange={(val) => {
                       setVendorId(val);
@@ -878,6 +891,9 @@ export default function PurchaseOrdersTab({
                       }))}
                     placeholder="-- Choose Vendor --"
                   />
+                  {poSubmitAttempted && vendorError && (
+                    <FieldErrorText>{vendorError}</FieldErrorText>
+                  )}
                 </div>
 
                 <div>
@@ -1211,7 +1227,7 @@ export default function PurchaseOrdersTab({
                     {printablePo.poNumber}
                   </div>
                   <div className="text-[10px] font-mono text-zinc-600 mt-1">
-                    Date: {new Date(printablePo.poDate || printablePo.createdAt).toLocaleDateString()}
+                    Date: {new Date(printablePo.poDate || printablePo.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
                   </div>
                   <div className="text-[10px] font-mono text-zinc-600">
                     Type: <strong className="uppercase">{printablePo.poType}</strong>
@@ -1251,7 +1267,7 @@ export default function PurchaseOrdersTab({
                     <span className="font-semibold text-zinc-800">Expected Delivery:</span>{" "}
                     <span className="font-mono">
                       {printablePo.expectedDeliveryDate
-                        ? new Date(printablePo.expectedDeliveryDate).toLocaleDateString()
+                        ? new Date(printablePo.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })
                         : "Immediate"}
                     </span>
                   </div>
@@ -1431,7 +1447,7 @@ export default function PurchaseOrdersTab({
                 <div>
                   <span className="block text-[10px] font-mono text-[#71717A]">Expected Delivery</span>
                   <span className="font-bold font-mono">
-                    {poToApprove.expectedDeliveryDate ? new Date(poToApprove.expectedDeliveryDate).toLocaleDateString() : "Immediate"}
+                    {poToApprove.expectedDeliveryDate ? new Date(poToApprove.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" }) : "Immediate"}
                   </span>
                 </div>
                 <div>

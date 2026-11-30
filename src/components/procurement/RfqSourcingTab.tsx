@@ -23,6 +23,7 @@ import {
   Layers,
 } from "lucide-react";
 import { formatCurrency, formatDateTime, cn } from "@/lib/utils";
+import { pktDateString } from "@/lib/pktTime";
 import SideDrawer from "@/components/ui/SideDrawer";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 
@@ -46,6 +47,8 @@ export default function RfqSourcingTab({
   const { currentRole, activeRole, hasPermission, currentPersona, activeUser } = useRole();
   const canManageRfq = hasPermission("procurement.rfq.manage");
   const canAwardRfq = hasPermission("procurement.rfq.award");
+  // Awarding generates a PO, so the award action also follows PO-create rights.
+  const canCreatePo = hasPermission("procurement.po.create");
   const [search, setSearch] = useState("");
   const [selectedRfq, setSelectedRfq] = useState<any | null>(null);
 
@@ -56,11 +59,9 @@ export default function RfqSourcingTab({
       ? `Competitive Sourcing for ${initialPrForRfq.prNumber}`
       : "HVAC Spares & Gas Sourcing Package"
   );
-  const [dueDate, setDueDate] = useState(() => {
-    const d = new Date();
-    d.setDate(d.getDate() + 5);
-    return d.toISOString().split("T")[0];
-  });
+  const [dueDate, setDueDate] = useState(() =>
+    pktDateString(new Date(Date.now() + 5 * 86400000))
+  );
   const [notes, setNotes] = useState("Competitive bidding required. Delivery timeline strictly evaluated.");
   const [selectedPrIds, setSelectedPrIds] = useState<string[]>(
     initialPrForRfq?.id ? [initialPrForRfq.id] : []
@@ -308,6 +309,7 @@ export default function RfqSourcingTab({
 
   const handleAwardWinner = async (rfqId: string, vendorId: string) => {
     if (!canAwardRfq) { notify.warning("Missing permission: procurement.rfq.award", { title: "Permission Denied" }); return; }
+    if (!canCreatePo) { notify.warning("Missing permission: procurement.po.create", { title: "Permission Denied" }); return; }
     if (!confirm("Are you sure you want to award this contract to the selected vendor? A Purchase Order will be automatically created.")) {
       return;
     }
@@ -443,7 +445,7 @@ export default function RfqSourcingTab({
                     </div>
                     <h4 className="text-xs font-bold text-[#18181B] mt-1">{rfq.title}</h4>
                     <div className="flex items-center gap-3 text-[11px] text-[#71717A] mt-0.5">
-                      <span>Bidding Due: {new Date(rfq.dueDate).toLocaleDateString()}</span>
+                      <span>Bidding Due: {new Date(rfq.dueDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}</span>
                       <span>•</span>
                       <span>{rfq.items?.length || 0} item(s)</span>
                       <span>•</span>
@@ -605,8 +607,8 @@ export default function RfqSourcingTab({
                                     {isQuoted && !hasWinner && (
                                       <button
                                         onClick={() => handleAwardWinner(rfq.id, rv.vendorId)}
-                                        disabled={isSubmitting || !canAwardRfq}
-                                        title={!canAwardRfq ? "Missing permission" : undefined}
+                                        disabled={isSubmitting || !canAwardRfq || !canCreatePo}
+                                        title={!canAwardRfq || !canCreatePo ? "Missing permission" : undefined}
                                         className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#0B6851] text-white rounded text-[10px] font-bold shadow-2xs transition"
                                       >
                                         Select Winner

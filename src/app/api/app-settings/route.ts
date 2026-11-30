@@ -4,7 +4,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { actorHasPermission, resolveJobsActor } from "@/lib/auth/erpActor";
-import { SHARED_SETTING_KEYS, SHARED_SETTING_PERMISSIONS } from "@/lib/sharedSettings";
+import {
+  SHARED_SETTING_KEYS,
+  SHARED_SETTING_PERMISSIONS,
+  SCALAR_SETTING_KEYS,
+  SCALAR_SETTING_PERMISSIONS,
+} from "@/lib/sharedSettings";
 
 const MAX_ITEMS = 1000;
 const MAX_BYTES = 100_000;
@@ -41,7 +46,9 @@ export async function GET(req: NextRequest) {
   }
   let rows: { key: string; value: unknown }[] = [];
   try {
-    rows = await prisma.appSetting.findMany({ where: { key: { in: SHARED_SETTING_KEYS } } });
+    rows = await prisma.appSetting.findMany({
+      where: { key: { in: [...SHARED_SETTING_KEYS, ...SCALAR_SETTING_KEYS] } },
+    });
   } catch {
     rows = []; // table not migrated yet
   }
@@ -51,16 +58,69 @@ export async function GET(req: NextRequest) {
   );
 }
 
+/** Scalar settings hold one short string (e.g. a phone number); empty clears. */
+function validateScalar(key: string, value: unknown): string | null {
+  if (typeof value !== "string") return "Value must be text.";
+  const trimmed = value.trim();
+  if (key === "storekeeper_phone") {
+    if (trimmed.length > 24) return "That phone number is too long.";
+    if (trimmed && !/^[+\d][\d\s-]*$/.test(trimmed)) {
+      return "Enter a phone number (digits, spaces, dashes, leading + only).";
+    }
+  }
+  if (key === "food_expense_per_day" || key === "petrol_rate_per_km") {
+    if (!trimmed) return null; // empty clears the setting (feature off)
+    const amount = Number(trimmed);
+    if (!Number.isFinite(amount) || amount < 0) return "Enter an amount of 0 or more.";
+    if (Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-8) {
+      return "Amounts can have at most two decimal places.";
+    }
+    const max = key === "food_expense_per_day" ? 100_000 : 10_000;
+    if (amount > max) return `That amount is too large (max ${max.toLocaleString()}).`;
+  }
+  if (key === "tech_commission_rates") {
+    if (!trimmed) return null; // empty clears back to the seeded defaults
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return "Commission rates must be a valid rates object.";
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return "Commission rates must be a valid rates object.";
+    }
+    for (const [name, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const n = Number(value);
+      if (!Number.isFinite(n) || n < 0 || n > 1_000_000) {
+        return `Commission rate '${name}' must be a number between 0 and 1,000,000.`;
+      }
+    }
+  }
+  return null;
+}
+
 export async function PUT(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
   if (resolved.error) return resolved.error;
   const actor = resolved.actor;
   const body = await req.json().catch(() => ({}));
   const key = String(body.key || "");
-  const needed = SHARED_SETTING_PERMISSIONS[key];
+  const isScalar = key in SCALAR_SETTING_PERMISSIONS;
+  const needed = isScalar ? SCALAR_SETTING_PERMISSIONS[key] : SHARED_SETTING_PERMISSIONS[key];
   if (!needed) return NextResponse.json({ error: "Unknown setting." }, { status: 400 });
   if (resolved.viaMobileToken || !needed.some((k) => actorHasPermission(actor, k))) {
     return NextResponse.json({ error: `You need '${needed.join("' or '")}' to change this setting.`, code: "PERMISSION_DENIED" }, { status: 403 });
+  }
+  if (isScalar) {
+    const problem = validateScalar(key, body.value);
+    if (problem) return NextResponse.json({ error: problem }, { status: 400 });
+    const value = String(body.value).trim();
+    await prisma.appSetting.upsert({
+      where: { key },
+      create: { key, value, updatedBy: actor.name },
+      update: { value, updatedBy: actor.name },
+    });
+    return NextResponse.json({ ok: true });
   }
   const problem = validate(key, body.value);
   if (problem) return NextResponse.json({ error: problem }, { status: 400 });

@@ -110,6 +110,7 @@ export const ACCOUNTS_LINKING_REMAPS: Record<string, string> = {
 export const BASELINE_EXPENSE_CATEGORIES: Array<{ code: string; name: string; accountCode: string }> = [
   { code: "FUEL", name: "Job Fuel & Conveyance", accountCode: "52101" },
   { code: "FOOD", name: "Job Food & Meals", accountCode: "52102" },
+  { code: "COMMISSION", name: "Technician Commission", accountCode: "52103" },
   { code: "JOB_OTHER", name: "Other Direct Job Costs", accountCode: "52105" },
   { code: "MARKET_GOODS", name: "Goods Bought from Market for Customer", accountCode: "51102" },
   { code: "TRAVEL", name: "Travel & Field", accountCode: "62101" },

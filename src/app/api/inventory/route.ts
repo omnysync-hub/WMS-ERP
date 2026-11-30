@@ -60,19 +60,126 @@ export async function GET(req: NextRequest) {
     const productId = searchParams.get("productId");
 
     if (view === "requests") {
+      // Select-whitelist (perf round 2): the only consumers — the inventory
+      // page's Storekeeper Queue and the RealtimeRequestWatcher — read the
+      // request scalars plus job.jobNumber and job.customer.name. The old
+      // full include shipped the whole job row (incl. completionPhotos
+      // base64, ~99% of the payload) and the whole customer row.
       const requests = await prisma.inventoryRequest.findMany({
-        include: { job: { include: { customer: true } } },
+        select: {
+          id: true,
+          jobId: true,
+          technicianId: true,
+          item: true,
+          productId: true,
+          qtyRequested: true,
+          qtyIssued: true,
+          status: true,
+          createdAt: true,
+          job: {
+            select: {
+              id: true,
+              jobNumber: true,
+              assignedTechnicianId: true,
+              assignedTechnician: { select: { id: true, name: true } },
+              assignments: {
+                where: { status: { not: "Removed" } },
+                select: { id: true },
+                take: 1,
+              },
+              customer: { select: { id: true, name: true } },
+            },
+          },
+        },
         orderBy: { createdAt: "desc" },
       });
-      return NextResponse.json(requests);
+      // InventoryRequest carries only a technicianId string (no relation),
+      // so the Storekeeper Queue's technician column needs the name resolved
+      // here — one batch lookup for the page of requests, attached additively
+      // as `technician: { id, name }` (null when the employee is gone).
+      const technicianIds = [...new Set(requests.map((r) => r.technicianId).filter(Boolean))];
+      const technicians = technicianIds.length
+        ? await prisma.employee.findMany({
+            where: { id: { in: technicianIds } },
+            select: { id: true, name: true },
+          })
+        : [];
+      const nameById = new Map(technicians.map((t) => [t.id, t.name]));
+      return NextResponse.json(
+        requests.map((r) => {
+          const { job, ...rest } = r;
+          // Stock may only be issued to a job with a technician (the
+          // fulfill gate enforces it server-side); the queue needs the same
+          // fact up front to disable the Issue action and to name the
+          // assignee in its confirmation dialog. Derived here from the
+          // job's lead technician or any live JobAssignment — the raw
+          // assignments array itself is not shipped.
+          const hasAssignedTechnician =
+            Boolean(job.assignedTechnicianId) || (job.assignments?.length ?? 0) > 0;
+          return {
+            ...rest,
+            job: {
+              id: job.id,
+              jobNumber: job.jobNumber,
+              customer: job.customer,
+              assignedTechnicianId: job.assignedTechnicianId,
+              assignedTechnicianName: job.assignedTechnician?.name ?? null,
+              hasAssignedTechnician,
+            },
+            technician: nameById.has(r.technicianId)
+              ? { id: r.technicianId, name: nameById.get(r.technicianId) }
+              : null,
+          };
+        })
+      );
     }
 
     if (view === "returns") {
+      // Same select-whitelist treatment as requests: consumers (the
+      // inventory page's returns tab) read the return scalars plus
+      // job.jobNumber / job.customer.name — not the whole job + customer rows.
       const returns = await prisma.stockReturn.findMany({
-        include: { job: { include: { customer: true } } },
+        select: {
+          id: true,
+          jobId: true,
+          technicianId: true,
+          item: true,
+          productId: true,
+          qtyReturned: true,
+          acknowledgedBy: true,
+          acknowledgedAt: true,
+          createdAt: true,
+          job: {
+            select: {
+              id: true,
+              jobNumber: true,
+              customer: { select: { id: true, name: true } },
+            },
+          },
+        },
         orderBy: { createdAt: "desc" },
       });
-      return NextResponse.json(returns);
+      // StockReturn has no status column and no technician relation, but the
+      // returns tab renders both: derive `status` from the acknowledgement
+      // (the tab's exact contract: "Pending" until acknowledged) and resolve
+      // the technician name in one batch lookup, same as the requests view.
+      const technicianIds = [...new Set(returns.map((r) => r.technicianId).filter(Boolean))];
+      const technicians = technicianIds.length
+        ? await prisma.employee.findMany({
+            where: { id: { in: technicianIds } },
+            select: { id: true, name: true },
+          })
+        : [];
+      const nameById = new Map(technicians.map((t) => [t.id, t.name]));
+      return NextResponse.json(
+        returns.map((r) => ({
+          ...r,
+          status: r.acknowledgedAt ? "Acknowledged" : "Pending",
+          technician: nameById.has(r.technicianId)
+            ? { id: r.technicianId, name: nameById.get(r.technicianId) }
+            : null,
+        }))
+      );
     }
 
 
@@ -391,6 +498,32 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        // The product being issued must be the product the request names.
+        // The queue row, its confirmation dialog and this deduction all key
+        // off the request's own productId — a client that re-derives the
+        // product from the display string (or guesses) is rejected here
+        // instead of silently deducting a different item.
+        if (existingRequest.productId && existingRequest.productId !== productId) {
+          return NextResponse.json(
+            {
+              error: "The selected product does not match the product on this inventory request. Refresh the queue and retry.",
+              code: "REQUEST_PRODUCT_MISMATCH",
+            },
+            { status: 400 }
+          );
+        }
+        // Never issue more than the request still needs.
+        const remainingQty =
+          Math.round((Number(existingRequest.qtyRequested) - Number(existingRequest.qtyIssued)) * 1000) / 1000;
+        if (qty > remainingQty) {
+          return NextResponse.json(
+            {
+              error: `Only ${remainingQty} unit(s) remain on this request (${existingRequest.qtyIssued} of ${existingRequest.qtyRequested} already issued).`,
+              code: "REQUEST_QTY_EXCEEDS_REMAINING",
+            },
+            { status: 400 }
+          );
+        }
         const productCheck = await prisma.product.findUnique({ where: { id: productId } });
         if (!productCheck) {
           return NextResponse.json({ error: "Product not found" }, { status: 400 });
@@ -398,53 +531,115 @@ export async function POST(req: NextRequest) {
 
         // Consume + COGS posting + request status + job line item commit or
         // roll back together in a single transaction.
-        const { invReq, product, createdJobItem } = await prisma.$transaction(
-          async (tx) => {
-            // Claim the request first (status-guarded) so a concurrent fulfill
-            // of the same request cannot double-issue stock.
-            const claimed = await tx.inventoryRequest.updateMany({
-              where: { id: requestId, status: { in: ["pending", "partially_issued"] } },
-              data: { status: "issued" },
-            });
-            if (claimed.count === 0) {
-              throw new Error(
-                "Inventory request changed state before it could be fulfilled. Refresh and retry."
-              );
-            }
-
-            await InventoryService.consumeStock(
-              productId,
-              qty,
-              "job_consumption",
-              requestId,
-              `Fulfilled tech request`,
-              tx
-            );
-
-            const updatedReq = await tx.inventoryRequest.findUnique({
-              where: { id: requestId },
-              include: { job: true },
-            });
-
-            // Automatically add the issued physical inventory item to the job's line items
-            const prod = await tx.product.findUnique({ where: { id: productId } });
-            let jobItem = null;
-            if (prod && updatedReq?.jobId) {
-              jobItem = await tx.jobItem.create({
-                data: {
-                  jobId: updatedReq.jobId,
-                  description: `${prod.name}${prod.sku ? ` - ${prod.sku}` : ""} - Issued by Storekeeper`,
-                  quantityPlanned: qty,
-                  quantityActual: qty,
-                  unitRate: prod.unitPrice,
+        let txResult: { invReq: any; product: any; createdJobItem: any; stockLedger: any };
+        try {
+          txResult = await prisma.$transaction(
+            async (tx) => {
+              // Assignment gate, inside the transaction before any stock
+              // moves: stock is never issued to a job with no technician —
+              // neither a lead assignedTechnicianId nor a live JobAssignment.
+              const jobForGate = await tx.job.findUnique({
+                where: { id: existingRequest.jobId },
+                select: {
+                  assignedTechnicianId: true,
+                  assignments: {
+                    where: { status: { not: "Removed" } },
+                    select: { id: true },
+                    take: 1,
+                  },
                 },
               });
-            }
+              if (!jobForGate?.assignedTechnicianId && !(jobForGate?.assignments.length)) {
+                const gateError: any = new Error(
+                  "Assign a technician before issuing stock to this job"
+                );
+                gateError.code = "JOB_NOT_ASSIGNED";
+                throw gateError;
+              }
 
-            return { invReq: updatedReq, product: prod, createdJobItem: jobItem };
-          },
-          { maxWait: 10000, timeout: 30000 }
-        );
+              // Claim the request first (status-guarded) so a concurrent fulfill
+              // of the same request cannot double-issue stock.
+              const claimed = await tx.inventoryRequest.updateMany({
+                where: { id: requestId, status: { in: ["pending", "partially_issued"] } },
+                data: { status: "issued" },
+              });
+              if (claimed.count === 0) {
+                throw new Error(
+                  "Inventory request changed state before it could be fulfilled. Refresh and retry."
+                );
+              }
+
+              const stockLedger = await InventoryService.consumeStock(
+                productId,
+                qty,
+                "job_consumption",
+                requestId,
+                `Fulfilled tech request`,
+                tx
+              );
+
+              // Record how much has now been issued and settle the status:
+              // fully covered -> issued, otherwise it stays partially_issued
+              // with an accurate qtyIssued (previously qtyIssued was never
+              // updated on this path, so a partial issue looked untouched).
+              const newQtyIssued =
+                Math.round((Number(existingRequest.qtyIssued) + qty) * 1000) / 1000;
+              await tx.inventoryRequest.update({
+                where: { id: requestId },
+                data: {
+                  qtyIssued: newQtyIssued,
+                  status:
+                    newQtyIssued >= Number(existingRequest.qtyRequested)
+                      ? "issued"
+                      : "partially_issued",
+                },
+              });
+
+              const updatedReq = await tx.inventoryRequest.findUnique({
+                where: { id: requestId },
+                include: { job: true },
+              });
+
+              // Automatically add the issued physical inventory item to the job's line items
+              const prod = await tx.product.findUnique({ where: { id: productId } });
+              let jobItem = null;
+              if (prod && updatedReq?.jobId) {
+                jobItem = await tx.jobItem.create({
+                  data: {
+                    jobId: updatedReq.jobId,
+                    description: `${prod.name}${prod.sku ? ` - ${prod.sku}` : ""} - Issued by Storekeeper`,
+                    quantityPlanned: qty,
+                    quantityActual: qty,
+                    unitRate: prod.unitPrice,
+                  },
+                });
+              }
+
+              return { invReq: updatedReq, product: prod, createdJobItem: jobItem, stockLedger };
+            },
+            { maxWait: 10000, timeout: 30000 }
+          );
+        } catch (txError: any) {
+          if (txError?.code === "JOB_NOT_ASSIGNED") {
+            return NextResponse.json(
+              { error: txError.message, code: "JOB_NOT_ASSIGNED" },
+              { status: 400 }
+            );
+          }
+          throw txError;
+        }
+        const { invReq, product, createdJobItem } = txResult;
+
+        // The COGS journal consumeStock posted against this issue's ledger
+        // row (absent when the issued stock had zero cost). Its id is recorded
+        // in the rollback snapshot so an audit rollback can reverse exactly
+        // this entry instead of hunting for it — or guessing — later.
+        const cogsJournal = txResult.stockLedger
+          ? await prisma.journalEntry.findFirst({
+              where: { refType: "inventory_cogs", refId: txResult.stockLedger.id },
+              select: { id: true },
+            })
+          : null;
 
         await AuditService.recordCrudAction({
           actorName: payload.storeKeeperName || "Storekeeper",
@@ -454,8 +649,25 @@ export async function POST(req: NextRequest) {
           entityNumber: invReq?.job?.jobNumber || `REQ-${requestId.slice(0, 8)}`,
           actionType: "INVENTORY",
           description: `Storekeeper issued ${qty}x ${product?.name || "item"} for Job #${invReq?.job?.jobNumber || ""}`,
-          stateBefore: { status: existingRequest.status, productId, quantity: qty },
-          stateAfter: { status: "issued", productId, quantity: qty, jobItemId: createdJobItem?.id },
+          // Rollback snapshot: everything the exact inverse needs — the
+          // request's pre/post qtyIssued and status, the product and quantity
+          // THIS fulfil moved, and the ids of the rows it created (job item,
+          // stock-ledger OUT row, COGS journal).
+          stateBefore: {
+            status: existingRequest.status,
+            qtyIssued: Number(existingRequest.qtyIssued) || 0,
+            productId,
+            quantity: qty,
+          },
+          stateAfter: {
+            status: invReq?.status || "issued",
+            qtyIssued: Number(invReq?.qtyIssued) || 0,
+            productId,
+            quantity: qty,
+            jobItemId: createdJobItem?.id,
+            stockLedgerId: txResult.stockLedger?.id || null,
+            journalEntryId: cogsJournal?.id || null,
+          },
           canRollback: true,
         });
 

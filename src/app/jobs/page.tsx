@@ -74,6 +74,16 @@ export default function JobsListPage() {
     }
   }, [router]);
 
+  // The accountant ledger no longer carries the "Awaiting Feedback" /
+  // "Needs Finalization" tabs — if this session's tab state ever points at
+  // one of them (e.g. it was selected before switching to the accountant
+  // persona), fall back to the full ledger.
+  useEffect(() => {
+    if (isAccountant && (activeTab === "awaiting_feedback" || activeTab === "pending_clearance")) {
+      setActiveTab("all");
+    }
+  }, [isAccountant, activeTab]);
+
   // Reassign Drawer state
   const [reassignJob, setReassignJob] = useState<any>(null);
   const [returnJob, setReturnJob] = useState<any>(null);
@@ -113,7 +123,10 @@ export default function JobsListPage() {
         );
       }
     } catch (e) {
-      // ignore — job-derived options still populate the chip
+      // Best-effort only — job-derived options still populate the chip —
+      // but log it: a silent swallow here is how a broken master fetch
+      // would present as an empty filter with no trace anywhere.
+      console.warn("Care-Of master list fetch failed; using job-derived filter options.", e);
     }
   }
 
@@ -125,14 +138,22 @@ export default function JobsListPage() {
       fetchJobs();
     });
 
-    // Auto-poll in background every 8 seconds for true zero-refresh live data
+    // Auto-poll in background every 8 seconds for true zero-refresh live data.
+    // Perf round 2: polling pauses while the tab is hidden (the cadence while
+    // visible is unchanged) and refreshes once when the tab becomes visible.
     const interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       fetchJobs();
     }, 8000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) fetchJobs();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       unsub();
       clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, []);
 
@@ -1029,8 +1050,8 @@ export default function JobsListPage() {
       cell: (row) => {
         if (!row.createdAt) return <span className="text-xs text-[#A1A1AA] font-mono">—</span>;
         const d = new Date(row.createdAt);
-        const dateStr = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric" }).format(d);
-        const timeStr = new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", hour12: true }).format(d);
+        const dateStr = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Karachi", month: "short", day: "numeric" }).format(d);
+        const timeStr = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Karachi", hour: "numeric", minute: "2-digit", hour12: true }).format(d);
         return (
           <div className="text-right">
             <span className="text-xs font-semibold text-[#3F3F46] block">{dateStr}</span>
@@ -1144,8 +1165,6 @@ export default function JobsListPage() {
   // Role-specific tab presets
   const accountantTabs = [
     { id: "all", label: "All Jobs Ledger", count: jobs.length },
-    { id: "awaiting_feedback", label: "Awaiting Feedback", count: jobs.filter((j) => j.status === "AwaitingFeedback").length },
-    { id: "pending_clearance", label: "Needs Finalization", count: jobs.filter((j) => j.status === "CompletedPendingVerification").length },
     { id: "discount_requests", label: "Discount Requested", count: jobs.filter((j) => j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))).length },
     { id: "pending_expenses", label: "Pending Expenses", count: jobs.filter((j) => j.expenseClaims?.some((c: any) => c.status === "pending")).length },
     {
@@ -1384,7 +1403,14 @@ export default function JobsListPage() {
                 options: careOfOptions,
                 selected: selectedCareOfFilter,
                 onSelect: setSelectedCareOfFilter,
-                disabled: careOfOptions.length === 0,
+                // Disabled only once loading has finished AND there are
+                // genuinely no parties to offer. Disabling on an empty
+                // options list while the /api/care-of-parties master fetch
+                // (and the jobs fetch behind the job-derived fallback) is
+                // still in flight renders the chip dead with a misleading
+                // "No Client / Care-Of options available yet" title — the
+                // state QA round 2 captured on a directory of 23 parties.
+                disabled: !loading && careOfOptions.length === 0,
               }] : []),
               ...(!isStorekeeper ? [{
                 id: "paymentClearance",
@@ -1473,7 +1499,7 @@ export default function JobsListPage() {
                         Care-Of Party & Billing Entity
                       </span>
                       <span className="text-[#18181B]">
-                        {row.careOfParty?.companyName ? `c/o ${row.careOfParty.companyName} (${row.careOfParty.partyType})` : "Direct Customer Work Order"}
+                        {row.careOfParty?.companyName ? `c/o ${row.careOfParty.companyName}${row.careOfParty.personName ? ` (${row.careOfParty.personName})` : ""}` : "Direct Customer Work Order"}
                       </span>
                     </>
                   )}
@@ -1487,7 +1513,7 @@ export default function JobsListPage() {
                         onClick={() => setReassignJob(row)}
                         className="text-[11px] font-bold text-[#0D7A5F] hover:underline"
                       >
-                        {row.assignedTechnician ? "Change Tech Ã¢â€ â€™" : "+ Assign Tech Ã¢â€ â€™"}
+                        {row.assignedTechnician ? "Change Tech →" : "+ Assign Tech →"}
                       </button>
                     ) : activeTab === "returnable" && canStockReturn ? (
                       <button

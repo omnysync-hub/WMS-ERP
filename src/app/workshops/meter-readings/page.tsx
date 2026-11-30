@@ -29,7 +29,11 @@ interface BikeDay {
   bikeRegNo: string;
   morning: Reading | null;
   afternoon: Reading | null;
+  startKm: number | null;
+  carriedStartKm: number | null;
   distanceKm: number | null;
+  petrolRatePerKm: number | null;
+  petrolAmount: number | null;
   missing: string[];
 }
 
@@ -38,8 +42,20 @@ function todayKey(): string {
   return new Date(Date.now() + 5 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
-function ReadingCell({ reading, label }: { reading: Reading | null; label: string }) {
+function ReadingCell({
+  reading,
+  label,
+  onCorrected,
+}: {
+  reading: Reading | null;
+  label: string;
+  onCorrected?: () => void;
+}) {
   const [zoomed, setZoomed] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [value, setValue] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [editError, setEditError] = useState("");
   if (!reading) {
     return (
       <div className="flex items-center gap-2 text-sm text-amber-600">
@@ -47,6 +63,31 @@ function ReadingCell({ reading, label }: { reading: Reading | null; label: strin
         <span>{label} reading missing</span>
       </div>
     );
+  }
+
+  async function saveCorrection() {
+    const km = Number(value);
+    if (value.trim() === "" || !Number.isFinite(km) || km < 0) {
+      setEditError("Enter the correct odometer km (0 or more).");
+      return;
+    }
+    try {
+      setSaving(true);
+      setEditError("");
+      const res = await fetch("/api/workshops/meter-readings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: reading!.id, odometerKm: km }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Could not correct the reading.");
+      setEditing(false);
+      onCorrected?.();
+    } catch (e: any) {
+      setEditError(e?.message || "Could not correct the reading.");
+    } finally {
+      setSaving(false);
+    }
   }
   return (
     <div className="flex items-center gap-3">
@@ -64,6 +105,48 @@ function ReadingCell({ reading, label }: { reading: Reading | null; label: strin
         <div className="text-zinc-400 text-xs">
           {new Date(reading.createdAt).toLocaleTimeString("en-PK", { timeZone: "Asia/Karachi" })}
         </div>
+        {editing ? (
+          <div className="mt-1.5 space-y-1">
+            <div className="flex items-center gap-1.5">
+              <input
+                type="number"
+                min="0"
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+                placeholder="Correct km"
+                className="w-28 border border-zinc-300 rounded px-2 py-1 text-sm bg-white"
+              />
+              <button
+                type="button"
+                onClick={saveCorrection}
+                disabled={saving}
+                className="px-2 py-1 rounded bg-zinc-900 text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {saving ? "Saving…" : "Save"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditing(false)}
+                className="px-2 py-1 rounded bg-zinc-100 text-zinc-600 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+            </div>
+            {editError && <div className="text-xs text-red-600">{editError}</div>}
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              setValue(String(reading.odometerKm));
+              setEditError("");
+              setEditing(true);
+            }}
+            className="mt-1 text-xs font-semibold text-[#0D7A5F] hover:underline"
+          >
+            Correct reading
+          </button>
+        )}
       </div>
       {zoomed && (
         <div
@@ -198,21 +281,42 @@ export default function BikeMeterReadingsPage() {
               <div className="space-y-3">
                 <div>
                   <div className="text-xs uppercase tracking-wide text-zinc-400 mb-1">Morning (start)</div>
-                  <ReadingCell reading={bike.morning} label="Morning" />
+                  {bike.morning ? (
+                    <ReadingCell reading={bike.morning} label="Morning" onCorrected={loadData} />
+                  ) : bike.carriedStartKm != null ? (
+                    <div className="text-sm text-zinc-600">
+                      <span className="font-semibold text-zinc-800">
+                        {bike.carriedStartKm.toLocaleString()} km
+                      </span>{" "}
+                      — carried from yesterday&apos;s ending reading (no morning reading submitted;
+                      the rider can still submit one to override it)
+                    </div>
+                  ) : (
+                    <ReadingCell reading={null} label="Morning" />
+                  )}
                 </div>
                 <div>
                   <div className="text-xs uppercase tracking-wide text-zinc-400 mb-1">Afternoon (return)</div>
-                  <ReadingCell reading={bike.afternoon} label="Afternoon" />
+                  <ReadingCell reading={bike.afternoon} label="Afternoon" onCorrected={loadData} />
                 </div>
               </div>
 
-              <div className="border-t border-zinc-100 pt-3 text-sm">
+              <div className="border-t border-zinc-100 pt-3 text-sm space-y-1">
                 {bike.distanceKm != null ? (
-                  <span className="text-zinc-700">
+                  <div className="text-zinc-700">
                     Distance today: <strong>{bike.distanceKm.toLocaleString()} km</strong>
-                  </span>
+                  </div>
                 ) : (
-                  <span className="text-zinc-400">Distance available once both readings are in.</span>
+                  <div className="text-zinc-400">Distance available once the day&apos;s readings are in.</div>
+                )}
+                {bike.petrolAmount != null && (
+                  <div className="text-zinc-700">
+                    Auto petrol expense:{" "}
+                    <strong>Rs {bike.petrolAmount.toLocaleString()}</strong>
+                    {bike.petrolRatePerKm != null && (
+                      <span className="text-zinc-400"> ({bike.distanceKm} km × Rs {bike.petrolRatePerKm}/km)</span>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

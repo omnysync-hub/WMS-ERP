@@ -17,6 +17,7 @@ import {
   generateSupplierInvoiceNumber,
   generateSupplierPaymentNumber,
 } from "@/lib/sequenceUtils";
+import { formatPktDate } from "@/lib/pktTime";
 
 
 export interface CreateVendorInput {
@@ -416,7 +417,7 @@ export class ProcurementService {
 
     if (existingPr.status !== "draft" && existingPr.status !== "rejected") {
       throw new Error(
-        `Cannot edit PR in '${existingPr.status}' status. Only Draft or Rejected PRs can be edited.`
+        `PR in '${existingPr.status}' status cannot be edited. Only Draft or Rejected PRs can be edited.`
       );
     }
 
@@ -743,12 +744,11 @@ export class ProcurementService {
       });
     }
 
-    const expectedDate = new Date();
-    if (winnerRfqVendor.deliveryDays) {
-      expectedDate.setDate(expectedDate.getDate() + winnerRfqVendor.deliveryDays);
-    } else {
-      expectedDate.setDate(expectedDate.getDate() + 7);
-    }
+    // Expected delivery = today + deliveryDays as Pakistan calendar days.
+    // Adding whole days to the instant (instead of setDate on server-local
+    // time) makes the PKT day of the result exactly PKT-today + N.
+    const deliveryDays = winnerRfqVendor.deliveryDays || 7;
+    const expectedDate = new Date(Date.now() + deliveryDays * 24 * 60 * 60 * 1000);
 
     const po = await prisma.purchaseOrder.create({
       data: {
@@ -876,7 +876,7 @@ export class ProcurementService {
           const remaining = Math.max(0, prItem.quantity - prItem.convertedQuantity);
           if (qty > remaining + 1e-9) {
             throw new Error(
-              `Cannot convert ${qty} for item '${prItem.description || desc}'. Only ${remaining} remaining of ${prItem.quantity} approved on PR.`
+              `Quantity ${qty} for item '${prItem.description || desc}' cannot be converted. Only ${remaining} remaining of ${prItem.quantity} approved on PR.`
             );
           }
         }
@@ -964,7 +964,7 @@ export class ProcurementService {
     const po = await prisma.purchaseOrder.findUnique({ where: { id } });
     if (!po) throw new Error("Purchase order not found");
 
-    const rejectionNote = `[REJECTED by ${actorName} on ${new Date().toLocaleDateString()}: ${reason || "Purchase order rejected"}]`;
+    const rejectionNote = `[REJECTED by ${actorName} on ${formatPktDate(new Date())}: ${reason || "Purchase order rejected"}]`;
     const updatedTerms = po.termsAndConditions
       ? `${rejectionNote}\n\n${po.termsAndConditions}`
       : rejectionNote;
@@ -1111,7 +1111,7 @@ export class ProcurementService {
     if (!po) throw new Error("Purchase order not found");
     if (!ProcurementService.GRN_RECEIVABLE_PO_STATUSES.includes(po.status)) {
       throw new Error(
-        `Cannot receive goods against PO ${po.poNumber} in status '${po.status}'. Allowed: approved, sent_to_vendor, partially_received.`
+        `Goods cannot be received against PO ${po.poNumber} in status '${po.status}'. Allowed: approved, sent_to_vendor, partially_received.`
       );
     }
     if (!Array.isArray(data.items) || data.items.length === 0) {
@@ -1348,6 +1348,22 @@ export class ProcurementService {
         })
       : null;
 
+    // A bill may only be raised against an APPROVED purchase order (the AP
+    // chain is: PO approved by manager -> goods received -> bill -> payment).
+    // Draft / rejected / cancelled POs take no bills; a dangling poId is a
+    // client error, not a silent direct bill.
+    if (data.poId) {
+      if (!po) {
+        throw new Error("Purchase order not found for this bill.");
+      }
+      const BILLABLE_PO_STATUSES = ["approved", "sent", "sent_to_vendor", "partially_received", "fully_received"];
+      if (!BILLABLE_PO_STATUSES.includes(po.status)) {
+        throw new Error(
+          `Bill cannot be recorded against Purchase Order ${po.poNumber}: the PO must be approved before bills can be raised against it (current status: '${po.status}').`
+        );
+      }
+    }
+
     // Support single or multiple GRNs
     const allGrnIds = Array.from(new Set([
       ...(data.grnId ? [data.grnId] : []),
@@ -1417,7 +1433,20 @@ export class ProcurementService {
       const lineTotal = lineCalc.net; // net of line discount
 
       const expectedPoPrice = poItem ? poItem.unitCost : billedPrice;
-      const expectedGrnQty = grnItem ? grnItem.quantityAccepted : billedQty;
+      // Received-quantity expectation for the match. A line linked to a GRN
+      // item matches against that receipt's accepted quantity. A line linked
+      // to a PO item WITHOUT a GRN item must still match against what was
+      // actually received on that PO line (PurchaseOrderItem.quantityReceived,
+      // maintained by GRN posting) — previously it silently expected the
+      // billed quantity itself, so a bill against an approved PO with no
+      // goods receipt at all computed a clean "matched" and could be approved
+      // and paid. Service POs (poType "service") are billed without goods
+      // receipt by design and keep the billed-quantity expectation.
+      const expectedGrnQty = grnItem
+        ? grnItem.quantityAccepted
+        : poItem && po && po.poType !== "service"
+          ? Number(poItem.quantityReceived) || 0
+          : billedQty;
 
       // Variances: compare the NET unit cost (after line + allocated bill discount) with the PO price
       const qtyVar = billedQty - expectedGrnQty;
@@ -1531,7 +1560,7 @@ export class ProcurementService {
 
     if (invoice.matchStatus === "discrepancy" && !invoice.matchNotes?.includes("[Variance Approved]")) {
       throw new Error(
-        `Cannot approve invoice ${invoice.invoiceNumber}: Invoice has an unresolved 3-Way Match discrepancy (Qty variance: ${invoice.quantityVariance}, Price variance: ${invoice.priceVariance}). Please reconcile or add '[Variance Approved]' to match notes before approving.`
+        `Approval refused: invoice ${invoice.invoiceNumber} cannot be approved — it has an unresolved 3-Way Match discrepancy (Qty variance: ${invoice.quantityVariance}, Price variance: ${invoice.priceVariance}). Please reconcile or add '[Variance Approved]' to match notes before approving.`
       );
     }
 
@@ -1718,6 +1747,13 @@ export class ProcurementService {
       if (!invoice) throw new Error("Supplier invoice not found");
       // Only invoices explicitly approved for payment may be paid ("matched" still needs approval).
       if (invoice.matchStatus !== "approved_for_payment") {
+        if (invoice.matchStatus === "discrepancy") {
+          // Name the mismatch: the bill failed the 3-way match computed at
+          // bill entry (billed vs GRN-received quantities / billed vs PO price).
+          throw new Error(
+            `Payment rejected: Bill ${invoice.invoiceNumber} failed the 3-way match (quantity variance: ${invoice.quantityVariance}, price variance: PKR ${invoice.priceVariance}) — the billed quantity exceeds the received (GRN) quantity or the billed price exceeds the PO price. The match must be reconciled and the bill approved for payment before it can be paid.`
+          );
+        }
         throw new Error(
           `Payment rejected: invoice matchStatus must be 'approved_for_payment' (current: '${invoice.matchStatus}')`
         );
