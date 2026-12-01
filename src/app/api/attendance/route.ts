@@ -5,6 +5,8 @@ import { AttendanceService } from "@/lib/services/AttendanceService";
 import { UnifiedAttendanceService } from "@/lib/services/UnifiedAttendanceService";
 import { comparePassword, resolveCaller } from "@/lib/auth/mobileAuth";
 import { requirePermission } from "@/lib/auth/erpActor";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
+import { pktDateString } from "@/lib/pktTime";
 
 const BACKUP_VERIFY_MAX_ATTEMPTS = 5;
 const BACKUP_VERIFY_LOCK_MS = 15 * 60 * 1000;
@@ -264,6 +266,13 @@ export async function POST(req: NextRequest) {
     if (result.status === "rejected") {
       return NextResponse.json(result, { status: 400 });
     }
+
+    // A recorded punch establishes (or confirms) this technician's
+    // presence for today — reconcile today's auto food/petrol now, so
+    // his auto expenses exist from the moment he is present instead of
+    // appearing only when an office screen is opened later. The
+    // service never throws, so a sync problem can't fail the punch.
+    await AutoExpenseService.syncAutoExpensesForDay(pktDateString(new Date()));
 
     return NextResponse.json(result, { status: 200 });
   } catch (err: any) {

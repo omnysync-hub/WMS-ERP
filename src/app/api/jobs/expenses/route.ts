@@ -131,7 +131,9 @@ export async function GET(req: NextRequest) {
           source: c.source || null,
           hasReceipt: receiptCount > 0,
           receiptCount,
-          isJobCompleted: c.job ? isJobCompleted(c.job) : false,
+          // A jobless (unallocated) auto claim has no job to complete —
+          // it is attendance-based, so it is clearable as-is.
+          isJobCompleted: c.job ? isJobCompleted(c.job) : true,
           jobStatus: c.job?.status,
           isPartial:
             c.note?.includes("[Partially Cleared") ||
@@ -281,7 +283,7 @@ export async function GET(req: NextRequest) {
             isPartial:
               c.note?.includes("[Partially Cleared") ||
               c.note?.includes("[Remaining Balance"),
-            isJobCompleted: isJobCompleted(c.job),
+            isJobCompleted: c.jobId == null ? true : isJobCompleted(c.job),
             jobStatus: c.job?.status,
           })),
           jobs: handledJobs.map((j) => ({
@@ -356,9 +358,12 @@ export async function POST(req: NextRequest) {
     const { action, claimId, jobId, technicianId, amountToPay, disbursingAccountCode, paymentNotes } = body;
     const actorName = gate.actor.name || "Accountant";
 
-    if (action === "clear_claim" && claimId && jobId) {
+    if (action === "clear_claim" && claimId) {
+      // jobId comes from the caller for job-linked claims; an
+      // unallocated claim (jobId NULL) is cleared with jobId null —
+      // JobsService validates the claim's own job link either way.
       const result = await JobsService.clearExpense(
-        jobId,
+        jobId ?? null,
         claimId,
         actorName,
         disbursingAccountCode,
@@ -411,8 +416,12 @@ export async function POST(req: NextRequest) {
         orderBy: { createdAt: "asc" },
       });
 
-      // Claims can only be cleared if the underlying job is completed
-      const eligibleClaims = pendingClaims.filter((c) => isJobCompleted(c.job));
+      // Claims can only be cleared if the underlying job is completed —
+      // except unallocated claims (jobId NULL), which have no job and
+      // are attendance-based, so they are clearable directly.
+      const eligibleClaims = pendingClaims.filter(
+        (c) => c.jobId == null || isJobCompleted(c.job)
+      );
 
       if (eligibleClaims.length === 0) {
         return NextResponse.json(

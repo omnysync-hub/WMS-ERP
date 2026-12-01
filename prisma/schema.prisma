@@ -328,8 +328,13 @@ model StockReturn {
 
 model JobExpenseClaim {
   id                String    @id @default(uuid())
-  jobId             String
-  job               Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  // Nullable since 2026-12-01: an AUTO food/petrol claim for a day the
+  // technician had NO eligible job is created UNALLOCATED (jobId NULL)
+  // with the full day amount (owner's instruction — auto expenses exist
+  // whether or not a job exists that day). Manual claims still always
+  // carry a job. Job-linked readers must tolerate job = null.
+  jobId             String?
+  job               Job?      @relation(fields: [jobId], references: [id], onDelete: Cascade)
   technicianId      String
   amount            Float
   note              String

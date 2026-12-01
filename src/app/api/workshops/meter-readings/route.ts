@@ -107,7 +107,25 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json().catch(() => ({} as any));
 
-    const bikeRegNo = typeof body.bikeRegNo === "string" ? body.bikeRegNo.trim().toUpperCase() : "";
+    // Assigned-bike enforcement (owner's instruction, 2026-12-01): when
+    // HR has assigned this rider a bike with a recorded registration,
+    // that registration is the truth — the reading is stamped with it
+    // whatever the client sent, so neither the current app (where the
+    // field is locked) nor an old build can submit a different plate.
+    // The lookup is best-effort: a failure falls back to the submitted
+    // value, exactly as before this rule existed.
+    let assignedRegistration: string | null = null;
+    try {
+      const assigned = await resolveAssignedBike(employeeId);
+      assignedRegistration = assigned?.registration ?? null;
+    } catch (bikeErr) {
+      console.error("Assigned-bike lookup failed:", bikeErr);
+      assignedRegistration = null;
+    }
+
+    const submittedRegNo =
+      typeof body.bikeRegNo === "string" ? body.bikeRegNo.trim().toUpperCase() : "";
+    const bikeRegNo = assignedRegistration ?? submittedRegNo;
     if (!bikeRegNo) {
       return NextResponse.json({ error: "Bike registration number is required." }, { status: 400 });
     }
@@ -189,7 +207,10 @@ export async function POST(req: NextRequest) {
       } catch (syncErr) {
         console.error("Meter reading saved but petrol sync failed:", syncErr);
       }
-      return NextResponse.json({ success: true, data: created }, { status: 201 });
+      return NextResponse.json(
+        { success: true, data: created, assignedRegistration },
+        { status: 201 }
+      );
     } catch (err: any) {
       if (err?.code === "P2002") {
         return NextResponse.json(

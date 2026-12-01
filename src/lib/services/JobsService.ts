@@ -2548,18 +2548,26 @@ export class JobsService {
    * journal carries idempotency key `expense_clear:<claimId>`, so a double-click/retry cannot pay twice.
    */
   static async clearExpense(
-    jobId: string,
+    jobId: string | null,
     claimId: string,
     accountantName: string,
     disbursingAccountCode?: string,
     amountToPay?: number,
     paymentNotes?: string
   ) {
-    const job = await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } });
-    if (!job) throw new Error("Job not found");
-    if (!isJobCompleted(job)) {
+    // A claim with jobId NULL is an unallocated auto expense (a present
+    // technician's food/petrol for a day he had no job): there is no job
+    // to find or to complete first — it clears directly, with the same
+    // GL as a job-linked claim. A job-linked claim keeps the full
+    // job-exists + job-completed gate below.
+    const job = jobId
+      ? await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } })
+      : null;
+    if (jobId && !job) throw new Error("Job not found");
+    if (job && !isJobCompleted(job)) {
       throw new Error(`Technician expenses cannot be cleared before work order ${job.jobNumber} is completed.`);
     }
+    const jobLabel = job ? `Job ${job.jobNumber}` : "no job (daily auto expense)";
 
     const { disbursingAccount, expenseCostingAccount } = await this.resolveExpensePayoutAccounts(disbursingAccountCode);
     const paymentRefLabel = paymentNotes ? ` [Ref: ${paymentNotes}]` : "";
@@ -2638,8 +2646,8 @@ export class JobsService {
         }
         await AccountsPostingService.post({
           memo: isPartial
-            ? `Partial technician expense payout (PKR ${paidNow.toLocaleString()} of PKR ${totalClaimAmount.toLocaleString()}) for Job ${job.jobNumber}: ${originalNote}${paymentRefLabel}`
-            : `Technician expense clearance for Job ${job.jobNumber}: ${originalNote}${paymentRefLabel}`,
+            ? `Partial technician expense payout (PKR ${paidNow.toLocaleString()} of PKR ${totalClaimAmount.toLocaleString()}) for ${jobLabel}: ${originalNote}${paymentRefLabel}`
+            : `Technician expense clearance for ${jobLabel}: ${originalNote}${paymentRefLabel}`,
           refType: "expense_reimbursement",
           refId: claim.id,
           postedBy: accountantName,
@@ -2658,18 +2666,21 @@ export class JobsService {
     );
 
     // History is informational; written after the money transaction committed.
-    await this.logStatusChange(jobId, job.status, job.status, accountantName, {
-      action: result.isPartial ? "expense_partially_cleared" : "expense_cleared",
-      claimId,
-      amount: result.paidNow,
-      amountPaid: result.paidNow,
-      remainingBalance: result.remainingBalance,
-      newRemainingClaimId: result.remainingClaimId,
-      note: result.note,
-      disbursingAccountCode: disbursingAccount.code,
-      disbursingAccountName: disbursingAccount.name,
-      paymentNotes,
-    });
+    // Job-linked claims only — an unallocated claim has no job history to write.
+    if (job) {
+      await this.logStatusChange(job.id, job.status, job.status, accountantName, {
+        action: result.isPartial ? "expense_partially_cleared" : "expense_cleared",
+        claimId,
+        amount: result.paidNow,
+        amountPaid: result.paidNow,
+        remainingBalance: result.remainingBalance,
+        newRemainingClaimId: result.remainingClaimId,
+        note: result.note,
+        disbursingAccountCode: disbursingAccount.code,
+        disbursingAccountName: disbursingAccount.name,
+        paymentNotes,
+      });
+    }
 
     return result.updatedClaim;
   }

@@ -230,8 +230,17 @@ export async function POST(req: NextRequest) {
     // fully covered -> paid; partially covered -> split paid portion vs remaining pending claim;
     // uncovered -> stay pending. Never mark all claims paid on a partial payout.
     if (allClaimsToPay.length > 0) {
+      // Only THIS job's + technician's PENDING claims can be paid by
+      // this settlement (audit fix, 2026-12-01: the fetch previously
+      // took any claim id in any state, so replaying a settlement POST
+      // re-paid already-paid claims and posted their GL a second time).
       const claimsToPay = await prisma.jobExpenseClaim.findMany({
-        where: { id: { in: allClaimsToPay } },
+        where: {
+          id: { in: allClaimsToPay },
+          status: "pending",
+          jobId,
+          ...(technicianId ? { technicianId } : {}),
+        },
         orderBy: { createdAt: "asc" },
       });
 
@@ -269,6 +278,7 @@ export async function POST(req: NextRequest) {
           };
           // Allocate disbursement across claims in creation order (same as clearJobExpenses)
           let remainingToAllocate = amountDisbursed;
+          let actuallyDisbursed = 0;
           for (const claim of claimsToPay) {
             if (remainingToAllocate <= 0) {
               // No more funds - claim stays pending for a later clearance
@@ -276,21 +286,25 @@ export async function POST(req: NextRequest) {
             }
 
             if (remainingToAllocate >= claim.amount) {
-              await tx.jobExpenseClaim.update({
-                where: { id: claim.id },
+              // Conditional flip: only the request that moves the claim
+              // out of "pending" pays it — a replayed or concurrent
+              // settlement finds count 0 and pays nothing a second time.
+              const flipped = await tx.jobExpenseClaim.updateMany({
+                where: { id: claim.id, status: "pending" },
                 data: { status: "paid", paidAt: new Date() },
               });
+              if (flipped.count !== 1) continue;
               addPaid(claim, claim.amount);
+              actuallyDisbursed = Math.round((actuallyDisbursed + claim.amount) * 100) / 100;
               remainingToAllocate = Math.round((remainingToAllocate - claim.amount) * 100) / 100;
             } else {
               // Partial cover: paid portion vs remaining unpaid claim
               const partialPaid = remainingToAllocate;
               const claimRemainder = Math.round((claim.amount - partialPaid) * 100) / 100;
               const originalNote = claim.note;
-              addPaid(claim, partialPaid);
 
-              await tx.jobExpenseClaim.update({
-                where: { id: claim.id },
+              const flipped = await tx.jobExpenseClaim.updateMany({
+                where: { id: claim.id, status: "pending" },
                 data: {
                   amount: partialPaid,
                   status: "paid",
@@ -298,6 +312,9 @@ export async function POST(req: NextRequest) {
                   note: `${originalNote} [Partially Cleared: PKR ${partialPaid.toLocaleString()} via ${disbursingAccount.name} (${disbursingAccount.code}) at hisaab]`,
                 },
               });
+              if (flipped.count !== 1) continue;
+              addPaid(claim, partialPaid);
+              actuallyDisbursed = Math.round((actuallyDisbursed + partialPaid) * 100) / 100;
 
               await tx.jobExpenseClaim.create({
                 data: {
@@ -317,14 +334,14 @@ export async function POST(req: NextRequest) {
           }
 
           // GL + ledger only for the amount actually disbursed now (remainder stays as pending claims)
-          if (amountDisbursed > 0) {
+          if (actuallyDisbursed > 0) {
             await AccountsPostingService.post({
-              memo: `Technician expense settlement: PKR ${amountDisbursed} disbursed via ${disbursingAccount.name}${isPartial ? ` (PKR ${remainingUnpaid} remains as pending claims)` : ""}`,
+              memo: `Technician expense settlement: PKR ${actuallyDisbursed} disbursed via ${disbursingAccount.name}${isPartial ? ` (PKR ${remainingUnpaid} remains as pending claims)` : ""}`,
               refType: "tech_expense_settlement",
               refId: settlement.id,
               lines: [
                 ...Array.from(paidByAccount.entries()).map(([accountId, amt]) => ({ accountId, debit: amt, credit: 0 })),
-                { accountId: disbursingAccount.id, debit: 0, credit: amountDisbursed },
+                { accountId: disbursingAccount.id, debit: 0, credit: actuallyDisbursed },
               ],
               tx,
             });
@@ -333,7 +350,7 @@ export async function POST(req: NextRequest) {
               data: {
                 technicianId,
                 type: "expense_paid",
-                amount: amountDisbursed,
+                amount: actuallyDisbursed,
                 refJobId: jobId,
                 notes: `Expense reimbursement paid via ${disbursingAccount.name} (${disbursingAccount.code}) at settlement`,
               },
@@ -347,8 +364,16 @@ export async function POST(req: NextRequest) {
     // The expense is recognised NOW: Dr expense category / Cr 2100 Technician Payable (party = technician).
     // The claim is marked accrued so a later clearance (or payroll) settles 2100 instead of expensing it twice.
     if (pendingExpenseClaimIds.length > 0) {
+      // Scoped to this job + technician like the payment step above —
+      // a claim id from another job/technician must not accrue here.
       const pendingClaims = await prisma.jobExpenseClaim.findMany({
-        where: { id: { in: pendingExpenseClaimIds }, status: "pending", accruedAt: null },
+        where: {
+          id: { in: pendingExpenseClaimIds },
+          status: "pending",
+          accruedAt: null,
+          jobId,
+          ...(technicianId ? { technicianId } : {}),
+        },
       });
       const jobRef = await prisma.job.findUnique({ where: { id: jobId }, select: { jobNumber: true } });
 

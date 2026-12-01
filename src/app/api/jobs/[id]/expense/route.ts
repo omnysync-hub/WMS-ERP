@@ -4,6 +4,7 @@ import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { validateReceiptPhotos } from "@/lib/receiptUrl";
 import { pktDateString } from "@/lib/pktTime";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 
 export async function POST(
   req: NextRequest,
@@ -83,6 +84,32 @@ export async function POST(
       }
     }
 
+    // Manual replacement of auto food/petrol — the SAME rules the mobile
+    // route enforces (audit fix, 2026-12-01: this desk route previously
+    // skipped both, so a desk-entered Food/Fuel claim could be paid on
+    // top of an already-paid auto expense for the same day). A manual
+    // Food/Fuel claim for today replaces today's auto amount; if the
+    // auto money already moved (paid or hisaab-accrued), refuse.
+    const expenseDay = pktDateString(new Date());
+    const autoCategory =
+      cleanCategory === "FOOD" ? "Food" : cleanCategory === "FUEL" ? "Fuel" : null;
+    if (autoCategory) {
+      const block = await AutoExpenseService.manualReplacementBlock(
+        techId,
+        expenseDay,
+        autoCategory
+      );
+      if (block) {
+        const label = autoCategory === "Food" ? "Food" : "Petrol";
+        return NextResponse.json(
+          {
+            error: `${label} for ${expenseDay} was already paid as an auto expense (Rs ${block.amount}). Ask the accountant to adjust it.`,
+          },
+          { status: 409 }
+        );
+      }
+    }
+
     const claim = await prisma.jobExpenseClaim.create({
       data: {
         jobId: params.id,
@@ -96,9 +123,16 @@ export async function POST(
         // Desk-entered claims belong to the day they are logged (PKT);
         // the stamp lets AutoExpenseService match them as manual
         // Food/Fuel replacements for that day's auto expenses.
-        expenseDate: pktDateString(new Date()),
+        expenseDate: expenseDay,
       },
     });
+
+    if (autoCategory) {
+      // Remove the pending auto rows this manual claim replaces, in the
+      // same request, then reconcile the day as a backstop.
+      await AutoExpenseService.applyManualReplacement(techId, expenseDay, autoCategory);
+      await AutoExpenseService.syncAutoExpensesForDay(expenseDay);
+    }
 
     return NextResponse.json(claim, { status: 201 });
   } catch (err: any) {

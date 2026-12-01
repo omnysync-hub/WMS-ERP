@@ -6,6 +6,8 @@ import { JobsService } from "@/lib/services/JobsService";
 import { AuditService } from "@/lib/services/AuditService";
 import { createCareOfParty } from "@/lib/careOfLedger";
 import { generateJobNumber } from "@/lib/sequenceUtils";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
+import { pktDateString } from "@/lib/pktTime";
 
 export async function GET(req: NextRequest) {
   try {
@@ -151,9 +153,43 @@ export async function GET(req: NextRequest) {
 
       const hasMore = page.length > limit;
       const liteJobs = hasMore ? page.slice(0, limit) : page;
+
+      // Unallocated expense claims (2026-12-01): a present technician's
+      // auto food/petrol for a day with NO eligible job is one claim
+      // with jobId NULL, so it is not nested under any job above. Serve
+      // those claims flat, scoped to the listed technician, so the
+      // app's Expenses tab can show them next to the job-nested ones.
+      // First run the scoped auto-expense sync for this technician
+      // (today + yesterday PKT) so the rows materialise on this read —
+      // his job set may have changed since the last queue/attendance
+      // trigger. The sync never throws.
+      let unallocatedExpenseClaims: unknown[] = [];
+      if (technicianId) {
+        try {
+          const now = new Date();
+          await AutoExpenseService.syncAutoExpensesForEmployeeDay(
+            technicianId,
+            pktDateString(now)
+          );
+          await AutoExpenseService.syncAutoExpensesForEmployeeDay(
+            technicianId,
+            pktDateString(new Date(now.getTime() - 24 * 60 * 60 * 1000))
+          );
+          unallocatedExpenseClaims = await prisma.jobExpenseClaim.findMany({
+            where: { technicianId, jobId: null },
+            orderBy: { createdAt: "desc" },
+            take: 50,
+          });
+        } catch (err) {
+          console.error("Unallocated expense claims fetch failed:", err);
+          unallocatedExpenseClaims = [];
+        }
+      }
+
       return NextResponse.json({
         jobs: liteJobs,
         nextCursor: hasMore ? liteJobs[liteJobs.length - 1].id : null,
+        unallocatedExpenseClaims,
       });
     }
 

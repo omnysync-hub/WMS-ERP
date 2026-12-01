@@ -4,6 +4,8 @@ import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { isSloppyAccuracy } from "@/lib/locationIntegrity";
+import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
+import { pktDateString } from "@/lib/pktTime";
 
 /**
  * Attendance correction requests (2026-12-01, B3).
@@ -243,6 +245,16 @@ export async function PATCH(req: NextRequest) {
       });
       return { request: approved, correctedLog };
     });
+
+    // An approved correction changes that day's presence picture (a
+    // check-in created or superseded) — reconcile the corrected day's
+    // auto food/petrol so the claims match the corrected record. The
+    // service never throws.
+    if (action === "approve" && result.correctedLog?.timestamp) {
+      await AutoExpenseService.syncAutoExpensesForDay(
+        pktDateString(new Date(result.correctedLog.timestamp))
+      );
+    }
 
     return NextResponse.json({
       success: true,

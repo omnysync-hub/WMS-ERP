@@ -1302,7 +1302,9 @@ export async function GET(req: NextRequest) {
           source: "FIELD_CLAIM",
           date: fc.createdAt,
           voucherNumber: `EXP-CLAIM-${fc.id.slice(-5)}`,
-          payee: `Technician Field Claim (Job #${fc.job?.jobNumber})`,
+          payee: fc.job
+            ? `Technician Field Claim (Job #${fc.job.jobNumber})`
+            : "Technician Field Claim (no job — daily auto expense)",
           customerName: fc.job?.customer?.name,
           category: "Technician Field Expense",
           amount: fc.amount,

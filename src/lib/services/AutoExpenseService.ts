@@ -41,10 +41,13 @@ import { isJobCompleted } from "@/lib/jobStatus";
  * A manual claim is split across every job the technician handled that
  * day (see POST /api/mobile/expenses); auto expenses follow the same
  * allocation so they land in the same clearance queue, hisaab and
- * reports as manual ones. An employee with no eligible job that day
- * gets no claim yet — the next sync (attendance sheet view, expense
- * queue view, a manual expense, a meter submission) creates it once a
- * job exists.
+ * reports as manual ones. When the technician has NO eligible job that
+ * day, the auto expense is created as ONE UNALLOCATED claim (jobId
+ * NULL, full day amount) instead — owner's instruction, 2026-12-01:
+ * auto food/petrol exist for a present technician whether or not he
+ * has a job that day. A later sync re-splits it across jobs if jobs
+ * appear (and back to unallocated if they all disappear); the paid
+ * lock below makes sure money that already moved never changes shape.
  *
  * Idempotency: every allocation row carries source + sourceKey
  * ("food:<employeeId>:<date>" / "petrol:<bikeRegNo>:<date>"). Sync is a
@@ -167,9 +170,11 @@ async function eligibleJobsForDay(technicianId: string, dateStr: string) {
 
 /**
  * Reconcile the pending JobExpenseClaim rows of one auto expense
- * (identified by sourceKey) to `amount` split across the technician's
- * eligible jobs for the day. amount <= 0 or no eligible jobs removes
- * the pending rows. Paid/accrued rows lock the key: nothing changes.
+ * (identified by sourceKey) to `amount` for the technician's day:
+ * split across the eligible jobs when he has any, or ONE unallocated
+ * claim (jobId NULL, full amount) when he has none. amount <= 0
+ * removes the pending rows. Paid/accrued rows lock the key: nothing
+ * changes.
  */
 async function reconcileAutoClaims(opts: {
   technicianId: string;
@@ -190,7 +195,7 @@ async function reconcileAutoClaims(opts: {
   const jobs =
     amountCents > 0 ? await eligibleJobsForDay(opts.technicianId, opts.dateStr) : [];
 
-  if (amountCents <= 0 || jobs.length === 0 || amountCents < jobs.length) {
+  if (amountCents <= 0 || (jobs.length > 0 && amountCents < jobs.length)) {
     if (existing.length > 0) {
       await prisma.jobExpenseClaim.deleteMany({
         where: { sourceKey: opts.sourceKey, status: "pending", accruedAt: null },
@@ -199,15 +204,19 @@ async function reconcileAutoClaims(opts: {
     return { created: 0, updated: 0, removed: existing.length, locked: false };
   }
 
-  const baseCents = Math.floor(amountCents / jobs.length);
-  const extraCents = amountCents % jobs.length;
+  // The wanted allocation: jobId → amount. The NULL key is the
+  // unallocated claim used when the day has no eligible job.
+  const wanted = new Map<string | null, number>();
+  if (jobs.length === 0) {
+    wanted.set(null, amountCents / 100);
+  } else {
+    const baseCents = Math.floor(amountCents / jobs.length);
+    const extraCents = amountCents % jobs.length;
+    jobs.forEach((job, index) => {
+      wanted.set(job.id, (baseCents + (index < extraCents ? 1 : 0)) / 100);
+    });
+  }
   const allocationGroupId = existing[0]?.allocationGroupId || crypto.randomUUID();
-  const wanted = new Map(
-    jobs.map((job, index) => [
-      job.id,
-      (baseCents + (index < extraCents ? 1 : 0)) / 100,
-    ])
-  );
 
   let created = 0;
   let updated = 0;
@@ -221,12 +230,18 @@ async function reconcileAutoClaims(opts: {
     } else if (
       Math.abs(claim.amount - target) > 1e-9 ||
       claim.category !== opts.category ||
-      claim.note !== opts.note
+      claim.note !== opts.note ||
+      claim.expenseDate !== opts.dateStr
     ) {
       ops.push(
         prisma.jobExpenseClaim.update({
           where: { id: claim.id },
-          data: { amount: target, category: opts.category, note: opts.note },
+          data: {
+            amount: target,
+            category: opts.category,
+            note: opts.note,
+            expenseDate: opts.dateStr,
+          },
         })
       );
       updated++;
@@ -246,6 +261,7 @@ async function reconcileAutoClaims(opts: {
           status: "pending",
           source: opts.source,
           sourceKey: opts.sourceKey,
+          expenseDate: opts.dateStr,
         },
       })
     );
@@ -404,6 +420,46 @@ async function reconcileCommissionClaim(opts: {
   return { created: 0, updated, removed: extras.length, locked: false };
 }
 
+/**
+ * Reconcile ONE employee's auto food for a day: the configured amount
+ * when he is present and has no manual Food claim that day (a manual
+ * claim replaces the auto amount), otherwise zero — which removes his
+ * pending auto rows; paid/accrued rows stay locked and untouched.
+ */
+async function reconcileFoodForEmployee(
+  employeeId: string,
+  dateStr: string,
+  foodPerDay: number,
+  present: boolean
+) {
+  const sourceKey = `food:${employeeId}:${dateStr}`;
+  if (!present || foodPerDay <= 0) {
+    await reconcileAutoClaims({
+      technicianId: employeeId,
+      dateStr,
+      amount: 0,
+      category: "Food",
+      note: "",
+      source: AUTO_FOOD_SOURCE,
+      sourceKey,
+    });
+    return;
+  }
+  // Manual replacement: a manual Food claim filed for this day replaces
+  // the auto amount — reconcile to zero (which removes any pending auto
+  // rows; paid rows stay locked and untouched).
+  const manual = await manualClaimsForDay(employeeId, dateStr, "Food");
+  await reconcileAutoClaims({
+    technicianId: employeeId,
+    dateStr,
+    amount: manual.length > 0 ? 0 : foodPerDay,
+    category: "Food",
+    note: `Auto food expense — present on ${dateStr}`,
+    source: AUTO_FOOD_SOURCE,
+    sourceKey,
+  });
+}
+
 export const AutoExpenseService = {
   /**
    * Food for one PKT day: every employee whose unified attendance shows
@@ -435,33 +491,79 @@ export const AutoExpenseService = {
       if (!sourceKey) continue;
       const employeeId = sourceKey.slice("food:".length, -1 * (dateStr.length + 1));
       if (!presentIds.has(employeeId) || foodPerDay <= 0) {
-        await reconcileAutoClaims({
-          technicianId: employeeId,
-          dateStr,
-          amount: 0,
-          category: "Food",
-          note: "",
-          source: AUTO_FOOD_SOURCE,
-          sourceKey,
-        });
+        await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, false);
       }
     }
 
     if (foodPerDay <= 0) return;
     for (const employeeId of presentIds) {
-      // Manual replacement: a manual Food claim filed for this day
-      // replaces the auto amount — reconcile to zero (which removes any
-      // pending auto rows; paid rows stay locked and untouched).
-      const manual = await manualClaimsForDay(employeeId, dateStr, "Food");
-      await reconcileAutoClaims({
+      await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, true);
+    }
+  },
+
+  /**
+   * Food for ONE employee + day — the scoped variant of syncFoodForDay
+   * used by read paths that serve a single technician (the app's jobs /
+   * expenses fetch), so his auto food materialises in his own view
+   * without reconciling the whole workforce on every read.
+   */
+  async syncFoodForEmployeeDay(employeeId: string, dateStr: string) {
+    const bounds = dayBounds(dateStr);
+    if (!bounds || !employeeId) return;
+    const { foodPerDay } = await getAutoExpenseSettings();
+    const days = await UnifiedAttendanceService.getUnifiedDays({
+      start: bounds.start,
+      end: bounds.end,
+    });
+    const present = days.some(
+      (d) => d.employeeId === employeeId && d.date === dateStr && d.firstCheckIn != null
+    );
+    await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, present);
+  },
+
+  /** Petrol for every bike one employee rode (or has claims on) that day. */
+  async syncPetrolForEmployeeDay(employeeId: string, dateStr: string) {
+    const bounds = dayBounds(dateStr);
+    if (!bounds || !employeeId) return;
+    const dayEnd = new Date(bounds.readingDate.getTime() + 24 * 60 * 60 * 1000);
+    const readings = await prisma.bikeMeterReading.findMany({
+      where: {
+        employeeId,
+        readingDate: { gte: bounds.readingDate, lt: dayEnd },
+      },
+      select: { bikeRegNo: true },
+      distinct: ["bikeRegNo"],
+    });
+    const bikes = new Set(readings.map((r) => r.bikeRegNo));
+    const claimKeys = await prisma.jobExpenseClaim.findMany({
+      where: {
+        source: AUTO_PETROL_SOURCE,
         technicianId: employeeId,
-        dateStr,
-        amount: manual.length > 0 ? 0 : foodPerDay,
-        category: "Food",
-        note: `Auto food expense — present on ${dateStr}`,
-        source: AUTO_FOOD_SOURCE,
-        sourceKey: `food:${employeeId}:${dateStr}`,
-      });
+        sourceKey: { endsWith: `:${dateStr}` },
+      },
+      select: { sourceKey: true },
+      distinct: ["sourceKey"],
+    });
+    for (const { sourceKey } of claimKeys) {
+      if (!sourceKey) continue;
+      bikes.add(sourceKey.slice("petrol:".length, -1 * (dateStr.length + 1)));
+    }
+    for (const bikeRegNo of bikes) {
+      await AutoExpenseService.syncPetrolForBikeDay(bikeRegNo, dateStr);
+    }
+  },
+
+  /** Scoped food+petrol reconciliation for one employee + day. Never throws. */
+  async syncAutoExpensesForEmployeeDay(employeeId: string, dateStr: string) {
+    try {
+      await AutoExpenseService.syncFoodForEmployeeDay(employeeId, dateStr);
+    } catch (err) {
+      console.error("AutoExpense employee food sync failed:", err);
+    }
+    try {
+      await AutoExpenseService.syncPetrolForEmployeeDay(employeeId, dateStr);
+    } catch (err) {
+      console.error("AutoExpense employee petrol sync failed:", err);
     }
   },
 
