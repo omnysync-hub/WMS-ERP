@@ -820,6 +820,7 @@ export class JobsService {
     }
 
     const updatedItems = [];
+    const unmatched: string[] = [];
     for (const entry of items) {
       const targetId = entry.id || entry.itemId;
       if (!targetId) continue;
@@ -831,7 +832,21 @@ export class JobsService {
           data: { quantityActual: quantity },
         });
         updatedItems.push(updated);
+      } else {
+        unmatched.push(targetId);
       }
+    }
+    // Never report success for a line that was not saved: a silently skipped
+    // entry (e.g. a product id sent instead of the JobItem id) used to surface
+    // only at Finish Job as a missing-quantity error. Fail the save instead,
+    // naming the line id that does not belong to this job.
+    if (unmatched.length > 0) {
+      throw new Error(
+        `Inventory usage not saved: item id(s) ${unmatched.join(", ")} do not belong to this job. Send the JobItem id of each used line.`
+      );
+    }
+    if (updatedItems.length === 0) {
+      throw new Error("Inventory usage not saved: no items were provided.");
     }
 
     await this.logStatusChange(jobId, job.status, job.status, actorName, {
@@ -863,11 +878,18 @@ export class JobsService {
 
     /**
    * Resume gate from Paused state:
-   * Enforces that any outstanding stock returns have been acknowledged by storekeeper,
-   * and accountant hisaab settlement has been recorded.
+   * Enforces that any outstanding stock returns have been acknowledged by storekeeper.
+   *
+   * NOTE (2026-12-01, Job Card SOP): this gate used to also require an
+   * accountant hisaab settlement for the paused job. That made resume a
+   * deadlock — hisaab settlements are only allowed AFTER completion
+   * (POST /api/hisaab and clearExpense enforce isJobCompleted), so a paused
+   * job could never obtain the settlement its resume demanded — and it
+   * invited exactly the payment-before-completion the SOP forbids. The
+   * settlement requirement is removed; hisaab happens after completion.
    */
   static async verifyResumeAllowed(jobId: string) {
-    // 1. Check stock returns acknowledged
+    // Check stock returns acknowledged
     const unacknowledgedReturns = await prisma.stockReturn.findFirst({
       where: {
         jobId,
@@ -877,17 +899,6 @@ export class JobsService {
     if (unacknowledgedReturns) {
       throw new Error(
         "Cannot resume: There is an unacknowledged stock return pending storekeeper sign-off."
-      );
-    }
-
-    // 2. Check hisaab settlement exists
-    const settlement = await prisma.hisaabSettlement.findFirst({
-      where: { jobId },
-      orderBy: { settledAt: "desc" },
-    });
-    if (!settlement) {
-      throw new Error(
-        "Cannot resume: Mandatory hisaab settlement has not been recorded by the accountant."
       );
     }
 
@@ -902,7 +913,7 @@ export class JobsService {
   static async completeJob(
     jobId: string,
     technicianId: string,
-    actualItems: { id: string; quantityActual: number }[],
+    actualItems: { id?: string; itemId?: string; quantityActual: number }[],
     completionDetails?: {
       workingRemarks?: string;
       paymentAmount?: number;
@@ -924,20 +935,45 @@ export class JobsService {
       throw new Error(`Cannot complete job with status '${job.status}'. Must be InProgress.`);
     }
 
-    // Validate that all items have actual quantities provided and non-negative
+    // Effective actual quantity for every line, in priority order:
+    //   1. the quantity sent with this completion (by JobItem id, or the
+    //      itemId alias the save-inventory-usage flow also accepts);
+    //   2. the quantity ALREADY SAVED on the line — save_inventory_usage /
+    //      update_inventory_usage persist quantityActual during the job, and
+    //      stock issuance sets it when the item is issued. Requiring the app
+    //      to re-select and re-send every used item at Finish Job made
+    //      already-saved usage fail completion (client defect 2026-12-01);
+    //   3. service lines keep their planned quantity (same rule the save
+    //      loop below has always applied to them).
+    // A non-service line with NO quantity from any source is still an error:
+    // actual quantities remain strictly required, they just may be the ones
+    // already saved instead of a fresh re-send.
+    const isServiceLine = (description: string) =>
+      /\[Service/i.test(description) || /\[Service Added by/i.test(description);
+    const effectiveActuals = new Map<string, number>();
     for (const item of job.items) {
-      const match = actualItems.find((a) => a.id === item.id);
-      if (!match || match.quantityActual === null || match.quantityActual === undefined) {
+      const match = (actualItems || []).find(
+        (a) => a && (a.id === item.id || a.itemId === item.id)
+      );
+      let quantity: number | null = null;
+      if (match && match.quantityActual !== null && match.quantityActual !== undefined) {
+        quantity = Number(match.quantityActual);
+      } else if (item.quantityActual !== null && item.quantityActual !== undefined) {
+        quantity = Number(item.quantityActual);
+      } else if (isServiceLine(item.description)) {
+        quantity = Number(item.quantityPlanned) || 0;
+      }
+      if (quantity === null) {
         throw new Error(
           `Cannot complete: Missing actual quantity for item '${item.description}'. Actual quantities are strictly required.`
         );
       }
-      const actualQuantity = Number(match.quantityActual);
-      if (!Number.isFinite(actualQuantity) || actualQuantity < 0) {
+      if (!Number.isFinite(quantity) || quantity < 0) {
         throw new Error(
           `Cannot complete: Actual quantity for item '${item.description}' must be a valid non-negative number.`
         );
       }
+      effectiveActuals.set(item.id, quantity);
     }
 
     if (completionDetails?.paymentAmount !== undefined && completionDetails.paymentAmount !== null) {
@@ -1030,15 +1066,15 @@ export class JobsService {
         throw new Error("Job is no longer InProgress (already completed or changed). Refresh and retry.");
       }
 
-      // Save actual quantities — services maintain planned quantity
-      for (const item of actualItems) {
-        const row = job.items.find((i) => i.id === item.id);
-        if (!row) continue;
-        const isService =
-          /\[Service/i.test(row.description) || /\[Service Added by/i.test(row.description);
+      // Save the EFFECTIVE actual quantities for every line (payload value,
+      // already-saved usage, or planned for services) — not only the lines
+      // the payload happened to re-send, so saved usage carries through.
+      for (const row of job.items) {
+        const effective = effectiveActuals.get(row.id);
+        if (effective === undefined) continue;
         await tx.jobItem.update({
-          where: { id: item.id },
-          data: { quantityActual: isService ? (row.quantityPlanned || 1) : Math.max(0, Number(item.quantityActual) || 0) },
+          where: { id: row.id },
+          data: { quantityActual: isServiceLine(row.description) ? (row.quantityPlanned || 1) : Math.max(0, effective) },
         });
       }
 
@@ -1159,6 +1195,24 @@ export class JobsService {
   }
 
   /**
+   * Discount actions open only once the job has started (client rule,
+   * 2026-11-27: store & discount stay closed until job end approaches) —
+   * the same status set requestJobDiscount enforces. Before this helper the
+   * direct "discount" / "give_item_discount" actions had NO status guard, so
+   * a discount could be applied to a Created/Assigned job while a technician
+   * request on the same job was refused — one of the ways the discount chain
+   * behaved inconsistently (client defect 2026-12-01).
+   */
+  private static assertDiscountWindowOpen(job: { status: string; finalizedAt?: Date | null }) {
+    if (job.finalizedAt || ["Finalized", "Verified", "Cancelled", "TechnicianReassigned"].includes(job.status)) {
+      throw new Error("Job is finalized/closed. Discounts can no longer be applied.");
+    }
+    if (!["InProgress", "Paused", "AwaitingFeedback", "CompletedPendingVerification"].includes(job.status)) {
+      throw new Error(`Discounts cannot be applied while the job is '${job.status}'. Discounts open once the job has started.`);
+    }
+  }
+
+  /**
    * Accountant grants / approves item-level discount
    */
   static async giveItemDiscount(
@@ -1173,6 +1227,7 @@ export class JobsService {
     });
     if (!job) throw new Error("Job not found");
     if (job.finalizedAt) throw new Error("Job is finalized and locked.");
+    this.assertDiscountWindowOpen(job);
 
     const item = job.items.find((it) => it.id === itemId);
     if (!item) throw new Error("Item not found on job.");
@@ -1197,6 +1252,24 @@ export class JobsService {
       data: {
         unitRate: newRate,
         description: updatedDesc,
+      },
+    });
+
+    // DOUBLE-COUNT GUARD: this discount is applied by reducing the line's
+    // unitRate, so it is already inside the gross total. If a JobDiscountRequest
+    // for this same item is still pending, decide it HERE (approved, for the
+    // amount just granted) WITHOUT adding anything to Job.discountAmount —
+    // otherwise approving that request later through decideDiscountRequest
+    // would add the same discount a second time and the whole-job total
+    // would be discounted twice (client defect 2026-12-01).
+    await prisma.jobDiscountRequest.updateMany({
+      where: { jobId, itemId, status: "pending" },
+      data: {
+        status: "approved",
+        approvedAmount: discount,
+        decidedBy: accountantName,
+        decidedAt: new Date(),
+        decisionNote: "Granted directly as a line-rate reduction (give_item_discount); not added to the job-level discount.",
       },
     });
 
@@ -1302,6 +1375,7 @@ export class JobsService {
     if (job.finalizedAt) {
       throw new Error("Job is finalized and locked. Cannot apply discount.");
     }
+    this.assertDiscountWindowOpen(job);
 
     const discount = Number(discountAmount);
     if (!Number.isFinite(discount) || discount < 0) {
@@ -1596,6 +1670,14 @@ export class JobsService {
     return { base: gross, gross, net };
   }
 
+  /** Normalise the discount-type spellings clients send ("fixed"/"flat" = amount, "percentage" = percent). */
+  static normalizeDiscountType(raw: unknown): string {
+    const t = String(raw || "").trim().toLowerCase();
+    if (t === "percent" || t === "percentage" || t === "%") return "percent";
+    if (t === "amount" || t === "fixed" || t === "flat") return "amount";
+    return t;
+  }
+
   /** PKR amount for a percent/fixed discount, validated against limits. */
   static computeRequestedDiscount(
     discountType: string,
@@ -1647,14 +1729,15 @@ export class JobsService {
     const pending = await prisma.jobDiscountRequest.findFirst({ where: { jobId, status: "pending" } });
     if (pending) throw new Error("A discount request is already pending for this job. Wait for the office decision.");
 
+    const discountType = this.normalizeDiscountType(input.discountType);
     const { base, net } = this.discountBase(job, input.itemId);
-    const amount = this.computeRequestedDiscount(input.discountType, Number(input.discountValue), base, net);
+    const amount = this.computeRequestedDiscount(discountType, Number(input.discountValue), base, net);
 
     const request = await prisma.jobDiscountRequest.create({
       data: {
         jobId,
         itemId: input.itemId || null,
-        discountType: input.discountType,
+        discountType,
         discountValue: Number(input.discountValue),
         requestedAmount: amount,
         reason,
@@ -1668,11 +1751,39 @@ export class JobsService {
       action: "discount_requested",
       requestId: request.id,
       itemId: input.itemId || null,
-      discountType: input.discountType,
+      discountType,
       discountValue: Number(input.discountValue),
       requestedAmount: amount,
       reason,
     });
+
+    // Notify the discount approvers (client defect 2026-12-01: "discount
+    // option not appearing, no notification"). Approvers are the roles whose
+    // default permission map grants jobs.approve_discount (admin, accountant).
+    // Best-effort only — a push failure must never fail the request itself.
+    try {
+      const approvers = await prisma.employee.findMany({
+        where: { role: { in: ["admin", "accountant"] }, status: "Active" },
+        select: { id: true },
+        take: 25,
+      });
+      for (const approver of approvers) {
+        if (input.technicianId && approver.id === input.technicianId) continue;
+        await MobilePushService.sendAppRequest({
+          recipientId: approver.id,
+          senderName: actorName,
+          senderRole: "technician",
+          type: "GENERAL_MESSAGE",
+          title: `Discount requested — ${job.jobNumber}`,
+          body: `${actorName} requested PKR ${amount.toLocaleString()} off${input.itemId ? " an item" : " the whole job"}: ${reason}. Open Accounts > Discounts to approve or decline.`,
+          priority: "high",
+          actionRequired: true,
+          payload: { jobId, requestId: request.id, requestedAmount: amount },
+        }).catch(() => null);
+      }
+    } catch (e) {
+      console.error("[JobsService] discount request approver notify failed:", e);
+    }
 
     return request;
   }
@@ -3074,6 +3185,16 @@ export class JobsService {
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) throw new Error("Job not found");
 
+    // Job Card SOP (2026-12-01): NO payment collection before job completion.
+    // Recording the misplaced item itself stays allowed at any status, but
+    // collecting cash for it (collectCashNow) is a collection against the job
+    // and is gated exactly like hisaab / cash handover.
+    if (cashCollection && cashCollection.amount > 0 && !isJobCompleted(job)) {
+      throw new Error(
+        `Job ${job.jobNumber} is not completed. Cash for a misplaced item cannot be collected before the work order is completed — record the item now and collect the cash after completion.`
+      );
+    }
+
     const qty = Number(qtyMisplaced);
     const techId = technicianId || job.assignedTechnicianId;
 
@@ -3660,6 +3781,11 @@ export class JobsService {
     const job = await prisma.job.findUnique({ where: { id: jobId }, include: { customer: true } });
     if (!job) throw new Error("Job not found");
     if (job.isFoc) throw new Error("This is an FOC job — record the referring company's payment with 'Record FOC payment'.");
+    // Job Card SOP (2026-12-01): no collection before completion — this also
+    // closes the no-invoice "customer advance" branch below for incomplete jobs.
+    if (!isJobCompleted(job)) {
+      throw new Error(`Job ${job.jobNumber} must be completed before a payment can be collected for it.`);
+    }
     const invoice = await prisma.invoice.findFirst({
       where: { jobId, status: { not: "cancelled" } },
       orderBy: { createdAt: "desc" },

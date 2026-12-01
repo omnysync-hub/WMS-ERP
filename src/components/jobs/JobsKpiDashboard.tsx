@@ -51,14 +51,20 @@ export default function JobsKpiDashboard({
   isDispatcher = false,
   pipelineOnly = false,
 }: JobsKpiDashboardProps) {
+  // Pipeline stage mapping (B8, 2026-12-01): every Job status maps to
+  // EXACTLY ONE stage, so the stage counts sum to the number of live jobs:
+  //   Created → Unassigned · Assigned → Assigned · Accepted → Accepted ·
+  //   InProgress → In Progress · Paused → Paused ·
+  //   AwaitingFeedback → Awaiting Feedback ·
+  //   CompletedPendingVerification / Finalized / Verified → Completed ·
+  //   TechnicianReassigned → no stage (superseded: its successor job is the
+  //   one counted, so counting it too would double-count the work order).
+  // Before this fix, "Unassigned" also matched ANY status with no assignee
+  // (a completed job whose technician was removed counted in two stages),
+  // AwaitingFeedback was lumped into Completed, and TechnicianReassigned
+  // silently vanished from the accounting.
   // 1. Created (only created but not assigned)
-  const createdUnassignedCount = jobs.filter(
-    (j) =>
-      j.status === "Created" ||
-      (!j.assignedTechnicianId &&
-        (!j.technicianIds || j.technicianIds.length === 0) &&
-        (!j.assignments || j.assignments.length === 0))
-  ).length;
+  const createdUnassignedCount = jobs.filter((j) => j.status === "Created").length;
 
   // 2. Assigned
   const assignedCount = jobs.filter((j) => j.status === "Assigned").length;
@@ -72,9 +78,12 @@ export default function JobsKpiDashboard({
   // 5. Paused on site
   const pausedCount = jobs.filter((j) => j.status === "Paused").length;
 
-  // 6. Completed
+  // 6. Awaiting Feedback (technician submitted; feedback/verification pending)
+  const awaitingFeedbackCount = jobs.filter((j) => j.status === "AwaitingFeedback").length;
+
+  // 7. Completed
   const completedCount = jobs.filter((j) =>
-    ["CompletedPendingVerification", "Finalized", "Verified", "AwaitingFeedback"].includes(j.status)
+    ["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status)
   ).length;
 
   // 7. Pending Warehouse Stock Requests
@@ -99,15 +108,20 @@ export default function JobsKpiDashboard({
     j.inventoryRequests?.some((r: any) => r.status === "issued" || r.status === "fulfilled")
   ).length;
 
-  // 9. Pending Discount Requests
-  const pendingDiscountReqsCount = jobs.filter((j) =>
-    j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))
+  // 9. Pending Discount Requests — real JobDiscountRequest rows (the current
+  // workflow) OR the legacy "[Discount Requested:]" item marker. Counting
+  // only the marker showed 0 for every whole-job request (A2).
+  const pendingDiscountReqsCount = jobs.filter(
+    (j) =>
+      j.discountRequests?.some((r: any) => r.status === "pending") ||
+      j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))
   ).length;
 
   // 10. Approved Discount Requests
   const approvedDiscountReqsCount = jobs.filter(
     (j) =>
       (j.discountAmount && j.discountAmount > 0) ||
+      j.discountRequests?.some((r: any) => r.status === "approved") ||
       j.items?.some(
         (it: any) =>
           it.description?.includes("[Discount Approved:") ||
@@ -260,7 +274,7 @@ export default function JobsKpiDashboard({
     if (pipelineOnly) return;
     if (activeSection === "all") return;
 
-    const lifecycleKeys = ["unassigned", "assigned", "accepted", "in_progress", "paused", "completed"];
+    const lifecycleKeys = ["unassigned", "assigned", "accepted", "in_progress", "paused", "awaiting_feedback", "completed"];
     const financialKeys = ["cash_collected", "pending_cash_handover", "partially_cleared_expenses", "receivables", "expenses_cleared", "pending_expenses"];
     const requestKeys = ["pending_stock", "approved_stock", "pending_discount", "approved_discount"];
 
@@ -277,13 +291,7 @@ export default function JobsKpiDashboard({
   const getJobsForKpi = (key: string): any[] => {
     switch (key) {
       case "unassigned":
-        return jobs.filter(
-          (j) =>
-            j.status === "Created" ||
-            (!j.assignedTechnicianId &&
-              (!j.technicianIds || j.technicianIds.length === 0) &&
-              (!j.assignments || j.assignments.length === 0))
-        );
+        return jobs.filter((j) => j.status === "Created");
       case "assigned":
         return jobs.filter((j) => j.status === "Assigned");
       case "accepted":
@@ -292,9 +300,11 @@ export default function JobsKpiDashboard({
         return jobs.filter((j) => j.status === "InProgress");
       case "paused":
         return jobs.filter((j) => j.status === "Paused");
+      case "awaiting_feedback":
+        return jobs.filter((j) => j.status === "AwaitingFeedback");
       case "completed":
         return jobs.filter((j) =>
-          ["CompletedPendingVerification", "Finalized", "Verified", "AwaitingFeedback"].includes(j.status)
+          ["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status)
         );
       case "cash_collected":
         return jobsWithCollectedHandover;
@@ -317,13 +327,16 @@ export default function JobsKpiDashboard({
           j.inventoryRequests?.some((r: any) => r.status === "issued" || r.status === "fulfilled")
         );
       case "pending_discount":
-        return jobs.filter((j) =>
-          j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))
+        return jobs.filter(
+          (j) =>
+            j.discountRequests?.some((r: any) => r.status === "pending") ||
+            j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))
         );
       case "approved_discount":
         return jobs.filter(
           (j) =>
             (j.discountAmount && j.discountAmount > 0) ||
+            j.discountRequests?.some((r: any) => r.status === "approved") ||
             j.items?.some(
               (it: any) =>
                 it.description?.includes("[Discount Approved:") ||
@@ -398,6 +411,17 @@ export default function JobsKpiDashboard({
       bg: "bg-orange-50",
       border: "border-orange-200",
       activeRing: "ring-orange-500",
+    },
+    {
+      key: "awaiting_feedback",
+      label: "Awaiting Feedback",
+      count: awaitingFeedbackCount,
+      sublabel: "Submitted, awaiting feedback",
+      icon: Clock,
+      color: "text-cyan-700",
+      bg: "bg-cyan-50",
+      border: "border-cyan-200",
+      activeRing: "ring-cyan-500",
     },
     {
       key: "completed",
@@ -971,7 +995,10 @@ export default function JobsKpiDashboard({
                   Work Order Lifecycle Pipeline
                 </span>
               )}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 xl:grid-cols-6 gap-2">
+              {/* 7 stage cards: the grid must fit ALL of them on xl screens —
+                  with grid-cols-6 the 7th card wrapped under the fold and
+                  the pipeline looked "half visible" (B8). */}
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-2">
                 {lifecycleCards.map((c, idx) => renderKpiCard(c, idx))}
               </div>
             </div>

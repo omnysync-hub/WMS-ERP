@@ -124,7 +124,15 @@ export async function GET(req: NextRequest) {
       resolved.actor.role === "technician" &&
       view === "technicians" &&
       technicianId === resolved.actor.id;
-    if (!isOwnTechnicianLedger && !actorHasPermission(resolved.actor, "accounts.general_ledger")) {
+    // Discount queue exception (A2): the discounts view is the discount
+    // approvers' work queue, gated by jobs.approve_discount in every other
+    // layer (bell feed, RealtimeRequestWatcher, accounts POST actions). It
+    // used to fall under the general_ledger gate below, so an approver
+    // without ledger access got the bell notification and the sidebar entry
+    // but a 403 on the queue itself — "the discount option does not appear".
+    const isDiscountQueueView =
+      view === "discounts" && actorHasPermission(resolved.actor, "jobs.approve_discount");
+    if (!isOwnTechnicianLedger && !isDiscountQueueView && !actorHasPermission(resolved.actor, "accounts.general_ledger")) {
       return NextResponse.json(
         { error: "You do not have permission to view accounting records.", code: "PERMISSION_DENIED" },
         { status: 403 }
@@ -561,10 +569,39 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      // The Discount List (A2): approved requests — previously this view
+      // returned ONLY the pending queue, so the moment a discount was
+      // approved the job vanished from every list ("discounted jobs do not
+      // land in the discount list"). Real JobDiscountRequest rows with
+      // status "approved", newest decision first.
+      const approvedRequests = await prisma.jobDiscountRequest.findMany({
+        where: { status: "approved" },
+        include: { job: { include: { customer: true, assignedTechnician: true } } },
+        orderBy: { decidedAt: "desc" },
+        take: 200,
+      });
+      const approvedDiscounts = approvedRequests.map((r: any) => ({
+        requestId: r.id,
+        jobId: r.jobId,
+        jobNumber: r.job.jobNumber,
+        jobStatus: r.job.status,
+        customerName: r.job.customer?.name || "Customer",
+        technicianName: r.requestedByName || r.job.assignedTechnician?.name || "Unassigned",
+        discountType: r.discountType,
+        discountValue: r.discountValue,
+        requestedAmount: r.requestedAmount,
+        approvedAmount: r.approvedAmount ?? r.requestedAmount,
+        reason: r.reason,
+        decidedBy: r.decidedBy,
+        decidedAt: r.decidedAt,
+        createdAt: r.createdAt,
+      }));
+
       return NextResponse.json({
         success: true,
         count: pendingDiscounts.length,
         discounts: pendingDiscounts,
+        approvedDiscounts,
       });
     }
 
@@ -2050,36 +2087,18 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: "Job not found" }, { status: 404 });
         }
 
-        // Route-level completion gate: no collection against an incomplete job,
-        // except an explicit office-mode customer advance.
-        // - FOC: rejected here and again inside recordFocPayment.
-        // - Technician-collected: rejected here (recordTechnicianCashHandover
-        //   enforces the same rule in the service).
-        // - Office-collected: allowed only with asAdvance: true, in which case
-        //   recordOfficeJobReceipt books it to Customer Advances (Cr 21105)
-        //   when the job has no invoice yet.
+        // Route-level completion gate (Job Card SOP, tightened 2026-12-01):
+        // NO collection of any kind against an incomplete job — including an
+        // office-mode "customer advance" (the previous asAdvance: true escape
+        // hatch let money be taken for a job before completion, which the SOP
+        // forbids; it is removed). FOC is rejected here and again inside
+        // recordFocPayment; technician collections are rejected here and again
+        // inside recordTechnicianCashHandover.
         if (!isJobCompleted(job)) {
-          if (job.isFoc) {
-            return NextResponse.json(
-              { error: `Job ${job.jobNumber} must be completed before an FOC payment can be recorded.` },
-              { status: 400 }
-            );
-          }
-          if (job.paymentCollectionMode === "office") {
-            if (payload.asAdvance !== true) {
-              return NextResponse.json(
-                {
-                  error: `Job ${job.jobNumber} is not completed. An office receipt on an incomplete job can only be recorded as a customer advance — resend with asAdvance: true to book it to Customer Advances (21105).`,
-                },
-                { status: 400 }
-              );
-            }
-          } else {
-            return NextResponse.json(
-              { error: `Job ${job.jobNumber} must be completed before a payment can be collected for it.` },
-              { status: 400 }
-            );
-          }
+          return NextResponse.json(
+            { error: `Job ${job.jobNumber} must be completed before a payment can be collected for it.` },
+            { status: 400 }
+          );
         }
 
         // FOC job (referred by an external company): company payment, amount entered now.
@@ -2274,6 +2293,20 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: "At least two lines required for double-entry" }, { status: 400 });
         }
 
+        // Optional voucher date ("YYYY-MM-DD", read as a Pakistan calendar
+        // day). Until now the JV had NO date input at all: every voucher was
+        // stamped with the server's current instant, so a voucher belonging
+        // to a prior month could never be posted into it (and one posted
+        // near a PKT month boundary could land in the wrong fiscal period).
+        let voucherDate: Date | undefined;
+        if (payload.date) {
+          const parts = pktDayFromString(String(payload.date));
+          if (!parts) {
+            return NextResponse.json({ error: "Invalid voucher date. Use YYYY-MM-DD." }, { status: 400 });
+          }
+          voucherDate = pktStartOfDay(parts.year, parts.month, parts.day);
+        }
+
         // Accept an account id or code per line; reject unknown accounts and one-sided lines with a clear message.
         const resolved = await resolveJournalLines(lines as any[]);
         if ("error" in resolved) return NextResponse.json({ error: resolved.error }, { status: 400 });
@@ -2283,6 +2316,7 @@ export async function POST(req: NextRequest) {
         if (controlMsg) return NextResponse.json({ error: controlMsg }, { status: 400 });
 
         const journal = await AccountsPostingService.post({
+          ...(voucherDate ? { date: voucherDate } : {}),
           memo: memo || "Manual General Journal Adjustment",
           postedBy: actorName,
           refType: "manual_journal",

@@ -171,6 +171,7 @@ export default function AccountsPage() {
 
   // Data states
   const [pendingDiscounts, setPendingDiscounts] = useState<any[]>([]);
+  const [approvedDiscounts, setApprovedDiscounts] = useState<any[]>([]);
   const [discountLoading, setDiscountLoading] = useState(false);
 
   const [partiesData, setPartiesData] = useState<{
@@ -624,6 +625,7 @@ export default function AccountsPage() {
           const res = await fetch("/api/accounts?view=discounts");
           const data = await res.json();
           if (Array.isArray(data.discounts)) setPendingDiscounts(data.discounts);
+          if (Array.isArray(data.approvedDiscounts)) setApprovedDiscounts(data.approvedDiscounts);
         } finally {
           setDiscountLoading(false);
         }
@@ -1556,6 +1558,61 @@ export default function AccountsPage() {
                             <span className="text-[11px] text-[#71717A]">Awaiting a discount approver</span>
                           )}
                         </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* The Discount List: jobs whose discount requests were APPROVED.
+              Until now approval removed a job from the pending queue and it
+              landed nowhere; this list is where discounted jobs live. */}
+          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+            <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center gap-2">
+              <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
+                Discount List — Approved Discounts
+              </h3>
+              <span className="text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
+                {approvedDiscounts.length} Approved
+              </span>
+            </div>
+            {approvedDiscounts.length === 0 ? (
+              <div className="p-8 text-center text-xs text-[#71717A]">
+                No discounts have been approved yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
+                      <th className="py-2.5 px-4">Job & Customer</th>
+                      <th className="py-2.5 px-4">Technician</th>
+                      <th className="py-2.5 px-4 text-right">Discount Approved</th>
+                      <th className="py-2.5 px-4">Reason</th>
+                      <th className="py-2.5 px-4">Approved By</th>
+                      <th className="py-2.5 px-4">Job Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#E4E4E7]">
+                    {approvedDiscounts.map((disc) => (
+                      <tr key={disc.requestId} className="hover:bg-[#FAFAFA] transition">
+                        <td className="py-3 px-4">
+                          <span className="font-mono font-bold text-[#0D7A5F] block">{disc.jobNumber}</span>
+                          <span className="font-medium text-[#18181B] block">{disc.customerName}</span>
+                        </td>
+                        <td className="py-3 px-4 font-bold text-[#18181B]">{disc.technicianName}</td>
+                        <td className="py-3 px-4 text-right">
+                          <span className="font-mono font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                            -{formatCurrency(disc.approvedAmount)}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 text-[#52525B] max-w-xs">
+                          <span className="italic">"{disc.reason}"</span>
+                        </td>
+                        <td className="py-3 px-4 text-[#52525B]">{disc.decidedBy || "—"}</td>
+                        <td className="py-3 px-4 text-[#52525B]">{disc.jobStatus}</td>
                       </tr>
                     ))}
                   </tbody>

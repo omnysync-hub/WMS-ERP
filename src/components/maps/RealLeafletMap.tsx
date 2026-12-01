@@ -346,7 +346,7 @@ export default function RealLeafletMap({
   };
 
   return (
-    <div className="relative w-full h-[640px] rounded-xl overflow-hidden border border-[#E4E4E7] shadow-inner">
+    <div className="relative w-full h-[min(640px,calc(100dvh-16rem))] min-h-[420px] rounded-xl overflow-hidden border border-[#E4E4E7] shadow-inner">
       {/* The Real Leaflet Map Container */}
       <div ref={mapContainerRef} className="w-full h-full z-0" />
 

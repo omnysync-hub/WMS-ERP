@@ -215,6 +215,23 @@ export async function GET(req: NextRequest) {
         },
         items: true,
         expenseClaims: true,
+        // Discount workflow state (A2): without this the jobs directory and
+        // the KPI dashboard could only see the legacy "[Discount Requested:]"
+        // description markers, so requests filed through the real
+        // JobDiscountRequest workflow were invisible in the jobs list's
+        // Discounts filter and the Pending/Approved Discount KPI cards.
+        discountRequests: {
+          select: {
+            id: true,
+            status: true,
+            requestedAmount: true,
+            approvedAmount: true,
+            discountType: true,
+            discountValue: true,
+            createdAt: true,
+          },
+          orderBy: { createdAt: "desc" },
+        },
         hisaabSettlements: {
           orderBy: { settledAt: "desc" },
         },

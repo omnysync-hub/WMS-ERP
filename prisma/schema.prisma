@@ -1128,6 +1128,7 @@ model Employee {
   jobs                   Job[]
   jobAssignments         JobAssignment[]
   attendanceLogs         AttendanceLog[]
+  attendanceCorrectionRequests AttendanceCorrectionRequest[]
   devicePunches          DevicePunch[]
   zkbioEmployeeMap       ZkbioEmployeeMap?
   advances               EmployeeAdvance[]
@@ -1202,6 +1203,42 @@ model AttendanceLog {
   flagResolutionNotes String?
   result              String // pass, fail
   notes               String?
+  correctionRequests  AttendanceCorrectionRequest[] @relation("CorrectionOriginalLog")
+  correctionOfRequest AttendanceCorrectionRequest?  @relation("CorrectionCreatedLog", fields: [correctionOfRequestId], references: [id])
+  correctionOfRequestId String? @unique
+}
+
+// Attendance correction requests (2026-12-01, B3): an employee asks HR to
+// correct one of their punches (wrong type / wrong time). The request NEVER
+// mutates the original AttendanceLog. On HR approval a NEW AttendanceLog is
+// created for the corrected punch (correctionOfRequestId points back here)
+// and the original is marked superseded via its flag-resolution fields.
+model AttendanceCorrectionRequest {
+  id                 String        @id @default(uuid())
+  employeeId         String
+  employee           Employee      @relation(fields: [employeeId], references: [id])
+  originalLogId      String
+  originalLog        AttendanceLog @relation("CorrectionOriginalLog", fields: [originalLogId], references: [id])
+  correctedLog       AttendanceLog? @relation("CorrectionCreatedLog")
+  requestedPunchType String // CHECK_IN, CHECK_OUT
+  reason             String
+  requestedTimestamp DateTime
+  lat                Float?
+  lng                Float?
+  accuracy           Float?
+  mocked             Boolean       @default(false)
+  deviceId           String?
+  status             String        @default("pending") // pending, approved, dismissed
+  flaggedForReview   Boolean       @default(true)
+  flagReason         String?
+  decidedBy          String?
+  decidedAt          DateTime?
+  decisionNote       String?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  @@index([status, createdAt])
+  @@index([employeeId, createdAt])
 }
 
 // ZKBio Time integration (decided 2026-11-16): biometric device punches

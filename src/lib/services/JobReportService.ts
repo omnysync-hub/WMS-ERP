@@ -388,7 +388,10 @@ export class JobReportService {
           hisaabSettlements: {
             where: { status: { not: "superseded" } },
             orderBy: { settledAt: "desc" },
-            take: 1,
+            // All live settlements, not just the latest: the completed-jobs
+            // collection figures (summary.completedCollections) sum over
+            // every posted settlement of a completed job. [0] is still the
+            // latest, so the per-job hisaab block is unchanged.
           },
           statusHistory: {
             orderBy: { changedAt: "asc" },
@@ -462,6 +465,36 @@ export class JobReportService {
         materialsDrawn: [],
       });
     }
+
+    // Completed-jobs collection figures (client batch 2026-12-01, C5).
+    // Every figure is a sum over real HisaabSettlement rows of jobs in the
+    // "done" status group (CompletedPendingVerification / Finalized /
+    // Verified) inside this report's job set, counting ONLY settlements
+    // with status "posted" (accountant-confirmed, GL posted). "field_reported"
+    // rows are technician declarations with no GL yet and "superseded" rows
+    // are folded duplicates — both are excluded (superseded rows are already
+    // filtered out of the include above). Definitions:
+    //   tecPaymentCollected        = Σ amountCollected over those rows
+    //   partiallyCollectedJobs     = # distinct jobs among those rows with
+    //                                amountCollected < amountExpected
+    //   partiallyCollectedBalanceDue = Σ balanceDue (as stored on the row)
+    //                                over those partial rows
+    //   tecCashLeft                = Σ max(0, amountCollected −
+    //                                amountReceivedByAccountant) over those
+    //                                rows, where a NULL
+    //                                amountReceivedByAccountant means no
+    //                                handover was ever recorded, so the full
+    //                                collected amount still sits with the
+    //                                technician. (This differs deliberately
+    //                                from the jobs KPI card, which treats a
+    //                                posted row as handed over; "posted"
+    //                                confirms the GL entry, only
+    //                                amountReceivedByAccountant records the
+    //                                physical cash handover.)
+    let tecPaymentCollected = 0;
+    let partiallyCollectedBalanceDue = 0;
+    let tecCashLeft = 0;
+    const partiallyCollectedJobIds = new Set<string>();
 
     let totalRevenue = 0;
     let totalDiscounts = 0;
@@ -646,6 +679,24 @@ export class JobReportService {
         .reduce((acc, e) => acc + e.amount, 0);
       const jobExpensesPendingTotal = jobExpensesTotal - jobExpensesPaidTotal;
       totalExpenses += jobExpensesTotal;
+
+      // 5b. Completed-jobs collections (C5 definitions above): posted
+      // settlements of done jobs only.
+      if (statusGroup === "done") {
+        for (const s of job.hisaabSettlements || []) {
+          if (s.status !== "posted") continue;
+          const collected = Number(s.amountCollected) || 0;
+          const expected = Number(s.amountExpected) || 0;
+          tecPaymentCollected += collected;
+          if (collected < expected - 0.005) {
+            partiallyCollectedJobIds.add(job.id);
+            partiallyCollectedBalanceDue += Number(s.balanceDue) || 0;
+          }
+          const receivedByAccountant =
+            s.amountReceivedByAccountant == null ? 0 : Number(s.amountReceivedByAccountant) || 0;
+          tecCashLeft += Math.max(0, collected - receivedByAccountant);
+        }
+      }
 
       // 5. Hisaab / Cash Settlement
       const latestHisaab = job.hisaabSettlements?.[0] || null;
@@ -875,6 +926,14 @@ export class JobReportService {
         focReceivedCount,
         focReceivedTotal,
         focByCompany: Array.from(focByCompany.values()),
+        // C5: completed-jobs collections — sums over posted HisaabSettlement
+        // rows of done jobs only (see definitions at the accumulators).
+        completedCollections: {
+          tecPaymentCollected: Math.round(tecPaymentCollected * 100) / 100,
+          partiallyCollectedCount: partiallyCollectedJobIds.size,
+          partiallyCollectedBalanceDue: Math.round(partiallyCollectedBalanceDue * 100) / 100,
+          tecCashLeft: Math.round(tecCashLeft * 100) / 100,
+        },
       },
       materialsBreakdown: Array.from(materialAggregator.values()).sort(
         (a, b) => b.totalIssued - a.totalIssued

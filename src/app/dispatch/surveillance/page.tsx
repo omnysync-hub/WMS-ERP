@@ -87,7 +87,9 @@ export default function SurveillanceDashboardPage() {
   const [datePreset, setDatePreset] = useState<"today" | "yesterday" | "week">("today");
   const [startDate, setStartDate] = useState<string>(() => `${pktDateString(new Date())}T00:00`);
   const [endDate, setEndDate] = useState<string>(() => `${pktDateString(new Date())}T23:59`);
-  const [scope, setScope] = useState<"all" | "on_job" | "on_shift">("all");
+  // Default to on-shift only: tracking runs on shift only (standing rule),
+  // and the report must not present off-shift (legacy) pings as movement.
+  const [scope, setScope] = useState<"all" | "on_job" | "on_shift">("on_shift");
 
   // Telemetry data
   const [loadingTelemetry, setLoadingTelemetry] = useState(false);
@@ -192,10 +194,19 @@ export default function SurveillanceDashboardPage() {
       // The datetime-local values are Pakistan wall-clock (the presets build
       // PKT days) — parse them as PKT, not in the viewer's timezone, or the
       // window silently shifts for anyone outside Pakistan.
+      const startInstant = pktDateTimeLocalToInstant(startDate);
+      const endInstant = pktDateTimeLocalToInstant(endDate);
+      // Guard before toISOString(): an empty/typed-over date input produces
+      // an Invalid Date and toISOString() throws RangeError — the exact
+      // crash class fixed on 2026-11-28 for the formatters.
+      if (Number.isNaN(startInstant.getTime()) || Number.isNaN(endInstant.getTime())) {
+        setErrorMsg("Please pick a valid start and end date.");
+        return;
+      }
       const params = new URLSearchParams({
         employeeId: selectedTechId,
-        startDate: pktDateTimeLocalToInstant(startDate).toISOString(),
-        endDate: pktDateTimeLocalToInstant(endDate).toISOString(),
+        startDate: startInstant.toISOString(),
+        endDate: endInstant.toISOString(),
         scope,
       });
 
@@ -434,10 +445,16 @@ export default function SurveillanceDashboardPage() {
   // Export Trigger — sends the on-screen scope so the export matches the view
   const handleExport = (format: "csv" | "json") => {
     if (!selectedTechId) return;
+    const startInstant = pktDateTimeLocalToInstant(startDate);
+    const endInstant = pktDateTimeLocalToInstant(endDate);
+    if (Number.isNaN(startInstant.getTime()) || Number.isNaN(endInstant.getTime())) {
+      setErrorMsg("Please pick a valid start and end date.");
+      return;
+    }
     const params = new URLSearchParams({
       employeeId: selectedTechId,
-      startDate: pktDateTimeLocalToInstant(startDate).toISOString(),
-      endDate: pktDateTimeLocalToInstant(endDate).toISOString(),
+      startDate: startInstant.toISOString(),
+      endDate: endInstant.toISOString(),
       format,
       scope,
     });

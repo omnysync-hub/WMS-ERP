@@ -277,12 +277,8 @@ export default function JobsListPage() {
 
     if (kpiFilter) {
       if (kpiFilter === "unassigned") {
-        const isUnassigned =
-          j.status === "Created" ||
-          (!j.assignedTechnicianId &&
-            (!j.technicianIds || j.technicianIds.length === 0) &&
-            (!j.assignments || j.assignments.length === 0));
-        if (!isUnassigned) return false;
+        // One status = one pipeline stage (see JobsKpiDashboard): Created only.
+        if (j.status !== "Created") return false;
       } else if (kpiFilter === "assigned") {
         if (j.status !== "Assigned") return false;
       } else if (kpiFilter === "accepted") {
@@ -291,13 +287,14 @@ export default function JobsListPage() {
         if (j.status !== "InProgress") return false;
       } else if (kpiFilter === "paused") {
         if (j.status !== "Paused") return false;
+      } else if (kpiFilter === "awaiting_feedback") {
+        if (j.status !== "AwaitingFeedback") return false;
       } else if (kpiFilter === "completed") {
         if (
           ![
             "CompletedPendingVerification",
             "Finalized",
             "Verified",
-            "AwaitingFeedback",
           ].includes(j.status)
         )
           return false;
@@ -311,10 +308,14 @@ export default function JobsListPage() {
         )
           return false;
       } else if (kpiFilter === "pending_discount") {
-        if (!j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))) return false;
+        const hasPending =
+          j.discountRequests?.some((r: any) => r.status === "pending") ||
+          j.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
+        if (!hasPending) return false;
       } else if (kpiFilter === "approved_discount") {
         const hasApprovedDiscount =
           (j.discountAmount && j.discountAmount > 0) ||
+          j.discountRequests?.some((r: any) => r.status === "approved") ||
           j.items?.some(
             (it: any) =>
               it.description?.includes("[Discount Approved:") ||
@@ -393,7 +394,7 @@ export default function JobsListPage() {
     if (isAccountant) {
       if (activeTab === "awaiting_feedback") return j.status === "AwaitingFeedback";
       if (activeTab === "pending_clearance") return j.status === "CompletedPendingVerification";
-      if (activeTab === "discount_requests") return j.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
+      if (activeTab === "discount_requests") return j.discountRequests?.some((r: any) => r.status === "pending") || j.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
       if (activeTab === "pending_expenses") return j.expenseClaims?.some((c: any) => c.status === "pending");
       if (activeTab === "pending_cash") {
         return j.hisaabSettlements?.some((s: any) => {
@@ -406,18 +407,13 @@ export default function JobsListPage() {
       if (activeTab === "completed") return ["Finalized", "Verified"].includes(j.status);
     } else if (isDispatcher) {
       if (activeTab === "unassigned") {
-        return (
-          j.status === "Created" ||
-          (!j.assignedTechnicianId &&
-            (!j.technicianIds || j.technicianIds.length === 0) &&
-            (!j.assignments || j.assignments.length === 0))
-        );
+        return j.status === "Created";
       }
       if (activeTab === "assigned") return j.status === "Assigned";
       if (activeTab === "in_progress") return j.status === "InProgress" || j.status === "Accepted";
       if (activeTab === "paused") return j.status === "Paused";
       if (activeTab === "completed") {
-        return ["AwaitingFeedback", "CompletedPendingVerification", "Finalized", "Verified"].includes(j.status);
+        return ["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status);
       }
     } else {
       // Admin / Manager / Ops / Call Center / Cashier / Auditor
@@ -502,17 +498,27 @@ export default function JobsListPage() {
       }
     }
 
-    // Discount Filter
+    // Discount Filter — real JobDiscountRequest rows first (the current
+    // workflow writes no description marker for whole-job requests, so a
+    // marker-only check hid those jobs entirely), legacy markers kept for
+    // requests filed through the old item action.
     if (selectedDiscountFilter) {
+      const hasPendingRequest =
+        j.discountRequests?.some((r: any) => r.status === "pending") ||
+        j.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
+      const hasApprovedDiscount =
+        (j.discountAmount && j.discountAmount > 0) ||
+        j.discountRequests?.some((r: any) => r.status === "approved") ||
+        j.items?.some(
+          (it: any) =>
+            it.description?.includes("[Discount Approved:") || it.description?.includes("[Discount:")
+        );
       if (selectedDiscountFilter === "approved") {
-        const hasApproved = (j.discountAmount && j.discountAmount > 0) || j.items?.some((it: any) => it.description?.includes("[Discount Approved:"));
-        if (!hasApproved) return false;
+        if (!hasApprovedDiscount) return false;
       } else if (selectedDiscountFilter === "requested") {
-        const hasReq = j.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
-        if (!hasReq) return false;
+        if (!hasPendingRequest) return false;
       } else if (selectedDiscountFilter === "none") {
-        const hasAny = (j.discountAmount && j.discountAmount > 0) || j.items?.some((it: any) => it.description?.includes("Discount"));
-        if (hasAny) return false;
+        if (hasApprovedDiscount || hasPendingRequest) return false;
       }
     }
 
@@ -1229,13 +1235,7 @@ export default function JobsListPage() {
     {
       id: "unassigned",
       label: "Unassigned Queue",
-      count: jobs.filter(
-        (j) =>
-          j.status === "Created" ||
-          (!j.assignedTechnicianId &&
-            (!j.technicianIds || j.technicianIds.length === 0) &&
-            (!j.assignments || j.assignments.length === 0))
-      ).length,
+      count: jobs.filter((j) => j.status === "Created").length,
     },
     { id: "assigned", label: "Assigned", count: jobs.filter((j) => j.status === "Assigned").length },
     {
@@ -1248,7 +1248,7 @@ export default function JobsListPage() {
       id: "completed",
       label: "Completed",
       count: jobs.filter((j) =>
-        ["AwaitingFeedback", "CompletedPendingVerification", "Finalized", "Verified"].includes(j.status)
+        ["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status)
       ).length,
     },
   ];
@@ -1412,7 +1412,14 @@ export default function JobsListPage() {
                 // state QA round 2 captured on a directory of 23 parties.
                 disabled: !loading && careOfOptions.length === 0,
               }] : []),
-              ...(!isStorekeeper ? [{
+              // B8: for the dispatcher the option panels BELOW the pipeline
+              // are dispatch-only — the Financial & Cash and Discounts
+              // option chips are not rendered (they belong to accounts).
+              // Every one of those filters stays reachable for dispatchers
+              // through the KPI "Filter by KPI" dropdown above, and all
+              // dispatch filters (timeframe, technician, status, type,
+              // care-of, materials, quality, equipment) remain here.
+              ...(!isStorekeeper && !isDispatcher ? [{
                 id: "paymentClearance",
                 label: "Financial & Cash",
                 options: [
@@ -1451,6 +1458,8 @@ export default function JobsListPage() {
                   selected: selectedQualityFilter,
                   onSelect: setSelectedQualityFilter,
                 },
+              ] : []),
+              ...(!isStorekeeper && !isDispatcher ? [
                 {
                   id: "discountState",
                   label: "Discounts",

@@ -495,6 +495,47 @@ export default function JobReportsView({ onBackToDirectory }: JobReportsViewProp
         </div>
       </div>
 
+      {/* Completed-jobs collections (C5): real posted HisaabSettlement sums
+          for done jobs in this report — see JobReportService definitions. */}
+      {summary.completedCollections && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          <div className="bg-white border border-teal-200 rounded-xl p-3.5 shadow-xs">
+            <span className="text-[10px] font-bold text-teal-800 uppercase tracking-wider block">
+              Tec Payment Collected
+            </span>
+            <span className="text-lg font-bold font-mono text-[#18181B] mt-1 block">
+              {formatCurrency(summary.completedCollections.tecPaymentCollected)}
+            </span>
+            <span className="text-[10px] text-[#71717A] block mt-0.5">
+              Posted settlements on completed jobs
+            </span>
+          </div>
+          <div className="bg-white border border-amber-200 rounded-xl p-3.5 shadow-xs">
+            <span className="text-[10px] font-bold text-amber-800 uppercase tracking-wider block">
+              Partially Collected
+            </span>
+            <span className="text-lg font-bold font-mono text-[#18181B] mt-1 block">
+              {summary.completedCollections.partiallyCollectedCount} job(s) ·{" "}
+              {formatCurrency(summary.completedCollections.partiallyCollectedBalanceDue)} due
+            </span>
+            <span className="text-[10px] text-[#71717A] block mt-0.5">
+              Collected less than expected on completed jobs
+            </span>
+          </div>
+          <div className="bg-white border border-rose-200 rounded-xl p-3.5 shadow-xs">
+            <span className="text-[10px] font-bold text-rose-800 uppercase tracking-wider block">
+              Tec Cash Left
+            </span>
+            <span className="text-lg font-bold font-mono text-[#18181B] mt-1 block">
+              {formatCurrency(summary.completedCollections.tecCashLeft)}
+            </span>
+            <span className="text-[10px] text-[#71717A] block mt-0.5">
+              Collected cash not yet handed to the accountant
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* KPI Cards: End-to-End Financial & Inventory Health */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3.5">
         {/* Net Billed */}

@@ -98,9 +98,18 @@ export async function POST(req: NextRequest) {
       }),
     ]);
 
-    const hasCheckIn = todaysLogs.some((l) => l.notes?.startsWith("[CHECK_IN]"));
-    const hasCheckOut = todaysLogs.some((l) => l.notes?.startsWith("[CHECK_OUT]"));
-    const isShiftActive = hasCheckIn && !hasCheckOut;
+    // Shift state = the day's LAST attendance punch: active only when the
+    // most recent [CHECK_IN]/[CHECK_OUT] punch is a check-in. The previous
+    // rule (any check-in AND no check-out anywhere today) permanently
+    // closed the shift after the first check-out, so a technician who
+    // checked out and back in for a second shift was never tracked again
+    // that PKT day (surveillance showed no movement — batch 2026-12-01 B9).
+    let lastPunch: "in" | "out" | null = null;
+    for (const l of todaysLogs) {
+      if (l.notes?.startsWith("[CHECK_IN]")) lastPunch = "in";
+      else if (l.notes?.startsWith("[CHECK_OUT]")) lastPunch = "out";
+    }
+    const isShiftActive = lastPunch === "in";
     const activeJobId = activeJob?.id || null;
 
     // 2b. On-shift-only tracking gate (owner rule, 2026-11-28): off shift,

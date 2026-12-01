@@ -119,11 +119,18 @@ export class AccountsPostingService {
     // 1. Validate Fiscal Period Lock
     let targetFiscalPeriodId: string | null = null;
     if (!bypassPeriodLock) {
+      // Deterministic period selection (2026-12-01): when seeded periods
+      // overlap — e.g. the same calendar month seeded under two fiscal-year
+      // labels after a setup re-run with a different fiscal-year start —
+      // an unordered findFirst could return the CLOSED duplicate and reject
+      // a valid posting (a way Journal Vouchers "would not add"). The
+      // latest-starting period is the most specific match and wins.
       const activePeriod = await db.fiscalPeriod.findFirst({
         where: {
           startDate: { lte: date },
           endDate: { gte: date },
         },
+        orderBy: { startDate: "desc" },
       });
 
       if (activePeriod) {

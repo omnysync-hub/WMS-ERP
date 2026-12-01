@@ -4,7 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
 import { pktTodayStart } from "@/lib/pktTime";
-import { classifySegment, MIN_SEGMENT_KM } from "@/lib/routeTrack";
+import { classifySegment, isPoorFix, MIN_SEGMENT_KM } from "@/lib/routeTrack";
 
 import { requireOfficePermission } from "@/lib/auth/erpActor";
 
@@ -31,7 +31,13 @@ export async function GET(req: NextRequest) {
     const employeeId = searchParams.get("employeeId");
     const startDateParam = searchParams.get("startDate");
     const endDateParam = searchParams.get("endDate");
-    const scope = searchParams.get("scope") || "all"; // "all" | "on_job" | "on_shift"
+    // Standing rule (owner, 2026-11-28): location tracking runs ON SHIFT
+    // ONLY. Rows with isShiftActive=false can only be legacy rows written
+    // before the ingest gate existed — a report that counts them shows
+    // off-shift movement the client never consented to track. The default
+    // scope is therefore "on_shift"; "all" remains available only when a
+    // caller asks for it explicitly.
+    const scope = searchParams.get("scope") || "on_shift"; // "all" | "on_job" | "on_shift"
 
     if (!employeeId) {
       return NextResponse.json(
@@ -67,6 +73,17 @@ export async function GET(req: NextRequest) {
 
     const start = startDateParam ? new Date(startDateParam) : defaultStart;
     const end = endDateParam ? new Date(endDateParam) : now;
+
+    // Invalid-date guard: an unparseable start/end used to flow into Prisma
+    // and into start.toISOString() below, surfacing as a 500 / RangeError.
+    // The Nov-28 fix guarded the page's formatters; the API now rejects the
+    // bad window itself with a 400.
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end.getTime() < start.getTime()) {
+      return NextResponse.json(
+        { error: "Invalid date range: startDate/endDate must be valid dates with end at or after start." },
+        { status: 400 }
+      );
+    }
 
     // 2. Fetch Pings
     const pingWhere: any = {
@@ -139,7 +156,11 @@ export async function GET(req: NextRequest) {
 
     for (let i = 0; i < pings.length; i++) {
       const p = pings[i];
-      if (p.speed != null) {
+      // Speed aggregates exclude poor fixes (mocked / sloppy accuracy): a
+      // mocked ping can carry any invented speed value, and a ±400 m fix
+      // proves nothing — counting either inflated avg/max speed even though
+      // the same pings are already excluded from distance (classifySegment).
+      if (p.speed != null && !isPoorFix(p)) {
         if (p.speed > maxSpeedKmH) maxSpeedKmH = p.speed;
         speedSum += p.speed;
         speedCount++;

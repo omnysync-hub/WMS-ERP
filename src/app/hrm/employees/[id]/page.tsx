@@ -362,6 +362,36 @@ export default function EmployeeProfilePage() {
     }
   };
 
+  // Enrollment admin actions with ONE automatic retry when the middleware
+  // session check answers 503 SESSION_CHECK_UNAVAILABLE (server momentarily
+  // busy — the request never reached the enrollment route). Honours the
+  // Retry-After header (capped) before the single retry; any other response
+  // is returned as-is for the caller to surface.
+  const postEnrollmentAction = async (action: string) => {
+    const doFetch = () =>
+      fetch(`/api/employees/${employeeId}/enrollment`, {
+        method: "POST",
+        headers: getAdminHeaders(),
+        body: JSON.stringify({ action }),
+      });
+    let res = await doFetch();
+    if (res.status === 503) {
+      let data: any = null;
+      try {
+        data = await res.clone().json();
+      } catch {
+        data = null;
+      }
+      if (data?.code === "SESSION_CHECK_UNAVAILABLE") {
+        const retryAfterSec = Number(res.headers.get("Retry-After")) || 3;
+        await new Promise((r) => setTimeout(r, Math.min(retryAfterSec, 5) * 1000));
+        res = await doFetch();
+      }
+    }
+    const data = await res.json();
+    return { res, data };
+  };
+
   const handleAllowFaceReenrollment = async () => {
     if (
       !confirm(
@@ -373,12 +403,7 @@ export default function EmployeeProfilePage() {
     try {
       setMobileActionLoading(true);
       setMobileActionError(null);
-      const res = await fetch(`/api/employees/${employeeId}/enrollment`, {
-        method: "POST",
-        headers: getAdminHeaders(),
-        body: JSON.stringify({ action: "allow_reenrollment" }),
-      });
-      const data = await res.json();
+      const { res, data } = await postEnrollmentAction("allow_reenrollment");
       if (!res.ok) {
         throw new Error(data.error || "Failed to allow face re-registration");
       }
@@ -395,12 +420,7 @@ export default function EmployeeProfilePage() {
     try {
       setMobileActionLoading(true);
       setMobileActionError(null);
-      const res = await fetch(`/api/employees/${employeeId}/enrollment`, {
-        method: "POST",
-        headers: getAdminHeaders(),
-        body: JSON.stringify({ action: "lock_reenrollment" }),
-      });
-      const data = await res.json();
+      const { res, data } = await postEnrollmentAction("lock_reenrollment");
       if (!res.ok) {
         throw new Error(data.error || "Failed to lock face re-registration");
       }
@@ -424,12 +444,7 @@ export default function EmployeeProfilePage() {
     try {
       setMobileActionLoading(true);
       setMobileActionError(null);
-      const res = await fetch(`/api/employees/${employeeId}/enrollment`, {
-        method: "POST",
-        headers: getAdminHeaders(),
-        body: JSON.stringify({ action: "reset_face" }),
-      });
-      const data = await res.json();
+      const { res, data } = await postEnrollmentAction("reset_face");
       if (!res.ok) {
         throw new Error(data.error || "Failed to reset face biometrics");
       }

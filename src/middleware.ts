@@ -96,9 +96,25 @@ export async function middleware(request: NextRequest) {
   const hadSessionCookie = Boolean(request.cookies.get(ERP_SESSION_COOKIE)?.value);
 
   let auth = null;
+  // ONE bounded retry (2026-12-01, B2): a single transient DB/pool blip
+  // (pool timeout, an app instance restarting) used to fail the user's click
+  // outright with the 503 below — e.g. HR's "Reset Face Registration" on the
+  // employee page. Retry the session check once after ~250ms and capture the
+  // second failure for the 503 handler; semantics are unchanged if it throws
+  // again: still 503 (never 401), and the session cookie is never cleared.
+  let sessionCheckError: unknown = null;
   try {
     auth = await authenticateErpRequest(request);
-  } catch (err) {
+  } catch (firstErr) {
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    try {
+      auth = await authenticateErpRequest(request);
+    } catch (secondErr) {
+      sessionCheckError = secondErr ?? firstErr;
+    }
+  }
+  if (sessionCheckError) {
+    const err = sessionCheckError;
     // The session could not be CHECKED (database restarting, deploy in progress…). That is not
     // "signed out": never clear the cookie or redirect to /login; ask the client to retry.
     console.error("[middleware] session check unavailable:", (err as Error)?.message);

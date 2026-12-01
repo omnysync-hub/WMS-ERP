@@ -272,9 +272,15 @@ export async function authenticateErpRequest(request: NextRequest) {
       },
     },
   });
+  // expiresAt is non-nullable in the Prisma schema, but the production table
+  // was created by hand (deploys run no migrations): a NULL there would make
+  // .getTime() throw on EVERY request for that session, surfacing as the
+  // middleware's 503 SESSION_CHECK_UNAVAILABLE loop instead of a clean
+  // re-login. Treat a missing expiry as expired (return null → 401/redirect).
   if (
     !session ||
     session.revokedAt ||
+    !session.expiresAt ||
     session.expiresAt.getTime() <= Date.now() ||
     session.user.status !== "active"
   ) {

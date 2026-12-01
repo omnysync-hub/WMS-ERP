@@ -234,9 +234,13 @@ export default function DispatchMapPage() {
                     <p className="text-[11px] text-[#71717A] flex items-center gap-1 font-mono">
                       <Phone className="w-2.5 h-2.5" /> {tech.phone}
                     </p>
-                    {tech.currentStatus === "On Job" && tech.activeJob?.jobNumber && (
+                    {/* Job number in Live Dispatch (B8): shown for ANY
+                        active job (On Job, Paused, Assigned…), not only
+                        "On Job" — a paused technician's job number was
+                        previously invisible in the roster. */}
+                    {tech.activeJob?.jobNumber && (
                       <p className="text-[11px] font-mono font-bold text-amber-700 mt-0.5">
-                        {tech.activeJob.jobNumber}
+                        Job {tech.activeJob.jobNumber}
                       </p>
                     )}
                   </div>

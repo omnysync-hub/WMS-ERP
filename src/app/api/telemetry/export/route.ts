@@ -30,7 +30,9 @@ export async function GET(req: NextRequest) {
     const startDateParam = searchParams.get("startDate");
     const endDateParam = searchParams.get("endDate");
     const format = searchParams.get("format") || "csv"; // "csv" | "json"
-    const scope = searchParams.get("scope") || "all"; // "all" | "on_job" | "on_shift" — same as history
+    // Same default as /api/telemetry/history: on-shift only (standing rule),
+    // unless the caller explicitly asks for another scope.
+    const scope = searchParams.get("scope") || "on_shift"; // "all" | "on_job" | "on_shift" — same as history
 
     if (!employeeId) {
       return NextResponse.json(
@@ -56,6 +58,15 @@ export async function GET(req: NextRequest) {
 
     const start = startDateParam ? new Date(startDateParam) : defaultStart;
     const end = endDateParam ? new Date(endDateParam) : now;
+
+    // Invalid-date guard (same as history): never let an Invalid Date reach
+    // Prisma, pktDateString or toISOString (RangeError / 500).
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end.getTime() < start.getTime()) {
+      return NextResponse.json(
+        { error: "Invalid date range: startDate/endDate must be valid dates with end at or after start." },
+        { status: 400 }
+      );
+    }
 
     // Apply the exact same scope predicate as /api/telemetry/history so the
     // export always matches what the user sees on screen.

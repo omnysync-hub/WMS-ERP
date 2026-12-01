@@ -33,7 +33,7 @@ interface LiveMapProps {
 const RealLeafletMap = dynamic(() => import("./RealLeafletMap"), {
   ssr: false,
   loading: () => (
-    <div className="w-full h-[640px] rounded-xl bg-[#18181B] border border-zinc-800 flex flex-col items-center justify-center text-zinc-400 gap-3">
+    <div className="w-full h-[min(640px,calc(100dvh-16rem))] min-h-[420px] rounded-xl bg-[#18181B] border border-zinc-800 flex flex-col items-center justify-center text-zinc-400 gap-3">
       <Loader2 className="w-8 h-8 text-[#0D7A5F] animate-spin" />
       <span className="text-xs font-semibold">Initializing GPS Satellite Map...</span>
     </div>

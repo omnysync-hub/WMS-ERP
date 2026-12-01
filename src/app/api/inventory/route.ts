@@ -239,7 +239,35 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(movements);
     }
 
-    // Query active jobs and their issued inventory requests & acknowledged stock returns for field stock computation
+    // Field-stock ("stock on job") derivation — LEDGER-EXACT (client batch
+    // 2026-12-01, item C1). Before this fix the allocation was reconstructed
+    // from InventoryRequest/StockReturn display rows: it summed qtyRequested
+    // (not qtyIssued, so partial issues overstated), matched products by
+    // fuzzy substring on the free-text `item` string (so one issue could be
+    // counted toward several products, and an empty name/SKU matched every
+    // request), and attributed EVERY return on a job to a product whenever
+    // any return ledger existed for that job+product. The StockLedger is the
+    // real record of what physically moved, so allocations are now summed
+    // from it alone:
+    //   issued(product, job)   = Σ StockLedger qty, direction "out",
+    //                            refType "job_consumption", productId = product,
+    //                            refId ∈ { jobId } ∪ { ids of the job's
+    //                            inventory requests } (both fulfil paths key
+    //                            the ledger row by request id; the direct
+    //                            issue path may key it by job id)
+    //   returned(product, job) = Σ StockLedger qty, direction "in",
+    //                            refType "stock_return", productId = product,
+    //                            refId = jobId (acknowledgeStockReturn keys
+    //                            return rows by job id, and only acknowledged
+    //                            returns ever write a ledger row)
+    //   stockOnJob(product, job) = max(0, issued − returned), 3-dp rounded
+    //                            (quantities may be decimal since 2026-11-30)
+    // Warehouse stock itself stays Product.stockQuantity: every stock
+    // mutation (GRN, consume, return ack, POS, adjustment, transfer,
+    // workshop, opening/add-stock) updates it in the SAME transaction as its
+    // ledger row. `ledgerStockQuantity` below is the independent ledger sum
+    // (Σ in − Σ out over ALL ledger rows) and `stockVariance` the difference,
+    // so any drift between the two is visible instead of hidden.
     const activeJobs = await prisma.job.findMany({
       where: {
         status: {
@@ -253,62 +281,66 @@ export async function GET(req: NextRequest) {
         customer: { select: { name: true } },
         assignedTechnician: { select: { id: true, name: true } },
         inventoryRequests: {
-          where: { status: "issued" },
-          select: {
-            id: true,
-            item: true,
-            qtyRequested: true,
-            createdAt: true,
-          },
-        },
-        stockReturns: {
-          where: { acknowledgedAt: { not: null } },
-          select: {
-            id: true,
-            item: true,
-            qtyReturned: true,
-            acknowledgedAt: true,
-          },
+          select: { id: true },
         },
       },
     });
 
-    const consumptionLedgers = await prisma.stockLedger.findMany({
-      where: {
-        refType: "job_consumption",
-      },
-      select: {
-        id: true,
-        productId: true,
-        qty: true,
-        refId: true,
-      },
-    });
+    const [consumptionLedgers, returnLedgers, ledgerBalances] = await Promise.all([
+      prisma.stockLedger.findMany({
+        where: { refType: "job_consumption", direction: "out" },
+        select: { productId: true, qty: true, refId: true },
+      }),
+      prisma.stockLedger.findMany({
+        where: { refType: "stock_return", direction: "in" },
+        select: { productId: true, qty: true, refId: true },
+      }),
+      prisma.stockLedger.groupBy({
+        by: ["productId", "direction"],
+        _sum: { qty: true },
+      }),
+    ]);
 
-    const returnLedgers = await prisma.stockLedger.findMany({
-      where: {
-        refType: "stock_return",
-      },
-      select: {
-        id: true,
-        productId: true,
-        qty: true,
-        refId: true,
-      },
-    });
+    const ledgerBalanceByProduct = new Map<string, number>();
+    for (const row of ledgerBalances) {
+      const signed = (Number(row._sum.qty) || 0) * (row.direction === "out" ? -1 : 1);
+      ledgerBalanceByProduct.set(
+        row.productId,
+        Math.round(((ledgerBalanceByProduct.get(row.productId) || 0) + signed) * 1000) / 1000
+      );
+    }
+    const ledgerFieldsFor = (product: any) => {
+      const ledgerStockQuantity = ledgerBalanceByProduct.get(product.id) ?? 0;
+      return {
+        ledgerStockQuantity,
+        stockVariance:
+          Math.round(((Number(product.stockQuantity) || 0) - ledgerStockQuantity) * 1000) / 1000,
+      };
+    };
+
+    // requestId -> jobId, for consumption rows keyed by request id
+    const jobIdByRequestId = new Map<string, string>();
+    for (const job of activeJobs) {
+      for (const req of job.inventoryRequests) jobIdByRequestId.set(req.id, job.id);
+    }
+    const activeJobIds = new Set(activeJobs.map((j: any) => j.id));
+    // `${productId}|${jobId}` -> net qty moved
+    const movedByProductJob = new Map<string, number>();
+    const addMoved = (productId: string, jobId: string, delta: number) => {
+      const key = `${productId}|${jobId}`;
+      movedByProductJob.set(key, (movedByProductJob.get(key) || 0) + delta);
+    };
+    for (const cl of consumptionLedgers) {
+      if (!cl.refId) continue;
+      const jobId = activeJobIds.has(cl.refId) ? cl.refId : jobIdByRequestId.get(cl.refId);
+      if (jobId) addMoved(cl.productId, jobId, Number(cl.qty) || 0);
+    }
+    for (const rl of returnLedgers) {
+      if (!rl.refId || !activeJobIds.has(rl.refId)) continue;
+      addMoved(rl.productId, rl.refId, -(Number(rl.qty) || 0));
+    }
 
     const calculateAllocations = (product: any) => {
-      const pId = product.id;
-      const pName = (product.name || "").toLowerCase();
-      const pSku = (product.sku || "").toLowerCase();
-
-      // Find all ledger refIds that belong to this product
-      const productConsumptionReqIds = new Set(
-        consumptionLedgers
-          .filter((cl) => cl.productId === pId && cl.refId)
-          .map((cl) => cl.refId as string)
-      );
-
       const allocations: Array<{
         jobId: string;
         jobNumber: string;
@@ -319,34 +351,8 @@ export async function GET(req: NextRequest) {
       }> = [];
 
       for (const job of activeJobs) {
-        let jobIssued = 0;
-        for (const req of job.inventoryRequests) {
-          const itemText = (req.item || "").toLowerCase();
-          if (
-            productConsumptionReqIds.has(req.id) ||
-            itemText.includes(pSku) ||
-            itemText.includes(pName) ||
-            (pSku && itemText === pSku)
-          ) {
-            jobIssued += req.qtyRequested;
-          }
-        }
-
-        let jobReturned = 0;
-        for (const ret of job.stockReturns) {
-          const itemText = (ret.item || "").toLowerCase();
-          const hasReturnLedger = returnLedgers.some(
-            (rl) => rl.productId === pId && rl.refId === job.id
-          );
-          const matchesProduct = (ret as any).productId
-            ? (ret as any).productId === pId
-            : hasReturnLedger || itemText.includes(pSku) || itemText.includes(pName);
-          if (matchesProduct) {
-            jobReturned += ret.qtyReturned;
-          }
-        }
-
-        const netOnJob = Math.max(0, jobIssued - jobReturned);
+        const netOnJob =
+          Math.round((movedByProductJob.get(`${product.id}|${job.id}`) || 0) * 1000) / 1000;
         if (netOnJob > 0) {
           allocations.push({
             jobId: job.id,
@@ -381,6 +387,7 @@ export async function GET(req: NextRequest) {
 
       return NextResponse.json({
         ...product,
+        ...ledgerFieldsFor(product),
         stockOnJob,
         totalStock: product.stockQuantity + stockOnJob,
         jobAllocations: allocations,
@@ -404,6 +411,7 @@ export async function GET(req: NextRequest) {
 
       return {
         ...p,
+        ...ledgerFieldsFor(p),
         isService,
         stockOnJob,
         totalStock: isService ? 0 : p.stockQuantity + stockOnJob,

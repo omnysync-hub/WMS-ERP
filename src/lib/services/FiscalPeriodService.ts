@@ -69,11 +69,14 @@ export class FiscalPeriodService {
    * Look up the active fiscal period for a specific transaction date.
    */
   static async getPeriodForDate(date: Date) {
+    // Same deterministic rule as AccountsPostingService.post: when seeded
+    // periods overlap, the latest-starting (most specific) period wins.
     return await prisma.fiscalPeriod.findFirst({
       where: {
         startDate: { lte: date },
         endDate: { gte: date },
       },
+      orderBy: { startDate: "desc" },
     });
   }
 

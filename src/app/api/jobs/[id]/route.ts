@@ -327,7 +327,9 @@ export async function PATCH(
         result = await JobsService.completeJob(
           params.id,
           actor,
-          payload.actualItems,
+          // Accept the items under any of the keys clients have used; the
+          // service also falls back to usage already saved on each line.
+          payload.actualItems || payload.items || payload.actual_items || [],
           {
             ...(payload.completionDetails || {}),
             technicianEmployeeId:
@@ -361,26 +363,47 @@ export async function PATCH(
       case "request_item_discount":
         result = await JobsService.requestItemDiscount(
           params.id,
-          payload.itemId,
-          Number(payload.discountRequested),
+          payload.itemId || payload.jobItemId,
+          // Field-name tolerance: clients have sent the requested amount as
+          // discountRequested, discountAmount, amount or discountValue — a
+          // strict single-key read turned the others into NaN and the
+          // request silently failed to save (client defect 2026-12-01).
+          Number(
+            payload.discountRequested ?? payload.discountAmount ?? payload.amount ?? payload.discountValue ?? payload.value
+          ),
           payload.reason || "Technician on-site request",
           actor
         );
         break;
 
-      case "request_discount":
+      case "request_discount": {
+        // Same field-name tolerance for the whole-job request: infer the type
+        // from whichever value the client sent (amount-style fields default
+        // to a fixed PKR amount, percent-style fields to a percentage).
+        const percentValue = payload.discountPercent ?? payload.percent ?? payload.percentage;
+        const amountValue =
+          payload.discountAmount ?? payload.amount ?? payload.discountValue ?? payload.value;
+        const discountType =
+          payload.discountType ||
+          payload.type ||
+          (payload.discountValue !== undefined || payload.value !== undefined
+            ? undefined
+            : percentValue !== undefined
+              ? "percent"
+              : "amount");
         result = await JobsService.requestJobDiscount(
           params.id,
           {
-            discountType: payload.discountType,
-            discountValue: Number(payload.discountValue),
+            discountType,
+            discountValue: Number(payload.discountValue ?? payload.value ?? percentValue ?? amountValue),
             reason: payload.reason,
-            itemId: payload.itemId || null,
+            itemId: payload.itemId || payload.jobItemId || null,
             technicianId: gate.actor.role === "technician" ? gate.actor.id : payload.technicianId || null,
           },
           gate.actor.name || actor
         );
         break;
+      }
 
       case "approve_discount_request":
       case "reject_discount_request":
@@ -447,8 +470,8 @@ export async function PATCH(
       case "give_item_discount":
         result = await JobsService.giveItemDiscount(
           params.id,
-          payload.itemId,
-          Number(payload.discountAmount),
+          payload.itemId || payload.jobItemId,
+          Number(payload.discountAmount ?? payload.amount ?? payload.discountValue ?? payload.value),
           actor
         );
         break;
@@ -465,7 +488,7 @@ export async function PATCH(
       case "discount":
         result = await JobsService.applyDiscount(
           params.id,
-          Number(payload.discountAmount),
+          Number(payload.discountAmount ?? payload.amount ?? payload.discountValue ?? payload.value),
           payload.reason || "Customer requested discount",
           actor
         );
