@@ -1976,6 +1976,171 @@ export class JobsService {
     return prisma.jobDiscountRequest.findUnique({ where: { id: requestId } });
   }
 
+  /**
+   * Technician rate-change PROPOSAL (FIX-ALL #8). Finish-screen rates are
+   * read-only — office-set rates are the billing truth — so a technician
+   * who finds a wrong rate proposes a new one with a note. The proposal
+   * changes NOTHING about billing until the office approves it through
+   * decideRateChangeRequest. One open proposal per line at a time.
+   */
+  static async requestRateChange(
+    jobId: string,
+    jobItemId: string,
+    proposedRate: number,
+    note: string,
+    requestedBy: { id?: string | null; name: string }
+  ) {
+    const cleanNote = typeof note === "string" ? note.trim() : "";
+    if (!cleanNote) throw new Error("A note explaining the proposed rate is required.");
+    const rate = Number(proposedRate);
+    if (!Number.isFinite(rate) || rate < 0) throw new Error("Proposed rate must be a valid amount (0 or more).");
+
+    const job = await prisma.job.findUnique({ where: { id: jobId }, include: { items: true } });
+    if (!job) throw new Error("Job not found");
+    if (job.finalizedAt || ["Finalized", "Verified", "Cancelled"].includes(job.status)) {
+      throw new Error(`Rates cannot be changed on a job in status '${job.status}'.`);
+    }
+    const item = job.items.find((it) => it.id === jobItemId);
+    if (!item) throw new Error("Job line not found.");
+    if (Math.abs(rate - Number(item.unitRate)) < 1e-9) {
+      throw new Error("The proposed rate is the same as the current rate.");
+    }
+    const existing = await prisma.jobRateChangeRequest.findFirst({
+      where: { jobItemId, status: "pending" },
+      select: { id: true },
+    });
+    if (existing) {
+      throw new Error("A rate-change request for this line is already pending with the office.");
+    }
+
+    const created = await prisma.jobRateChangeRequest.create({
+      data: {
+        jobId,
+        jobItemId,
+        itemDescription: item.description,
+        currentRate: Number(item.unitRate),
+        proposedRate: rate,
+        note: cleanNote,
+        requestedById: requestedBy.id || null,
+        requestedByName: requestedBy.name,
+      },
+    });
+
+    await this.logStatusChange(jobId, job.status, job.status, requestedBy.name, {
+      action: "rate_change_requested",
+      requestId: created.id,
+      jobItemId,
+      itemDescription: item.description,
+      currentRate: Number(item.unitRate),
+      proposedRate: rate,
+      note: cleanNote,
+    });
+
+    return created;
+  }
+
+  /**
+   * Office decision on a rate-change proposal (FIX-ALL #8), mirroring the
+   * discount-decision pattern: pending-claim inside one transaction.
+   * Approve applies the proposed rate to the JobItem.unitRate snapshot —
+   * the same field billing reads — but never on a finalized job (its
+   * invoice is already issued). Reject leaves billing untouched.
+   */
+  static async decideRateChangeRequest(
+    jobId: string,
+    requestId: string,
+    decision: "approve" | "reject",
+    actorName: string,
+    opts?: { note?: string }
+  ) {
+    const now = new Date();
+    const result = await prisma.$transaction(async (tx) => {
+      const request = await tx.jobRateChangeRequest.findUnique({ where: { id: requestId } });
+      if (!request || request.jobId !== jobId) throw new Error("Rate change request not found for this job.");
+      if (request.status !== "pending") throw new Error(`Rate change request is already ${request.status}.`);
+      const job = await tx.job.findUnique({ where: { id: jobId }, include: { items: true } });
+      if (!job) throw new Error("Job not found");
+
+      if (decision === "reject") {
+        const claimed = await tx.jobRateChangeRequest.updateMany({
+          where: { id: requestId, status: "pending" },
+          data: { status: "rejected", decidedBy: actorName, decidedAt: now, decisionNote: opts?.note || null },
+        });
+        if (claimed.count === 0) throw new Error("Rate change request was already decided.");
+        return { job, request, appliedRate: null as number | null };
+      }
+
+      if (job.finalizedAt || ["Finalized", "Verified", "Cancelled"].includes(job.status)) {
+        throw new Error("Job is finalized and locked; its rates can no longer be changed.");
+      }
+      const item = job.items.find((it) => it.id === request.jobItemId);
+      if (!item) throw new Error("The job line this request refers to no longer exists.");
+
+      const claimed = await tx.jobRateChangeRequest.updateMany({
+        where: { id: requestId, status: "pending" },
+        data: { status: "approved", decidedBy: actorName, decidedAt: now, decisionNote: opts?.note || null },
+      });
+      if (claimed.count === 0) throw new Error("Rate change request was already decided.");
+
+      await tx.jobItem.update({
+        where: { id: item.id },
+        data: { unitRate: Number(request.proposedRate) },
+      });
+      return { job, request, appliedRate: Number(request.proposedRate) };
+    }, TX_OPTS);
+
+    const { job, request, appliedRate } = result;
+    const updatedJob = await prisma.job.findUnique({ where: { id: jobId }, include: { items: true } });
+    const net = updatedJob ? this.computeJobTotals(updatedJob).net : 0;
+
+    await this.logStatusChange(jobId, job.status, job.status, actorName, {
+      action: decision === "approve" ? "rate_change_approved" : "rate_change_rejected",
+      requestId,
+      jobItemId: request.jobItemId,
+      itemDescription: request.itemDescription,
+      currentRate: request.currentRate,
+      proposedRate: request.proposedRate,
+      appliedRate: appliedRate ?? undefined,
+      note: opts?.note || undefined,
+      newNetTotal: net,
+    });
+    await AuditService.recordCrudAction({
+      actorName,
+      actorRole: "office",
+      entityType: "JobRateChangeRequest",
+      entityId: requestId,
+      entityNumber: job.jobNumber,
+      actionType: "UPDATE",
+      description:
+        decision === "approve"
+          ? `Approved rate change for Job ${job.jobNumber} line "${request.itemDescription}": PKR ${request.currentRate} → PKR ${request.proposedRate}`
+          : `Rejected rate change for Job ${job.jobNumber} line "${request.itemDescription}" (proposed PKR ${request.proposedRate})`,
+      stateBefore: { status: "pending", unitRate: request.currentRate },
+      stateAfter: { status: decision === "approve" ? "approved" : "rejected", unitRate: appliedRate },
+      canRollback: false,
+    });
+
+    const techId = request.requestedById || job.assignedTechnicianId;
+    if (techId) {
+      MobilePushService.sendAppRequest({
+        recipientId: techId,
+        senderName: actorName,
+        senderRole: "office",
+        type: "RATE_CHANGE_DECISION",
+        title: `Rate change ${decision === "approve" ? "approved" : "declined"} — ${job.jobNumber}`,
+        body:
+          decision === "approve"
+            ? `"${request.itemDescription}" is now billed at PKR ${request.proposedRate}.`
+            : `The office kept the current rate for "${request.itemDescription}"${opts?.note ? `: ${opts.note}` : ""}.`,
+        priority: "high",
+        actionRequired: false,
+        payload: { jobId, requestId, decision, proposedRate: request.proposedRate },
+      }).catch((e) => console.error("[JobsService] rate change decision push failed:", e));
+    }
+
+    return prisma.jobRateChangeRequest.findUnique({ where: { id: requestId } });
+  }
+
   /** Billable totals from ACTUAL quantities (planned as fallback) minus job-level discount. */
   static computeJobTotals(job: {
     items: { quantityActual: number | null; quantityPlanned: number; unitRate: number }[];
@@ -2228,6 +2393,77 @@ export class JobsService {
     return { glUnchanged, reversedEntryIds, revenueEntryId, activeRevenueCount: activeRevenue.length, bookedNet };
   }
 
+  /**
+   * Feedback finalize gate state (FIX-ALL #3). Satisfied when a decisive
+   * customer feedback call (approved / disapproved) exists for the job, or
+   * a manager/admin override with a mandatory reason was recorded.
+   */
+  static async feedbackGateState(job: {
+    id: string;
+    feedbackOverrideBy?: string | null;
+    feedbackOverrideAt?: Date | null;
+    feedbackOverrideReason?: string | null;
+  }): Promise<{
+    satisfied: boolean;
+    via: "feedback" | "override" | null;
+    override: { by: string; at: Date; reason: string } | null;
+  }> {
+    if (job.feedbackOverrideBy && job.feedbackOverrideAt && job.feedbackOverrideReason) {
+      return {
+        satisfied: true,
+        via: "override",
+        override: {
+          by: job.feedbackOverrideBy,
+          at: job.feedbackOverrideAt,
+          reason: job.feedbackOverrideReason,
+        },
+      };
+    }
+    const decisive = await prisma.feedbackCall.findFirst({
+      where: { jobId: job.id, outcome: { in: ["approved", "disapproved"] } },
+      select: { id: true },
+    });
+    return { satisfied: Boolean(decisive), via: decisive ? "feedback" : null, override: null };
+  }
+
+  /**
+   * Manager/admin override of the feedback finalize gate (FIX-ALL #3).
+   * The reason is mandatory; the override is stored on the job (shown on
+   * the job everywhere) and written to the audit trail + status history.
+   */
+  static async overrideFeedbackGate(jobId: string, actorName: string, reason: string) {
+    const cleanReason = typeof reason === "string" ? reason.trim() : "";
+    if (!cleanReason) throw new Error("A reason is required to override the feedback gate.");
+    const job = await prisma.job.findUnique({ where: { id: jobId } });
+    if (!job) throw new Error("Job not found");
+    if (job.finalizedAt) throw new Error("Job is already finalized; the feedback gate no longer applies.");
+    const updated = await prisma.job.update({
+      where: { id: jobId },
+      data: {
+        feedbackOverrideBy: actorName,
+        feedbackOverrideAt: new Date(),
+        feedbackOverrideReason: cleanReason,
+      },
+    });
+    await this.logStatusChange(jobId, job.status, job.status, actorName, {
+      action: "feedback_gate_override",
+      reason: cleanReason,
+    });
+    await AuditService.recordCrudAction({
+      actorName,
+      actorRole: "manager",
+      entityType: "Job",
+      entityId: jobId,
+      entityNumber: job.jobNumber,
+      actionType: "UPDATE",
+      description: `Feedback-gate override for Job ${job.jobNumber}: ${cleanReason}`,
+      stateBefore: { feedbackOverrideBy: job.feedbackOverrideBy || null },
+      stateAfter: { feedbackOverrideBy: actorName, feedbackOverrideReason: cleanReason },
+      canRollback: false,
+    });
+    return updated;
+  }
+
   static async finalizeJob(jobId: string, accountantName: string) {
     const job = await prisma.job.findUnique({
       where: { id: jobId },
@@ -2247,6 +2483,21 @@ export class JobsService {
       throw new Error(
         `Job ${job.jobNumber} has ${pendingDiscountRequests} pending discount request(s). Approve or reject them before finalizing.`
       );
+    }
+
+    // Feedback gate (FIX-ALL #3): customer feedback must be recorded for
+    // the job before it can be finalized — a decisive feedback call
+    // (approved / disapproved) satisfies the gate; a manager/admin override
+    // with a recorded reason is the only bypass. no_answer / rescheduled
+    // calls do NOT satisfy it (the customer was never actually reached).
+    const gateState = await JobsService.feedbackGateState(job);
+    if (!gateState.satisfied) {
+      const err: any = new Error(
+        `Job ${job.jobNumber} cannot be finalized: customer feedback has not been recorded for this job. ` +
+          `Record the feedback call, or have a manager record a feedback-gate override with a reason.`
+      );
+      err.code = "FEEDBACK_REQUIRED";
+      throw err;
     }
 
     const prep = await this.prepareJobRevenuePosting(job);
@@ -2652,6 +2903,92 @@ export class JobsService {
   }
 
   /**
+   * Manager approval of a LATE expense claim (FIX-ALL #4a): a claim filed
+   * against an already-finalized job is an adjustment, not a normal claim —
+   * it stays unpayable until a manager approves it here. Clearance then
+   * posts GL with the same per-category mapping as any other claim.
+   */
+  static async approveLateExpenseClaim(claimId: string, actorName: string) {
+    const claim = await prisma.jobExpenseClaim.findUnique({
+      where: { id: claimId },
+      include: { job: { select: { jobNumber: true } } },
+    });
+    if (!claim) throw new Error("Expense claim not found");
+    if (!claim.lateAdjustment) throw new Error("This claim is not a late-adjustment claim; it needs no approval.");
+    if (claim.status !== "pending") throw new Error(`Claim is already ${claim.status}.`);
+    if (claim.approvedAt) throw new Error("This late claim was already approved.");
+
+    const claimed = await prisma.jobExpenseClaim.updateMany({
+      where: { id: claimId, status: "pending", approvedAt: null },
+      data: { approvedBy: actorName, approvedAt: new Date() },
+    });
+    if (claimed.count === 0) throw new Error("Claim changed while it was being approved. Refresh and retry.");
+
+    await AuditService.recordCrudAction({
+      actorName,
+      actorRole: "manager",
+      entityType: "JobExpenseClaim",
+      entityId: claimId,
+      entityNumber: claim.job?.jobNumber || claimId,
+      actionType: "UPDATE",
+      description: `Approved late expense claim PKR ${claim.amount} (${claim.category || "expense"}) for ${claim.job ? `Job ${claim.job.jobNumber}` : "an unallocated day"} — filed after the job was finalized`,
+      stateBefore: { approvedAt: null },
+      stateAfter: { approvedBy: actorName },
+      canRollback: false,
+    });
+    return prisma.jobExpenseClaim.findUnique({ where: { id: claimId } });
+  }
+
+  /**
+   * Void a pending expense claim (FIX-ALL #4b). Used for the dangling
+   * pending claims on already-cancelled jobs (job cancellation voids its
+   * own pending claims in the same transaction — see the cancel action).
+   * Accrued claims are refused: their GL already posted at hisaab, so they
+   * must be settled/reversed through the hisaab flow, not voided here.
+   */
+  static async voidExpenseClaim(claimId: string, actorName: string, reason?: string) {
+    const claim = await prisma.jobExpenseClaim.findUnique({
+      where: { id: claimId },
+      include: { job: { select: { jobNumber: true, status: true } } },
+    });
+    if (!claim) throw new Error("Expense claim not found");
+    if (claim.status === "paid") throw new Error("A paid claim cannot be voided.");
+    if (claim.status === "voided") throw new Error("Claim is already voided.");
+    if (claim.accruedAt) {
+      throw new Error(
+        "This claim was already accrued at hisaab (its GL has posted). Settle or reverse it through the hisaab flow instead of voiding."
+      );
+    }
+    const cleanReason = typeof reason === "string" && reason.trim() ? reason.trim() : "Voided by office";
+
+    const claimed = await prisma.jobExpenseClaim.updateMany({
+      where: { id: claimId, status: "pending", accruedAt: null },
+      data: {
+        status: "voided",
+        voidedBy: actorName,
+        voidedAt: new Date(),
+        voidReason: cleanReason,
+        note: `${claim.note} [Voided by ${actorName}: ${cleanReason}]`,
+      },
+    });
+    if (claimed.count === 0) throw new Error("Claim changed while it was being voided. Refresh and retry.");
+
+    await AuditService.recordCrudAction({
+      actorName,
+      actorRole: "office",
+      entityType: "JobExpenseClaim",
+      entityId: claimId,
+      entityNumber: claim.job?.jobNumber || claimId,
+      actionType: "UPDATE",
+      description: `Voided pending expense claim PKR ${claim.amount} (${claim.category || "expense"})${claim.job ? ` on Job ${claim.job.jobNumber} (${claim.job.status})` : ""}: ${cleanReason}`,
+      stateBefore: { status: "pending" },
+      stateAfter: { status: "voided", voidReason: cleanReason },
+      canRollback: false,
+    });
+    return prisma.jobExpenseClaim.findUnique({ where: { id: claimId } });
+  }
+
+  /**
    * Clear (fully or partially) one technician expense claim.
    * Atomic: the claim update, remainder claim and GL journal are written in ONE transaction.
    * Race-safe: the claim is "claimed" with a conditional update (status still pending), and the
@@ -2688,6 +3025,15 @@ export class JobsService {
         if (!claim) throw new Error("Expense claim not found");
         if (claim.jobId !== jobId) throw new Error("Claim does not belong to this job");
         if (claim.status === "paid") throw new Error("Expense claim is already cleared/paid");
+        if (claim.status === "voided") throw new Error("Expense claim was voided and cannot be cleared.");
+        if (claim.status !== "pending") throw new Error(`Expense claim cannot be cleared from status '${claim.status}'.`);
+        // Late-adjustment claims (filed after finalize) stay unpayable
+        // until a manager approves them (FIX-ALL #4a).
+        if (claim.lateAdjustment && !claim.approvedAt) {
+          throw new Error(
+            "This is a late-adjustment claim (filed after the job was finalized). A manager must approve it before it can be cleared."
+          );
+        }
 
         const totalClaimAmount = claim.amount;
         const requested = Number(amountToPay);
@@ -2702,9 +3048,11 @@ export class JobsService {
         const remainingBalance = Math.round((totalClaimAmount - paidNow) * 100) / 100;
         const originalNote = claim.note;
 
-        // Claim the row: only one concurrent request can flip pending -> paid.
+        // Claim the row: only a still-PENDING claim can flip to paid, and
+        // only one concurrent request can do it (a voided claim can never
+        // be paid — the old `not: "paid"` guard would have flipped it).
         const claimed = await tx.jobExpenseClaim.updateMany({
-          where: { id: claimId, status: { not: "paid" } },
+          where: { id: claimId, status: "pending" },
           data: isPartial
             ? {
                 amount: paidNow,
@@ -2734,6 +3082,11 @@ export class JobsService {
               status: "pending",
               accruedAt: claim.accruedAt,
               expenseDate: claim.expenseDate,
+              // A partially-paid late claim's remainder is the same
+              // approved adjustment — it keeps its approval (FIX-ALL #4a).
+              lateAdjustment: claim.lateAdjustment,
+              approvedBy: claim.approvedBy,
+              approvedAt: claim.approvedAt,
             },
           });
           remainingClaimId = remainingClaim.id;
@@ -2823,6 +3176,15 @@ export class JobsService {
           orderBy: { createdAt: "asc" },
         });
         if (pendingClaims.length === 0) throw new Error("No pending expense claims to clear on this job");
+        // Late-adjustment claims need manager approval before ANY
+        // clearance pays them (FIX-ALL #4a) — block the batch so an
+        // unapproved late claim is never swept into a bulk payout.
+        const unapprovedLate = pendingClaims.filter((c) => c.lateAdjustment && !c.approvedAt);
+        if (unapprovedLate.length > 0) {
+          throw new Error(
+            `${unapprovedLate.length} late-adjustment claim(s) on this job are awaiting manager approval and cannot be cleared yet. Approve them first, or clear the other claims individually.`
+          );
+        }
 
         const totalPending = Math.round(pendingClaims.reduce((sum, c) => sum + c.amount, 0) * 100) / 100;
         const requested = Number(amountToPay);
@@ -2886,6 +3248,9 @@ export class JobsService {
                 status: "pending",
                 accruedAt: claim.accruedAt,
                 expenseDate: claim.expenseDate,
+                lateAdjustment: claim.lateAdjustment,
+                approvedBy: claim.approvedBy,
+                approvedAt: claim.approvedAt,
               },
             });
             remainingToAllocate = 0;
@@ -2969,9 +3334,13 @@ export class JobsService {
     const qty = Number(quantity);
     if (!qty || qty <= 0) throw new Error("Quantity must be greater than zero");
 
-    if (product.stockQuantity < qty) {
+    // Early availability check on the LEDGER balance (source of truth,
+    // FIX-ALL #1); the authoritative claim happens inside the transaction
+    // via consumeStock → claimStockOut.
+    const ledgerAvailable = await InventoryService.ledgerBalance(prisma, productId);
+    if (ledgerAvailable < qty) {
       throw new Error(
-        `Insufficient stock for '${product.name}'. Available in warehouse: ${product.stockQuantity}, Requested: ${qty}`
+        `Insufficient stock for '${product.name}'. Available in warehouse: ${ledgerAvailable}, Requested: ${qty}`
       );
     }
 

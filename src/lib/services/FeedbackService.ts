@@ -9,6 +9,9 @@ export interface FeedbackCallParams {
   /** Notes from calling the assigned technician (required). */
   technicianRemarks: string;
   followUpDate?: Date | null;
+  /** Customer's 1–5 star rating for the job, when the customer gives one
+   * (FIX-ALL #9). Technician ratings are the real average of these. */
+  rating?: number | null;
 }
 
 export class FeedbackService {
@@ -97,7 +100,21 @@ export class FeedbackService {
    * or updates qualityFlag on verified jobs.
    */
   static async recordFeedback(params: FeedbackCallParams) {
-    const { jobId, calledBy, outcome, remarks, technicianRemarks, followUpDate } = params;
+    const { jobId, calledBy, outcome, remarks, technicianRemarks, followUpDate, rating } = params;
+
+    // A rating only makes sense when the customer was actually reached,
+    // and it must be a whole number of stars from 1 to 5.
+    let cleanRating: number | null = null;
+    if (rating !== undefined && rating !== null && rating !== ("" as any)) {
+      const r = Number(rating);
+      if (!Number.isInteger(r) || r < 1 || r > 5) {
+        throw new Error("Customer rating must be a whole number of stars from 1 to 5.");
+      }
+      if (outcome === "no_answer" || outcome === "rescheduled") {
+        throw new Error("A customer rating can only be recorded when the customer was reached (approved / disapproved).");
+      }
+      cleanRating = r;
+    }
 
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) throw new Error("Job not found");
@@ -137,6 +154,7 @@ export class FeedbackService {
         calledBy,
         outcome,
         remarks: combinedRemarks,
+        rating: cleanRating,
         followUpDate: followUpDate ? new Date(followUpDate) : null,
       },
     });

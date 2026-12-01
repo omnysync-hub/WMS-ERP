@@ -8,6 +8,7 @@ import { AccountMappingService } from "@/lib/services/AccountMappingService";
 
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { isJobCompleted } from "@/lib/jobStatus";
+import { withClientIdempotency } from "@/lib/idempotency";
 
 export async function GET(req: NextRequest) {
   try {
@@ -52,7 +53,14 @@ import { JobsService, isFieldReportedSettlement } from "@/lib/services/JobsServi
 import { SubLedgerService } from "@/lib/services/SubLedgerService";
 import { TaxSettingsService } from "@/lib/tax/TaxSettingsService";
 
+// Client-supplied idempotency (FIX-ALL #7): a settlement POST carrying an
+// Idempotency-Key header replays its original result instead of settling
+// twice.
 export async function POST(req: NextRequest) {
+  return withClientIdempotency(req, "POST /api/hisaab:settle", null, () => postHisaab(req));
+}
+
+async function postHisaab(req: NextRequest) {
   const gate = await requireJobsPermission(req, "jobs.collect_payment");
   if (gate.error) return gate.error;
   try {
@@ -96,6 +104,26 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
+    // Late-adjustment claims (filed after the job was finalized, FIX-ALL
+    // #4a) cannot be paid OR accrued at hisaab until a manager approves
+    // them — checked before anything is created or posted.
+    const requestedClaimIds = [...(paidExpenseClaimIds || []), ...(pendingExpenseClaimIds || [])];
+    if (requestedClaimIds.length > 0) {
+      const unapprovedLate = await prisma.jobExpenseClaim.findMany({
+        where: { id: { in: requestedClaimIds }, lateAdjustment: true, approvedAt: null, status: "pending" },
+        select: { id: true, amount: true },
+      });
+      if (unapprovedLate.length > 0) {
+        return NextResponse.json(
+          {
+            error: `${unapprovedLate.length} late-adjustment claim(s) are awaiting manager approval and cannot be settled yet. Approve them first.`,
+            code: "LATE_CLAIM_UNAPPROVED",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
     const techCollects = JobsService.technicianCollectsPayment(jobBilling);
     if (!techCollects && (Number(amountCollected) || 0) > 0) {
       return NextResponse.json(
@@ -129,7 +157,12 @@ export async function POST(req: NextRequest) {
     const isFull = collected >= expected;
     const balanceDue = Math.max(0, expected - collected);
 
-    // 1. If verbal/adhoc expenses were told to the accountant, create them immediately
+    // 1. If verbal/adhoc expenses were told to the accountant, create them immediately.
+    // On an already-FINALIZED job these are late adjustments (FIX-ALL #4a):
+    // they are labelled as such, and the settlement itself is their
+    // approval act — the settler is recorded as approver, so no late claim
+    // is ever paid without an approver on record.
+    const adhocIsLate = Boolean(jobBilling.finalizedAt || jobBilling.status === "Finalized" || jobBilling.status === "Verified");
     const createdAdhocClaimIds: string[] = [];
     if (Array.isArray(adhocExpenses) && adhocExpenses.length > 0) {
       for (const adhoc of adhocExpenses) {
@@ -139,8 +172,13 @@ export async function POST(req: NextRequest) {
               jobId,
               technicianId,
               amount: Number(adhoc.amount),
-              note: `[Verbal Field Expense] ${adhoc.note || "Ad-hoc expense reported at settlement"}`,
+              note: adhocIsLate
+                ? `[Late adjustment — job already finalized] [Verbal Field Expense] ${adhoc.note || "Ad-hoc expense reported at settlement"}`
+                : `[Verbal Field Expense] ${adhoc.note || "Ad-hoc expense reported at settlement"}`,
               status: "pending",
+              lateAdjustment: adhocIsLate,
+              approvedBy: adhocIsLate ? settledBy : null,
+              approvedAt: adhocIsLate ? new Date() : null,
             },
           });
           createdAdhocClaimIds.push(claim.id);
@@ -391,6 +429,9 @@ export async function POST(req: NextRequest) {
                   receiptUrl: claim.receiptUrl,
                   status: "pending",
                   accruedAt: claim.accruedAt,
+                  lateAdjustment: claim.lateAdjustment,
+                  approvedBy: claim.approvedBy,
+                  approvedAt: claim.approvedAt,
                 },
               });
 

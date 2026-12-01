@@ -33,6 +33,7 @@ export const BASELINE_MAPPINGS: Array<{ transactionType: string; accountCode: st
   { transactionType: "pos_sale_bank", accountCode: "11103" },
   { transactionType: "pos_sale_receivable", accountCode: "11201" },
   { transactionType: "pos_sale_revenue", accountCode: "41104" },
+  { transactionType: "pos_discount", accountCode: "41202" },
   { transactionType: "pos_cogs_expense", accountCode: "51103" },
   { transactionType: "inventory_adjustment_expense", accountCode: "51104" },
   { transactionType: "pos_inventory_asset", accountCode: "11302" },

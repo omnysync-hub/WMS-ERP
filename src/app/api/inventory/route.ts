@@ -4,6 +4,8 @@ import { apiErrorResponse } from "@/lib/apiError";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
+import { generateTransferNumber } from "@/lib/sequenceUtils";
+import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AuditService } from "@/lib/services/AuditService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
@@ -228,6 +230,22 @@ export async function GET(req: NextRequest) {
       return NextResponse.json(assets);
     }
 
+    if (view === "transfers") {
+      // Branch transfers with their receiving state (FIX-ALL #2): the
+      // dispatch leg has always existed; this list is what the receiving
+      // flow works from — open transfers first, newest first.
+      const transfers = await prisma.stockTransfer.findMany({
+        include: {
+          product: { select: { id: true, name: true, sku: true, unit: true, costPrice: true } },
+        },
+        orderBy: [{ sentAt: "desc" }],
+        take: 200,
+      });
+      const order = (s: string) => (s === "in_transit" ? 0 : s === "partially_received" ? 1 : 2);
+      transfers.sort((a, b) => order(a.status) - order(b.status));
+      return NextResponse.json(transfers);
+    }
+
     if (view === "movements") {
       const movements = await prisma.stockLedger.findMany({
         where: {
@@ -263,12 +281,16 @@ export async function GET(req: NextRequest) {
     //                            returns ever write a ledger row)
     //   stockOnJob(product, job) = max(0, issued − returned), 3-dp rounded
     //                            (quantities may be decimal since 2026-11-30)
-    // Warehouse stock itself stays Product.stockQuantity: every stock
-    // mutation (GRN, consume, return ack, POS, adjustment, transfer,
-    // workshop, opening/add-stock) updates it in the SAME transaction as its
-    // ledger row. `ledgerStockQuantity` below is the independent ledger sum
-    // (Σ in − Σ out over ALL ledger rows) and `stockVariance` the difference,
-    // so any drift between the two is visible instead of hidden.
+    // Warehouse stock (FIX-ALL #1, 2026-12-01): the StockLedger is the
+    // SOURCE OF TRUTH. The `stockQuantity` this API returns is the
+    // LEDGER-DERIVED quantity (Σ in − Σ out over ALL ledger rows), because
+    // every decision-grade reader (warehouse stock, low-stock, the
+    // inventory page) reads this field. Product.stockQuantity remains a
+    // counter that every stock mutation (GRN, consume, return ack, POS,
+    // adjustment, transfer, workshop, opening/add-stock) keeps updating in
+    // the SAME transaction as its ledger row; it is returned separately as
+    // `counterStockQuantity`, and `stockVariance` (counter − ledger) is
+    // surfaced on every row so drift is visible instead of hidden.
     const activeJobs = await prisma.job.findMany({
       where: {
         status: {
@@ -312,10 +334,14 @@ export async function GET(req: NextRequest) {
     }
     const ledgerFieldsFor = (product: any) => {
       const ledgerStockQuantity = ledgerBalanceByProduct.get(product.id) ?? 0;
+      const counterStockQuantity = Number(product.stockQuantity) || 0;
       return {
+        // Decision-grade warehouse stock = ledger-derived (FIX-ALL #1).
+        stockQuantity: ledgerStockQuantity,
+        counterStockQuantity,
         ledgerStockQuantity,
         stockVariance:
-          Math.round(((Number(product.stockQuantity) || 0) - ledgerStockQuantity) * 1000) / 1000,
+          Math.round((counterStockQuantity - ledgerStockQuantity) * 1000) / 1000,
       };
     };
 
@@ -390,7 +416,7 @@ export async function GET(req: NextRequest) {
         ...product,
         ...ledgerFieldsFor(product),
         stockOnJob,
-        totalStock: product.stockQuantity + stockOnJob,
+        totalStock: (ledgerBalanceByProduct.get(product.id) ?? 0) + stockOnJob,
         jobAllocations: allocations,
       });
     }
@@ -415,7 +441,7 @@ export async function GET(req: NextRequest) {
         ...ledgerFieldsFor(p),
         isService,
         stockOnJob,
-        totalStock: isService ? 0 : p.stockQuantity + stockOnJob,
+        totalStock: isService ? 0 : (ledgerBalanceByProduct.get(p.id) ?? 0) + stockOnJob,
         jobAllocations: allocations,
       };
     });
@@ -435,13 +461,27 @@ const INVENTORY_ACTION_PERMISSIONS: Record<string, string[]> = {
   create_product: ["inventory.restock", "inventory.stock_units"],
   update_product: ["inventory.restock", "inventory.stock_units"],
   branch_transfer: ["inventory.branch_transfers"],
+  receive_transfer: ["inventory.branch_transfers"],
   stock_adjustment: ["inventory.adjustments"],
   workshop_consumption: ["inventory.workshop_consumption"],
   checkout_equipment: ["inventory.tool_crib"],
   return_equipment: ["inventory.tool_crib"],
 };
 
+// Client-supplied idempotency (FIX-ALL #7): the stock-moving actions
+// honour an Idempotency-Key header — a replay returns the original result
+// instead of moving stock twice.
+const IDEMPOTENT_INVENTORY_ACTIONS = new Set(["fulfill_request", "branch_transfer", "receive_transfer"]);
+
 export async function POST(req: NextRequest) {
+  const action = await peekBodyAction(req);
+  if (action && IDEMPOTENT_INVENTORY_ACTIONS.has(action)) {
+    return withClientIdempotency(req, `POST /api/inventory:${action}`, null, () => postInventory(req));
+  }
+  return postInventory(req);
+}
+
+async function postInventory(req: NextRequest) {
   try {
     const body = await req.json();
     const { action, ...payload } = body;
@@ -746,15 +786,20 @@ export async function POST(req: NextRequest) {
         const { id, unitPrice, costPrice, name, unit, forDirectSale } = payload;
         const current = await prisma.product.findUnique({ where: { id } });
         if (!current) throw new Error("Product not found");
+        // "Stock on hand" is decided on the LEDGER (FIX-ALL #1); the
+        // counter is checked too, so a drift in EITHER record blocks these
+        // edits rather than being masked by the other.
+        const ledgerOnHand = await InventoryService.ledgerBalance(prisma, id);
+        const stockOnHand = Math.max(Math.abs(ledgerOnHand), Math.abs(Number(current.stockQuantity) || 0));
         // Stock value sits in 1200 or 1210 depending on this flag, so it can only flip while no stock is on hand.
-        if (forDirectSale !== undefined && Boolean(forDirectSale) !== current.forDirectSale && Math.abs(current.stockQuantity) > 1e-9) {
+        if (forDirectSale !== undefined && Boolean(forDirectSale) !== current.forDirectSale && stockOnHand > 1e-9) {
           return NextResponse.json(
             { error: "Direct-sale flag can only be changed when the product has no stock on hand (its value would sit in the wrong inventory account)." },
             { status: 400 }
           );
         }
         // Cost changes with stock on hand would make the GL inventory value drift from qty x cost.
-        if (costPrice !== undefined && Math.abs(Number(costPrice) - current.costPrice) > 1e-9 && current.stockQuantity > 1e-9) {
+        if (costPrice !== undefined && Math.abs(Number(costPrice) - current.costPrice) > 1e-9 && stockOnHand > 1e-9) {
           return NextResponse.json(
             { error: "Cost price is a moving average of purchases and cannot be edited while stock is on hand. Use a stock adjustment instead." },
             { status: 400 }
@@ -762,7 +807,7 @@ export async function POST(req: NextRequest) {
         }
         // Unit changes with stock on hand silently re-denominate every
         // quantity the ledger already recorded (10 pcs become 10 kg).
-        if (unit !== undefined && String(unit).trim() !== current.unit && Math.abs(current.stockQuantity) > 1e-9) {
+        if (unit !== undefined && String(unit).trim() !== current.unit && stockOnHand > 1e-9) {
           return NextResponse.json(
             { error: "Unit can only be changed when the product has no stock on hand (existing stock and ledger history are denominated in the current unit)." },
             { status: 400 }
@@ -803,15 +848,28 @@ export async function POST(req: NextRequest) {
             throw new Error("Stock-in-transit account must differ from the stock account. Fix it in Accounts > Account Mapping.");
           }
 
-          // Atomic decrement (same guard as consumeStock): never goes below zero under concurrency.
-          const dec = await tx.product.updateMany({
-            where: { id: productId, stockQuantity: { gte: qtyNum } },
-            data: { stockQuantity: { decrement: qtyNum } },
+          // Availability decided on the LEDGER balance under a row lock
+          // (FIX-ALL #1); the counter is decremented in the same tx.
+          await InventoryService.claimStockOut(tx, productId, qtyNum, "branch transfer");
+
+          // The transfer record the RECEIVING leg works against (FIX-ALL
+          // #2): until it is received, the units sit in the in-transit
+          // account and out of warehouse stock — nothing credits the
+          // destination before an actual receipt is confirmed.
+          const transferNumber = await generateTransferNumber(tx);
+          const transfer = await tx.stockTransfer.create({
+            data: {
+              transferNumber,
+              productId,
+              quantitySent: qtyNum,
+              fromBranch: fromBranch || "Central Warehouse",
+              toBranch: toBranch || "Branch Depot",
+              challanNumber: challanNumber || null,
+              status: "in_transit",
+              sentBy: actionGate.actor.name || "Storekeeper",
+              notes: notes || null,
+            },
           });
-          if (dec.count === 0) {
-            const live = await tx.product.findUnique({ where: { id: productId } });
-            throw new Error(`Insufficient stock for branch transfer. Available: ${live?.stockQuantity ?? 0}`);
-          }
 
           const ledger = await tx.stockLedger.create({
             data: {
@@ -819,16 +877,21 @@ export async function POST(req: NextRequest) {
               qty: qtyNum,
               direction: "out",
               refType: "branch_transfer",
-              notes: `[Transfer: ${fromBranch || "Central Warehouse"} ➔ ${toBranch || "Branch Depot"}] Challan #${challanNumber || "TRF-" + Date.now().toString().slice(-4)}: ${notes || ""}`.trim(),
+              refId: transfer.id,
+              notes: `[Transfer ${transferNumber}: ${fromBranch || "Central Warehouse"} ➔ ${toBranch || "Branch Depot"}] Challan #${challanNumber || transferNumber}: ${notes || ""}`.trim(),
             },
+          });
+          await tx.stockTransfer.update({
+            where: { id: transfer.id },
+            data: { dispatchLedgerId: ledger.id },
           });
 
           // Dr Stock in Transit / Cr Inventory (1200 or 1210). Failure rolls back the stock move.
           if (transferVal > 0) {
             await AccountsPostingService.post({
-              memo: `Branch Stock Transfer: ${product.name} (${qtyNum} units) [${fromBranch || "Central"} -> ${toBranch || "Branch"}]`,
+              memo: `Branch Stock Transfer ${transferNumber}: ${product.name} (${qtyNum} units) [${fromBranch || "Central"} -> ${toBranch || "Branch"}]`,
               refType: "branch_transfer",
-              refId: ledger.id,
+              refId: transfer.id,
               lines: [
                 { accountId: transitAcc.id, debit: transferVal, credit: 0 },
                 { accountId: invAssetAcc.id, debit: 0, credit: transferVal },
@@ -837,10 +900,176 @@ export async function POST(req: NextRequest) {
             });
           }
 
-          return ledger;
+          return { ledger, transfer };
         }, { maxWait: 10000, timeout: 30000 });
 
-        return NextResponse.json({ success: true, ledger: result });
+        return NextResponse.json({ success: true, ledger: result.ledger, transfer: result.transfer });
+      }
+
+      case "receive_transfer": {
+        // Receiving leg of a branch transfer (FIX-ALL #2). Confirms the
+        // ACTUAL quantity that arrived: only now is the destination stock
+        // credited (counter + ledger IN) and the in-transit GL relieved,
+        // valued at the product's cost for the received quantity. A short
+        // delivery stays open as partially_received until the receiver
+        // either records the rest or closes it short — closing short books
+        // the missing value to the stock-adjustment expense and records
+        // the discrepancy on the transfer. Nothing is silently absorbed.
+        const { transferId, quantityReceived, closeShort, discrepancyNote } = payload;
+        const recvQty = Number(quantityReceived);
+        if (!transferId || typeof transferId !== "string") {
+          return NextResponse.json({ error: "transferId is required." }, { status: 400 });
+        }
+        if (!Number.isFinite(recvQty) || recvQty < 0) {
+          return NextResponse.json({ error: "quantityReceived must be zero or greater." }, { status: 400 });
+        }
+        if (recvQty <= 0 && !closeShort) {
+          return NextResponse.json(
+            { error: "Enter the quantity received, or close the transfer short with a discrepancy note." },
+            { status: 400 }
+          );
+        }
+        if (closeShort && !(typeof discrepancyNote === "string" && discrepancyNote.trim())) {
+          return NextResponse.json(
+            { error: "A discrepancy note is required to close a transfer short." },
+            { status: 400 }
+          );
+        }
+
+        const updated = await prisma.$transaction(async (tx) => {
+          const transfer = await tx.stockTransfer.findUnique({
+            where: { id: transferId },
+            include: { product: true },
+          });
+          if (!transfer) throw new Error("Transfer not found");
+          if (transfer.status === "received" || transfer.closedShortAt) {
+            throw new Error(`Transfer ${transfer.transferNumber} is already closed.`);
+          }
+          const alreadyReceived = Number(transfer.quantityReceived) || 0;
+          const outstanding = Math.round((Number(transfer.quantitySent) - alreadyReceived) * 1000) / 1000;
+          if (recvQty > outstanding + 1e-9) {
+            throw new Error(
+              `Cannot receive ${recvQty} against ${transfer.transferNumber}: only ${outstanding} unit(s) are outstanding.`
+            );
+          }
+
+          const product = transfer.product;
+          const costPrice = Number(product.costPrice) || 0;
+          const invAssetAcc = await InventoryService.stockAccountFor(tx, product, "inventory_cogs_asset");
+          const transitAcc = await AccountMappingService.resolveAccount({
+            transactionType: "inventory_in_transit",
+            prismaClient: tx,
+          });
+
+          const newReceived = Math.round((alreadyReceived + recvQty) * 1000) / 1000;
+          const fullyReceived = newReceived >= Number(transfer.quantitySent) - 1e-9;
+          const closingShort = Boolean(closeShort) && !fullyReceived;
+          const discrepancyQty = closingShort
+            ? Math.round((Number(transfer.quantitySent) - newReceived) * 1000) / 1000
+            : Number(transfer.discrepancyQty) || 0;
+
+          // Claim the transfer row in its current state so two concurrent
+          // receipts cannot both credit the same units.
+          const claimed = await tx.stockTransfer.updateMany({
+            where: { id: transferId, quantityReceived: transfer.quantityReceived, closedShortAt: null },
+            data: {
+              quantityReceived: newReceived,
+              receivedBy: actionGate.actor.name || "Storekeeper",
+              lastReceivedAt: new Date(),
+              status: fullyReceived ? "received" : "partially_received",
+              ...(closingShort
+                ? {
+                    discrepancyQty,
+                    discrepancyNote: discrepancyNote.trim(),
+                    closedShortBy: actionGate.actor.name || "Storekeeper",
+                    closedShortAt: new Date(),
+                  }
+                : {}),
+            },
+          });
+          if (claimed.count === 0) {
+            throw new Error("Transfer changed while it was being received. Refresh and retry.");
+          }
+
+          if (recvQty > 0) {
+            await tx.product.update({
+              where: { id: product.id },
+              data: { stockQuantity: { increment: recvQty } },
+            });
+            await tx.stockLedger.create({
+              data: {
+                productId: product.id,
+                qty: recvQty,
+                direction: "in",
+                refType: "branch_transfer",
+                refId: transfer.id,
+                notes: `[Transfer ${transfer.transferNumber} received at ${transfer.toBranch}] ${recvQty} of ${transfer.quantitySent} units`.trim(),
+              },
+            });
+            // Dr Inventory / Cr Stock in Transit for the received value.
+            const receivedVal = Math.round(recvQty * costPrice * 100) / 100;
+            if (receivedVal > 0) {
+              await AccountsPostingService.post({
+                memo: `Branch transfer ${transfer.transferNumber} received: ${product.name} (${recvQty} units) at ${transfer.toBranch}`,
+                refType: "branch_transfer_receipt",
+                refId: transfer.id,
+                idempotencyKey: `branch_transfer_receipt:${transfer.id}:${newReceived}`,
+                lines: [
+                  { accountId: invAssetAcc.id, debit: receivedVal, credit: 0 },
+                  { accountId: transitAcc.id, debit: 0, credit: receivedVal },
+                ],
+                tx,
+              });
+            }
+          }
+
+          if (closingShort && discrepancyQty > 0) {
+            // The missing units are a recorded loss, not an absorbed one:
+            // Dr stock-adjustment expense / Cr Stock in Transit.
+            const lostVal = Math.round(discrepancyQty * costPrice * 100) / 100;
+            if (lostVal > 0) {
+              const adjAcc = await AccountMappingService.resolveAccount({
+                transactionType: "inventory_adjustment_expense",
+                prismaClient: tx,
+              });
+              await AccountsPostingService.post({
+                memo: `Branch transfer ${transfer.transferNumber} closed short: ${discrepancyQty} x ${product.name} lost in transit — ${discrepancyNote.trim()}`,
+                refType: "branch_transfer_discrepancy",
+                refId: transfer.id,
+                idempotencyKey: `branch_transfer_discrepancy:${transfer.id}`,
+                lines: [
+                  { accountId: adjAcc.id, debit: lostVal, credit: 0 },
+                  { accountId: transitAcc.id, debit: 0, credit: lostVal },
+                ],
+                tx,
+              });
+            }
+          }
+
+          return tx.stockTransfer.findUnique({
+            where: { id: transferId },
+            include: { product: { select: { id: true, name: true, sku: true, unit: true } } },
+          });
+        }, { maxWait: 10000, timeout: 30000 });
+
+        await AuditService.recordCrudAction({
+          actorName: actionGate.actor.name || "Storekeeper",
+          actorRole: "storekeeper",
+          entityType: "StockTransfer",
+          entityId: transferId,
+          entityNumber: updated?.transferNumber || transferId,
+          actionType: "UPDATE",
+          description: `Received ${recvQty} unit(s) against transfer ${updated?.transferNumber || transferId} (status: ${updated?.status})${closeShort ? ` — closed short, discrepancy ${updated?.discrepancyQty} unit(s): ${discrepancyNote}` : ""}`,
+          stateBefore: null,
+          stateAfter: {
+            quantityReceived: updated?.quantityReceived,
+            status: updated?.status,
+            discrepancyQty: updated?.discrepancyQty,
+          },
+          canRollback: false,
+        });
+
+        return NextResponse.json({ success: true, transfer: updated });
       }
 
       case "stock_adjustment": {
@@ -864,14 +1093,8 @@ export async function POST(req: NextRequest) {
         // Quantity, stock ledger and the inventory value in the GL change together.
         const ledger = await prisma.$transaction(async (tx) => {
           if (direction === "out") {
-            const claimed = await tx.product.updateMany({
-              where: { id: productId, stockQuantity: { gte: qtyNum } },
-              data: { stockQuantity: { decrement: qtyNum } },
-            });
-            if (claimed.count === 0) {
-              const live = await tx.product.findUnique({ where: { id: productId }, select: { stockQuantity: true } });
-              throw new Error(`Cannot reduce below zero. Available: ${live?.stockQuantity ?? 0}`);
-            }
+            // Ledger-decided availability under a row lock (FIX-ALL #1).
+            await InventoryService.claimStockOut(tx, productId, qtyNum, "stock adjustment (reduce below zero is not allowed)");
           } else {
             await tx.product.update({
               where: { id: productId },
@@ -913,14 +1136,8 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: "Quantity must be greater than zero" }, { status: 400 });
         }
         const ledger = await prisma.$transaction(async (tx) => {
-          const claimed = await tx.product.updateMany({
-            where: { id: productId, stockQuantity: { gte: qtyNum } },
-            data: { stockQuantity: { decrement: qtyNum } },
-          });
-          if (claimed.count === 0) {
-            const live = await tx.product.findUnique({ where: { id: productId }, select: { stockQuantity: true } });
-            throw new Error(`Insufficient stock for workshop consumption. Available: ${live?.stockQuantity ?? 0}`);
-          }
+          // Ledger-decided availability under a row lock (FIX-ALL #1).
+          await InventoryService.claimStockOut(tx, productId, qtyNum, "workshop consumption");
           const row = await tx.stockLedger.create({
             data: {
               productId,

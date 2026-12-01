@@ -33,7 +33,7 @@ export async function POST(req: NextRequest) {
   if (gate.error) return gate.error;
   try {
     const body = await req.json();
-    const { jobId, calledBy = gate.actor.name || "Call Center Agent", outcome, remarks, technicianRemarks, followUpDate } = body;
+    const { jobId, calledBy = gate.actor.name || "Call Center Agent", outcome, remarks, technicianRemarks, followUpDate, rating } = body;
 
     const call = await FeedbackService.recordFeedback({
       jobId,
@@ -42,6 +42,7 @@ export async function POST(req: NextRequest) {
       remarks,
       technicianRemarks,
       followUpDate,
+      rating: rating === undefined || rating === null || rating === "" ? null : Number(rating),
     });
 
     return NextResponse.json(call, { status: 201 });

@@ -1381,9 +1381,16 @@ function DashboardsContent() {
                         {t.completedJobsCount}
                       </td>
                       <td className="py-3 px-4 text-center">
-                        <span className="font-bold font-mono text-amber-600 bg-amber-50 px-2 py-0.5 rounded text-[11px]">
-                          {t.rating} ★
-                        </span>
+                        {t.rating === null || t.rating === undefined ? (
+                          <span className="text-zinc-400 text-[11px]">No ratings yet</span>
+                        ) : (
+                          <span className="font-bold font-mono text-amber-600 bg-amber-50 px-2 py-0.5 rounded text-[11px]">
+                            {t.rating} ★
+                            {t.ratingCount > 0 && (
+                              <span className="font-normal text-amber-500"> ({t.ratingCount})</span>
+                            )}
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono font-bold">
                         <span className={t.netHisaabBalance > 0 ? "text-amber-700" : "text-zinc-700"}>

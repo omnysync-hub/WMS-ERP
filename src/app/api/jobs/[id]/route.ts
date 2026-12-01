@@ -5,6 +5,7 @@ import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { JobsService } from "@/lib/services/JobsService";
 import { actorHasPermission, requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
+import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 
 export async function GET(
   req: NextRequest,
@@ -67,6 +68,9 @@ export async function GET(
           orderBy: { calledAt: "desc" },
         },
         discountRequests: {
+          orderBy: { createdAt: "desc" },
+        },
+        rateChangeRequests: {
           orderBy: { createdAt: "desc" },
         },
       },
@@ -146,7 +150,12 @@ export async function GET(
       receivable,
     };
 
-    return NextResponse.json({ ...job, invoice, customerJobHistory, billingSummary });
+    // Feedback finalize gate state (FIX-ALL #3): both the ERP job page and
+    // the app present this block — satisfied via a decisive feedback call
+    // or a manager override (with its reason), otherwise finalize is shut.
+    const feedbackGate = await JobsService.feedbackGateState(job);
+
+    return NextResponse.json({ ...job, invoice, customerJobHistory, billingSummary, feedbackGate });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
@@ -173,6 +182,12 @@ const ACTION_PERMISSION: Record<string, string> = {
   request_discount: "jobs.request_discount",
   approve_discount_request: "jobs.approve_discount",
   reject_discount_request: "jobs.approve_discount",
+  request_rate_change: "jobs.request_rate_change",
+  approve_rate_request: "jobs.approve_rate_change",
+  reject_rate_request: "jobs.approve_rate_change",
+  override_feedback_gate: "jobs.feedback_override",
+  approve_late_claim: "jobs.approve_late_claim",
+  void_expense_claim: "jobs.void_expense_claim",
   set_billing: "jobs.edit_job",
   // also allowed with accounts.general_ledger (checked in the handler)
   record_foc_payment: "jobs.approve_foc",
@@ -210,11 +225,37 @@ const TECH_OWNED_ACTIONS = new Set([
   "update_inventory_usage",
   "request_item_discount",
   "request_discount",
+  "request_rate_change",
   "add_service",
   "record_misplaced_item",
 ]);
 
+// Client-supplied idempotency (FIX-ALL #7): the money/stock actions of
+// this route honour an Idempotency-Key header — a replay returns the
+// original result instead of paying / issuing twice.
+const IDEMPOTENT_JOB_ACTIONS = new Set([
+  "clear_expense",
+  "clear_job_expenses",
+  "record_technician_cash_handover",
+  "receive_technician_cash",
+  "issue_inventory",
+]);
+
 export async function PATCH(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  const action = await peekBodyAction(req);
+  if (action && IDEMPOTENT_JOB_ACTIONS.has(action)) {
+    const { id } = await context.params;
+    return withClientIdempotency(req, `PATCH /api/jobs/${id}:${action}`, null, () =>
+      patchJob(req, context)
+    );
+  }
+  return patchJob(req, context);
+}
+
+async function patchJob(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
@@ -425,6 +466,79 @@ export async function PATCH(
           }
         );
         break;
+
+      case "request_rate_change": {
+        if (!payload.jobItemId && !payload.itemId) {
+          return NextResponse.json({ error: "jobItemId required" }, { status: 400 });
+        }
+        result = await JobsService.requestRateChange(
+          params.id,
+          payload.jobItemId || payload.itemId,
+          Number(payload.proposedRate),
+          payload.note || payload.reason || "",
+          {
+            id: gate.actor.role === "technician" ? gate.actor.id : payload.technicianId || null,
+            name: gate.actor.name || actor,
+          }
+        );
+        break;
+      }
+
+      case "approve_rate_request":
+      case "reject_rate_request":
+        if (!payload.requestId) {
+          return NextResponse.json({ error: "requestId required" }, { status: 400 });
+        }
+        result = await JobsService.decideRateChangeRequest(
+          params.id,
+          payload.requestId,
+          action === "approve_rate_request" ? "approve" : "reject",
+          gate.actor.name || actor,
+          { note: payload.note || payload.reason }
+        );
+        break;
+
+      case "override_feedback_gate":
+        result = await JobsService.overrideFeedbackGate(
+          params.id,
+          gate.actor.name || actor,
+          payload.reason || ""
+        );
+        break;
+
+      case "approve_late_claim": {
+        if (!payload.claimId) {
+          return NextResponse.json({ error: "claimId required" }, { status: 400 });
+        }
+        const claimForJob = await prisma.jobExpenseClaim.findUnique({
+          where: { id: payload.claimId },
+          select: { jobId: true },
+        });
+        if (!claimForJob || claimForJob.jobId !== params.id) {
+          return NextResponse.json({ error: "Claim not found for this job" }, { status: 404 });
+        }
+        result = await JobsService.approveLateExpenseClaim(payload.claimId, gate.actor.name || actor);
+        break;
+      }
+
+      case "void_expense_claim": {
+        if (!payload.claimId) {
+          return NextResponse.json({ error: "claimId required" }, { status: 400 });
+        }
+        const claimForJob = await prisma.jobExpenseClaim.findUnique({
+          where: { id: payload.claimId },
+          select: { jobId: true },
+        });
+        if (!claimForJob || claimForJob.jobId !== params.id) {
+          return NextResponse.json({ error: "Claim not found for this job" }, { status: 404 });
+        }
+        result = await JobsService.voidExpenseClaim(
+          payload.claimId,
+          gate.actor.name || actor,
+          payload.reason || payload.note
+        );
+        break;
+      }
 
       case "set_billing": {
         const current = await prisma.job.findUnique({
@@ -714,7 +828,7 @@ export async function PATCH(
         }
 
         const previousTechnicianId = job.assignedTechnicianId;
-        result = await prisma.$transaction(async (tx) => {
+        const cancelTx = await prisma.$transaction(async (tx) => {
           // Status-scoped claim: the guards above read the job outside the
           // transaction, so a concurrent finalize/complete could otherwise
           // be silently overwritten to Cancelled here.
@@ -747,15 +861,49 @@ export async function PATCH(
               decisionNote: "Job cancelled",
             },
           });
-          return tx.job.findUnique({ where: { id: job.id } });
+          // Pending rate-change proposals die with the job too (FIX-ALL #8).
+          await tx.jobRateChangeRequest.updateMany({
+            where: { jobId: job.id, status: "pending" },
+            data: {
+              status: "cancelled",
+              decidedBy: actor,
+              decidedAt: new Date(),
+              decisionNote: "Job cancelled",
+            },
+          });
+          // Void the job's pending expense claims in the SAME transaction
+          // (FIX-ALL #4b): a cancelled job's claims can never legitimately
+          // be paid, and left "pending" they sat in the clearance queue
+          // forever. Accrued claims are EXCLUDED — their GL already posted
+          // at hisaab (Dr category / Cr technician payable), so voiding
+          // them here would orphan the payable; they stay for the office
+          // to settle/reverse through hisaab, and the count is reported in
+          // the status history below.
+          const voided = await tx.jobExpenseClaim.updateMany({
+            where: { jobId: job.id, status: "pending", accruedAt: null },
+            data: {
+              status: "voided",
+              voidedBy: actor,
+              voidedAt: new Date(),
+              voidReason: "Job cancelled",
+            },
+          });
+          const accruedPending = await tx.jobExpenseClaim.count({
+            where: { jobId: job.id, status: "pending", accruedAt: { not: null } },
+          });
+          return { job: await tx.job.findUnique({ where: { id: job.id } }), voidedClaims: voided.count, accruedPending };
         });
 
-        // Same status-history + audit-trail entry every other transition writes.
+        result = cancelTx.job;
+        // Same status-history + audit-trail entry every other transition
+        // writes — now including the claim voids (FIX-ALL #4b audit log).
         await JobsService.logStatusChange(params.id, job.status, "Cancelled", actor, {
           action: "cancel_job",
           previousTechnicianId,
           assignedTechnicianId: null,
           reason: payload.reason || payload.notes || null,
+          voidedExpenseClaims: cancelTx.voidedClaims,
+          accruedClaimsLeftPending: cancelTx.accruedPending,
         });
         break;
       }

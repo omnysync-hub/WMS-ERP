@@ -80,6 +80,8 @@ export async function GET(req: NextRequest) {
       trendInvoices,
       trendJobs,
       arLines,
+      ledgerStockBalances,
+      techRatingRows,
     ]: any = await Promise.all([
       // Select whitelist: the metrics below read only a handful of job
       // fields, but a bare include pulled every Job scalar (incl. the
@@ -248,7 +250,43 @@ export async function GET(req: NextRequest) {
           journalEntry: { select: { refId: true } },
         },
       }),
+      // Ledger-derived stock balances (FIX-ALL #1): warehouse stock and
+      // low-stock on this dashboard are decided from the StockLedger,
+      // not the Product counter.
+      prisma.stockLedger.groupBy({
+        by: ["productId", "direction"],
+        _sum: { qty: true },
+      }),
+      // REAL customer ratings (FIX-ALL #9): every FeedbackCall that carries
+      // a 1–5 customer rating, attributed to the job's technician. All-time
+      // (a technician's rating is not a range metric).
+      prisma.feedbackCall.findMany({
+        where: { rating: { not: null } },
+        select: {
+          rating: true,
+          job: { select: { assignedTechnicianId: true } },
+        },
+      }),
     ]);
+
+    const ledgerStockByProduct = new Map<string, number>();
+    for (const row of ledgerStockBalances || []) {
+      const signed = (Number(row._sum.qty) || 0) * (row.direction === "out" ? -1 : 1);
+      ledgerStockByProduct.set(
+        row.productId,
+        Math.round(((ledgerStockByProduct.get(row.productId) || 0) + signed) * 1000) / 1000
+      );
+    }
+    // technicianId -> { sum, count } of real customer ratings
+    const ratingAggByTech = new Map<string, { sum: number; count: number }>();
+    for (const row of techRatingRows || []) {
+      const techId = row.job?.assignedTechnicianId;
+      if (!techId || typeof row.rating !== "number") continue;
+      const agg = ratingAggByTech.get(techId) || { sum: 0, count: 0 };
+      agg.sum += row.rating;
+      agg.count += 1;
+      ratingAggByTech.set(techId, agg);
+    }
 
     // 1. EXECUTIVE / BUSINESS OVERVIEW METRICS
     // Billed revenue comes from INVOICES — the same documents the GL
@@ -335,6 +373,11 @@ export async function GET(req: NextRequest) {
       // Check attendance
       const isPresentToday = attendancesToday.some((a: any) => a.employeeId === tech.id);
 
+      // REAL rating (FIX-ALL #9): the average of the customer's 1–5 star
+      // ratings recorded on feedback calls for this technician's jobs.
+      // No ratings → null, and the UI shows "No ratings yet" — a number is
+      // never invented (the old synthetic formula is gone).
+      const ratingAgg = ratingAggByTech.get(tech.id);
       return {
         id: tech.id,
         name: tech.name,
@@ -343,7 +386,8 @@ export async function GET(req: NextRequest) {
         activeJobsCount: tech.jobs?.length || 0,
         completedJobsCount: techCompleted,
         disputeCount: techDisputed,
-        rating: Math.max(4.2, 5.0 - techDisputed * 0.4),
+        rating: ratingAgg ? Math.round((ratingAgg.sum / ratingAgg.count) * 10) / 10 : null,
+        ratingCount: ratingAgg?.count || 0,
         netHisaabBalance: Math.round(balance * 100) / 100,
         isPresentToday,
       };
@@ -401,12 +445,14 @@ export async function GET(req: NextRequest) {
     let lowStockCount = 0;
 
     const inventoryList = products.map((p: any) => {
-      // The product counter is the figure every stock screen reads. (The
-      // old stockEntries fallback was dead code — the query never selected
-      // that relation — and the Math.max(0, …) mask hid negative stock,
-      // the exact variance signal the warehouse team needs to see.)
-      const currentStock = typeof p.stockQuantity === "number" ? p.stockQuantity : 0;
+      // Warehouse stock is LEDGER-DERIVED (FIX-ALL #1): the StockLedger is
+      // the source of truth; the Product counter rides along and any
+      // difference is exposed as stockVariance (never masked — the old
+      // Math.max(0, …) mask hid negative stock, the exact variance signal
+      // the warehouse team needs to see).
+      const currentStock = ledgerStockByProduct.get(p.id) ?? 0;
       const effectiveStock = currentStock;
+      const counterStock = typeof p.stockQuantity === "number" ? p.stockQuantity : 0;
       // Inventory asset valuation uses cost price (or unit price if cost is 0)
       const valuationRate = p.costPrice > 0 ? p.costPrice : p.unitPrice || 0;
       const value = effectiveStock * valuationRate;
@@ -423,6 +469,8 @@ export async function GET(req: NextRequest) {
         category: p.category || "HVAC Material",
         sku: p.sku || `SKU-${p.id.slice(0, 6).toUpperCase()}`,
         currentStock: effectiveStock,
+        counterStock,
+        stockVariance: Math.round((counterStock - effectiveStock) * 1000) / 1000,
         unitPrice: p.unitPrice || valuationRate,
         value,
         isLow: effectiveStock <= minLevel,

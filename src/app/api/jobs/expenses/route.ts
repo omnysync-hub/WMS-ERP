@@ -86,6 +86,11 @@ export async function GET(req: NextRequest) {
           source: true,
           receiptUrl: true,
           receiptUrls: true,
+          lateAdjustment: true,
+          approvedBy: true,
+          approvedAt: true,
+          voidReason: true,
+          voidedBy: true,
           job: {
             select: {
               jobNumber: true,
@@ -138,6 +143,13 @@ export async function GET(req: NextRequest) {
           isPartial:
             c.note?.includes("[Partially Cleared") ||
             c.note?.includes("[Remaining Balance"),
+          // FIX-ALL #4: late-adjustment + void state for the clearance UI.
+          lateAdjustment: (c as any).lateAdjustment ?? false,
+          approvedBy: (c as any).approvedBy ?? null,
+          approvedAt: (c as any).approvedAt ?? null,
+          status: (c as any).status ?? "pending",
+          voidReason: (c as any).voidReason ?? null,
+          voidedBy: (c as any).voidedBy ?? null,
         };
       });
 
@@ -285,6 +297,12 @@ export async function GET(req: NextRequest) {
               c.note?.includes("[Remaining Balance"),
             isJobCompleted: c.jobId == null ? true : isJobCompleted(c.job),
             jobStatus: c.job?.status,
+            // FIX-ALL #4: late-adjustment + void state for the clearance UI.
+            lateAdjustment: (c as any).lateAdjustment ?? false,
+            approvedBy: (c as any).approvedBy ?? null,
+            approvedAt: (c as any).approvedAt ?? null,
+            voidReason: (c as any).voidReason ?? null,
+            voidedBy: (c as any).voidedBy ?? null,
           })),
           jobs: handledJobs.map((j) => ({
             id: j.id,

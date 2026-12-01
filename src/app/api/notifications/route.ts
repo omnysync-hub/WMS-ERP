@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { resolveJobsActor, actorHasPermission, type ErpActor } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
+import { InventoryService } from "@/lib/services/InventoryService";
 
 /**
  * Web notification bell feed ("Field Activity & Alerts").
@@ -65,10 +66,20 @@ async function buildVisibleNotifications(actor: ErpActor): Promise<FeedItem[]> {
   const [pendingLeaves, lowStockProducts, unassignedJobs, pendingDiscountRequests, deviceAlerts] =
     await Promise.all([
       seeLeaves ? prisma.leaveRequest.count({ where: { status: "Pending" } }) : Promise.resolve(0),
-      // Low stock = at or below each item's own reorder level.
+      // Low stock = LEDGER-derived stock at or below each item's own
+      // reorder level (FIX-ALL #1: the StockLedger is the source of truth,
+      // not the Product counter this raw SQL used to read).
       seeStock
-        ? prisma.$queryRaw<Array<{ n: bigint }>>`SELECT COUNT(*)::bigint AS n FROM "Product" WHERE "reorderLevel" > 0 AND "stockQuantity" <= "reorderLevel"`
-            .then((r) => Number(r[0]?.n || 0))
+        ? (async () => {
+            const [products, balances] = await Promise.all([
+              prisma.product.findMany({
+                where: { reorderLevel: { gt: 0 } },
+                select: { id: true, reorderLevel: true },
+              }),
+              InventoryService.ledgerBalances(prisma),
+            ]);
+            return products.filter((p) => (balances.get(p.id) ?? 0) <= p.reorderLevel).length;
+          })()
         : Promise.resolve(0),
       seeDispatch
         ? prisma.job.count({ where: { status: "Pending", assignedTechnicianId: null } })

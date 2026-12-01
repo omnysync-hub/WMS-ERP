@@ -245,6 +245,12 @@ export default function InventoryPurchasingPage() {
   const [branchFormLocations, setBranchFormLocations] = useState("");
 
   const [branchMovements, setBranchMovements] = useState<any[]>([]);
+  const [stockTransfers, setStockTransfers] = useState<any[]>([]);
+  // Per-transfer receive form state, keyed by transfer id.
+  const [receiveForms, setReceiveForms] = useState<
+    Record<string, { quantityReceived: string; closeShort: boolean; discrepancyNote: string }>
+  >({});
+  const [receivingTransferId, setReceivingTransferId] = useState<string | null>(null);
   const [equipmentList, setEquipmentList] = useState<any[]>([]);
   const [technicians, setTechnicians] = useState<any[]>([]);
   const [activeMovementSubTab, setActiveMovementSubTab] = useState<"stock" | "transfer" | "adjustment" | "workshop" | "equipment">("stock");
@@ -342,6 +348,16 @@ export default function InventoryPurchasingPage() {
 
   const [notification, setNotification] = useState("");
 
+  async function loadTransfers() {
+    try {
+      const res = await fetch("/api/inventory?view=transfers");
+      const data = await res.json();
+      if (Array.isArray(data)) setStockTransfers(data);
+    } catch (e) {
+      console.error("Failed loading stock transfers", e);
+    }
+  }
+
   async function loadData() {
     try {
       if (activeTab === "stock") {
@@ -359,20 +375,23 @@ export default function InventoryPurchasingPage() {
         if (Array.isArray(returns)) setTechReturns(returns);
 
       } else if (activeTab === "branches") {
-        const [prodRes, moveRes, equipRes, techRes] = await Promise.all([
+        const [prodRes, moveRes, equipRes, techRes, trfRes] = await Promise.all([
           fetch("/api/inventory"),
           fetch("/api/inventory?view=movements"),
           fetch("/api/inventory?view=equipment"),
           fetch("/api/technicians"),
+          fetch("/api/inventory?view=transfers"),
         ]);
         const pData = await prodRes.json();
         const mData = await moveRes.json();
         const eData = await equipRes.json();
         const tData = await techRes.json();
+        const trfData = await trfRes.json();
         if (Array.isArray(pData)) setProducts(pData);
         if (Array.isArray(mData)) setBranchMovements(mData);
         if (Array.isArray(eData)) setEquipmentList(eData);
         if (Array.isArray(tData)) setTechnicians(tData);
+        if (Array.isArray(trfData)) setStockTransfers(trfData);
       }
     } catch (e) {
       console.error("Failed loading inventory data", e);
@@ -1171,6 +1190,54 @@ export default function InventoryPurchasingPage() {
     }
   };
 
+  const handleReceiveTransfer = async (transfer: any) => {
+    const outstanding = Math.max(
+      0,
+      (Number(transfer.quantitySent) || 0) - (Number(transfer.quantityReceived) || 0)
+    );
+    const form = receiveForms[transfer.id] || {
+      quantityReceived: String(outstanding),
+      closeShort: false,
+      discrepancyNote: "",
+    };
+    const qty = Number(form.quantityReceived);
+    // Zero is valid when closing short (nothing arrived at all).
+    if (!Number.isFinite(qty) || qty < 0 || (qty === 0 && !form.closeShort))
+      return notify.warning("Enter the quantity received");
+    if (form.closeShort && !form.discrepancyNote.trim())
+      return notify.warning("A discrepancy note is required when closing a transfer short");
+    setReceivingTransferId(transfer.id);
+    try {
+      const res = await fetch("/api/inventory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "receive_transfer",
+          transferId: transfer.id,
+          quantityReceived: qty,
+          closeShort: form.closeShort || undefined,
+          discrepancyNote: form.discrepancyNote.trim() || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Failed to receive transfer");
+      }
+      notify.success(`Transfer ${transfer.transferNumber} received (${qty} ${transfer.product?.unit || "units"})`);
+      setReceiveForms((prev) => {
+        const next = { ...prev };
+        delete next[transfer.id];
+        return next;
+      });
+      await loadTransfers();
+      loadData();
+    } catch (err: any) {
+      notify.error(err.message);
+    } finally {
+      setReceivingTransferId(null);
+    }
+  };
+
   const handleStockAdjustment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!adjustProductId) return notify.warning("Please select a product");
@@ -1736,6 +1803,15 @@ export default function InventoryPurchasingPage() {
                               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 shadow-2xs">
                                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
                                 {p.stockQuantity} <span className="font-normal text-[10px] text-emerald-700">{formatStockUnitName(p.unit)}</span>
+                              </span>
+                            )}
+                            {!isService && typeof p.stockVariance === "number" && Math.abs(p.stockVariance) > 0.0005 && (
+                              <span
+                                title="Product counter vs stock ledger variance"
+                                className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200"
+                              >
+                                counter differs by {p.stockVariance > 0 ? "+" : ""}
+                                {p.stockVariance}
                               </span>
                             )}
                           </td>
@@ -2970,6 +3046,156 @@ export default function InventoryPurchasingPage() {
                             </div>
                           </div>
                         ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Transfers panel: branch-transfer receiving */}
+                <div className="lg:col-span-3 space-y-3">
+                  <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
+                    <h4 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
+                      Transfers — Receiving
+                    </h4>
+                    <span className="text-[11px] text-[#71717A]">
+                      Confirm what actually arrived at the destination branch
+                    </span>
+                  </div>
+
+                  {stockTransfers.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-[#71717A] bg-[#FAFAFA] rounded-xl border border-dashed border-[#D4D4D8]">
+                      No stock transfers recorded yet.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {[...stockTransfers]
+                        .sort((a, b) => {
+                          const aOpen = a.status !== "received" && !a.closedShortAt ? 0 : 1;
+                          const bOpen = b.status !== "received" && !b.closedShortAt ? 0 : 1;
+                          return aOpen - bOpen;
+                        })
+                        .map((t) => {
+                          const sent = Number(t.quantitySent) || 0;
+                          const received = Number(t.quantityReceived) || 0;
+                          const outstanding = Math.max(0, sent - received);
+                          const isOpen = t.status !== "received" && !t.closedShortAt;
+                          const form = receiveForms[t.id] || {
+                            quantityReceived: String(outstanding),
+                            closeShort: false,
+                            discrepancyNote: "",
+                          };
+                          const setForm = (patch: Partial<typeof form>) =>
+                            setReceiveForms((prev) => ({
+                              ...prev,
+                              [t.id]: { ...form, ...patch },
+                            }));
+                          return (
+                            <div
+                              key={t.id}
+                              className="p-3 bg-white rounded-xl border border-[#E4E4E7] hover:border-[#0D7A5F]/40 transition text-xs space-y-2"
+                            >
+                              <div className="flex items-center justify-between gap-3 flex-wrap">
+                                <div>
+                                  <div className="font-bold text-[#18181B]">
+                                    {t.transferNumber} — {t.product?.name || "Inventory Item"}
+                                  </div>
+                                  <div className="text-[11px] text-[#71717A]">
+                                    {t.fromBranch} → {t.toBranch}
+                                    {t.challanNumber ? ` • Challan ${t.challanNumber}` : ""}
+                                    {t.sentBy ? ` • Sent by ${t.sentBy}` : ""}
+                                  </div>
+                                  <div className="text-[10px] font-mono text-[#A1A1AA] mt-0.5">
+                                    {formatDateTime(t.sentAt)}
+                                  </div>
+                                </div>
+                                <div className="text-right space-y-1">
+                                  <div className="font-mono text-[11px] text-[#52525B]">
+                                    Sent {sent} • Received {received} • Outstanding{" "}
+                                    <span className="font-bold text-[#18181B]">{outstanding}</span>{" "}
+                                    {t.product?.unit || "units"}
+                                  </div>
+                                  <span
+                                    className={`inline-block text-[9px] px-2 py-0.5 rounded-full font-bold border ${
+                                      t.status === "received"
+                                        ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                        : t.status === "partially_received"
+                                        ? "bg-amber-50 text-amber-800 border-amber-200"
+                                        : "bg-blue-50 text-blue-700 border-blue-200"
+                                    }`}
+                                  >
+                                    {t.closedShortAt
+                                      ? "Closed short"
+                                      : t.status === "received"
+                                      ? "Received"
+                                      : t.status === "partially_received"
+                                      ? "Partially received"
+                                      : "In transit"}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {!isOpen && (
+                                <div className="text-[11px] text-[#71717A]">
+                                  {t.receivedBy && <>Received by {t.receivedBy}</>}
+                                  {t.lastReceivedAt && <> • Last received {formatDateTime(t.lastReceivedAt)}</>}
+                                  {Number(t.discrepancyQty) > 0 && (
+                                    <span className="block text-amber-800 font-semibold mt-0.5">
+                                      Discrepancy: {t.discrepancyQty} {t.product?.unit || "units"} short
+                                      {t.discrepancyNote ? ` — ${t.discrepancyNote}` : ""}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              {isOpen && (
+                                <div className="flex items-end gap-2 flex-wrap pt-1 border-t border-dashed border-[#E4E4E7]">
+                                  <div>
+                                    <label className="block text-[11px] font-mono text-[#71717A] mb-1">
+                                      Qty received now
+                                    </label>
+                                    <input
+                                      type="number"
+                                      min="0"
+                                      step="any"
+                                      value={form.quantityReceived}
+                                      onChange={(e) => setForm({ quantityReceived: e.target.value })}
+                                      className="w-28 bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] font-mono font-bold"
+                                    />
+                                  </div>
+                                  <label className="flex items-center gap-1.5 text-[11px] font-semibold text-[#52525B] pb-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={form.closeShort}
+                                      onChange={(e) => setForm({ closeShort: e.target.checked })}
+                                    />
+                                    Close short (rest is lost)
+                                  </label>
+                                  {form.closeShort && (
+                                    <div className="flex-1 min-w-[180px]">
+                                      <label className="block text-[11px] font-mono text-[#71717A] mb-1">
+                                        Discrepancy note *
+                                      </label>
+                                      <input
+                                        type="text"
+                                        placeholder="e.g. 2 units damaged in transit"
+                                        value={form.discrepancyNote}
+                                        onChange={(e) => setForm({ discrepancyNote: e.target.value })}
+                                        className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B]"
+                                      />
+                                    </div>
+                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={receivingTransferId === t.id}
+                                    onClick={() => handleReceiveTransfer(t)}
+                                    className="py-1.5 px-3 bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold rounded-lg shadow-xs transition disabled:opacity-50"
+                                  >
+                                    {receivingTransferId === t.id ? "Receiving..." : "Receive"}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                     </div>
                   )}
                 </div>

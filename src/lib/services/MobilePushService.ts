@@ -19,6 +19,7 @@ export interface SendAppRequestParams {
     | "JOB_RESCHEDULED"
     | "JOB_CANCELLED"
     | "DISCOUNT_DECISION"
+    | "RATE_CHANGE_DECISION"
     | "INVENTORY_ISSUED"
     | "EMERGENCY_ALERT"
     | "HISAAB_CLEARED"

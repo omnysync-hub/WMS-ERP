@@ -86,6 +86,10 @@ export default function JobDetailPage() {
   const canReassignTech = hasPermission("jobs.reassign_tech");
   const canEditJob = hasPermission("jobs.edit_job");
   const canVerify = hasPermission("jobs.verify");
+  const canFeedbackOverride = hasPermission("jobs.feedback_override");
+  const canApproveRateChange = hasPermission("jobs.approve_rate_change");
+  const canApproveLateClaim = hasPermission("jobs.approve_late_claim");
+  const canVoidExpenseClaim = hasPermission("jobs.void_expense_claim");
 
   const [job, setJob] = useState<any>(null);
   const [loading, setLoading] = useState(true);
@@ -130,6 +134,8 @@ export default function JobDetailPage() {
   const [lightboxImages, setLightboxImages] = useState<string[]>([]);
 
   const [isProcessing, setIsProcessing] = useState(false);
+  const [feedbackOverrideReason, setFeedbackOverrideReason] = useState("");
+  const [rateDecisionNotes, setRateDecisionNotes] = useState<Record<string, string>>({});
 
 
   // Open Issue Inventory drawer
@@ -348,7 +354,9 @@ export default function JobDetailPage() {
       });
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.error);
+        // Surface the server message verbatim — incl. the FEEDBACK_REQUIRED
+        // gate error — via notify in the catch below, never swallow it.
+        throw new Error(err.error || "Failed to finalize job");
       }
       setSuccessMsg("Job successfully finalized and locked into read-only!");
       notify.success("Job successfully finalized and locked into read-only!");
@@ -358,6 +366,74 @@ export default function JobDetailPage() {
     } finally {
       setIsProcessing(false);
     }
+  };
+
+  // Generic job-action PATCH helper (same shape as handleFinalizeJob):
+  // shows the server error via notify and reloads the job on success.
+  const patchJobAction = async (body: any, okMsg: string) => {
+    try {
+      setIsProcessing(true);
+      const res = await fetch(`/api/jobs/${jobId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          actor: `${currentPersona.name} (${currentPersona.designation || "Office"})`,
+          ...body,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Request failed");
+      }
+      notify.success(okMsg);
+      fetchJob();
+      return true;
+    } catch (e: any) {
+      notify.error(e.message);
+      return false;
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleOverrideFeedbackGate = async () => {
+    if (!feedbackOverrideReason.trim()) {
+      notify.warning("A reason is required to override the feedback gate.");
+      return;
+    }
+    const ok = await patchJobAction(
+      { action: "override_feedback_gate", reason: feedbackOverrideReason.trim() },
+      "Feedback gate overridden — this job can now be finalized."
+    );
+    if (ok) setFeedbackOverrideReason("");
+  };
+
+  const handleDecideRateRequest = async (request: any, approve: boolean) => {
+    await patchJobAction(
+      {
+        action: approve ? "approve_rate_request" : "reject_rate_request",
+        requestId: request.id,
+        note: (rateDecisionNotes[request.id] || "").trim() || undefined,
+      },
+      approve ? "Rate change approved — line rate updated." : "Rate change request rejected."
+    );
+  };
+
+  const handleApproveLateClaim = async (claim: any) => {
+    await patchJobAction(
+      { action: "approve_late_claim", claimId: claim.id },
+      "Late expense claim approved."
+    );
+  };
+
+  const handleVoidExpenseClaim = async (claim: any) => {
+    if (!confirm("Void this pending expense claim? This cannot be undone from here.")) {
+      return;
+    }
+    await patchJobAction(
+      { action: "void_expense_claim", claimId: claim.id },
+      "Expense claim voided."
+    );
   };
 
   // Handle auditor / admin checklist verification
@@ -508,11 +584,48 @@ export default function JobDetailPage() {
                   Print Work Order
                 </button>
 
+                {job.status === "CompletedPendingVerification" && !job.finalizedAt && job.feedbackGate && !job.feedbackGate.satisfied && (
+                  <div className="basis-full p-3 rounded-lg border border-amber-300 bg-amber-50 text-xs text-amber-950 space-y-2">
+                    <div className="flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        <strong>Finalize is blocked</strong> — customer feedback has not been recorded for this job yet.
+                        Record the feedback call, or a manager can override below.
+                      </span>
+                    </div>
+                    {canFeedbackOverride && (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <input
+                          type="text"
+                          value={feedbackOverrideReason}
+                          onChange={(e) => setFeedbackOverrideReason(e.target.value)}
+                          placeholder="Override reason (required)"
+                          className="h-8 px-2 rounded border border-amber-300 bg-white text-xs flex-1 min-w-[200px]"
+                        />
+                        <button
+                          type="button"
+                          disabled={isProcessing}
+                          onClick={handleOverrideFeedbackGate}
+                          className="h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-xs font-bold text-white transition disabled:opacity-50"
+                        >
+                          Override feedback gate
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {job.status === "CompletedPendingVerification" && !job.finalizedAt && job.feedbackGate?.satisfied && job.feedbackGate.via === "override" && job.feedbackGate.override && (
+                  <div className="basis-full px-3 py-2 rounded-lg border border-amber-200 bg-amber-50/60 text-[11px] text-amber-900">
+                    Feedback gate overridden by {job.feedbackGate.override.by} — {job.feedbackGate.override.reason}
+                  </div>
+                )}
+
                 {(canGenerateInvoice || canCollectPayment) && job.status === "CompletedPendingVerification" && !job.finalizedAt && (
                   <button
                     type="button"
                     onClick={handleFinalizeJob}
-                    disabled={isProcessing}
+                    disabled={isProcessing || (job.feedbackGate ? !job.feedbackGate.satisfied : false)}
                     className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                   >
                     <Lock className="w-3.5 h-3.5 text-white" />
@@ -1525,6 +1638,168 @@ export default function JobDetailPage() {
 
           {canViewFinancials && !isRestrictedRole && (
             <JobBillingDiscountPanel job={job} onChanged={fetchJob} />
+          )}
+
+          {/* Rate change requests (technician-proposed line rates) */}
+          {canViewFinancials && !isRestrictedRole && (job.rateChangeRequests || []).length > 0 && (
+            <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+              <div className="px-5 py-2.5 bg-zinc-50 border-b border-[#E4E4E7] flex items-center gap-2">
+                <Percent className="w-4 h-4 text-[#0D7A5F]" />
+                <h3 className="text-sm font-bold text-[#18181B]">Rate change requests</h3>
+              </div>
+              <div className="divide-y divide-zinc-100 text-xs">
+                {(job.rateChangeRequests || []).map((r: any) => (
+                  <div key={r.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-[#18181B]">
+                        {r.itemDescription}{" "}
+                        <span className="text-zinc-500 font-normal">
+                          {formatCurrency(r.currentRate)} → {formatCurrency(r.proposedRate)}
+                        </span>
+                      </div>
+                      {r.note && <div className="text-zinc-600">{r.note}</div>}
+                      <div className="text-zinc-500">
+                        Requested by {r.requestedByName}, {formatDateTime(r.createdAt)}
+                      </div>
+                      {r.status !== "pending" && (
+                        <div className="text-zinc-500">
+                          {r.status} by {r.decidedBy || "—"}
+                          {r.decidedAt ? `, ${formatDateTime(r.decidedAt)}` : ""}
+                          {r.decisionNote ? ` — ${r.decisionNote}` : ""}
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          r.status === "approved"
+                            ? "bg-emerald-100 text-emerald-800"
+                            : r.status === "rejected"
+                              ? "bg-red-100 text-red-800"
+                              : "bg-amber-100 text-amber-900"
+                        }`}
+                      >
+                        {r.status}
+                      </span>
+                      {r.status === "pending" && canApproveRateChange && (
+                        <>
+                          <input
+                            type="text"
+                            value={rateDecisionNotes[r.id] ?? ""}
+                            onChange={(e) =>
+                              setRateDecisionNotes({ ...rateDecisionNotes, [r.id]: e.target.value })
+                            }
+                            placeholder="Decision note (optional)"
+                            className="h-7 w-44 px-2 rounded border border-zinc-300 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={isProcessing}
+                            onClick={() => handleDecideRateRequest(r, true)}
+                            className="h-7 px-2 rounded bg-emerald-600 text-white font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Check className="w-3 h-3" /> Approve
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isProcessing}
+                            onClick={() => handleDecideRateRequest(r, false)}
+                            className="h-7 px-2 rounded bg-red-600 text-white font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <X className="w-3 h-3" /> Reject
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Expense claims on this job (late adjustments + voided) */}
+          {canViewFinancials && !isRestrictedRole && (job.expenseClaims || []).length > 0 && (
+            <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+              <div className="px-5 py-2.5 bg-zinc-50 border-b border-[#E4E4E7] flex items-center gap-2">
+                <Receipt className="w-4 h-4 text-[#0D7A5F]" />
+                <h3 className="text-sm font-bold text-[#18181B]">
+                  Expense Claims ({(job.expenseClaims || []).length})
+                </h3>
+              </div>
+              <div className="divide-y divide-zinc-100 text-xs">
+                {(job.expenseClaims || []).map((claim: any) => {
+                  const isVoided = claim.status === "voided";
+                  const awaitingLateApproval =
+                    claim.lateAdjustment && !claim.approvedAt && claim.status === "pending";
+                  return (
+                    <div
+                      key={claim.id}
+                      className={`px-5 py-3 flex flex-wrap items-center justify-between gap-2 ${
+                        isVoided ? "opacity-50" : ""
+                      }`}
+                    >
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-[#18181B]">
+                          {claim.category ? `${claim.category} · ` : ""}
+                          {claim.note}{" "}
+                          <span className="font-mono font-bold text-amber-900">
+                            {formatCurrency(claim.amount)}
+                          </span>
+                          {claim.lateAdjustment && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-purple-100 text-purple-800 border border-purple-200">
+                              Late adjustment
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-zinc-500">{formatDateTime(claim.createdAt)}</div>
+                        {isVoided && (
+                          <div className="text-zinc-600 font-semibold">Voided — {claim.voidReason || "no reason recorded"}</div>
+                        )}
+                        {!isVoided && awaitingLateApproval && (
+                          <div className="text-amber-800 font-semibold">Awaiting manager approval</div>
+                        )}
+                        {!isVoided && claim.lateAdjustment && claim.approvedAt && (
+                          <div className="text-zinc-500">Approved by {claim.approvedBy}</div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                            claim.status === "paid"
+                              ? "bg-emerald-100 text-emerald-800"
+                              : isVoided
+                                ? "bg-zinc-200 text-zinc-700"
+                                : "bg-amber-100 text-amber-900"
+                          }`}
+                        >
+                          {claim.status}
+                        </span>
+                        {awaitingLateApproval && canApproveLateClaim && (
+                          <button
+                            type="button"
+                            disabled={isProcessing}
+                            onClick={() => handleApproveLateClaim(claim)}
+                            className="h-7 px-2 rounded bg-[#0D7A5F] text-white font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <Check className="w-3 h-3" /> Approve late claim
+                          </button>
+                        )}
+                        {claim.status === "pending" && job.status === "Cancelled" && canVoidExpenseClaim && (
+                          <button
+                            type="button"
+                            disabled={isProcessing}
+                            onClick={() => handleVoidExpenseClaim(claim)}
+                            className="h-7 px-2 rounded bg-zinc-700 text-white font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                          >
+                            <X className="w-3 h-3" /> Void claim
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
           )}
 
           {/* Field Settlements & Customer Collections (Hidden if Office Collection, FOC, lacks permission, or restricted role) */}

@@ -51,6 +51,11 @@ interface ClaimItem {
   isPartial: boolean;
   isJobCompleted?: boolean;
   jobStatus?: string;
+  lateAdjustment?: boolean;
+  approvedBy?: string | null;
+  approvedAt?: string | null;
+  voidReason?: string | null;
+  voidedBy?: string | null;
 }
 
 interface HandledJob {
@@ -88,6 +93,7 @@ export default function TechnicianExpensesPage() {
   const { activeRole, currentPersona, hasPermission } = useRole();
   const isStorekeeper = activeRole === "storekeeper";
   const canViewFinancials = hasPermission("jobs.view_financials");
+  const canApproveLateClaim = hasPermission("jobs.approve_late_claim");
 
   const [dateParam, setDateParam] = useState<string>(() => {
     return new Intl.DateTimeFormat("en-CA", {
@@ -464,6 +470,44 @@ export default function TechnicianExpensesPage() {
     setPartialAmount(String(claim.amount));
     setPaymentNotes("");
     setClearanceModalOpen(true);
+  };
+
+  const handleApproveLateClaim = async (claim: ClaimItem) => {
+    try {
+      const res = await fetch(`/api/jobs/${claim.jobId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "approve_late_claim", claimId: claim.id }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Failed to approve late claim");
+      }
+      setSuccessMsg("Late claim approved. It can now be cleared.");
+      setTimeout(() => setSuccessMsg(""), 6000);
+      fetchExpenses();
+    } catch (err: any) {
+      alert(err.message);
+    }
+  };
+
+  const handleVoidClaim = async (claim: ClaimItem) => {
+    try {
+      const res = await fetch(`/api/jobs/${claim.jobId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "void_expense_claim", claimId: claim.id }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Failed to void claim");
+      }
+      setSuccessMsg("Claim voided.");
+      setTimeout(() => setSuccessMsg(""), 6000);
+      fetchExpenses();
+    } catch (err: any) {
+      alert(err.message);
+    }
   };
 
   const handleExecuteClearance = async (e: React.FormEvent) => {
@@ -1447,7 +1491,14 @@ export default function TechnicianExpensesPage() {
 
                                   {/* Status */}
                                   <td className="py-2.5 px-4 text-center">
-                                    {claim.status === "paid" ? (
+                                    {claim.status === "voided" ? (
+                                      <span
+                                        className="px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-600 border border-zinc-300 font-bold text-[10px]"
+                                        title={claim.voidReason || undefined}
+                                      >
+                                        Voided
+                                      </span>
+                                    ) : claim.status === "paid" ? (
                                       <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px] inline-flex items-center gap-1">
                                         <Check className="w-3 h-3" />
                                         Cleared
@@ -1461,29 +1512,71 @@ export default function TechnicianExpensesPage() {
                                         Pending
                                       </span>
                                     )}
+                                    {claim.status === "voided" && claim.voidReason && (
+                                      <span className="block text-[10px] text-zinc-500 mt-1">
+                                        {claim.voidReason}
+                                      </span>
+                                    )}
+                                    {claim.lateAdjustment === true && (
+                                      <span className="block mt-1">
+                                        <span className="px-2 py-0.5 rounded-full bg-purple-50 text-purple-800 border border-purple-200 font-bold text-[10px]">
+                                          Late adjustment
+                                        </span>
+                                      </span>
+                                    )}
                                   </td>
 
                                   {/* Action */}
                                   <td className="py-2.5 px-4 text-right">
-                                    {claim.status === "pending" ? (
-                                      claim.isJobCompleted === false ? (
-                                        <span
-                                          className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-500 border border-zinc-200 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
-                                          title="Expenses can only be cleared after the job is completed by the technician."
-                                        >
-                                          <Clock className="w-3 h-3 text-amber-500" />
-                                          Job Incomplete
-                                        </span>
-                                      ) : (
-                                        <button
-                                          type="button"
-                                          onClick={() => openClearClaim(claim, tech.name)}
-                                          className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white transition shadow-2xs inline-flex items-center gap-1"
-                                        >
-                                          <CheckCircle2 className="w-3 h-3" />
-                                          Clear Claim
-                                        </button>
-                                      )
+                                    {claim.status === "voided" ? (
+                                      <span className="text-zinc-400 text-[11px]">—</span>
+                                    ) : claim.status === "pending" ? (
+                                      <div className="flex flex-col items-end gap-1.5">
+                                        {claim.lateAdjustment === true && !claim.approvedAt && (
+                                          <>
+                                            <span className="text-[10px] font-semibold text-purple-800">
+                                              Awaiting manager approval
+                                            </span>
+                                            {canApproveLateClaim && (
+                                              <button
+                                                type="button"
+                                                onClick={() => handleApproveLateClaim(claim)}
+                                                className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-purple-700 hover:bg-purple-800 text-white transition shadow-2xs inline-flex items-center gap-1"
+                                              >
+                                                <CheckCircle2 className="w-3 h-3" />
+                                                Approve late claim
+                                              </button>
+                                            )}
+                                          </>
+                                        )}
+                                        {(claim.jobStatus === "Cancelled" || claim.jobStatus === "Canceled") ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleVoidClaim(claim)}
+                                            className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-white hover:bg-rose-50 text-rose-700 border border-rose-300 transition shadow-2xs inline-flex items-center gap-1"
+                                          >
+                                            <X className="w-3 h-3" />
+                                            Void claim
+                                          </button>
+                                        ) : claim.isJobCompleted === false ? (
+                                          <span
+                                            className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-500 border border-zinc-200 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
+                                            title="Expenses can only be cleared after the job is completed by the technician."
+                                          >
+                                            <Clock className="w-3 h-3 text-amber-500" />
+                                            Job Incomplete
+                                          </span>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => openClearClaim(claim, tech.name)}
+                                            className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white transition shadow-2xs inline-flex items-center gap-1"
+                                          >
+                                            <CheckCircle2 className="w-3 h-3" />
+                                            Clear Claim
+                                          </button>
+                                        )}
+                                      </div>
                                     ) : (
                                       <span className="text-emerald-700 font-mono text-[11px] font-semibold">
                                         ✓ Reconciled

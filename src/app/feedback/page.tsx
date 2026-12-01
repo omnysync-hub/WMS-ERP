@@ -180,7 +180,18 @@ export default function FeedbackCallCenterPage() {
                       <span className="font-bold text-[#18181B]">
                         {call.job?.customer?.name || "Customer"}
                       </span>
-                      <StatusBadge status={call.outcome} />
+                      <span className="flex items-center gap-1.5">
+                        {typeof call.rating === "number" && call.rating >= 1 && call.rating <= 5 && (
+                          <span
+                            className="text-amber-500 text-xs tracking-tight"
+                            title={`Customer rating: ${call.rating} of 5`}
+                          >
+                            {"★".repeat(call.rating)}
+                            {"☆".repeat(5 - call.rating)}
+                          </span>
+                        )}
+                        <StatusBadge status={call.outcome} />
+                      </span>
                     </div>
                     <p className="text-[11px] text-[#71717A] font-mono">
                       WO #{call.job?.jobNumber} • {formatDateTime(call.calledAt)}

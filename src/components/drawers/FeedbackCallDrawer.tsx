@@ -22,6 +22,9 @@ export default function FeedbackCallDrawer({
   const [remarks, setRemarks] = useState("");
   const [technicianRemarks, setTechnicianRemarks] = useState("");
   const [followUpDate, setFollowUpDate] = useState("");
+  // FIX-ALL #9: the customer's star rating for the job (optional; only
+  // meaningful when the customer was actually reached).
+  const [rating, setRating] = useState<number | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -54,6 +57,10 @@ export default function FeedbackCallDrawer({
           remarks,
           technicianRemarks,
           followUpDate: followUpDate || null,
+          rating:
+            (outcome === "approved" || outcome === "disapproved") && rating
+              ? rating
+              : null,
         }),
       });
 
@@ -66,6 +73,7 @@ export default function FeedbackCallDrawer({
       setRemarks("");
       setTechnicianRemarks("");
       setFollowUpDate("");
+      setRating(null);
       onClose();
     } catch (err: any) {
       setErrorMsg(err.message);
@@ -194,6 +202,38 @@ export default function FeedbackCallDrawer({
             className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#E4E4E7] focus:bg-white focus:border-[#0D7A5F] focus:outline-none resize-none"
           />
         </div>
+
+        {/* Customer star rating (FIX-ALL #9) — optional, only when the
+            customer was reached; feeds the real technician rating. */}
+        {(outcome === "approved" || outcome === "disapproved") && (
+          <div>
+            <label className="font-semibold text-[#1A1D1F] block mb-1">
+              Customer rating (optional)
+            </label>
+            <div className="flex items-center gap-1" role="radiogroup" aria-label="Customer rating">
+              {[1, 2, 3, 4, 5].map((star) => (
+                <button
+                  key={star}
+                  type="button"
+                  role="radio"
+                  aria-checked={rating === star}
+                  title={`${star} star${star > 1 ? "s" : ""}`}
+                  onClick={() => setRating(rating === star ? null : star)}
+                  className={`text-2xl leading-none px-0.5 transition-colors ${
+                    rating !== null && star <= rating ? "text-amber-500" : "text-[#D4D4D8] hover:text-amber-400"
+                  }`}
+                >
+                  ★
+                </button>
+              ))}
+              {rating !== null && (
+                <span className="text-[11px] text-[#52525B] ml-1">
+                  {rating} of 5 — tap the same star again to clear
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Follow-up Date (Mandatory for No Answer / Rescheduled) */}
         {(outcome === "no_answer" || outcome === "rescheduled") && (

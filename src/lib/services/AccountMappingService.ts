@@ -299,6 +299,14 @@ export const TRANSACTION_TYPE_DEFINITIONS: TransactionTypeDefinition[] = [
     allowedAccountTypes: ["revenue"],
   },
   {
+    transactionType: "pos_discount",
+    name: "POS Counter Checkout — Discounts Allowed",
+    domain: "POS & Field Ops",
+    description: "Debited with the total of per-line discounts on a POS sale (FIX-ALL #6). When unmapped, POS falls back to 'job_revenue_discount', then to posting revenue net — a sale never fails over this mapping",
+    defaultDebitOrCredit: "debit",
+    allowedAccountTypes: ["contra_revenue", "expense"],
+  },
+  {
     transactionType: "input_tax_receivable",
     name: "Input Tax — Claimable Sales Tax on Purchases",
     domain: "Procurement & AP",

@@ -2,6 +2,7 @@ import { prisma } from "@/lib/prisma";
 import { pktParts } from "@/lib/pktTime";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { AccountMappingService } from "./AccountMappingService";
+import { InventoryService } from "./InventoryService";
 
 export type WorkshopType = "bike" | "hvac";
 
@@ -380,15 +381,9 @@ export class WorkshopService {
         if (prod) {
           effectiveCost = prod.costPrice > 0 ? prod.costPrice : prod.unitPrice || effectiveCost;
 
-          const claimed = await tx.product.updateMany({
-            where: { id: prod.id, stockQuantity: { gte: qty } },
-            data: { stockQuantity: { decrement: qty } },
-          });
-          if (claimed.count === 0) {
-            throw new Error(
-              `Insufficient warehouse stock for '${prod.name}'. Available: ${prod.stockQuantity} ${prod.unit}, Requested Issue: ${qty} ${prod.unit}`
-            );
-          }
+          // Availability decided on the LEDGER balance under a row lock
+          // (FIX-ALL #1), replacing the counter claim.
+          await InventoryService.claimStockOut(tx, prod.id, qty, `workshop issue of '${prod.name}'`);
 
           await tx.stockLedger.create({
             data: {

@@ -23,6 +23,85 @@ export class InventoryService {
     });
   }
 
+  /**
+   * LEDGER-DERIVED STOCK (FIX-ALL #1, 2026-12-01 — stock source of truth).
+   *
+   * The StockLedger is the physical record of every unit that moved, so
+   * decision-grade stock figures (availability checks, warehouse stock,
+   * low-stock, fulfilment) are derived from it: balance = Σ in − Σ out over
+   * ALL ledger rows for the product, 3-dp rounded (quantities may be
+   * decimal). Product.stockQuantity remains as a counter that every stock
+   * transaction keeps writing in the same transaction as its ledger row —
+   * it is a cache, no longer the authority. Any counter↔ledger difference
+   * is exposed as `stockVariance` on the inventory API and must SURFACE,
+   * never be masked.
+   */
+  static async ledgerBalance(db: Db, productId: string): Promise<number> {
+    const rows = await db.stockLedger.groupBy({
+      by: ["direction"],
+      where: { productId },
+      _sum: { qty: true },
+    });
+    let balance = 0;
+    for (const row of rows) {
+      const signed = (Number(row._sum.qty) || 0) * (row.direction === "out" ? -1 : 1);
+      balance += signed;
+    }
+    return Math.round(balance * 1000) / 1000;
+  }
+
+  /** Ledger balances for many products at once (one groupBy). */
+  static async ledgerBalances(db: Db, productIds?: string[]): Promise<Map<string, number>> {
+    const rows = await db.stockLedger.groupBy({
+      by: ["productId", "direction"],
+      where: productIds && productIds.length ? { productId: { in: productIds } } : undefined,
+      _sum: { qty: true },
+    });
+    const map = new Map<string, number>();
+    for (const row of rows) {
+      const signed = (Number(row._sum.qty) || 0) * (row.direction === "out" ? -1 : 1);
+      map.set(row.productId, Math.round(((map.get(row.productId) || 0) + signed) * 1000) / 1000);
+    }
+    return map;
+  }
+
+  /**
+   * Claim `qty` units OUT of stock inside a transaction, decided on the
+   * LEDGER balance (the source of truth), not the counter:
+   *   1. Lock the product row FOR UPDATE — serialises every stock movement
+   *      for this product, so the ledger read below cannot race.
+   *   2. Compute the ledger balance; refuse when it cannot cover the claim.
+   *   3. Decrement the counter in the same transaction (the counter keeps
+   *      being written exactly as before; a drifted counter surfaces as
+   *      stockVariance instead of silently deciding availability).
+   * Returns the locked product row and the ledger balance before the claim.
+   */
+  static async claimStockOut(
+    tx: Prisma.TransactionClient,
+    productId: string,
+    qty: number,
+    purpose: string
+  ): Promise<{ product: any; availableBefore: number }> {
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM "Product" WHERE id = ${productId} FOR UPDATE
+    `;
+    if (!locked.length) throw new Error("Product not found");
+    const available = await InventoryService.ledgerBalance(tx, productId);
+    if (available < qty - 1e-9) {
+      const product = await tx.product.findUnique({ where: { id: productId } });
+      throw new Error(
+        `Insufficient stock for ${purpose}. Available: ${available}, Requested: ${qty}` +
+          (product ? ` (product '${product.name}')` : "")
+      );
+    }
+    await tx.product.update({
+      where: { id: productId },
+      data: { stockQuantity: { decrement: qty } },
+    });
+    const product = await tx.product.findUnique({ where: { id: productId } });
+    return { product, availableBefore: available };
+  }
+
   /** Moving-average unit cost after receiving `inQty` units at `inCost`. */
   static movingAverageCost(oldQty: number, oldCost: number, inQty: number, inCost: number) {
     const q = Math.max(0, Number(oldQty) || 0);
@@ -70,16 +149,10 @@ export class InventoryService {
         : [null, null];
 
     const run = async (tx: Prisma.TransactionClient) => {
-      const updated = await tx.product.updateMany({
-        where: { id: productId, stockQuantity: { gte: qty } },
-        data: { stockQuantity: { decrement: qty } },
-      });
-      if (updated.count === 0) {
-        const live = await tx.product.findUnique({ where: { id: productId } });
-        throw new Error(
-          `Insufficient stock for product '${product.name}'. Available: ${live?.stockQuantity ?? 0}, Requested: ${qty}`
-        );
-      }
+      // Availability is decided on the LEDGER balance (source of truth,
+      // FIX-ALL #1) under a product-row lock; the counter is decremented in
+      // the same transaction as before.
+      await InventoryService.claimStockOut(tx, productId, qty, `product '${product.name}' (${refType})`);
 
       const ledger = await tx.stockLedger.create({
         data: { productId, qty, direction: "out", refType, refId, notes },

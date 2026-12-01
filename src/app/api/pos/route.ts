@@ -10,6 +10,7 @@ import { TaxSettingsService } from "@/lib/tax/TaxSettingsService";
 import { computeTax, findRate } from "@/lib/tax/taxConfig";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { InventoryService } from "@/lib/services/InventoryService";
+import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { pktDateString } from "@/lib/pktTime";
 
 export async function GET(req: NextRequest) {
@@ -34,6 +35,16 @@ export async function GET(req: NextRequest) {
           reorderLevel: true,
         },
       });
+
+      // Warehouse stock shown at the counter is LEDGER-DERIVED (FIX-ALL
+      // #1): the counter is a cache, the ledger is the truth. The raw
+      // counter rides along as counterStockQuantity.
+      const ledgerBalances = await InventoryService.ledgerBalances(prisma, products.map((p) => p.id));
+      const productsWithLedgerStock = products.map((p) => ({
+        ...p,
+        counterStockQuantity: p.stockQuantity,
+        stockQuantity: ledgerBalances.get(p.id) ?? 0,
+      }));
 
       // 2. Fetch customer directory for counter selector
       const customers = await prisma.customer.findMany({
@@ -69,7 +80,7 @@ export async function GET(req: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        products,
+        products: productsWithLedgerStock,
         customers,
         activeSession,
         recentSales,
@@ -124,7 +135,15 @@ export async function GET(req: NextRequest) {
   }
 }
 
+// Client-supplied idempotency (FIX-ALL #7): checkout and refund honour an
+// Idempotency-Key header — a replayed request returns the original result
+// instead of selling / refunding twice.
 export async function POST(req: NextRequest) {
+  const action = await peekBodyAction(req);
+  return withClientIdempotency(req, `POST /api/pos:${action || "unknown"}`, null, () => postPos(req));
+}
+
+async function postPos(req: NextRequest) {
   try {
     const body = await req.json();
     const { action } = body;
@@ -166,6 +185,11 @@ export async function POST(req: NextRequest) {
       // Step 1: Validate quantities and price every line from the authoritative
       // product catalog. Client-provided prices are display data, not a trust boundary.
       const normalizedQuantities = new Map<string, number>();
+      // Per-line discounts (FIX-ALL #6): a cart line may carry discountAmount
+      // (PKR off that line) or discountPercent. Raw per-submitted-line values
+      // are collected here and priced once the catalog prices are known.
+      const rawLineDiscounts = new Map<string, Array<{ quantity: number; discountAmount?: any; discountPercent?: any }>>();
+      let anyLineDiscount = false;
       for (const item of items) {
         if (typeof item?.productId !== "string" || !item.productId) {
           return NextResponse.json({ error: "Every cart item must reference a product" }, { status: 400 });
@@ -175,6 +199,12 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: "Each item must have a valid quantity greater than zero" }, { status: 400 });
         }
         normalizedQuantities.set(item.productId, (normalizedQuantities.get(item.productId) || 0) + quantity);
+        if (item.discountAmount !== undefined || item.discountPercent !== undefined) {
+          anyLineDiscount = true;
+          const list = rawLineDiscounts.get(item.productId) || [];
+          list.push({ quantity, discountAmount: item.discountAmount, discountPercent: item.discountPercent });
+          rawLineDiscounts.set(item.productId, list);
+        }
       }
 
       const products = await prisma.product.findMany({
@@ -192,6 +222,7 @@ export async function POST(req: NextRequest) {
         productId,
         quantity,
         unitPrice: Number(productById.get(productId)!.unitPrice),
+        discountAmount: 0,
       }));
 
       let calculatedSubtotal = 0;
@@ -203,7 +234,83 @@ export async function POST(req: NextRequest) {
       }
       calculatedSubtotal = Math.round(calculatedSubtotal * 100) / 100;
 
-      const numDiscount = Math.max(0, Math.min(Number(discountAmount) || 0, calculatedSubtotal));
+      // Price the per-line discounts from catalog prices (never trust a
+      // client-computed line total): percent applies to the line gross,
+      // amount is taken as-is; each is capped at its line gross.
+      if (anyLineDiscount) {
+        for (const item of normalizedItems) {
+          const raws = rawLineDiscounts.get(item.productId);
+          if (!raws) continue;
+          let d = 0;
+          for (const raw of raws) {
+            const rawLineGross = raw.quantity * item.unitPrice;
+            if (raw.discountPercent !== undefined && raw.discountPercent !== null && raw.discountPercent !== "") {
+              const pct = Number(raw.discountPercent);
+              if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+                return NextResponse.json({ error: "Line discount percent must be between 0 and 100" }, { status: 400 });
+              }
+              d += (rawLineGross * pct) / 100;
+            } else {
+              const amt = Number(raw.discountAmount) || 0;
+              if (!Number.isFinite(amt) || amt < 0) {
+                return NextResponse.json({ error: "Line discount amount cannot be negative" }, { status: 400 });
+              }
+              d += amt;
+            }
+          }
+          item.discountAmount = Math.round(Math.min(d, item.quantity * item.unitPrice) * 100) / 100;
+        }
+      }
+
+      const lineDiscountTotal = Math.round(normalizedItems.reduce((s, it) => s + it.discountAmount, 0) * 100) / 100;
+      // Discount composition (FIX-ALL #6): the ERP POS cart sends per-line
+      // discounts AND a sale-level total that additionally includes an
+      // order-level discount. So: per-line discounts are authoritative for
+      // their lines; any sale-level amount ABOVE the line sum is an
+      // order-level discount, distributed pro-rata over the lines' NET
+      // (gross − line discount) so no line's total discount exceeds its
+      // gross. A client sending only the legacy sale-level field gets the
+      // same distribution over gross. Every line row ends up carrying its
+      // full share of the sale discount.
+      const saleLevelDiscount = Math.max(0, Math.min(Number(discountAmount) || 0, calculatedSubtotal));
+      let numDiscount: number;
+      if (anyLineDiscount) {
+        const orderLevel = Math.max(0, Math.round((saleLevelDiscount - lineDiscountTotal) * 100) / 100);
+        numDiscount = Math.min(calculatedSubtotal, Math.round((lineDiscountTotal + orderLevel) * 100) / 100);
+        if (orderLevel > 0) {
+          const netBasis = normalizedItems.reduce((s, it) => s + (it.quantity * it.unitPrice - it.discountAmount), 0);
+          if (netBasis > 0) {
+            let allocated = 0;
+            const eligible = normalizedItems.filter((it) => it.quantity * it.unitPrice - it.discountAmount > 0);
+            eligible.forEach((item, idx) => {
+              const net = item.quantity * item.unitPrice - item.discountAmount;
+              if (idx === eligible.length - 1) {
+                // Last eligible line absorbs the rounding remainder,
+                // capped at its net so its discount never exceeds its gross.
+                const absorb = Math.min(net, Math.round((orderLevel - allocated) * 100) / 100);
+                item.discountAmount = Math.round((item.discountAmount + absorb) * 100) / 100;
+              } else {
+                const share = Math.round((net / netBasis) * orderLevel * 100) / 100;
+                item.discountAmount = Math.round((item.discountAmount + share) * 100) / 100;
+                allocated += share;
+              }
+            });
+          }
+        }
+      } else {
+        numDiscount = saleLevelDiscount;
+        if (numDiscount > 0 && calculatedSubtotal > 0) {
+          let allocated = 0;
+          normalizedItems.forEach((item, idx) => {
+            if (idx === normalizedItems.length - 1) {
+              item.discountAmount = Math.round((numDiscount - allocated) * 100) / 100;
+            } else {
+              item.discountAmount = Math.round(((item.quantity * item.unitPrice) / calculatedSubtotal) * numDiscount * 100) / 100;
+              allocated += item.discountAmount;
+            }
+          });
+        }
+      }
       // Tax is worked out here from Settings > Taxes (the client's figure is only a preview).
       const { rates: taxRates, policy: taxPolicy } = await TaxSettingsService.load();
       const posRate = taxPolicy.pos.rateCode
@@ -302,8 +409,18 @@ export async function POST(req: NextRequest) {
           AccountMappingService.resolveAccount({ transactionType: "pos_inventory_asset" }),
         ]);
       void inventoryAccount;
-      // Discount is shown gross: revenue at list price, discount debited to 4100 Discounts Allowed.
-      const discountAccount = numDiscount > 0 ? await AccountMappingService.resolveAccount({ transactionType: "job_revenue_discount" }) : null;
+      // Discount is shown gross: revenue at list price, discount debited to
+      // the POS discount account. FIX-ALL #6: the discount total posts
+      // through the dedicated `pos_discount` mapping; when that is not
+      // configured it falls back to the job discounts-allowed mapping, and
+      // when neither is mapped the sale STILL completes — the discount is
+      // recorded on the sale and revenue is posted net (no discount lines),
+      // never a 500.
+      const discountAccount =
+        numDiscount > 0
+          ? (await AccountMappingService.resolveAccountOptional({ transactionType: "pos_discount" })) ||
+            (await AccountMappingService.resolveAccountOptional({ transactionType: "job_revenue_discount" }))
+          : null;
       // COGS credits the stock account each product sits in (1210 direct-sale goods, else 1200).
       const stockAccountByProduct = new Map<string, string>();
       for (const item of normalizedItems) {
@@ -316,18 +433,17 @@ export async function POST(req: NextRequest) {
         let costSum = 0;
         const costByStockAccount = new Map<string, number>();
 
-        for (const item of normalizedItems) {
+        // Claims run in productId order so concurrent checkouts lock
+        // product rows in a deterministic order. Availability is decided
+        // on the LEDGER balance (FIX-ALL #1) inside claimStockOut.
+        for (const item of [...normalizedItems].sort((a, b) => a.productId.localeCompare(b.productId))) {
           const qty = Number(item.quantity);
-          const decremented = await tx.product.updateMany({
-            where: { id: item.productId, stockQuantity: { gte: qty } },
-            data: { stockQuantity: { decrement: qty } },
-          });
-          if (decremented.count === 0) {
-            const current = await tx.product.findUnique({ where: { id: item.productId } });
-            throw new Error(
-              `Insufficient stock for '${current?.name || item.productId}'. Available: ${current?.stockQuantity ?? 0}, Requested: ${qty}`
-            );
-          }
+          await InventoryService.claimStockOut(
+            tx,
+            item.productId,
+            qty,
+            `POS sale item '${productById.get(item.productId)?.name || item.productId}'`
+          );
           const lineCost = (Number(productById.get(item.productId)?.costPrice) || 0) * qty;
           costSum += lineCost;
           const sa = stockAccountByProduct.get(item.productId)!;
@@ -361,6 +477,7 @@ export async function POST(req: NextRequest) {
                 productId: it.productId,
                 quantity: it.quantity,
                 unitPrice: it.unitPrice,
+                discountAmount: it.discountAmount,
               })),
             },
           },

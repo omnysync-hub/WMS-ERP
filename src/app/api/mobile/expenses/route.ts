@@ -136,7 +136,7 @@ export async function POST(req: NextRequest) {
           },
         ],
       },
-      select: { id: true, jobNumber: true },
+      select: { id: true, jobNumber: true, status: true, finalizedAt: true },
       orderBy: { createdAt: "asc" },
     });
 
@@ -159,22 +159,29 @@ export async function POST(req: NextRequest) {
     const cleanNote = note || `${category} expense`;
     const primaryReceiptUrl = photosCheck.values[0] || null;
     const claims = await prisma.$transaction(
-      jobs.map((job, index) =>
-        prisma.jobExpenseClaim.create({
+      jobs.map((job, index) => {
+        // Late-adjustment path (FIX-ALL #4a): an allocation landing on an
+        // already-FINALIZED/Verified job is a late adjustment — labelled,
+        // and unpayable until a manager approves it.
+        const isLateAdjustment = Boolean(
+          job.finalizedAt || job.status === "Finalized" || job.status === "Verified"
+        );
+        return prisma.jobExpenseClaim.create({
           data: {
             jobId: job.id,
             technicianId,
             amount: (baseCents + (index < extraCents ? 1 : 0)) / 100,
             category,
             allocationGroupId,
-            note: cleanNote,
+            note: isLateAdjustment ? `[Late adjustment — job already finalized] ${cleanNote}` : cleanNote,
             receiptUrl: primaryReceiptUrl,
             receiptUrls: photosCheck.values,
             status: "pending",
+            lateAdjustment: isLateAdjustment,
             expenseDate: day.value,
           },
-        })
-      )
+        });
+      })
     );
 
     // The manual claim replaces the day's auto Food/Fuel amount for this

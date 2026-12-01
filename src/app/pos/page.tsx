@@ -1623,10 +1623,13 @@ export default function PosTerminalPage() {
                   <div key={i} className="text-[11px] leading-tight">
                     <div className="flex justify-between">
                       <span className="font-bold">{it.product?.name || "Part"}</span>
-                      <span>{formatCurrency(it.quantity * it.unitPrice)}</span>
+                      <span>{formatCurrency(it.quantity * it.unitPrice - (Number(it.discountAmount) || 0))}</span>
                     </div>
                     <div className="text-[10px] text-[#71717A]">
                       {it.quantity} x {formatCurrency(it.unitPrice)}
+                      {Number(it.discountAmount) > 0 && (
+                        <span className="text-rose-600"> — discount -{formatCurrency(it.discountAmount)}</span>
+                      )}
                     </div>
                   </div>
                 ))}

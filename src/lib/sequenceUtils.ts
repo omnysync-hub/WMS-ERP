@@ -90,6 +90,11 @@ export async function generateSupplierPaymentNumber(db: Db = prisma): Promise<st
   return generateCode("SPAY", "supplierPayment", "paymentNumber", 4, db);
 }
 
+/** Branch stock transfer number (StockTransfer.transferNumber, TRF-YYYY-NNNN). */
+export async function generateTransferNumber(db: Db = prisma): Promise<string> {
+  return generateCode("TRF", "stockTransfer", "transferNumber", 4, db);
+}
+
 export async function generateProjectCode(): Promise<string> {
   // The Project model's code field is `projectNumber` (unique). Passing
   // "projectCode" here made every project creation fail with a Prisma

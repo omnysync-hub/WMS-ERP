@@ -110,16 +110,32 @@ export async function POST(
       }
     }
 
+    // Late-adjustment path (FIX-ALL #4a): a claim filed against an
+    // already-FINALIZED/Verified job is a late adjustment — it is labelled
+    // as such and stays unpayable until a manager approves it
+    // (JobsService.approveLateExpenseClaim). Clearance then posts GL with
+    // the same per-category mapping as a normal claim.
+    const jobState = await prisma.job.findUnique({
+      where: { id: params.id },
+      select: { status: true, finalizedAt: true },
+    });
+    const isLateAdjustment = Boolean(
+      jobState?.finalizedAt || jobState?.status === "Finalized" || jobState?.status === "Verified"
+    );
+
     const claim = await prisma.jobExpenseClaim.create({
       data: {
         jobId: params.id,
         technicianId: techId,
         amount: numericAmount,
-        note: cleanNote || "Job expense",
+        note: isLateAdjustment
+          ? `[Late adjustment — job already finalized] ${cleanNote || "Job expense"}`
+          : cleanNote || "Job expense",
         category: cleanCategory,
         receiptUrl: receipt.values[0] || null,
         receiptUrls: receipt.values,
         status: "pending",
+        lateAdjustment: isLateAdjustment,
         // Desk-entered claims belong to the day they are logged (PKT);
         // the stamp lets AutoExpenseService match them as manual
         // Food/Fuel replacements for that day's auto expenses.

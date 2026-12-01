@@ -300,15 +300,10 @@ export class ReturnsService {
           const product = await tx.product.findUnique({ where: { id: l.productId } });
           if (!product) throw new Error(`Product ${l.productId} not found.`);
           const qty = Number(l.quantity);
-          // Conditional claim: the old read-check-then-decrement let two
-          // concurrent debit notes both pass the stock check.
-          const claimed = await tx.product.updateMany({
-            where: { id: product.id, stockQuantity: { gte: qty } },
-            data: { stockQuantity: { decrement: qty } },
-          });
-          if (claimed.count === 0) {
-            throw new Error(`Only ${product.stockQuantity} ${product.unit} of ${product.name} in stock; cannot return ${qty}.`);
-          }
+          // Availability decided on the LEDGER balance under a row lock
+          // (FIX-ALL #1 — the old counter claim let a drifted counter
+          // decide what could be returned to the supplier).
+          await InventoryService.claimStockOut(tx, product.id, qty, `purchase return of '${product.name}'`);
           await tx.stockLedger.create({
             data: { productId: product.id, qty, direction: "out", refType: "purchase_return", refId: bill?.id || vendor.id, notes: `${dnNumber}: ${params.reason.trim()}` },
           });

@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { actorHasPermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import { workshopParticipantGate } from "@/lib/auth/workshopGate";
+import { InventoryService } from "@/lib/services/InventoryService";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -65,13 +66,21 @@ export async function GET(req: NextRequest) {
       }),
     ]);
 
+    // Product stock in the pick-lists is LEDGER-DERIVED (FIX-ALL #1).
+    const ledgerBalances = await InventoryService.ledgerBalances(prisma, products.map((p: any) => p.id));
+    const productsWithLedgerStock = products.map((p: any) => ({
+      ...p,
+      counterStockQuantity: p.stockQuantity,
+      stockQuantity: ledgerBalances.get(p.id) ?? 0,
+    }));
+
     return NextResponse.json({
       success: true,
       data: {
         staff,
         products: canViewCosts
-          ? products
-          : products.map(({ costPrice: _costPrice, ...rest }) => rest),
+          ? productsWithLedgerStock
+          : productsWithLedgerStock.map(({ costPrice: _costPrice, ...rest }) => rest),
         customers: customers.map((c) => ({
           id: c.id,
           name: c.name,

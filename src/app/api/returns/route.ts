@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { ReturnsService } from "@/lib/services/ReturnsService";
+import { InventoryService } from "@/lib/services/InventoryService";
 
 export async function GET(req: NextRequest) {
   try {
@@ -32,7 +33,14 @@ export async function GET(req: NextRequest) {
         }),
         prisma.vendor.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }),
       ]);
-      return NextResponse.json({ success: true, invoices, supplierBills, products, vendors });
+      // Product stock in the pick-lists is LEDGER-DERIVED (FIX-ALL #1).
+      const ledgerBalances = await InventoryService.ledgerBalances(prisma, products.map((p: any) => p.id));
+      const productsWithLedgerStock = products.map((p: any) => ({
+        ...p,
+        counterStockQuantity: p.stockQuantity,
+        stockQuantity: ledgerBalances.get(p.id) ?? 0,
+      }));
+      return NextResponse.json({ success: true, invoices, supplierBills, products: productsWithLedgerStock, vendors });
     }
     const type = searchParams.get("type"); // "sales" or "purchase"
     const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "50", 10)));

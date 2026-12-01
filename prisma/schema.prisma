@@ -218,6 +218,13 @@ model Job {
   paymentCollectionMode String                   @default("technician")
   discountAmount        Float                    @default(0)
   discountReason        String?
+  /// Feedback finalize gate (FIX-ALL #3, 2026-12-01): finalize is blocked
+  /// until customer feedback is recorded for the job, unless a manager/admin
+  /// records an override here — reason is MANDATORY, the override is
+  /// audit-logged and shown on the job.
+  feedbackOverrideBy     String?
+  feedbackOverrideAt     DateTime?
+  feedbackOverrideReason String?
   qualityFlag           String? // clean, disputed
   verifiedChecklist     String? // JSON of checked items
   createdAt             DateTime                 @default(now())
@@ -233,6 +240,7 @@ model Job {
   locationPings         TechnicianLocationPing[]
   assignments           JobAssignment[]
   discountRequests      JobDiscountRequest[]
+  rateChangeRequests    JobRateChangeRequest[]
 }
 
 /// Technician (mobile) discount request -> manager/accountant approval (jobs.approve_discount).
@@ -268,6 +276,38 @@ model JobItem {
   quantityPlanned Float
   quantityActual  Float?
   unitRate        Float
+
+  rateChangeRequests JobRateChangeRequest[]
+}
+
+/// Technician-proposed rate change for one job service line (FIX-ALL #8,
+/// 2026-12-01). Finish-screen rates stay READ-ONLY (office-set rates are the
+/// billing truth); a technician may PROPOSE a different rate with a note.
+/// Office approve applies the proposed rate to the JobItem.unitRate snapshot
+/// through JobsService.decideRateChangeRequest; reject leaves billing
+/// untouched. Every transition is audit-logged.
+model JobRateChangeRequest {
+  id              String    @id @default(uuid())
+  jobId           String
+  job             Job       @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  jobItemId       String
+  jobItem         JobItem   @relation(fields: [jobItemId], references: [id], onDelete: Cascade)
+  /// Description snapshot at proposal time (the line may be edited later).
+  itemDescription String
+  currentRate     Float
+  proposedRate    Float
+  note            String
+  status          String    @default("pending") // pending, approved, rejected, cancelled
+  requestedById   String?
+  requestedByName String
+  decidedBy       String?
+  decidedAt       DateTime?
+  decisionNote    String?
+  createdAt       DateTime  @default(now())
+
+  @@index([jobId, status])
+  @@index([status])
+  @@index([jobItemId])
 }
 
 model JobStatusHistory {
@@ -342,8 +382,20 @@ model JobExpenseClaim {
   allocationGroupId String?
   receiptUrl        String?
   receiptUrls       String[]  @default([])
-  status            String    @default("pending") // pending, paid
+  status            String    @default("pending") // pending, paid, voided
   paidAt            DateTime?
+  /// Late-adjustment path (FIX-ALL #4, 2026-12-01): a claim filed against an
+  /// already-FINALIZED/Verified job is a late adjustment. It cannot be
+  /// cleared until a manager approves it (approvedBy/approvedAt set by
+  /// JobsService.approveLateExpenseClaim); GL posting on clearance uses the
+  /// same per-category mapping as a normal claim.
+  lateAdjustment    Boolean   @default(false)
+  approvedBy        String?
+  approvedAt        DateTime?
+  /// Set when the claim was voided (job cancelled, or office void action).
+  voidedBy          String?
+  voidedAt          DateTime?
+  voidReason        String?
   accruedAt         DateTime? // set when carried forward at hisaab: expensed Dr category / Cr 2100
   createdAt         DateTime  @default(now())
   /// Auto-expense provenance (2026-11-30 client batch): NULL for manual claims.
@@ -418,6 +470,7 @@ model Product {
   forDirectSale        Boolean                   @default(false) // stock held for POS/direct sale -> 1210
   reorderLevel         Float                     @default(5)
   stockEntries         StockLedger[]
+  stockTransfers       StockTransfer[]
   prItems              PurchaseRequisitionItem[]
   poItems              PurchaseOrderItem[]
   grnItems             GoodsReceiptItem[]
@@ -438,6 +491,68 @@ model StockLedger {
   refId     String?
   notes     String?
   createdAt DateTime @default(now())
+}
+
+/// Branch stock transfer with a RECEIVING leg (FIX-ALL #2, 2026-12-01).
+/// Dispatch (the existing branch_transfer action) decrements warehouse stock,
+/// writes the StockLedger OUT row and posts Dr Stock-in-Transit / Cr Stock,
+/// and creates this record in status "in_transit". Receiving confirms the
+/// ACTUAL quantities: only then is the destination credited (counter + ledger
+/// IN row) and the in-transit GL relieved for the received value. A short
+/// receipt closed as lost records discrepancyQty/discrepancyNote and posts
+/// the missing value to the stock-adjustment expense — discrepancies are
+/// recorded, never silently absorbed.
+model StockTransfer {
+  id               String    @id @default(uuid())
+  transferNumber   String    @unique // TRF-YYYY-NNNN (PKT year)
+  productId        String
+  product          Product   @relation(fields: [productId], references: [id])
+  quantitySent     Float
+  quantityReceived Float     @default(0)
+  fromBranch       String    @default("Central Warehouse")
+  toBranch         String    @default("Branch Depot")
+  challanNumber    String?
+  status           String    @default("in_transit") // in_transit, partially_received, received
+  sentBy           String
+  sentAt           DateTime  @default(now())
+  receivedBy       String?
+  lastReceivedAt   DateTime?
+  /// Units confirmed lost/damaged in transit when a short transfer is closed.
+  discrepancyQty   Float     @default(0)
+  discrepancyNote  String?
+  closedShortBy    String?
+  closedShortAt    DateTime?
+  notes            String?
+  /// StockLedger row ids of the dispatch OUT row and receipt IN rows.
+  dispatchLedgerId String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @default(now()) @updatedAt
+
+  @@index([status])
+  @@index([productId])
+}
+
+/// Client-supplied idempotency for money/stock POST endpoints (FIX-ALL #7,
+/// 2026-12-01). When a request carries an `Idempotency-Key` header, the first
+/// execution stores its response here under (endpoint, key); a replay with
+/// the same key returns the stored response WITHOUT re-executing, so a
+/// retried settle / clearance / sale / payment can never post twice.
+/// Server-generated idempotency keys (posting-engine keys) are unaffected.
+model IdempotencyRecord {
+  id           String   @id @default(uuid())
+  endpoint     String // e.g. "POST /api/pos:checkout"
+  key          String
+  actorId      String?
+  /// "in_progress" while the first request runs; "completed" once stored.
+  status       String   @default("in_progress")
+  responseStatus Int?
+  /// JSON body of the original response, replayed verbatim.
+  responseBody String?
+  createdAt    DateTime @default(now())
+  completedAt  DateTime?
+
+  @@unique([endpoint, key])
+  @@index([createdAt])
 }
 
 model PurchaseRequisition {
@@ -758,6 +873,11 @@ model PosSaleItem {
   product   Product @relation(fields: [productId], references: [id])
   quantity  Float
   unitPrice Float
+  /// Per-line discount (FIX-ALL #6, 2026-12-01): PKR amount discounted off
+  /// THIS line (pre-tax, same basis as job discounts). The sale-level
+  /// PosSale.discountAmount stays the sum of the line discounts; the total
+  /// posts through the `pos_discount` account mapping.
+  discountAmount Float @default(0)
 }
 
 model PosRegisterSession {
@@ -1519,6 +1639,10 @@ model FeedbackCall {
   calledAt     DateTime  @default(now())
   outcome      String // approved, disapproved, no_answer, rescheduled
   remarks      String?
+  /// Customer's 1–5 star rating for the job, when the customer gives one
+  /// (FIX-ALL #9, 2026-12-01). Technician ratings are the REAL average of
+  /// these over the technician's jobs — never a formula.
+  rating       Int?
   followUpDate DateTime?
   createdAt    DateTime  @default(now())
 }

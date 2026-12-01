@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { JobsService } from "@/lib/services/JobsService";
+import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { CustomerReceiptService, type ReceiptMode } from "@/lib/services/CustomerReceiptService";
 import { AuditService } from "@/lib/services/AuditService";
 import {
@@ -1763,7 +1764,18 @@ const ACCOUNTS_ACTION_PERMISSION: Record<string, string> = {
   reject_item_discount: "jobs.approve_discount",
 };
 
+// Client-supplied idempotency (FIX-ALL #7): customer receipts honour an
+// Idempotency-Key header — a replay returns the original receipt instead
+// of recording the payment twice.
 export async function POST(req: NextRequest) {
+  const action = await peekBodyAction(req);
+  if (action === "record_customer_payment") {
+    return withClientIdempotency(req, "POST /api/accounts:record_customer_payment", null, () => postAccounts(req));
+  }
+  return postAccounts(req);
+}
+
+async function postAccounts(req: NextRequest) {
   try {
     const gate = requirePermission(req, "accounts.general_ledger");
     if (gate.error) return gate.error;

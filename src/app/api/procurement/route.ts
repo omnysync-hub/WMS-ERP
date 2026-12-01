@@ -11,6 +11,8 @@ export const dynamic = "force-dynamic";
  */
 import { NextRequest, NextResponse } from "next/server";
 import { ProcurementService } from "@/lib/services/ProcurementService";
+import { InventoryService } from "@/lib/services/InventoryService";
+import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { prisma } from "@/lib/prisma";
 import {
   requireProcurementPermission,
@@ -186,9 +188,18 @@ export async function GET(req: NextRequest) {
       }),
     ]);
 
+    // Product stock shown for ordering decisions is LEDGER-DERIVED
+    // (FIX-ALL #1); the counter rides along as counterStockQuantity.
+    const ledgerBalances = await InventoryService.ledgerBalances(prisma, products.map((p: any) => p.id));
+    const productsWithLedgerStock = products.map((p: any) => ({
+      ...p,
+      counterStockQuantity: p.stockQuantity,
+      stockQuantity: ledgerBalances.get(p.id) ?? 0,
+    }));
+
     const safeProducts = canViewCosts
-      ? products
-      : products.map((p) => ({ ...p, costPrice: null }));
+      ? productsWithLedgerStock
+      : productsWithLedgerStock.map((p: any) => ({ ...p, costPrice: null }));
 
     return NextResponse.json({
       vendors,
@@ -250,7 +261,18 @@ function maskInvoiceCosts(invoices: any[]) {
   }));
 }
 
+// Client-supplied idempotency (FIX-ALL #7): vendor payments honour an
+// Idempotency-Key header — a replay returns the original payment instead
+// of paying the bill twice.
 export async function POST(req: NextRequest) {
+  const action = await peekBodyAction(req);
+  if (action === "record_payment") {
+    return withClientIdempotency(req, "POST /api/procurement:record_payment", null, () => postProcurement(req));
+  }
+  return postProcurement(req);
+}
+
+async function postProcurement(req: NextRequest) {
   try {
     const body = await req.json();
     const { action, ...payload } = body;
