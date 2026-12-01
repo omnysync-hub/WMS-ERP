@@ -355,55 +355,73 @@ export class WorkshopService {
       throw new Error(`Cannot issue material for Job Card in status "${req.jobCard.status}".`);
     }
 
-    const qty = Math.max(0.01, Number(issuedQty) || 0);
-
-    // If product is linked to ERP warehouse inventory, check stock and record out movement
-    let effectiveCost = req.unitCost;
-    if (req.productId) {
-      const prod = await prisma.product.findUnique({ where: { id: req.productId } });
-      if (prod) {
-        effectiveCost = prod.costPrice > 0 ? prod.costPrice : prod.unitPrice || effectiveCost;
-
-        if (prod.stockQuantity < qty) {
-          throw new Error(
-            `Insufficient warehouse stock for '${prod.name}'. Available: ${prod.stockQuantity} ${prod.unit}, Requested Issue: ${qty} ${prod.unit}`
-          );
-        }
-
-        // Deduct from ERP Product Stock
-        await prisma.product.update({
-          where: { id: prod.id },
-          data: { stockQuantity: { decrement: qty } },
-        });
-
-        // Record stock ledger out
-        await prisma.stockLedger.create({
-          data: {
-            productId: prod.id,
-            qty,
-            direction: "out",
-            refType: "workshop_consumption",
-            refId: req.jobCard.jobNumber,
-          },
-        });
-      }
+    // A non-positive issue used to be clamped UP to 0.01 by Math.max —
+    // phantom stock-outs of material nobody asked for. Reject it instead.
+    const qty = Number(issuedQty);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new Error("Issued quantity must be greater than zero.");
+    }
+    // Never issue beyond what the requisition asked for.
+    if ((req.issuedQty || 0) + qty > (req.requestedQty || 0) + 1e-9) {
+      throw new Error(
+        `Cannot issue ${qty} ${req.unit}: only ${Math.max(0, (req.requestedQty || 0) - (req.issuedQty || 0))} of the requested ${req.requestedQty} ${req.unit} remain unissued.`
+      );
     }
 
-    const newIssuedQty = (req.issuedQty || 0) + qty;
-    const netUsed = Math.max(0, newIssuedQty - (req.returnedQty || 0));
-    const totalCost = Math.round(netUsed * effectiveCost * 100) / 100;
+    // Stock decrement + ledger + requisition update in ONE transaction,
+    // with the stock claim and the requisition claim both conditional:
+    // previously these were separate awaits, so a failure mid-way (or two
+    // concurrent issues) left the counter, the ledger and the requisition
+    // disagreeing with each other.
+    const updated = await prisma.$transaction(async (tx) => {
+      let effectiveCost = req.unitCost;
+      if (req.productId) {
+        const prod = await tx.product.findUnique({ where: { id: req.productId } });
+        if (prod) {
+          effectiveCost = prod.costPrice > 0 ? prod.costPrice : prod.unitPrice || effectiveCost;
 
-    const updated = await prisma.workshopMaterialRequisition.update({
-      where: { id: requisitionId },
-      data: {
-        issuedQty: newIssuedQty,
-        unitCost: effectiveCost,
-        totalCost,
-        status: newIssuedQty >= req.requestedQty ? "issued" : "partially_issued",
-        issuedAt: new Date(),
-        issuedBy: storeKeeperName,
-      },
-    });
+          const claimed = await tx.product.updateMany({
+            where: { id: prod.id, stockQuantity: { gte: qty } },
+            data: { stockQuantity: { decrement: qty } },
+          });
+          if (claimed.count === 0) {
+            throw new Error(
+              `Insufficient warehouse stock for '${prod.name}'. Available: ${prod.stockQuantity} ${prod.unit}, Requested Issue: ${qty} ${prod.unit}`
+            );
+          }
+
+          await tx.stockLedger.create({
+            data: {
+              productId: prod.id,
+              qty,
+              direction: "out",
+              refType: "workshop_consumption",
+              refId: req.jobCard.jobNumber,
+            },
+          });
+        }
+      }
+
+      const newIssuedQty = Math.round(((req.issuedQty || 0) + qty) * 1000) / 1000;
+      const netUsed = Math.max(0, newIssuedQty - (req.returnedQty || 0));
+      const totalCost = Math.round(netUsed * effectiveCost * 100) / 100;
+
+      const flipped = await tx.workshopMaterialRequisition.updateMany({
+        where: { id: requisitionId, issuedQty: req.issuedQty },
+        data: {
+          issuedQty: newIssuedQty,
+          unitCost: effectiveCost,
+          totalCost,
+          status: newIssuedQty >= req.requestedQty ? "issued" : "partially_issued",
+          issuedAt: new Date(),
+          issuedBy: storeKeeperName,
+        },
+      });
+      if (flipped.count === 0) {
+        throw new Error("Requisition changed concurrently. Refresh and retry.");
+      }
+      return tx.workshopMaterialRequisition.findUnique({ where: { id: requisitionId } });
+    }, { maxWait: 10000, timeout: 30000 });
 
     // Recompute total job material cost
     await this.recalculateJobCost(req.jobCardId);
@@ -429,7 +447,11 @@ export class WorkshopService {
 
     if (!req) throw new Error("Material requisition item not found");
 
-    const returnQty = Math.max(0.01, Number(returnedQty) || 0);
+    // Same phantom-quantity clamp as issueMaterial had: reject <= 0.
+    const returnQty = Number(returnedQty);
+    if (!Number.isFinite(returnQty) || returnQty <= 0) {
+      throw new Error("Returned quantity must be greater than zero.");
+    }
 
     const availableToReturn = Math.max(0, req.issuedQty - (req.returnedQty || 0));
     if (returnQty > availableToReturn + 0.001) {
@@ -438,39 +460,46 @@ export class WorkshopService {
       );
     }
 
-    // Return to ERP inventory stock
-    if (req.productId) {
-      await prisma.product.update({
-        where: { id: req.productId },
-        data: { stockQuantity: { increment: returnQty } },
-      });
+    // Restock + ledger + requisition update atomically, with a conditional
+    // claim on the observed returnedQty (see issueMaterial).
+    const updated = await prisma.$transaction(async (tx) => {
+      if (req.productId) {
+        await tx.product.update({
+          where: { id: req.productId },
+          data: { stockQuantity: { increment: returnQty } },
+        });
 
-      await prisma.stockLedger.create({
+        await tx.stockLedger.create({
+          data: {
+            productId: req.productId,
+            qty: returnQty,
+            direction: "in",
+            refType: "workshop_return",
+            refId: req.jobCard.jobNumber,
+          },
+        });
+      }
+
+      const newReturnedQty = Math.round(((req.returnedQty || 0) + returnQty) * 1000) / 1000;
+      const netUsed = Math.max(0, req.issuedQty - newReturnedQty);
+      const totalCost = Math.round(netUsed * req.unitCost * 100) / 100;
+
+      const flipped = await tx.workshopMaterialRequisition.updateMany({
+        where: { id: requisitionId, returnedQty: req.returnedQty },
         data: {
-          productId: req.productId,
-          qty: returnQty,
-          direction: "in",
-          refType: "workshop_return",
-          refId: req.jobCard.jobNumber,
+          returnedQty: newReturnedQty,
+          totalCost,
+          status: netUsed === 0 ? "returned" : "reconciled",
+          returnedAt: new Date(),
+          returnedBy: storeKeeperName,
+          returnReason: returnReason.trim(),
         },
       });
-    }
-
-    const newReturnedQty = (req.returnedQty || 0) + returnQty;
-    const netUsed = Math.max(0, req.issuedQty - newReturnedQty);
-    const totalCost = Math.round(netUsed * req.unitCost * 100) / 100;
-
-    const updated = await prisma.workshopMaterialRequisition.update({
-      where: { id: requisitionId },
-      data: {
-        returnedQty: newReturnedQty,
-        totalCost,
-        status: netUsed === 0 ? "returned" : "reconciled",
-        returnedAt: new Date(),
-        returnedBy: storeKeeperName,
-        returnReason: returnReason.trim(),
-      },
-    });
+      if (flipped.count === 0) {
+        throw new Error("Requisition changed concurrently. Refresh and retry.");
+      }
+      return tx.workshopMaterialRequisition.findUnique({ where: { id: requisitionId } });
+    }, { maxWait: 10000, timeout: 30000 });
 
     await this.recalculateJobCost(req.jobCardId);
 
@@ -632,53 +661,74 @@ export class WorkshopService {
     });
     if (!scrap) throw new Error("Scrap record not found");
 
-    const saleAmount = Math.max(0, Number(data.saleAmount) || 0);
-
-    let journalId: string | null = null;
-
-    // Post to GL if sold for cash value
-    if (data.actionType === "sold" && saleAmount > 0) {
-      try {
-        const cashAccount = await AccountMappingService.resolveAccount({
-          transactionType: "pos_sale_cash",
-        });
-        const scrapIncomeAccount = await prisma.account.findFirst({
-          where: {
-            OR: [{ code: "42100" }, { code: "4200" }, { name: { contains: "Other Income", mode: "insensitive" } }],
-            isActive: true,
-          },
-        });
-
-        if (scrapIncomeAccount) {
-          const journal = await AccountsPostingService.post({
-            memo: `Workshop Scrap Sale (${scrap.workshopType.toUpperCase()} Job #${scrap.jobCard.jobNumber}): ${scrap.itemDescription} (${scrap.quantity} ${scrap.unit})`,
-            refType: "scrap_sale",
-            refId: scrap.id,
-            postedBy: managerName,
-            lines: [
-              { accountId: cashAccount.id, debit: saleAmount, credit: 0 },
-              { accountId: scrapIncomeAccount.id, debit: 0, credit: saleAmount },
-            ],
-          });
-          journalId = journal.id;
-        }
-      } catch (err) {
-        console.error("Could not post scrap sale journal:", err);
-      }
+    // A sold/disposed item can never be sold again: there was NO status
+    // check here, so the same scrap could be re-sold repeatedly.
+    if (scrap.status === "sold" || scrap.status === "disposed") {
+      throw new Error(`Scrap item '${scrap.itemDescription}' is already ${scrap.status}.`);
+    }
+    if (scrap.customerKept) {
+      throw new Error("This scrap item was retained by the customer and cannot be sold or disposed.");
     }
 
-    const updated = await prisma.workshopScrapItem.update({
-      where: { id: scrapId },
-      data: {
-        status: data.actionType === "sold" ? "sold" : "disposed",
-        disposalValue: saleAmount,
-        disposalNotes: data.disposalNotes?.trim() || null,
-        disposedAt: new Date(),
-        disposedBy: managerName,
-        approvedBy: managerName,
-        journalEntryId: journalId,
-      },
-    });
+    const saleAmount = Math.max(0, Number(data.saleAmount) || 0);
+
+    // Status flip + GL in ONE transaction, and GL failures PROPAGATE.
+    // Previously the journal was posted outside any transaction inside a
+    // try/catch that swallowed errors — and the income lookup
+    // (code 42100 / 4200 / name contains "Other Income") resolved to the
+    // level-2 GROUP account "Other Income" (code 42), which the posting
+    // engine rejects as a non-leaf. Net effect: EVERY scrap sale flipped
+    // the item to "sold" with journalEntryId null and posted NO income at
+    // all, silently. The income side now resolves through the
+    // `other_income` account mapping (a real level-4 revenue leaf), the
+    // cash side through `pos_sale_cash`, and the post carries an
+    // idempotency key so a retry can never double-post.
+    const updated = await prisma.$transaction(async (tx) => {
+      const flipped = await tx.workshopScrapItem.updateMany({
+        where: { id: scrapId, status: { notIn: ["sold", "disposed"] } },
+        data: {
+          status: data.actionType === "sold" ? "sold" : "disposed",
+          disposalValue: saleAmount,
+          disposalNotes: data.disposalNotes?.trim() || null,
+          disposedAt: new Date(),
+          disposedBy: managerName,
+          approvedBy: managerName,
+        },
+      });
+      if (flipped.count === 0) {
+        throw new Error(`Scrap item '${scrap.itemDescription}' was already sold or disposed.`);
+      }
+
+      let journalId: string | null = null;
+      if (data.actionType === "sold" && saleAmount > 0) {
+        const cashAccount = await AccountMappingService.resolveAccount({
+          transactionType: "pos_sale_cash",
+          prismaClient: tx,
+        });
+        const scrapIncomeAccount = await AccountMappingService.resolveAccount({
+          transactionType: "other_income",
+          prismaClient: tx,
+        });
+        const journal = await AccountsPostingService.post({
+          memo: `Workshop Scrap Sale (${scrap.workshopType.toUpperCase()} Job #${scrap.jobCard.jobNumber}): ${scrap.itemDescription} (${scrap.quantity} ${scrap.unit})`,
+          refType: "scrap_sale",
+          refId: scrap.id,
+          idempotencyKey: `scrap_sale:${scrap.id}`,
+          postedBy: managerName,
+          lines: [
+            { accountId: cashAccount.id, debit: saleAmount, credit: 0 },
+            { accountId: scrapIncomeAccount.id, debit: 0, credit: saleAmount },
+          ],
+          tx,
+        });
+        journalId = journal.id;
+        await tx.workshopScrapItem.update({
+          where: { id: scrapId },
+          data: { journalEntryId: journalId },
+        });
+      }
+      return tx.workshopScrapItem.findUnique({ where: { id: scrapId } });
+    }, { maxWait: 10000, timeout: 30000 });
 
     return updated;
   }

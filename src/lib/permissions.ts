@@ -39,6 +39,12 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         module: "jobs",
       },
       {
+        key: "jobs.create_customer",
+        label: "Create Customer Records",
+        description: "Allow creating customer master records (decoupled from job creation so front-desk / accounts roles can register customers without job intake rights)",
+        module: "jobs",
+      },
+      {
         key: "jobs.edit_job",
         label: "Edit Job & Appliance Details",
         description: "Allow editing customer contact, address, unit brand, model number, and Care-Of party",
@@ -690,6 +696,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_directory": true,
     "jobs.view_financials": true,
     "jobs.create_job": true,
+    "jobs.create_customer": true,
     "jobs.edit_job": true,
     "jobs.reassign_tech": false,
     "jobs.add_service": true,
@@ -781,6 +788,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_directory": true,
     "jobs.view_financials": false, // STRICTLY MASKED
     "jobs.create_job": false,
+    "jobs.create_customer": false,
     "jobs.edit_job": false,
     "jobs.reassign_tech": false,
     "jobs.add_service": false,
@@ -859,6 +867,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_directory": true,
     "jobs.view_financials": false,
     "jobs.create_job": true,
+    "jobs.create_customer": true,
     "jobs.edit_job": true,
     "jobs.reassign_tech": true,
     "jobs.add_service": false,
@@ -940,6 +949,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_directory": true,
     "jobs.view_financials": true,
     "jobs.create_job": false,
+    "jobs.create_customer": false,
     "jobs.edit_job": false,
     "jobs.reassign_tech": false,
     "jobs.add_service": false,
@@ -1016,6 +1026,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_directory": true,
     "jobs.view_financials": false,
     "jobs.create_job": true,
+    "jobs.create_customer": true,
     "jobs.edit_job": true,
     "jobs.reassign_tech": true,
     "jobs.add_service": false,
@@ -1197,6 +1208,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     ...ALL_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {}),
     // Can view all, but cannot create financial changes / procurement mutates
     "jobs.create_job": false,
+    "jobs.create_customer": false,
     "jobs.cancel_job": false,
     "jobs.verify": true,
     "jobs.accept": false,
@@ -1331,6 +1343,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     // Spec role 'Creator': job creation only.
     "jobs.view_directory": true,
     "jobs.create_job": true,
+    "jobs.create_customer": true,
   },
 };
 

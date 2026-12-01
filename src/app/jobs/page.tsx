@@ -37,6 +37,7 @@ import {
   ArrowDownLeft,
 } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
+import { pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
 
@@ -364,21 +365,24 @@ export default function JobsListPage() {
     }
 
     // Timeframe / Date filters (Today, This Week, Last Week, This Month, Last Month, This Quarter, This Year)
+    // Boundaries are PAKISTAN calendar days (the whole ERP runs on PKT):
+    // these used the browser's local timezone, so "today"/"this month"
+    // disagreed with every server-side PKT report for non-PKT browsers.
     if (selectedDateFilter && selectedDateFilter !== "all") {
       const jobTime = new Date(j.createdAt || j.jobDate || 0).getTime();
-      const now = new Date();
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-      const dayOfWeek = now.getDay();
-      const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek).getTime();
-      const startOfLastWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek - 7).getTime();
-      const endOfLastWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - dayOfWeek, 0, 0, 0, -1).getTime();
-      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-      const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
-      const endOfLastMonth = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59).getTime();
-      const startOfQuarter = new Date(now.getFullYear(), Math.floor(now.getMonth() / 3) * 3, 1).getTime();
-      const startOfYear = new Date(now.getFullYear(), 0, 1).getTime();
+      const { year, month, day, weekday } = pktParts(new Date());
+      const startOfToday = pktStartOfDay(year, month, day).getTime();
+      const dayOfWeek = weekday;
+      const startOfWeek = pktStartOfDay(year, month, day - dayOfWeek).getTime();
+      const startOfLastWeek = pktStartOfDay(year, month, day - dayOfWeek - 7).getTime();
+      const endOfLastWeek = pktStartOfDay(year, month, day - dayOfWeek).getTime() - 1;
+      const startOfMonth = pktStartOfDay(year, month, 1).getTime();
+      const startOfLastMonth = pktStartOfDay(year, month - 1, 1).getTime();
+      const endOfLastMonth = pktStartOfDay(year, month, 1).getTime() - 1;
+      const startOfQuarter = pktStartOfDay(year, Math.floor(month / 3) * 3, 1).getTime();
+      const startOfYear = pktStartOfDay(year, 0, 1).getTime();
 
-      const startOfYesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+      const startOfYesterday = pktStartOfDay(year, month, day - 1).getTime();
       if (selectedDateFilter === "yesterday" && (jobTime < startOfYesterday || jobTime >= startOfToday)) return false;
       if (selectedDateFilter === "today" && jobTime < startOfToday) return false;
       if (selectedDateFilter === "this_week" && jobTime < startOfWeek) return false;

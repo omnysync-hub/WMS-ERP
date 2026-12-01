@@ -368,7 +368,7 @@ export class JobReportService {
       where.jobType = filter.jobType;
     }
 
-    const [jobs, allProducts, allTechnicians] = await Promise.all([
+    const [jobs, allProducts, allTechnicians, allInvoices] = await Promise.all([
       prisma.job.findMany({
         where,
         include: {
@@ -403,7 +403,21 @@ export class JobReportService {
       prisma.employee.findMany({
         where: { role: "technician" },
       }).catch(() => []),
+      // Billed revenue is read from INVOICES (latest live invoice per job),
+      // never recomputed from job items — see the revenue block below.
+      prisma.invoice
+        .findMany({
+          where: { jobId: { not: null }, status: { not: "cancelled" } },
+          select: { jobId: true, amount: true, subtotal: true, discountAmount: true, taxAmount: true, createdAt: true },
+          orderBy: { createdAt: "desc" },
+        })
+        .catch(() => []),
     ]);
+
+    const invoiceByJobId = new Map<string, any>();
+    for (const inv of allInvoices as any[]) {
+      if (inv.jobId && !invoiceByJobId.has(inv.jobId)) invoiceByJobId.set(inv.jobId, inv);
+    }
 
     const productMap = new Map<string, any>();
     allProducts.forEach((p) => {
@@ -573,13 +587,24 @@ export class JobReportService {
         }
         focByCompany.set(companyName, agg);
       }
-      const discount = isFocJob ? 0 : job.discountAmount || 0;
-      const netBilled = isFocJob ? focReceived : Math.max(0, grossSubtotal - discount);
+      // Revenue only exists once a job is BILLED, and it is the invoice's
+      // own figures (gross/discount from the invoice snapshot; net = gross
+      // − discount, tax excluded since tax is a liability, not revenue).
+      // The old code added EVERY job's item subtotal — Created and
+      // in-progress jobs counted as earned revenue, at planned rates,
+      // with no tax awareness.
+      const jobInvoice = isFocJob ? null : invoiceByJobId.get(job.id) || null;
+      const invoiceGross = jobInvoice
+        ? jobInvoice.subtotal ?? Math.max(0, (jobInvoice.amount || 0) - (jobInvoice.taxAmount || 0) + (jobInvoice.discountAmount || 0))
+        : 0;
+      const invoiceDiscount = jobInvoice ? jobInvoice.discountAmount || 0 : 0;
+      const discount = isFocJob ? 0 : invoiceDiscount;
+      const netBilled = isFocJob ? focReceived : Math.max(0, invoiceGross - invoiceDiscount);
       if (isFocJob) {
         totalRevenue += focReceived;
-      } else {
-        totalRevenue += grossSubtotal;
-        totalDiscounts += discount;
+      } else if (jobInvoice) {
+        totalRevenue += invoiceGross;
+        totalDiscounts += invoiceDiscount;
       }
 
       // 3. Process Issued Materials & Stock Returns
@@ -587,15 +612,24 @@ export class JobReportService {
       let jobMaterialCost = 0;
 
       for (const req of job.inventoryRequests || []) {
+        // Resolve the product EXACTLY: the request's own productId first,
+        // then an exact name/SKU map hit. The old fallback — the first
+        // product whose name is CONTAINED in the request text — costed
+        // issues against whichever product happened to match first.
         const matchingProduct =
-          productMap.get(req.item.toLowerCase()) ||
-          allProducts.find((p) => req.item.toLowerCase().includes(p.name.toLowerCase()));
+          (req.productId ? productMap.get(req.productId) : undefined) ||
+          productMap.get(req.item.toLowerCase());
 
         const unitCost = matchingProduct?.costPrice || 0;
-        const qtyIssued = req.status === "issued" ? req.qtyRequested : 0;
+        // Actual issued quantity (partial issues count too) — the old code
+        // used the REQUESTED quantity, and only when the request was fully
+        // issued, so COGS was wrong in both directions.
+        const qtyIssued = Number(req.qtyIssued) || 0;
 
-        const returnEntries = (job.stockReturns || []).filter(
-          (sr) => sr.item.toLowerCase() === req.item.toLowerCase()
+        const returnEntries = (job.stockReturns || []).filter((sr) =>
+          matchingProduct && sr.productId
+            ? sr.productId === matchingProduct.id
+            : sr.item.toLowerCase() === req.item.toLowerCase()
         );
         const qtyReturned = returnEntries.reduce((acc, r) => acc + r.qtyReturned, 0);
         const netConsumed = Math.max(0, qtyIssued - qtyReturned);

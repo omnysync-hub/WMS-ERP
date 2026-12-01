@@ -1119,10 +1119,27 @@ export class ProcurementService {
     }
 
     // Pre-validate all lines for over-receive before any mutations
+    const seenPoItemIds = new Set<string>();
     for (const item of data.items) {
       const poItem = po.items.find((pi) => pi.id === item.poItemId);
       if (!poItem) {
         throw new Error(`GRN line '${item.poItemId || "(missing)"}' does not belong to PO ${po.poNumber}.`);
+      }
+      // Duplicate lines for the same PO item each passed the remaining
+      // check individually while their SUM over-received (the in-tx
+      // re-check reads the same pre-increment snapshot per line). One
+      // GRN line per PO item, always.
+      if (seenPoItemIds.has(poItem.id)) {
+        throw new Error(`Duplicate GRN lines for PO item '${poItem.description || poItem.itemCode || poItem.id}'. Combine them into one line.`);
+      }
+      seenPoItemIds.add(poItem.id);
+      // The stocked product is the PO LINE's product: a caller-supplied
+      // productId previously overrode it, so stock landed in a different
+      // product than the one ordered while the PO line was marked received.
+      if (item.productId && poItem.productId && item.productId !== poItem.productId) {
+        throw new Error(
+          `GRN line product does not match the PO line's product for '${poItem.description || poItem.itemCode || poItem.id}'. Receive the product that was ordered.`
+        );
       }
       const qtyRec = Number(item.quantityReceived);
       if (!Number.isFinite(qtyRec) || qtyRec <= 0) {
@@ -1159,7 +1176,9 @@ export class ProcurementService {
 
     for (const item of data.items) {
       const poItem = po.items.find((pi) => pi.id === item.poItemId);
-      const pId = item.productId || poItem?.productId;
+      // PO line's product wins; a caller productId is only a link for
+      // PO lines that carry no product of their own.
+      const pId = poItem?.productId || item.productId;
       const unitCost = poItem?.unitCost || 0;
 
       const qtyRec = Number(item.quantityReceived);
@@ -1389,6 +1408,11 @@ export class ProcurementService {
     const allGrnItems = grnList.flatMap((g) => g.items);
 
     const invoiceItemsData: any[] = [];
+    // PO quantityInvoiced increments are COLLECTED here and applied inside
+    // the create transaction below — they previously ran during this loop,
+    // outside any transaction, so a bill that failed afterwards (or a
+    // duplicate submission) left PO lines marked invoiced with no bill.
+    const poInvoicedIncrements: Array<{ id: string; qty: number }> = [];
 
     // Discount math (validates percent 0-100 and fixed amount <= subtotal) — throws before any write
     // Settings > Taxes: optionally work out the bill's sales tax from the configured purchase rate.
@@ -1478,12 +1502,9 @@ export class ProcurementService {
         discountAmount: lineCalc.discountAmount,
       });
 
-      // Update PO item invoiced quantity
+      // PO item invoiced quantity — applied inside the transaction below.
       if (poItem) {
-        await prisma.purchaseOrderItem.update({
-          where: { id: poItem.id },
-          data: { quantityInvoiced: { increment: billedQty } },
-        });
+        poInvoicedIncrements.push({ id: poItem.id, qty: billedQty });
       }
     }
 
@@ -1506,6 +1527,28 @@ export class ProcurementService {
 
     // Number + insert in one transaction under the VINV advisory lock: race-safe.
     return await prisma.$transaction(async (tx) => {
+     // One bill per (vendor, vendor invoice number): the number was never
+     // checked, so the same supplier bill could be recorded — and paid —
+     // twice. Checked inside the locked transaction so it cannot be raced.
+     const vendorIdForBill = (data.vendorId || po?.vendorId) as string;
+     const duplicateBill = await tx.supplierInvoice.findFirst({
+       where: {
+         vendorId: vendorIdForBill,
+         invoiceNumber: { equals: data.invoiceNumber.trim(), mode: "insensitive" },
+       },
+       select: { id: true, referenceNumber: true },
+     });
+     if (duplicateBill) {
+       throw new Error(
+         `A bill with invoice number '${data.invoiceNumber.trim()}' from this supplier is already recorded (${duplicateBill.referenceNumber}). Refusing to record it twice.`
+       );
+     }
+     for (const inc of poInvoicedIncrements) {
+       await tx.purchaseOrderItem.update({
+         where: { id: inc.id },
+         data: { quantityInvoiced: { increment: inc.qty } },
+       });
+     }
      const referenceNumber = await generateSupplierInvoiceNumber(tx);
      return tx.supplierInvoice.create({
       data: {
@@ -1615,7 +1658,16 @@ export class ProcurementService {
           const grirDebit = Math.round((totalPayable - billTax - netPriceVariance) * 100) / 100;
 
           const lines: any[] = [];
-          if (grirDebit > 0) lines.push({ accountId: grirAccount.id, debit: grirDebit, credit: 0 });
+          // A negative GR/IR amount (extreme price/quantity variance) was
+          // silently DROPPED here, leaving the journal unbalanced — the
+          // posting engine then rejected every approval attempt, so such a
+          // bill could never be approved at all. Emit it as a credit line
+          // on the clearing account instead: the journal stays balanced.
+          if (grirDebit > 0) {
+            lines.push({ accountId: grirAccount.id, debit: grirDebit, credit: 0 });
+          } else if (grirDebit < -0.01) {
+            lines.push({ accountId: grirAccount.id, debit: 0, credit: Math.abs(grirDebit) });
+          }
           if (billTax > 0) {
             lines.push({ accountId: inputTaxAccount!.id, debit: billTax, credit: 0 });
           }

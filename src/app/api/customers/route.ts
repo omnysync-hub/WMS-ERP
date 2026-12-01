@@ -64,7 +64,10 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const gate = await requireJobsPermission(req, "jobs.create_job");
+    // Customer creation has its own permission (jobs.create_customer,
+    // defaults mirror jobs.create_job) so it can be granted/revoked
+    // independently of job intake; legacy create_job holders keep access.
+    const gate = await requireJobsPermission(req, ["jobs.create_customer", "jobs.create_job"]);
     if (gate.error) return gate.error;
     const body = await req.json();
     const { name, phone, secPhone, email, addressText, lat, lng } = body;

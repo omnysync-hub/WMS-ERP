@@ -49,6 +49,15 @@ export async function POST(
       : sku
         ? await prisma.product.findUnique({ where: { sku } })
         : await prisma.product.findFirst({ where: { name: { equals: label, mode: "insensitive" } } });
+    // A supplied productId that resolves to nothing is a client error —
+    // it used to be stored raw on the request, leaving a dangling product
+    // link the store queue could not fulfil against.
+    if (productId && !product) {
+      return NextResponse.json(
+        { error: "The requested product was not found in warehouse inventory.", code: "PRODUCT_NOT_FOUND" },
+        { status: 400 }
+      );
+    }
     if (product && isServiceProduct(product)) {
       return NextResponse.json(
         { error: `${product.name} is a service, not physical stock. Add it from Services instead.`, code: "NOT_PHYSICAL_STOCK" },
@@ -69,7 +78,9 @@ export async function POST(
         jobId: params.id,
         technicianId: techId,
         item,
-        productId: productId || null,
+        // Store the RESOLVED product (from id, SKU or exact name), never
+        // the raw caller value.
+        productId: product?.id || null,
         qtyRequested: numQty,
         qtyIssued: 0,
         status: "pending",

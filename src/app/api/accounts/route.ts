@@ -640,9 +640,10 @@ export async function GET(req: NextRequest) {
 
           const focJobIds = new Set(cust.jobs.filter((j) => j.isFoc).map((j) => j.id));
 
-          // Also get jobs for this customer
+          // Also get jobs for this customer (cancelled invoices bill nothing)
           let totalBilled = 0;
           for (const inv of invoices) {
+            if (inv.status === "cancelled") continue;
             if (inv.jobId && focJobIds.has(inv.jobId)) continue;
             totalBilled += inv.amount;
           }
@@ -650,22 +651,26 @@ export async function GET(req: NextRequest) {
           // Total paid from invoices
           let totalPaid = 0;
           for (const inv of invoices) {
+            if (inv.status === "cancelled") continue;
             if (inv.jobId && focJobIds.has(inv.jobId)) continue;
             if (inv.status === "paid") totalPaid += inv.amount;
           }
 
-          // If no invoices yet, calculate from finalized jobs (skip FOC jobs where customer pays 0)
+          // If no invoices yet, fall back to BILLED jobs only (Finalized /
+          // Verified — the statuses that carry an invoice). The old
+          // fallback billed every job at any status and then counted
+          // Finalized/Verified jobs as fully PAID — a fabricated payment:
+          // finalization is not a receipt, and without ledger entries the
+          // honest paid figure is 0, not the billed amount.
           if (invoices.length === 0) {
             for (const j of cust.jobs) {
               if (j.isFoc) continue;
+              if (j.status !== "Finalized" && j.status !== "Verified") continue;
               let jobTot = 0;
               for (const it of j.items) {
                 jobTot += (it.quantityActual ?? it.quantityPlanned) * it.unitRate;
               }
               totalBilled += Math.max(0, jobTot - (j.discountAmount || 0));
-              if (j.status === "Finalized" || j.status === "Verified") {
-                totalPaid += Math.max(0, jobTot - (j.discountAmount || 0));
-              }
             }
           }
 
@@ -873,8 +878,11 @@ export async function GET(req: NextRequest) {
             itemsTot += (it.quantityActual ?? it.quantityPlanned) * it.unitRate;
           }
           const effectiveSettlements = j.hisaabSettlements.filter((s) => s.status === "posted");
+          // Canonical FOC/company-payment measure: amountReceivedByAccountant
+          // ONLY. The old `|| s.amountCollected` fallback counted the
+          // technician's field collections as company payments.
           const settled = (effectiveSettlements.length ? effectiveSettlements : j.hisaabSettlements.slice(-1)).reduce(
-            (sum, s) => sum + (s.amountReceivedByAccountant || s.amountCollected || 0),
+            (sum, s) => sum + (s.amountReceivedByAccountant || 0),
             0
           );
           // FOC (referred by this company): price unknown until the company pays -> billed = received.
@@ -1045,6 +1053,13 @@ export async function GET(req: NextRequest) {
               continue;
             }
 
+            // Only billed jobs (Finalized / Verified) appear as charges —
+            // and NO payment line is synthesized for them. The old code
+            // added a "Settlement payment received on completion" credit
+            // for every finalized job: a fabricated receipt that zeroed
+            // the customer's balance on paper.
+            if (j.status !== "Finalized" && j.status !== "Verified") continue;
+
             let total = 0;
             for (const it of j.items) {
               total += (it.quantityActual ?? it.quantityPlanned) * it.unitRate;
@@ -1063,21 +1078,6 @@ export async function GET(req: NextRequest) {
               balance: runningBalance,
               status: j.status,
             });
-
-            if (j.status === "Finalized" || j.status === "Verified") {
-              runningBalance -= net;
-              ledgerLines.push({
-                id: `job-pay-${j.id}`,
-                date: j.finalizedAt || j.createdAt,
-                refNumber: `PAY-${j.jobNumber}`,
-                type: "PAYMENT",
-                description: `Settlement payment received on completion`,
-                debit: 0,
-                credit: net,
-                balance: runningBalance,
-                status: "cleared",
-              });
-            }
           }
         }
 
@@ -1950,19 +1950,12 @@ export async function POST(req: NextRequest) {
           }
           effectiveCustomerId = effectiveCustomerId || targetInvoice.customerId;
 
-          // Check existing payments on this invoice
-          const existingPayments = await prisma.journalEntry.findMany({
-            where: {
-              refType: "customer_payment",
-              refId: invoiceId,
-              status: "posted",
-            },
-            include: { lines: true },
-          });
-          alreadyPaid = existingPayments.reduce((sum, je) => {
-            const arLine = je.lines.find((l) => l.credit > 0);
-            return sum + (arLine?.credit || 0);
-          }, 0);
+          // Advisory pre-check only — the AUTHORITATIVE paid-to-date is
+          // recomputed inside the transaction under a per-invoice lock
+          // (below). This used to be the only check, computed outside the
+          // tx with a "first credit line" heuristic, so two concurrent
+          // receipts both passed it and overpaid the invoice.
+          alreadyPaid = await CustomerReceiptService.paidToDate(prisma as any, invoiceId);
 
           const pendingBalance = Math.round((targetInvoice.amount - alreadyPaid) * 100) / 100;
           if (numAmount > pendingBalance + 0.01) {
@@ -2008,6 +2001,19 @@ export async function POST(req: NextRequest) {
             transactionType: "customer_payment_receivable",
             prismaClient: tx,
           });
+          // Serialize receipts per invoice and re-verify the balance
+          // in-tx: the outside pre-check can be stale by the time we post.
+          await tx.$executeRawUnsafe(
+            "SELECT pg_advisory_xact_lock(hashtext($1))",
+            `invoice_receipt:${invoiceId}`
+          );
+          const paidInTx = await CustomerReceiptService.paidToDate(tx, invoiceId);
+          const pendingInTx = Math.round((targetInvoice!.amount - paidInTx) * 100) / 100;
+          if (numAmount > pendingInTx + 0.01) {
+            throw new Error(
+              `Payment amount (PKR ${numAmount}) exceeds pending balance (PKR ${pendingInTx}) of Invoice ${targetInvoice!.invoiceNumber}. Overpayment is rejected.`
+            );
+          }
           const posted = await AccountsPostingService.post({
             memo: notes || `Customer payment received via ${paymentMethod.toUpperCase()}`,
             refType: "customer_payment",
@@ -2021,7 +2027,7 @@ export async function POST(req: NextRequest) {
           });
 
           if (invoiceId && targetInvoice) {
-            const totalNowPaid = Math.round((numAmount + alreadyPaid) * 100) / 100;
+            const totalNowPaid = Math.round((numAmount + paidInTx) * 100) / 100;
             const isFullyPaid = totalNowPaid >= targetInvoice.amount - 0.01;
             await tx.invoice.update({
               where: { id: invoiceId },

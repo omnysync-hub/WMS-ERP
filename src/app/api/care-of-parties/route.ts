@@ -55,7 +55,10 @@ export async function POST(request: NextRequest) {
   // Creating a partner is part of creating a job (Fast Job Intake's
   // "Add Care Off Partner"), so job creators may add one; full management
   // (edit/delete on the Care-Of directory, the [id] route) stays jobs.manage.
-  const gate = await requireJobsPermission(request, ["jobs.create_job", "jobs.manage"]);
+  // Accounts staff who post care-of entries (accounts.post_entries) also
+  // register parties from the Accounts screens — they were previously
+  // blocked unless they also held job-intake rights.
+  const gate = await requireJobsPermission(request, ["jobs.create_job", "jobs.manage", "accounts.post_entries"]);
   if (gate.error) return gate.error;
   try {
     const body = await request.json();

@@ -98,29 +98,44 @@ export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "settings.accounting");
     if (gate.error) return gate.error;
-    // 1. Get or create CompanySettings singleton
-    let settings = await prisma.companySettings.findFirst();
-    if (!settings) {
-      settings = await prisma.companySettings.create({
-        data: {
-          legalName: "",
-          tradeName: null,
-          addressText: "",
-          phone: "",
-          email: "",
-          ntnNumber: null,
-          strnNumber: null,
-          baseCurrency: "PKR",
-          fiscalYearStartMonth: 7, // July
-          isSetupCompleted: false,
-        },
-      });
-    }
+    // 1. Read the CompanySettings singleton. GET must not mutate: this
+    // handler previously CREATED the settings row and SEEDED a fiscal year
+    // on every read — a prefetch or a crawler hit silently wrote to the
+    // books. Creation/seeding lives in POST save_company; here a missing
+    // row yields in-memory schema defaults + needsSetup.
+    const persistedSettings = await prisma.companySettings.findFirst();
+    const settings: any = persistedSettings || {
+      id: null,
+      legalName: "",
+      tradeName: null,
+      addressText: "",
+      phone: "",
+      email: "",
+      ntnNumber: null,
+      strnNumber: null,
+      baseCurrency: "PKR",
+      fiscalYearStartMonth: 7, // July
+      approvalThreshold: 50000,
+      invoicePrefix: "INV",
+      invoiceNextNumber: 1,
+      invoiceNumberPadding: 4,
+      taxRules: [],
+      taxPolicy: {},
+      paymentMethods: [],
+      agingBuckets: [30, 60, 90],
+      expenseCategories: [],
+      accountingPoliciesCompleted: false,
+      financialAccountsCompleted: false,
+      careOfSetupCompleted: false,
+      partyBalancesCompleted: false,
+      isSetupCompleted: false,
+      goLiveDate: null,
+      createdAt: null,
+      updatedAt: null,
+    };
 
-    // 2. Check Fiscal Periods
+    // 2. Check Fiscal Periods (read-only)
     const currentYear = FiscalPeriodService.fiscalYearFor(new Date(), settings.fiscalYearStartMonth || 7);
-    // Make sure the fiscal year containing today exists (idempotent) so postings land in an open period.
-    await FiscalPeriodService.seedFiscalYear(currentYear, settings.fiscalYearStartMonth || 7);
     const periods = await prisma.fiscalPeriod.findMany({
       where: { fiscalYear: currentYear },
       orderBy: { periodNumber: "asc" },
@@ -187,6 +202,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      needsSetup: !persistedSettings,
       settings,
       periodsCount: periods.length,
       periods,
@@ -664,10 +680,16 @@ export async function POST(req: NextRequest) {
       // so a failure can never leave the books with no opening balances.
       const openingVoucher = await prisma.$transaction(
         async (tx) => {
-          const existingOpening = await tx.journalEntry.findFirst({
+          // Reverse EVERY posted opening-balance voucher, not just the
+          // first one found: if two ever coexisted (posted before this
+          // reversal logic existed, or through another path), reversing
+          // only one left the other's balances live — opening balances
+          // silently doubled.
+          const existingOpenings = await tx.journalEntry.findMany({
             where: { refType: "opening_balance", status: "posted" },
+            select: { id: true },
           });
-          if (existingOpening) {
+          for (const existingOpening of existingOpenings) {
             await AccountsPostingService.reverseEntry({
               journalEntryId: existingOpening.id,
               reversedBy: postedBy,
@@ -754,38 +776,56 @@ export async function POST(req: NextRequest) {
           importedCount++;
         }
       } else if (dataType === "inventory") {
+        // Validate the whole batch BEFORE writing anything: a negative
+        // quantity used to create a product with negative stock and no
+        // ledger row, and the row-by-row writes left a half-imported
+        // catalogue behind when a later row failed.
         for (const r of rows) {
           if (!r.name || !r.sku) continue;
-          const cost = Number(r.costPrice) || 0;
-          const price = Number(r.unitPrice) || cost * 1.3;
           const qty = Number(r.stockQuantity) || 0;
+          const cost = Number(r.costPrice) || 0;
+          const price = Number(r.unitPrice) || 0;
+          if (qty < 0 || cost < 0 || price < 0) {
+            return NextResponse.json(
+              { error: `Inventory row '${r.sku}': quantity, cost price and unit price cannot be negative.` },
+              { status: 400 }
+            );
+          }
+        }
+        await prisma.$transaction(async (tx) => {
+          for (const r of rows) {
+            if (!r.name || !r.sku) continue;
+            const cost = Number(r.costPrice) || 0;
+            const price = Number(r.unitPrice) || cost * 1.3;
+            const qty = Number(r.stockQuantity) || 0;
 
-          const prod = await prisma.product.create({
-            data: {
-              sku: String(r.sku).trim(),
-              name: String(r.name).trim(),
-              unit: r.unit ? String(r.unit).trim() : "pcs",
-              unitPrice: price,
-              costPrice: cost,
-              stockQuantity: qty,
-              reorderLevel: Number(r.reorderLevel) || 5,
-            },
-          });
-
-          if (qty > 0) {
-            await prisma.stockLedger.create({
+            const prod = await tx.product.create({
               data: {
-                productId: prod.id,
-                qty,
-                direction: "in",
-                refType: "adjustment",
-                notes: "Opening stock balance from initial system setup",
+                sku: String(r.sku).trim(),
+                name: String(r.name).trim(),
+                unit: r.unit ? String(r.unit).trim() : "pcs",
+                unitPrice: price,
+                costPrice: cost,
+                stockQuantity: qty,
+                reorderLevel: Number(r.reorderLevel) || 5,
               },
             });
-          }
 
-          importedCount++;
-        }
+            if (qty > 0) {
+              await tx.stockLedger.create({
+                data: {
+                  productId: prod.id,
+                  qty,
+                  direction: "in",
+                  refType: "adjustment",
+                  notes: "Opening stock balance from initial system setup",
+                },
+              });
+            }
+
+            importedCount++;
+          }
+        });
       }
 
       return NextResponse.json({

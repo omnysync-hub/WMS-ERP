@@ -380,11 +380,49 @@ export class AuditService {
                   name: stateBefore.name,
                   sku: stateBefore.sku,
                   unit: stateBefore.unit,
-                  stockQuantity: stateBefore.stockQuantity,
                   unitPrice: stateBefore.unitPrice,
                   costPrice: stateBefore.costPrice,
                 },
               });
+              // Stock is restored as a DELTA against the live counter with
+              // an append-only ledger row — the old code wrote the snapshot
+              // quantity ABSOLUTELY, silently erasing every stock movement
+              // since the snapshot and leaving the ledger disagreeing with
+              // the counter it is supposed to explain.
+              const current = await tx.product.findUnique({
+                where: { id: log.entityId },
+                select: { stockQuantity: true },
+              });
+              const targetQty = Number(stateBefore.stockQuantity ?? current?.stockQuantity ?? 0);
+              const delta = Math.round((targetQty - (current?.stockQuantity ?? 0)) * 1000) / 1000;
+              if (Math.abs(delta) > 1e-9) {
+                if (delta < 0) {
+                  const claimed = await tx.product.updateMany({
+                    where: { id: log.entityId, stockQuantity: { gte: Math.abs(delta) } },
+                    data: { stockQuantity: { increment: delta } },
+                  });
+                  if (claimed.count === 0) {
+                    throw new Error(
+                      "Cannot restore this product's stock: later issues consumed more than the rollback would remove. Nothing was changed."
+                    );
+                  }
+                } else {
+                  await tx.product.update({
+                    where: { id: log.entityId },
+                    data: { stockQuantity: { increment: delta } },
+                  });
+                }
+                await tx.stockLedger.create({
+                  data: {
+                    productId: log.entityId,
+                    qty: Math.abs(delta),
+                    direction: delta > 0 ? "in" : "out",
+                    refType: "rollback_adjustment",
+                    refId: log.id,
+                    notes: `Product rollback by ${rolledBackBy || "System"}: stock adjusted by ${delta} to the snapshot quantity`,
+                  },
+                });
+              }
             }
             break;
           }
@@ -582,6 +620,33 @@ export class AuditService {
 
           case "Expense": {
             if (stateBefore) {
+              // If the claim is currently PAID, the money must come back
+              // too: restoring the claim row alone left the clearance
+              // journal posted while the claim returned to "pending" —
+              // payable a second time. The per-claim clearance journal
+              // (key expense_clear:<claimId>) is reversed in this same
+              // transaction; a claim paid inside a hisaab settlement or a
+              // batch has no per-claim journal, so its rollback is refused
+              // with instructions instead of half-done.
+              const claim = await tx.jobExpenseClaim.findUnique({ where: { id: log.entityId } });
+              if (claim && claim.status === "paid" && stateBefore.status !== "paid") {
+                const clearance = await tx.journalEntry.findUnique({
+                  where: { idempotencyKey: `expense_clear:${log.entityId}` },
+                  select: { id: true, status: true },
+                });
+                if (clearance && clearance.status === "posted") {
+                  await AccountsPostingService.reverseEntry({
+                    journalEntryId: clearance.id,
+                    reversedBy: rolledBackBy || "System",
+                    reason: `Audit rollback of expense clearance for claim ${log.entityId}`,
+                    tx,
+                  });
+                } else if (!clearance) {
+                  throw new Error(
+                    "Cannot roll back this expense: the claim is paid but no per-claim clearance journal exists (it was paid inside a hisaab settlement or a batch clearance). Reverse that settlement/batch journal first — nothing was changed."
+                  );
+                }
+              }
               await tx.jobExpenseClaim.update({
                 where: { id: log.entityId },
                 data: {
@@ -590,6 +655,61 @@ export class AuditService {
                 },
               });
             }
+            break;
+          }
+
+          case "StockReturn": {
+            // Writer: JobsService.recordStockReturn (creates + acknowledges
+            // in one step, so stock and GL already moved). Exact inverse:
+            // reverse the inventory_return journal, take the restocked
+            // quantity back out with an append-only reversal ledger row,
+            // then delete the return row.
+            const srId = stateAfter?.stockReturnId || log.entityId;
+            const sr = await tx.stockReturn.findUnique({ where: { id: srId } });
+            if (!sr) break; // already gone — nothing left to reverse
+            if (sr.acknowledgedAt) {
+              const productId = stateAfter?.productId || sr.productId;
+              const qty = Number(stateAfter?.qtyReturned ?? sr.qtyReturned) || 0;
+              if (productId && qty > 0) {
+                const je = stateAfter?.journalEntryId
+                  ? await tx.journalEntry.findUnique({
+                      where: { id: stateAfter.journalEntryId },
+                      select: { id: true },
+                    })
+                  : await tx.journalEntry.findFirst({
+                      where: { refType: "inventory_return", refId: sr.id },
+                      select: { id: true },
+                    });
+                if (je) {
+                  await AccountsPostingService.reverseEntry({
+                    journalEntryId: je.id,
+                    reversedBy: rolledBackBy || "System",
+                    reason: `Audit rollback of stock return ${sr.id}`,
+                    tx,
+                  });
+                }
+                const claimed = await tx.product.updateMany({
+                  where: { id: productId, stockQuantity: { gte: qty } },
+                  data: { stockQuantity: { decrement: qty } },
+                });
+                if (claimed.count === 0) {
+                  throw new Error(
+                    "Cannot reverse this stock return: the restocked quantity is no longer fully in stock. Nothing was changed."
+                  );
+                }
+                await tx.stockLedger.create({
+                  data: {
+                    productId,
+                    qty,
+                    direction: "out",
+                    refType: "stock_return_reversal",
+                    refId: sr.id,
+                    notes: `Reversal of stock return ${sr.id} — audit rollback by ${rolledBackBy || "System"}`,
+                  },
+                });
+              }
+            }
+            await tx.stockReturn.deleteMany({ where: { id: sr.id } });
             break;
           }
 

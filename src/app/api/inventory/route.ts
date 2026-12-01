@@ -1,5 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
@@ -421,7 +422,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(enrichedProducts);
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "GET /api/inventory");
   }
 }
 
@@ -549,6 +550,8 @@ export async function POST(req: NextRequest) {
               const jobForGate = await tx.job.findUnique({
                 where: { id: existingRequest.jobId },
                 select: {
+                  status: true,
+                  finalizedAt: true,
                   assignedTechnicianId: true,
                   assignments: {
                     where: { status: { not: "Removed" } },
@@ -563,6 +566,16 @@ export async function POST(req: NextRequest) {
                 );
                 gateError.code = "JOB_NOT_ASSIGNED";
                 throw gateError;
+              }
+              // Job-status gate (same rule as JobsService.issueInventory):
+              // stock only moves while the work is live — never into a
+              // Created / Cancelled / Finalized job.
+              if (jobForGate.finalizedAt || !["InProgress", "Paused"].includes(jobForGate.status)) {
+                const statusError: any = new Error(
+                  `Stock cannot be issued to a job in status '${jobForGate.status}'. The job must be in progress.`
+                );
+                statusError.code = "JOB_NOT_IN_PROGRESS";
+                throw statusError;
               }
 
               // Claim the request first (status-guarded) so a concurrent fulfill
@@ -747,6 +760,14 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        // Unit changes with stock on hand silently re-denominate every
+        // quantity the ledger already recorded (10 pcs become 10 kg).
+        if (unit !== undefined && String(unit).trim() !== current.unit && Math.abs(current.stockQuantity) > 1e-9) {
+          return NextResponse.json(
+            { error: "Unit can only be changed when the product has no stock on hand (existing stock and ledger history are denominated in the current unit)." },
+            { status: 400 }
+          );
+        }
         const updated = await prisma.product.update({
           where: { id },
           data: {
@@ -826,20 +847,37 @@ export async function POST(req: NextRequest) {
         const { productId, quantity, type, reason, notes } = payload;
         const product = await prisma.product.findUnique({ where: { id: productId } });
         if (!product) throw new Error("Product not found");
-        const qtyNum = Math.abs(Number(quantity));
-        if (!qtyNum) return NextResponse.json({ error: "Quantity must be greater than zero" }, { status: 400 });
-        const direction = type === "increase" ? "in" : "out";
-        if (direction === "out" && product.stockQuantity < qtyNum) {
-          return NextResponse.json({ error: `Cannot reduce below zero. Available: ${product.stockQuantity}` }, { status: 400 });
+        // Validate strictly: type must be explicit (anything else used to
+        // fall through to "decrease"), and the quantity must be a positive
+        // number as sent — Math.abs silently flipped a negative quantity's
+        // sign, and the stock check ran OUTSIDE the transaction against an
+        // unconditional decrement, so concurrent adjustments could drive
+        // stock negative.
+        if (type !== "increase" && type !== "decrease") {
+          return NextResponse.json({ error: "Adjustment type must be 'increase' or 'decrease'." }, { status: 400 });
         }
+        const qtyNum = Number(quantity);
+        if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+          return NextResponse.json({ error: "Quantity must be greater than zero" }, { status: 400 });
+        }
+        const direction = type === "increase" ? "in" : "out";
         // Quantity, stock ledger and the inventory value in the GL change together.
         const ledger = await prisma.$transaction(async (tx) => {
-          await tx.product.update({
-            where: { id: productId },
-            data: {
-              stockQuantity: type === "increase" ? { increment: qtyNum } : { decrement: qtyNum },
-            },
-          });
+          if (direction === "out") {
+            const claimed = await tx.product.updateMany({
+              where: { id: productId, stockQuantity: { gte: qtyNum } },
+              data: { stockQuantity: { decrement: qtyNum } },
+            });
+            if (claimed.count === 0) {
+              const live = await tx.product.findUnique({ where: { id: productId }, select: { stockQuantity: true } });
+              throw new Error(`Cannot reduce below zero. Available: ${live?.stockQuantity ?? 0}`);
+            }
+          } else {
+            await tx.product.update({
+              where: { id: productId },
+              data: { stockQuantity: { increment: qtyNum } },
+            });
+          }
           const row = await tx.stockLedger.create({
             data: {
               productId,
@@ -867,15 +905,22 @@ export async function POST(req: NextRequest) {
         const { productId, quantity, workshopUnit, technicianName, notes } = payload;
         const product = await prisma.product.findUnique({ where: { id: productId } });
         if (!product) throw new Error("Product not found");
+        // A negative quantity passed the old check (stock < negative is
+        // false) and the "decrement" then INCREASED stock — phantom
+        // inventory from a sign error. Validate + claim inside the tx.
         const qtyNum = Number(quantity);
-        if (product.stockQuantity < qtyNum) {
-          throw new Error(`Insufficient stock for workshop consumption. Available: ${product.stockQuantity}`);
+        if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
+          return NextResponse.json({ error: "Quantity must be greater than zero" }, { status: 400 });
         }
         const ledger = await prisma.$transaction(async (tx) => {
-          await tx.product.update({
-            where: { id: productId },
+          const claimed = await tx.product.updateMany({
+            where: { id: productId, stockQuantity: { gte: qtyNum } },
             data: { stockQuantity: { decrement: qtyNum } },
           });
+          if (claimed.count === 0) {
+            const live = await tx.product.findUnique({ where: { id: productId }, select: { stockQuantity: true } });
+            throw new Error(`Insufficient stock for workshop consumption. Available: ${live?.stockQuantity ?? 0}`);
+          }
           const row = await tx.stockLedger.create({
             data: {
               productId,
@@ -944,6 +989,6 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });
     }
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "POST /api/inventory");
   }
 }

@@ -1,6 +1,7 @@
 export const dynamic = "force-dynamic";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
@@ -43,12 +44,13 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(pendingJobs);
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "GET /api/hisaab");
   }
 }
 
 import { JobsService, isFieldReportedSettlement } from "@/lib/services/JobsService";
 import { SubLedgerService } from "@/lib/services/SubLedgerService";
+import { TaxSettingsService } from "@/lib/tax/TaxSettingsService";
 
 export async function POST(req: NextRequest) {
   const gate = await requireJobsPermission(req, "jobs.collect_payment");
@@ -107,7 +109,23 @@ export async function POST(req: NextRequest) {
     }
 
     const collected = techCollects ? Number(amountCollected) || 0 : 0;
-    const expected = techCollects ? Number(amountExpected) || 0 : 0;
+    // Expected is computed SERVER-SIDE with exactly completeJob's formula
+    // (computeJobTotals + the job's tax resolution, tax-inclusive). The
+    // client-supplied amountExpected was trusted before — and the hisaab
+    // page computes it WITHOUT tax — so settlements systematically recorded
+    // a shortfall (balanceDue) against the tax-inclusive amount the
+    // technician actually collected.
+    let expected = 0;
+    if (techCollects) {
+      const jobForExpected = await prisma.job.findUnique({
+        where: { id: jobId },
+        include: { items: true },
+      });
+      if (jobForExpected) {
+        const t = JobsService.computeJobTotals(jobForExpected as any);
+        expected = (await TaxSettingsService.forJob(jobForExpected as any, t.gross, t.discount)).total;
+      }
+    }
     const isFull = collected >= expected;
     const balanceDue = Math.max(0, expected - collected);
 
@@ -180,19 +198,51 @@ export async function POST(req: NextRequest) {
           });
         }
       } else {
-        saved = await tx.hisaabSettlement.create({
-          data: {
-            jobId,
-            technicianId,
-            amountExpected: expected,
-            amountCollected: collected,
-            isFull,
-            balanceDue,
-            nextVisitDate: nextVisitDate ? new Date(nextVisitDate) : null,
-            settledBy,
-            status: "posted",
-          },
+        // Replay guard: a settlement for this job+technician may already
+        // exist as "posted" — created by an earlier identical POST (its
+        // settledBy is the accountant's name, so it is NOT a field report
+        // and the filter above misses it). Creating a second row here made
+        // syncSettlementCollectionGL post the FULL collection GL again
+        // under the new settlement's id. Update the existing row in place;
+        // the GL sync below is delta-only, so a replay posts nothing twice.
+        const existingPosted = await tx.hisaabSettlement.findFirst({
+          where: { jobId, ...(technicianId ? { technicianId } : {}), status: "posted" },
+          orderBy: { settledAt: "desc" },
         });
+        if (existingPosted) {
+          saved = await tx.hisaabSettlement.update({
+            where: { id: existingPosted.id },
+            data: {
+              amountExpected: expected,
+              amountCollected: collected,
+              isFull,
+              balanceDue,
+              nextVisitDate: nextVisitDate ? new Date(nextVisitDate) : null,
+              settledBy: `${settledBy} (re-confirmed)`,
+              accountantNotes: [
+                existingPosted.accountantNotes,
+                `Hisaab re-submitted: accountant confirmed PKR ${collected.toLocaleString()} ${meansLabel}.`,
+              ]
+                .filter(Boolean)
+                .join(" | "),
+              status: "posted",
+            },
+          });
+        } else {
+          saved = await tx.hisaabSettlement.create({
+            data: {
+              jobId,
+              technicianId,
+              amountExpected: expected,
+              amountCollected: collected,
+              isFull,
+              balanceDue,
+              nextVisitDate: nextVisitDate ? new Date(nextVisitDate) : null,
+              settledBy,
+              status: "posted",
+            },
+          });
+        }
       }
 
       if (cashAccount) {
@@ -224,6 +274,21 @@ export async function POST(req: NextRequest) {
       }
       return saved;
     }, { maxWait: 10000, timeout: 30000 });
+
+    // Audit trail: a hisaab confirmation moves collection GL, yet this POST
+    // previously wrote no status-history/audit entry at all — the money
+    // trail existed only inside the journal. Record it like every other
+    // money-moving job action.
+    await JobsService.logStatusChange(jobId, jobBilling.status, jobBilling.status, settledBy, {
+      action: "hisaab_settlement_confirmed",
+      settlementId: settlement.id,
+      technicianId: technicianId || null,
+      amountExpected: expected,
+      amountCollected: collected,
+      balanceDue,
+      claimsPaid: allClaimsToPay.length,
+      claimsCarriedForward: pendingExpenseClaimIds.length,
+    });
 
     // 4. Handle Expense Reimbursements & Partial Payouts
     // Allocate funds across selected claims (clearExpense / clearJobExpenses split pattern):
@@ -443,6 +508,6 @@ export async function POST(req: NextRequest) {
       job: finalizedJob,
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "POST /api/hisaab");
   }
 }

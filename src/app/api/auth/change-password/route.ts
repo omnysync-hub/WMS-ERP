@@ -4,7 +4,14 @@ import { prisma } from "@/lib/prisma";
 import { authenticateErpRequest, validateErpPassword } from "@/lib/auth/webAuth";
 
 export async function POST(request: NextRequest) {
-  const auth = await authenticateErpRequest(request);
+  // A DB blip during the session check must be a retryable 503, not an
+  // unhandled 500 (same SESSION_CHECK_UNAVAILABLE contract as /auth/session).
+  let auth;
+  try {
+    auth = await authenticateErpRequest(request);
+  } catch {
+    return NextResponse.json({ error: "Session check unavailable. Retry.", code: "SESSION_CHECK_UNAVAILABLE" }, { status: 503, headers: { "Retry-After": "3" } });
+  }
   if (!auth) return NextResponse.json({ error: "Sign in required." }, { status: 401 });
   const body = await request.json().catch(() => ({}));
   const currentPassword = String(body.currentPassword || "");

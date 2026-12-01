@@ -1,5 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { HrmService } from "@/lib/services/HrmService";
 import { resolveJobsActor, actorHasPermission } from "@/lib/auth/erpActor";
 
@@ -20,6 +21,6 @@ export async function GET(
     }
     return NextResponse.json({ ticket });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "/api/hrm/grievances/[id]");
   }
 }

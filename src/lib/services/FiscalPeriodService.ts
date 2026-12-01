@@ -90,15 +90,22 @@ export class FiscalPeriodService {
     });
     if (!period) throw new Error("Fiscal period not found");
     if (period.status === "locked") throw new Error("Period is already permanently locked.");
+    if (period.status === "closed") throw new Error("Period is already closed.");
 
-    const updated = await prisma.fiscalPeriod.update({
-      where: { id: periodId },
+    // Claim the transition: only an OPEN period can be closed, so a
+    // concurrent double-close cannot both stamp their own closedBy/At.
+    const claimed = await prisma.fiscalPeriod.updateMany({
+      where: { id: periodId, status: "open" },
       data: {
         status: "closed",
         closedBy,
         closedAt: new Date(),
       },
     });
+    if (claimed.count === 0) {
+      throw new Error("Period changed state while it was being closed. Refresh and retry.");
+    }
+    const updated = await prisma.fiscalPeriod.findUniqueOrThrow({ where: { id: periodId } });
 
     await prisma.financialAuditLog.create({
       data: {
@@ -163,6 +170,9 @@ export class FiscalPeriodService {
 
     if (periods.length === 0) {
       throw new Error(`No fiscal periods found for fiscal year ${fiscalYear}.`);
+    }
+    if (periods.every((p) => p.status === "locked")) {
+      throw new Error(`Fiscal year ${fiscalYear} is already closed and locked.`);
     }
 
     const startOfFY = periods[0].startDate;
@@ -229,6 +239,9 @@ export class FiscalPeriodService {
         refId: `FY${fiscalYear}`,
         postedBy: closedBy,
         bypassPeriodLock: true, // Year-end close posts right on boundary
+        // One closing voucher per fiscal year, ever: a re-run after a
+        // partial failure returns this voucher instead of zeroing twice.
+        idempotencyKey: `year_end_close:FY${fiscalYear}`,
         lines: closingLines,
       });
     }

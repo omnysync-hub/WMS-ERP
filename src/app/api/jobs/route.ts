@@ -470,12 +470,23 @@ export async function POST(req: NextRequest) {
       for (const it of items) {
         if (it.productId) {
           try {
+            // Only link requests to products that actually exist — a
+            // dangling productId leaves a store-queue row that can never
+            // be fulfilled.
+            const linked = await prisma.product.findUnique({
+              where: { id: it.productId },
+              select: { id: true },
+            });
+            if (!linked) {
+              console.error(`Skipping inventory request for job ${job.jobNumber}: product '${it.productId}' not found.`);
+              continue;
+            }
             await prisma.inventoryRequest.create({
               data: {
                 jobId: job.id,
                 technicianId: assignedTechnicianId || "warehouse_dispatch",
                 item: it.description,
-                productId: it.productId,
+                productId: linked.id,
                 qtyRequested: Number(it.quantityPlanned),
                 qtyIssued: 0,
                 status: "pending",

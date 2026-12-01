@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { pktParts } from "@/lib/pktTime";
+import { pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { AccountMappingService } from "./AccountMappingService";
 
@@ -141,28 +141,63 @@ export class FixedAssetService {
       };
     }
 
-    // 3. Post Balanced General Journal Entry via AccountMappingService
-    // Dr Depreciation Expense / Cr Accumulated Depreciation
-    const deprExpenseAcc = await AccountMappingService.resolveAccount({ transactionType: "depreciation_expense" });
-    const accumDeprAcc = await AccountMappingService.resolveAccount({ transactionType: "accumulated_depreciation" });
+    // 3. Post depreciation PER ASSET, each in its own transaction:
+    // journal (keyed per asset+period) + that asset's register update
+    // commit or roll back together.
+    //
+    // The old shape — ONE journal keyed per PERIOD with every asset's
+    // register update in the same transaction — had a silent hole: add an
+    // asset after the period's first run and re-run, and post() returned
+    // the existing period journal (idempotent no-op) while the NEW asset's
+    // register was still updated — book value dropped with no GL at all.
+    // Per-asset keys close it: a key that already exists means that
+    // asset's register was already updated with its journal, so the asset
+    // is skipped entirely.
+    //
+    // Accounts come from the ASSET's own codes (resolved via the mappings
+    // at creation), not one global pair for every asset, and the journal
+    // is dated at the period's PKT month-end, not "today".
+    const [periodYear, periodMonth] = period.split("-").map((n) => Number(n));
+    const lastDay = new Date(Date.UTC(periodYear, (periodMonth || 1), 0)).getUTCDate();
+    const periodEndDate =
+      Number.isFinite(periodYear) && Number.isFinite(periodMonth) && periodMonth >= 1 && periodMonth <= 12
+        ? pktStartOfDay(periodYear, periodMonth - 1, lastDay) // pktStartOfDay's month is 0-based
+        : new Date();
 
-    // Journal + asset register updates are saved together; the idempotency key stops a second run
-    // for the same period from posting depreciation twice.
-    const journal = await prisma.$transaction(async (tx) => {
-      const je = await AccountsPostingService.post({
-        date: new Date(),
-        memo: `Monthly Fixed Asset Depreciation Run — Period ${period} (${assetUpdates.length} Assets)`,
-        refType: "asset_depreciation",
-        refId: period,
-        postedBy,
-        lines: [
-          { accountId: deprExpenseAcc.id, debit: Math.round(totalDepreciationAmount * 100) / 100, credit: 0 },
-          { accountId: accumDeprAcc.id, debit: 0, credit: Math.round(totalDepreciationAmount * 100) / 100 },
-        ],
-        idempotencyKey: `asset_depreciation:${period}`,
-        tx,
+    const assetById = new Map(activeAssets.map((a) => [a.id, a]));
+    const postedJournalIds: string[] = [];
+    const processedUpdates: typeof assetUpdates = [];
+    let processedTotal = 0;
+
+    for (const u of assetUpdates) {
+      const key = `asset_depreciation:${period}:${u.assetId}`;
+      const alreadyPosted = await prisma.journalEntry.findUnique({
+        where: { idempotencyKey: key },
+        select: { id: true },
       });
-      for (const u of assetUpdates) {
+      if (alreadyPosted) continue; // register was updated with that journal
+
+      const asset = assetById.get(u.assetId);
+      const je = await prisma.$transaction(async (tx) => {
+        const deprExpenseAcc = asset?.deprExpenseAccountCode
+          ? await AccountsPostingService.getAccountByCode(asset.deprExpenseAccountCode, tx)
+          : await AccountMappingService.resolveAccount({ transactionType: "depreciation_expense", prismaClient: tx });
+        const accumDeprAcc = asset?.accumDeprAccountCode
+          ? await AccountsPostingService.getAccountByCode(asset.accumDeprAccountCode, tx)
+          : await AccountMappingService.resolveAccount({ transactionType: "accumulated_depreciation", prismaClient: tx });
+        const entry = await AccountsPostingService.post({
+          date: periodEndDate,
+          memo: `Monthly depreciation — ${u.assetName} (${u.assetNumber}) — Period ${period}`,
+          refType: "asset_depreciation",
+          refId: u.assetId,
+          postedBy,
+          lines: [
+            { accountId: deprExpenseAcc.id, debit: u.actualDepr, credit: 0 },
+            { accountId: accumDeprAcc.id, debit: 0, credit: u.actualDepr },
+          ],
+          idempotencyKey: key,
+          tx,
+        });
         await tx.fixedAsset.update({
           where: { id: u.assetId },
           data: {
@@ -172,9 +207,14 @@ export class FixedAssetService {
             status: u.isFullyDepreciated ? "fully_depreciated" : "active",
           },
         });
-      }
-      return je;
-    });
+        return entry;
+      });
+      postedJournalIds.push(je.id);
+      processedUpdates.push(u);
+      processedTotal = Math.round((processedTotal + u.actualDepr) * 100) / 100;
+    }
+
+    const journal = { id: postedJournalIds[0] || null };
 
     // 5. Log Financial Audit
     await prisma.financialAuditLog.create({
@@ -184,9 +224,9 @@ export class FixedAssetService {
         action: "DEPRECIATE",
         afterValue: JSON.stringify({
           period,
-          totalDepreciationAmount,
-          assetsCount: assetUpdates.length,
-          journalEntryId: journal.id,
+          totalDepreciationAmount: processedTotal,
+          assetsCount: processedUpdates.length,
+          journalEntryIds: postedJournalIds,
         }),
         userName: postedBy,
         userRole: "accountant",
@@ -196,10 +236,11 @@ export class FixedAssetService {
     return {
       success: true,
       period,
-      processedCount: assetUpdates.length,
-      totalDepreciation: Math.round(totalDepreciationAmount * 100) / 100,
+      processedCount: processedUpdates.length,
+      totalDepreciation: processedTotal,
       journalEntryId: journal.id,
-      updates: assetUpdates,
+      journalEntryIds: postedJournalIds,
+      updates: processedUpdates,
     };
   }
 

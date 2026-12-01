@@ -1,5 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
@@ -119,8 +120,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ error: "Invalid action parameter" }, { status: 400 });
   } catch (err: any) {
-    console.error("GET /api/pos error:", err);
-    return NextResponse.json({ error: err.message || "Failed to fetch POS data" }, { status: 500 });
+    return apiErrorResponse(err, "GET /api/pos");
   }
 }
 
@@ -159,7 +159,7 @@ export async function POST(req: NextRequest) {
       }
 
       const parsedTotal = Number(totalAmount);
-      if (!Number.isFinite(parsedTotal) || parsedTotal <= 0) {
+      if (!Number.isFinite(parsedTotal) || parsedTotal < 0) {
         return NextResponse.json({ error: "Invalid total sale amount" }, { status: 400 });
       }
 
@@ -179,7 +179,10 @@ export async function POST(req: NextRequest) {
 
       const products = await prisma.product.findMany({
         where: { id: { in: [...normalizedQuantities.keys()] } },
-        select: { id: true, name: true, unitPrice: true, costPrice: true },
+        // forDirectSale decides which stock account the COGS credit hits
+        // (1210 direct-sale vs 1200 materials) — omitting it credited the
+        // wrong account for every direct-sale product.
+        select: { id: true, name: true, unitPrice: true, costPrice: true, forDirectSale: true },
       });
       if (products.length !== normalizedQuantities.size) {
         return NextResponse.json({ error: "One or more cart products no longer exist" }, { status: 400 });
@@ -222,7 +225,12 @@ export async function POST(req: NextRequest) {
       });
       const numTax = posTax.tax;
       const computedTotal = posTax.total;
-      if (computedTotal <= 0 || Math.abs(parsedTotal - computedTotal) > 0.01) {
+      // A zero computed total is a legitimate sale when every line reprices
+      // to zero (unpriced catalogue items, or a 100% discount): the stock
+      // still moves and COGS still posts. Only a MISMATCH with the client's
+      // total — or a negative total — is an error. The old `<= 0` check
+      // rejected those carts outright.
+      if (computedTotal < 0 || Math.abs(parsedTotal - computedTotal) > 0.01) {
         return NextResponse.json(
           { error: "The cart total changed. Refresh the cart and try checkout again.", totalAmount: computedTotal },
           { status: 409 }
@@ -408,15 +416,22 @@ export async function POST(req: NextRequest) {
         }
         if (taxAccount && numTax > 0) revenueLines.push({ accountId: taxAccount.id, debit: 0, credit: numTax });
 
-        const saleJournal = await AccountsPostingService.post({
-          memo: `POS Counter Sale #${saleNumber} (${paymentMethod.toUpperCase()}) - ${typeof customerName === "string" ? customerName : "Walk-in Customer"}`,
-          refType: "pos_sale",
-          refId: createdSale.id,
-          lines: revenueLines,
-          tx,
-        });
+        // Zero-value sale (all lines priced 0): no revenue journal exists
+        // to post (every line would be zero, which the posting engine
+        // rightly rejects) — the sale record, stock movement and COGS
+        // below still stand. A 100%-discount sale DOES post: its discount
+        // debit / revenue credit lines are non-zero.
+        const saleJournal = revenueLines.some((l) => l.debit > 0 || l.credit > 0)
+          ? await AccountsPostingService.post({
+              memo: `POS Counter Sale #${saleNumber} (${paymentMethod.toUpperCase()}) - ${typeof customerName === "string" ? customerName : "Walk-in Customer"}`,
+              refType: "pos_sale",
+              refId: createdSale.id,
+              lines: revenueLines,
+              tx,
+            })
+          : null;
 
-        if (creditCustomer) {
+        if (creditCustomer && saleJournal) {
           await SubLedgerService.recordCustomerEntry({
             customerId: creditCustomer.id,
             entryType: "invoice",
@@ -613,7 +628,6 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (err: any) {
-    console.error("POST /api/pos error:", err);
-    return NextResponse.json({ error: err.message || "Failed to process POS sale" }, { status: 500 });
+    return apiErrorResponse(err, "POST /api/pos");
   }
 }

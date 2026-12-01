@@ -204,7 +204,9 @@ export default function JobsKpiDashboard({
       .filter((s: any) => s.status !== "superseded")
       .reduce((s: number, st: any) => s + (Number(st.balanceDue) || 0), 0);
     if (settlementBalance > 0) return sum + settlementBalance;
-    const itemsTotal = (j.items || []).reduce((s: number, it: any) => s + (it.quantityPlanned * it.unitRate), 0);
+    // Per-line canonical rule (actual ?? planned) — planned-only understated
+    // receivables for every job whose quantities were reported in the field.
+    const itemsTotal = (j.items || []).reduce((s: number, it: any) => s + ((it.quantityActual ?? it.quantityPlanned) * it.unitRate), 0);
     return sum + Math.max(0, itemsTotal - (j.discountAmount || 0));
   }, 0);
 

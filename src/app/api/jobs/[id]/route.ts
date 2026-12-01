@@ -1,6 +1,7 @@
 export const dynamic = "force-dynamic";
 import { TaxSettingsService } from "@/lib/tax/TaxSettingsService";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { JobsService } from "@/lib/services/JobsService";
 import { actorHasPermission, requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
@@ -714,15 +715,39 @@ export async function PATCH(
 
         const previousTechnicianId = job.assignedTechnicianId;
         result = await prisma.$transaction(async (tx) => {
+          // Status-scoped claim: the guards above read the job outside the
+          // transaction, so a concurrent finalize/complete could otherwise
+          // be silently overwritten to Cancelled here.
+          const claimed = await tx.job.updateMany({
+            where: { id: job.id, status: job.status, finalizedAt: null },
+            data: { status: "Cancelled", assignedTechnicianId: null },
+          });
+          if (claimed.count === 0) {
+            throw new Error("Job changed while it was being cancelled. Refresh and retry.");
+          }
           // Release every technician still attached to the job.
           await tx.jobAssignment.updateMany({
             where: { jobId: job.id, status: { not: "Removed" } },
             data: { status: "Removed" },
           });
-          return tx.job.update({
-            where: { id: job.id },
-            data: { status: "Cancelled", assignedTechnicianId: null },
+          // Close the job's open queues: pending inventory requests can
+          // never be fulfilled against a cancelled job, and pending discount
+          // requests can no longer be decided (the decision window is shut)
+          // — left open they sat in the store/discount queues forever.
+          await tx.inventoryRequest.updateMany({
+            where: { jobId: job.id, status: { in: ["pending", "partially_issued"] } },
+            data: { status: "rejected" },
           });
+          await tx.jobDiscountRequest.updateMany({
+            where: { jobId: job.id, status: "pending" },
+            data: {
+              status: "rejected",
+              decidedBy: actor,
+              decidedAt: new Date(),
+              decisionNote: "Job cancelled",
+            },
+          });
+          return tx.job.findUnique({ where: { id: job.id } });
         });
 
         // Same status-history + audit-trail entry every other transition writes.
@@ -744,9 +769,6 @@ export async function PATCH(
 
     return NextResponse.json(result);
   } catch (err: any) {
-    return NextResponse.json(
-      { error: err.message, ...(err?.code ? { code: err.code } : {}) },
-      { status: 400 }
-    );
+    return apiErrorResponse(err, "PATCH /api/jobs/[id]");
   }
 }

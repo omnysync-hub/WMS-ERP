@@ -63,14 +63,16 @@ export async function middleware(request: NextRequest) {
   const authorization = request.headers.get("authorization") || "";
 
   if (pathname.startsWith("/api/") && authorization.startsWith("Bearer ")) {
-    try {
+    // Mirror the web branch's B2 hardening: ONE bounded retry on a
+    // transient failure, then a 503 carrying the SESSION_CHECK_UNAVAILABLE
+    // code + Retry-After. The mobile branch previously made a single
+    // attempt and returned a bare 503 with no code — the app could not
+    // distinguish "server busy, retry" from a dead session and logged
+    // technicians out on a database blink.
+    const attemptMobileAuth = async () => {
       const { resolveCaller } = await import("@/lib/auth/mobileAuth");
       const caller = await resolveCaller(request);
-      if (!caller) {
-        return withCors(
-          NextResponse.json({ error: "Invalid or expired mobile session." }, { status: 401 })
-        );
-      }
+      if (!caller) return null;
       const headers = new Headers(request.headers);
       const mobileRole = String(caller.role || "technician").toLowerCase();
       stampActorHeaders(headers, {
@@ -80,12 +82,31 @@ export async function middleware(request: NextRequest) {
         // Role edits made in Settings > Users & Roles apply to mobile callers too.
         overrides: await signedOverridesFor(mobileRole, {}),
       });
+      return headers;
+    };
+    try {
+      let headers: Headers | null;
+      try {
+        headers = await attemptMobileAuth();
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        headers = await attemptMobileAuth();
+      }
+      if (!headers) {
+        return withCors(
+          NextResponse.json({ error: "Invalid or expired mobile session." }, { status: 401 })
+        );
+      }
       const res = NextResponse.next({ request: { headers } });
       withCors(res);
       return res;
-    } catch {
+    } catch (err) {
+      console.error("[middleware] mobile session check unavailable:", (err as Error)?.message);
       return withCors(
-        NextResponse.json({ error: "Could not verify the mobile session." }, { status: 503 })
+        NextResponse.json(
+          { error: "The server is busy for a moment. Please retry.", code: "SESSION_CHECK_UNAVAILABLE" },
+          { status: 503, headers: { "Retry-After": "3", "Cache-Control": "no-store" } }
+        )
       );
     }
   }

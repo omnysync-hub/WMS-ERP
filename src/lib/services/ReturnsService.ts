@@ -72,10 +72,25 @@ export class ReturnsService {
         : null;
 
     return prisma.$transaction(async (tx) => {
-      const prior = await tx.customerLedgerEntry.count({
+      // Serialize credit notes per invoice so the cumulative cap below
+      // cannot be raced by two concurrent submissions.
+      await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `invoice_cn:${invoice.id}`);
+      const priorEntries = await tx.customerLedgerEntry.findMany({
         where: { customerId: invoice.customerId!, documentNumber: { startsWith: `CN-${invoice.invoiceNumber}-` } },
+        select: { credit: true },
       });
-      const cnNumber = `CN-${invoice.invoiceNumber}-${prior + 1}`;
+      const cnNumber = `CN-${invoice.invoiceNumber}-${priorEntries.length + 1}`;
+      // Cumulative cap: the credit notes against an invoice can never
+      // exceed the invoice itself. There was NO cap — repeated credit
+      // notes kept debiting Sales Returns and crediting the customer
+      // (AR, then Advances) far beyond what was ever billed, and restocked
+      // unlimited phantom quantities alongside.
+      const priorCnTotal = r2(priorEntries.reduce((s, e) => s + (e.credit || 0), 0));
+      if (priorCnTotal + total > invoice.amount + 0.01) {
+        throw new Error(
+          `Credit notes on invoice ${invoice.invoiceNumber} already total PKR ${priorCnTotal}; a further PKR ${total} would exceed the invoice amount (PKR ${invoice.amount}).`
+        );
+      }
       const returnsAcc = await AccountMappingService.resolveAccount({ transactionType: "sales_return_contra", prismaClient: tx });
       const arAcc = await AccountMappingService.resolveAccount({ transactionType: "customer_payment_receivable", prismaClient: tx });
       const taxAcc = tax > 0 ? await TaxSettingsService.accountFor(rateCfg || { accountRole: null }, "sales_tax_payable", tx) : null;
@@ -119,6 +134,31 @@ export class ReturnsService {
         const product = await tx.product.findUnique({ where: { id: l.productId } });
         if (!product) throw new Error(`Product ${l.productId} not found.`);
         const qty = Number(l.quantity);
+        // Restock cap for job invoices: never restock more of a product
+        // than the job actually consumed, net of earlier returns on this
+        // invoice. (Invoices without a job/consumption trail are bounded
+        // by the cumulative amount cap above.)
+        if (invoice.jobId) {
+          const requests = await tx.inventoryRequest.findMany({ where: { jobId: invoice.jobId }, select: { id: true } });
+          const refIds = [invoice.jobId, ...requests.map((r) => r.id)];
+          const consumed = await tx.stockLedger.aggregate({
+            where: { productId: product.id, refType: "job_consumption", direction: "out", refId: { in: refIds } },
+            _sum: { qty: true },
+          });
+          const consumedQty = consumed._sum.qty || 0;
+          if (consumedQty > 0) {
+            const alreadyRestocked = await tx.stockLedger.aggregate({
+              where: { productId: product.id, refType: "sales_return", direction: "in", refId: invoice.id },
+              _sum: { qty: true },
+            });
+            const inThisNote = restocked.filter((r) => r.productId === product.id).reduce((s, r) => s + r.qty, 0);
+            if ((alreadyRestocked._sum.qty || 0) + inThisNote + qty > consumedQty + 1e-9) {
+              throw new Error(
+                `Cannot restock ${qty} x ${product.name}: only ${consumedQty} were issued to Job on invoice ${invoice.invoiceNumber} and earlier returns already restocked ${alreadyRestocked._sum.qty || 0}.`
+              );
+            }
+          }
+        }
         const cost = r2(qty * (product.costPrice || 0));
         await tx.product.update({ where: { id: product.id }, data: { stockQuantity: { increment: qty } } });
         await tx.stockLedger.create({
@@ -178,15 +218,69 @@ export class ReturnsService {
     if (!lines.length) throw new Error("Add at least one returned line with a quantity.");
     if (!params.reason || params.reason.trim().length < 3) throw new Error("A reason is required for a debit note.");
 
-    const value = r2(lines.reduce((s, l) => s + Number(l.quantity) * Number(l.unitPrice), 0));
+    let value = r2(lines.reduce((s, l) => s + Number(l.quantity) * Number(l.unitPrice), 0));
     // Tax comes back at the bill's own tax ratio (0 when returned without a bill).
     const taxRatio = bill && bill.subtotal > 0 ? (Number(bill.taxAmount) || 0) / bill.subtotal : 0;
-    const tax = r2(value * taxRatio);
-    const total = r2(value + tax);
+    let tax = r2(value * taxRatio);
+    let total = r2(value + tax);
     if (!(total > 0)) throw new Error("Debit note total must be greater than zero.");
     const { policy } = await TaxSettingsService.load();
+    // Effective lines: when a bill is given, prices/quantities are re-based
+    // on the BILL's lines inside the transaction (below) — the caller's
+    // unit prices are never trusted against a source document.
+    let effectiveLines = lines;
 
     return prisma.$transaction(async (tx) => {
+      if (bill) {
+        await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `bill_dn:${bill.id}`);
+        const freshBill = await tx.supplierInvoice.findUnique({
+          where: { id: bill.id },
+          include: { items: true },
+        });
+        if (!freshBill) throw new Error("Supplier bill not found.");
+        const billLineByProduct = new Map(
+          freshBill.items.filter((i) => i.productId).map((i) => [i.productId!, i])
+        );
+        const returnedSoFar = new Map<string, number>();
+        effectiveLines = [];
+        for (const l of lines) {
+          if (l.productId && billLineByProduct.has(l.productId)) {
+            const billLine = billLineByProduct.get(l.productId)!;
+            // Cumulative quantity cap per product against the bill.
+            if (!returnedSoFar.has(l.productId)) {
+              const priorOut = await tx.stockLedger.aggregate({
+                where: { productId: l.productId, refType: "purchase_return", direction: "out", refId: bill.id },
+                _sum: { qty: true },
+              });
+              returnedSoFar.set(l.productId, priorOut._sum.qty || 0);
+            }
+            const already = returnedSoFar.get(l.productId)!;
+            if (already + Number(l.quantity) > billLine.billedQuantity + 1e-9) {
+              throw new Error(
+                `Cannot return ${l.quantity} more of '${billLine.description}': bill ${freshBill.invoiceNumber} billed ${billLine.billedQuantity} and ${already} were already returned.`
+              );
+            }
+            returnedSoFar.set(l.productId, already + Number(l.quantity));
+            effectiveLines.push({ ...l, unitPrice: billLine.billedUnitPrice });
+          } else {
+            effectiveLines.push(l);
+          }
+        }
+        value = r2(effectiveLines.reduce((s, l) => s + Number(l.quantity) * Number(l.unitPrice), 0));
+        tax = r2(value * taxRatio);
+        total = r2(value + tax);
+        // The debit note settles the bill: it can never exceed what is
+        // still owed on it (paidAmount already includes earlier debit
+        // notes and cash payments).
+        const remainingOwed = r2(freshBill.totalAmount - (freshBill.paidAmount || 0));
+        if (total > remainingOwed + 0.01) {
+          throw new Error(
+            remainingOwed <= 0
+              ? `Bill ${freshBill.invoiceNumber} is fully settled. Record a supplier refund instead of a debit note.`
+              : `Debit note total (PKR ${total}) exceeds the amount still owed on bill ${freshBill.invoiceNumber} (PKR ${remainingOwed}).`
+          );
+        }
+      }
       const prior = await tx.journalEntry.count({ where: { refType: "purchase_return", refId: vendor.id } });
       const dnNumber = `DN-${(vendor.vendorCode || vendor.name.slice(0, 6)).toUpperCase().replace(/\s+/g, "")}-${prior + 1}`;
       const apAcc = await AccountMappingService.resolveAccount({ transactionType: "vendor_bill_payable", prismaClient: tx });
@@ -200,16 +294,21 @@ export class ReturnsService {
 
       const credits = new Map<string, number>();
       const addCredit = (id: string, amt: number) => credits.set(id, r2((credits.get(id) || 0) + amt));
-      for (const l of lines) {
+      for (const l of effectiveLines) {
         const amt = r2(Number(l.quantity) * Number(l.unitPrice));
         if (l.productId) {
           const product = await tx.product.findUnique({ where: { id: l.productId } });
           if (!product) throw new Error(`Product ${l.productId} not found.`);
           const qty = Number(l.quantity);
-          if ((product.stockQuantity || 0) + 1e-9 < qty) {
+          // Conditional claim: the old read-check-then-decrement let two
+          // concurrent debit notes both pass the stock check.
+          const claimed = await tx.product.updateMany({
+            where: { id: product.id, stockQuantity: { gte: qty } },
+            data: { stockQuantity: { decrement: qty } },
+          });
+          if (claimed.count === 0) {
             throw new Error(`Only ${product.stockQuantity} ${product.unit} of ${product.name} in stock; cannot return ${qty}.`);
           }
-          await tx.product.update({ where: { id: product.id }, data: { stockQuantity: { decrement: qty } } });
           await tx.stockLedger.create({
             data: { productId: product.id, qty, direction: "out", refType: "purchase_return", refId: bill?.id || vendor.id, notes: `${dnNumber}: ${params.reason.trim()}` },
           });
@@ -236,13 +335,16 @@ export class ReturnsService {
 
       // The debit note reduces what we still owe on the bill.
       if (bill) {
-        const paidAmount = r2((bill.paidAmount || 0) + total);
+        // Re-read under the advisory lock: the outer copy's paidAmount may
+        // predate a concurrent payment or debit note.
+        const liveBill = await tx.supplierInvoice.findUnique({ where: { id: bill.id }, select: { paidAmount: true, totalAmount: true, matchNotes: true } });
+        const paidAmount = r2(((liveBill?.paidAmount ?? bill.paidAmount) || 0) + total);
         await tx.supplierInvoice.update({
           where: { id: bill.id },
           data: {
             paidAmount,
-            paymentStatus: paidAmount >= bill.totalAmount - 0.01 ? "paid" : "partially_paid",
-            matchNotes: `${bill.matchNotes || ""} [Debit note ${dnNumber}: PKR ${total}]`.trim(),
+            paymentStatus: paidAmount >= (liveBill?.totalAmount ?? bill.totalAmount) - 0.01 ? "paid" : "partially_paid",
+            matchNotes: `${liveBill?.matchNotes || bill.matchNotes || ""} [Debit note ${dnNumber}: PKR ${total}]`.trim(),
           },
         });
       }

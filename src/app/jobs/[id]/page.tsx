@@ -248,21 +248,24 @@ export default function JobDetailPage() {
     );
   }
 
-  // Calculate totals
+  // Calculate totals. The server billingSummary (same math as finalize,
+  // tax-inclusive) is authoritative when present. The local fallback uses
+  // the canonical PER-LINE rule (quantityActual ?? quantityPlanned): the
+  // old code switched the WHOLE job to actuals when any single line had
+  // one, silently dropping every not-yet-reported line from the total,
+  // and its netPayable ignored sales tax entirely.
   let plannedTotal = 0;
   let actualTotal = 0;
-  let hasAnyActual = false;
 
   for (const item of job.items || []) {
     plannedTotal += item.quantityPlanned * item.unitRate;
-    if (item.quantityActual !== null && item.quantityActual !== undefined) {
-      hasAnyActual = true;
-      actualTotal += item.quantityActual * item.unitRate;
-    }
+    actualTotal += (item.quantityActual ?? item.quantityPlanned) * item.unitRate;
   }
 
-  const effectiveBillAmount = hasAnyActual ? actualTotal : plannedTotal;
-  const netPayable = Math.max(0, effectiveBillAmount - (job.discountAmount || 0));
+  const effectiveBillAmount = job.billingSummary?.gross ?? actualTotal;
+  const netPayable = job.billingSummary
+    ? Math.max(0, Number(job.billingSummary.customerPays) || 0)
+    : Math.max(0, actualTotal - (job.discountAmount || 0));
 
   const isJobCompleted = checkJobCompleted(job);
 

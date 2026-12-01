@@ -1,5 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { HrmService } from "@/lib/services/HrmService";
 import { prisma } from "@/lib/prisma";
 import { resolveJobsActor, actorHasPermission } from "@/lib/auth/erpActor";
@@ -24,7 +25,7 @@ export async function GET(req: NextRequest) {
     const tickets = await HrmService.listGrievanceTickets({ employeeId, status, category });
     return NextResponse.json({ tickets });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "/api/hrm/grievances");
   }
 }
 
@@ -73,6 +74,6 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    return apiErrorResponse(err, "/api/hrm/grievances");
   }
 }

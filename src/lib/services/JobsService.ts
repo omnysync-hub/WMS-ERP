@@ -212,14 +212,22 @@ export class JobsService {
       });
     }
 
-    const updated = await prisma.job.update({
-      where: { id: jobId },
+    // Status-scoped write: if the job moved since the read above (cancel,
+    // finalize, another assignment), fail instead of overwriting that change.
+    const claimed = await prisma.job.updateMany({
+      where: { id: jobId, status: job.status, finalizedAt: null },
       data: {
         assignedTechnicianId: technicianId,
         status: job.status === "Created" || !job.assignedTechnicianId ? "Assigned" : job.status,
       },
-      include: { assignedTechnician: true, customer: true, assignments: true },
     });
+    if (claimed.count === 0) {
+      throw new Error("Job changed while the technician was being assigned. Refresh and retry.");
+    }
+    const updated = (await prisma.job.findUnique({
+      where: { id: jobId },
+      include: { assignedTechnician: true, customer: true, assignments: true },
+    })) as any;
 
     await prisma.jobAssignment.upsert({
       where: { jobId_technicianId: { jobId, technicianId } },
@@ -340,14 +348,22 @@ export class JobsService {
     // Primary accept moves job to Accepted; assistant accept only updates their assignment row
     let updated = job;
     if (isPrimary || assignment?.role === "primary" || !job.assignedTechnicianId) {
-      updated = await prisma.job.update({
-        where: { id: jobId },
+      // Status-scoped claim: a concurrent cancel/reassign that moved the job
+      // out of Assigned wins; this accept then fails instead of overwriting it.
+      const claimed = await prisma.job.updateMany({
+        where: { id: jobId, status: "Assigned" },
         data: {
           status: "Accepted",
           assignedTechnicianId: job.assignedTechnicianId || technicianId,
         },
-        include: { assignments: true, assignedTechnician: true, customer: true, items: true },
       });
+      if (claimed.count === 0) {
+        throw new Error("Job is no longer 'Assigned' (it changed while you were accepting). Refresh and retry.");
+      }
+      updated = (await prisma.job.findUnique({
+        where: { id: jobId },
+        include: { assignments: true, assignedTechnician: true, customer: true, items: true },
+      })) as any;
       await this.logStatusChange(jobId, "Assigned", "Accepted", technicianId);
     } else {
       await this.logStatusChange(jobId, job.status, job.status, technicianId, {
@@ -744,10 +760,15 @@ export class JobsService {
       await this.verifyResumeAllowed(jobId);
     }
 
-    const updated = await prisma.job.update({
-      where: { id: jobId },
+    // Status-scoped claim (see acceptJob): a concurrent cancel/send-back wins.
+    const claimed = await prisma.job.updateMany({
+      where: { id: jobId, status: job.status },
       data: { status: "InProgress" },
     });
+    if (claimed.count === 0) {
+      throw new Error("Job changed while it was being started. Refresh and retry.");
+    }
+    const updated = (await prisma.job.findUnique({ where: { id: jobId } })) as any;
 
     await this.logStatusChange(jobId, job.status, "InProgress", technicianId, {
       lat,
@@ -1236,6 +1257,16 @@ export class JobsService {
     if (!Number.isFinite(discount) || discount <= 0) {
       throw new Error("Discount amount must be a positive number.");
     }
+    // Replay guard: a grant writes a "[Discount Approved: -$X …]" marker into
+    // the line. The same grant retried (mobile offline replay / double-click)
+    // carries the same per-unit amount and must not cut the rate a second
+    // time. A genuinely new grant for a different amount still works.
+    const priorGrant = item.description.match(/\[Discount Approved: -\$(\d+(?:\.\d+)?)/);
+    if (priorGrant && Math.abs(Number(priorGrant[1]) - discount) < 0.005) {
+      throw new Error(
+        `This item already has an approved discount of PKR ${discount} per unit. Refusing to apply the same grant twice.`
+      );
+    }
     const oldRate = item.unitRate;
     if (discount > oldRate) {
       throw new Error(`Discount amount ($${discount}) cannot exceed the item rate ($${oldRate}).`);
@@ -1266,7 +1297,11 @@ export class JobsService {
       where: { jobId, itemId, status: "pending" },
       data: {
         status: "approved",
-        approvedAmount: discount,
+        // The request workflow's approvedAmount is a LINE TOTAL (see
+        // decideDiscountRequest / discountBase); this grant's input is a
+        // PER-UNIT rate cut, so record its total effect (per-unit × qty),
+        // otherwise the same figure means two different amounts by path.
+        approvedAmount: Math.round(discount * (item.quantityActual ?? item.quantityPlanned) * 100) / 100,
         decidedBy: accountantName,
         decidedAt: new Date(),
         decisionNote: "Granted directly as a line-rate reduction (give_item_discount); not added to the job-level discount.",
@@ -1316,6 +1351,7 @@ export class JobsService {
     });
     if (!job) throw new Error("Job not found");
     if (job.finalizedAt) throw new Error("Job is finalized and locked.");
+    this.assertDiscountWindowOpen(job);
 
     const item = job.items.find((it) => it.id === itemId);
     if (!item) throw new Error("Item not found on job.");
@@ -1329,6 +1365,20 @@ export class JobsService {
       where: { id: itemId },
       data: {
         description: cleanDesc,
+      },
+    });
+
+    // Decide the REAL request row too: previously this only stripped the
+    // description marker, leaving the JobDiscountRequest "pending" forever —
+    // finalizeJob kept blocking on it, and the same request could later be
+    // APPROVED after the technician had already been told it was declined.
+    await prisma.jobDiscountRequest.updateMany({
+      where: { jobId, itemId, status: "pending" },
+      data: {
+        status: "rejected",
+        decidedBy: accountantName,
+        decidedAt: new Date(),
+        decisionNote: reason || "Discount request declined by accounting (reject_item_discount).",
       },
     });
 
@@ -1562,6 +1612,26 @@ export class JobsService {
     const focTaxAccount = focRate && focTax > 0 ? await TaxSettingsService.accountFor(focRate, "sales_tax_payable") : null;
 
     const focResult = await prisma.$transaction(async (tx) => {
+      // Serialise payments per job (the commission action's advisory-lock
+      // pattern): the totals below are read inside this transaction, and two
+      // concurrent payments must not both read the same pre-payment state.
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `foc_payment:${job.id}`);
+      // Re-read the job INSIDE the transaction — the outer read is stale by
+      // the time we post, which is how a replayed payment used to post the
+      // full GL a second time and overwrite (not accumulate) the total.
+      const freshJob = await tx.job.findUnique({
+        where: { id: job.id },
+        select: { focAmountReceived: true },
+      });
+      if (reference) {
+        const dup = await tx.jobStatusHistory.findFirst({
+          where: { jobId: job.id, metaJson: { contains: `"reference":"${reference.replace(/["\\]/g, "")}"` } },
+          select: { id: true },
+        });
+        if (dup) {
+          throw new Error(`An FOC payment with reference '${reference}' is already recorded for Job ${job.jobNumber}. Refusing to record it twice.`);
+        }
+      }
       const cashAcc = input.receivingAccountCode
         ? await AccountsPostingService.getCashBankAccountByCode(String(input.receivingAccountCode), tx)
         : await AccountMappingService.resolveAccount({ transactionType: "customer_payment_receiving", prismaClient: tx });
@@ -1595,6 +1665,7 @@ export class JobsService {
         refType: "foc_payment",
         refId: job.id,
         postedBy: actorName,
+        ...(reference ? { idempotencyKey: `foc_payment:${job.id}:${reference}` } : {}),
         lines: [
           { accountId: cashAcc.id, debit: amount, credit: 0 },
           ...(toAr > 0 ? [{ accountId: arAcc.id, debit: 0, credit: toAr, ...party }] : []),
@@ -1604,7 +1675,7 @@ export class JobsService {
         tx,
       });
 
-      const totalReceived = Math.round(((job.focAmountReceived || 0) + amount) * 100) / 100;
+      const totalReceived = Math.round(((freshJob?.focAmountReceived || 0) + amount) * 100) / 100;
       await tx.job.update({
         where: { id: job.id },
         data: {
@@ -1803,6 +1874,11 @@ export class JobsService {
       const job = await tx.job.findUnique({ where: { id: jobId }, include: { items: true } });
       if (!job) throw new Error("Job not found");
       if (job.finalizedAt) throw new Error("Job is finalized and locked.");
+      // Same status window the request/apply paths enforce: without it a
+      // pending request on a Cancelled job could still be approved (mutating
+      // a dead job's discount), or approved after an invoice was issued,
+      // silently changing the billable total behind the issued invoice.
+      this.assertDiscountWindowOpen(job);
 
       if (decision === "reject") {
         const claimed = await tx.jobDiscountRequest.updateMany({
@@ -2331,6 +2407,19 @@ export class JobsService {
       );
     }
 
+    // The checklist booleans are client attestations; cross-check the one
+    // server-verifiable fact behind "Inventory Returned": no stock return
+    // for this job may still be waiting for storekeeper acknowledgement
+    // (the same check verifyResumeAllowed performs for Paused jobs).
+    const unackedReturns = await prisma.stockReturn.count({
+      where: { jobId, acknowledgedAt: null },
+    });
+    if (unackedReturns > 0) {
+      throw new Error(
+        `Cannot verify Job ${job.jobNumber}: ${unackedReturns} stock return(s) are still unacknowledged by the storekeeper.`
+      );
+    }
+
     // If job was in CompletedPendingVerification without finalizedAt, auto-finalize to post revenue & invoice
     if (job.status === "CompletedPendingVerification" && !job.finalizedAt) {
       // A finalize failure (unmapped account, locked period, pending discount) must stop verification:
@@ -2342,8 +2431,15 @@ export class JobsService {
       }
     }
 
-    const updated = await prisma.job.update({
-      where: { id: jobId },
+    // Status-scoped flip: re-read the current status (auto-finalize may have
+    // moved it) and claim the transition, so a concurrent send-back is not
+    // silently overwritten to Verified.
+    const current = await prisma.job.findUnique({ where: { id: jobId }, select: { status: true } });
+    if (!current || !["Finalized", "CompletedPendingVerification"].includes(current.status)) {
+      throw new Error(`Job ${job.jobNumber} changed while it was being verified. Refresh and retry.`);
+    }
+    const claimed = await prisma.job.updateMany({
+      where: { id: jobId, status: current.status },
       data: {
         status: "Verified",
         verifiedAt: new Date(),
@@ -2351,6 +2447,10 @@ export class JobsService {
         qualityFlag: "clean",
       },
     });
+    if (claimed.count === 0) {
+      throw new Error(`Job ${job.jobNumber} changed while it was being verified. Refresh and retry.`);
+    }
+    const updated = (await prisma.job.findUnique({ where: { id: jobId } })) as any;
 
     await this.logStatusChange(jobId, job.status, "Verified", adminName, {
       checklist,
@@ -2382,6 +2482,16 @@ export class JobsService {
     const reason = (note || "").trim();
     if (!reason) {
       throw new Error("A reason / note is required to disapprove or send back the job.");
+    }
+
+    // targetStatus is client-supplied (the route passes the payload value
+    // through): whitelist it at runtime. The TS union type alone let a
+    // jobs.verify holder send a job to ANY status string — "Verified"
+    // (skipping the checklist), "Cancelled" (bypassing every cancel guard),
+    // or "Created" (resurrecting a job whose revenue was just reversed).
+    const ALLOWED_SEND_BACK_TARGETS = ["InProgress", "AwaitingFeedback", "CompletedPendingVerification"];
+    if (targetStatus !== undefined && targetStatus !== null && !ALLOWED_SEND_BACK_TARGETS.includes(targetStatus as string)) {
+      throw new Error(`Invalid send-back target status '${targetStatus}'. Allowed: ${ALLOWED_SEND_BACK_TARGETS.join(", ")}.`);
     }
 
     const nextStatus = targetStatus || (job.status === "Finalized" ? "CompletedPendingVerification" : "InProgress");
@@ -2525,16 +2635,16 @@ export class JobsService {
    */
   /** Resolve disbursing + expense accounts for technician expense payouts (read-only). */
   private static async resolveExpensePayoutAccounts(disbursingAccountCode?: string) {
-    let disbursingAccount;
-    try {
-      disbursingAccount = disbursingAccountCode
-        ? await AccountsPostingService.getAccountByCode(disbursingAccountCode)
-        : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" });
-    } catch {
-      disbursingAccount = await AccountMappingService.resolveAccount({
-        transactionType: "expense_reimbursement_disbursing",
-      });
-    }
+    // A caller-chosen disbursing account must be a real cash/bank account:
+    // getCashBankAccountByCode enforces active + level-4 + cash/bank type.
+    // Previously this used the lenient getAccountByCode (ANY active leaf —
+    // a revenue or liability account could be credited as "cash paid out")
+    // and silently fell back to the mapped account on ANY error, so an
+    // invalid code the accountant typed was ignored and the money posted
+    // out of a different account than the one selected, with no error shown.
+    const disbursingAccount = disbursingAccountCode
+      ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode)
+      : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" });
     const expenseCostingAccount = await AccountMappingService.resolveAccount({
       transactionType: "expense_reimbursement_expense",
     });
@@ -2899,14 +3009,21 @@ export class JobsService {
       }
     }
 
-    // Execute stock deduction, inventory request update, and job item creation atomically
-    const { updatedRequest, newItem } = await prisma.$transaction(async (tx) => {
-      // 0. Assignment gate, inside the transaction before any stock moves:
-      // stock is never issued to a job with no technician — neither a lead
-      // assignedTechnicianId nor a live JobAssignment.
+    // Execute stock deduction, inventory request update, and job item creation atomically.
+    // Everything the pre-checks above read (job status, request state) is
+    // RE-READ AND CLAIMED inside the transaction: previously the request was
+    // validated on a stale outside read and qtyIssued was written back from
+    // that stale value, so two concurrent issues both passed the remaining
+    // check and both deducted stock; the request's job/product binding was
+    // never verified at all; and no job-status gate existed on this path, so
+    // stock could be issued to Created/Cancelled/Finalized jobs.
+    const txResult = await prisma.$transaction(async (tx) => {
+      // 0. Gates, inside the transaction before any stock moves.
       const jobForGate = await tx.job.findUnique({
         where: { id: jobId },
         select: {
+          status: true,
+          finalizedAt: true,
           assignedTechnicianId: true,
           assignments: {
             where: { status: { not: "Removed" } },
@@ -2915,16 +3032,75 @@ export class JobsService {
           },
         },
       });
-      if (!jobForGate?.assignedTechnicianId && !jobForGate?.assignments.length) {
+      if (!jobForGate) throw new Error("Job not found");
+      // Assignment gate: stock is never issued to a job with no technician.
+      if (!jobForGate.assignedTechnicianId && !jobForGate.assignments.length) {
         const gateError: any = new Error(
           "Assign a technician before issuing stock to this job"
         );
         gateError.code = "JOB_NOT_ASSIGNED";
         throw gateError;
       }
+      // Status gate: stock only moves while the work is live.
+      if (jobForGate.finalizedAt || !["InProgress", "Paused"].includes(jobForGate.status)) {
+        const statusError: any = new Error(
+          `Stock cannot be issued to Job ${job.jobNumber} in status '${jobForGate.status}'. The job must be in progress.`
+        );
+        statusError.code = "JOB_NOT_IN_PROGRESS";
+        throw statusError;
+      }
 
-      // 1. Consume stock through InventoryService (handles ledger and COGS journal entry)
-      await InventoryService.consumeStock(
+      // 1. Re-read, validate and CLAIM the inventory request inside the tx.
+      let reqBefore: { status: string; qtyIssued: number } | null = null;
+      let reqRow: any = null;
+      if (targetReq) {
+        reqRow = await tx.inventoryRequest.findUnique({ where: { id: targetReq.id } });
+        if (!reqRow) throw new Error("Inventory request not found.");
+        if (reqRow.jobId !== jobId) {
+          throw new Error("Inventory request belongs to a different job. Refusing to fulfil it against this job.");
+        }
+        if (reqRow.productId && reqRow.productId !== productId) {
+          const mismatchError: any = new Error(
+            "The product being issued does not match the product on the inventory request."
+          );
+          mismatchError.code = "REQUEST_PRODUCT_MISMATCH";
+          throw mismatchError;
+        }
+        const currentIssued = Number(reqRow.qtyIssued) || 0;
+        const totalReq = Number(reqRow.qtyRequested) || 0;
+        if (reqRow.status === "rejected") {
+          throw new Error("Cannot issue rejected inventory request.");
+        }
+        if (reqRow.status === "issued" || (totalReq > 0 && currentIssued >= totalReq)) {
+          throw new Error(`Inventory request for '${reqRow.item}' has already been fully issued.`);
+        }
+        const remainingNeeded = Math.max(0, totalReq - currentIssued);
+        if (qty > remainingNeeded) {
+          throw new Error(
+            `Cannot issue more than the requested amount. Only ${remainingNeeded} unit(s) remaining out of ${totalReq} requested (attempted to issue ${qty}).`
+          );
+        }
+        reqBefore = { status: reqRow.status, qtyIssued: currentIssued };
+        const newQtyIssued = Math.round((currentIssued + qty) * 1000) / 1000;
+        const claimed = await tx.inventoryRequest.updateMany({
+          where: {
+            id: reqRow.id,
+            status: { in: ["pending", "partially_issued"] },
+            qtyIssued: reqRow.qtyIssued,
+          },
+          data: {
+            qtyIssued: newQtyIssued,
+            productId: reqRow.productId || productId,
+            status: newQtyIssued >= totalReq ? "issued" : "partially_issued",
+          },
+        });
+        if (claimed.count === 0) {
+          throw new Error("Inventory request changed concurrently. Refresh and retry.");
+        }
+      }
+
+      // 2. Consume stock through InventoryService (handles ledger and COGS journal entry)
+      const stockLedger = await InventoryService.consumeStock(
         productId,
         qty,
         "job_consumption",
@@ -2932,22 +3108,6 @@ export class JobsService {
         `Issued to Job ${job.jobNumber} by ${storekeeperName}`,
         tx
       );
-
-      // 2. If an inventory request ID was supplied or exists for this item/job, update qtyIssued and status
-      let reqUpdate: any = null;
-      if (targetReq) {
-        const currentIssued = Number(targetReq.qtyIssued) || 0;
-        const newQtyIssued = currentIssued + qty;
-        const isFullyIssued = newQtyIssued >= (Number(targetReq.qtyRequested) || 0);
-        reqUpdate = await tx.inventoryRequest.update({
-          where: { id: targetReq.id },
-          data: {
-            qtyIssued: newQtyIssued,
-            productId: targetReq.productId || productId,
-            status: isFullyIssued ? "issued" : "partially_issued",
-          },
-        });
-      }
 
       // 3. Add item to JobItem line items
       const item = await tx.jobItem.create({
@@ -2960,8 +3120,55 @@ export class JobsService {
         },
       });
 
-      return { updatedRequest: reqUpdate, newItem: item };
+      const updatedRequest = reqRow
+        ? await tx.inventoryRequest.findUnique({ where: { id: reqRow.id } })
+        : null;
+      return { updatedRequest, newItem: item, stockLedger, reqBefore };
     }, { maxWait: 10000, timeout: 30000 });
+    const { updatedRequest, newItem } = txResult;
+
+    // Rollback snapshot (same shape fulfill_request records, so the audit
+    // rollback engine's exact inverse covers this path too): previously an
+    // issue through here wrote NO RollbackLog at all — only a Job-type
+    // status entry whose rollback restores job fields while the stock,
+    // ledger row and COGS stay moved.
+    if (targetReq && txResult.reqBefore) {
+      try {
+        const cogsJournal = txResult.stockLedger
+          ? await prisma.journalEntry.findFirst({
+              where: { refType: "inventory_cogs", refId: txResult.stockLedger.id },
+              select: { id: true },
+            })
+          : null;
+        await AuditService.recordCrudAction({
+          actorName: storekeeperName || "Storekeeper",
+          actorRole: "storekeeper",
+          entityType: "InventoryRequest",
+          entityId: targetReq.id,
+          entityNumber: job.jobNumber || `REQ-${targetReq.id.slice(0, 8)}`,
+          actionType: "INVENTORY",
+          description: `Storekeeper issued ${qty}x ${product.name} for Job #${job.jobNumber} (direct issue)`,
+          stateBefore: {
+            status: txResult.reqBefore.status,
+            qtyIssued: txResult.reqBefore.qtyIssued,
+            productId,
+            quantity: qty,
+          },
+          stateAfter: {
+            status: updatedRequest?.status || "issued",
+            qtyIssued: Number(updatedRequest?.qtyIssued) || 0,
+            productId,
+            quantity: qty,
+            jobItemId: newItem?.id,
+            stockLedgerId: txResult.stockLedger?.id || null,
+            journalEntryId: cogsJournal?.id || null,
+          },
+          canRollback: true,
+        });
+      } catch (err) {
+        console.error("[JobsService] Failed recording audit rollback for direct issue:", err);
+      }
+    }
 
     // 4. Log status history
     await this.logStatusChange(jobId, job.status, job.status, storekeeperName, {
@@ -3088,6 +3295,17 @@ export class JobsService {
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) throw new Error("Job not found");
 
+    // Terminal-status guard: once a job is finalized/verified its billing is
+    // locked — restocking then would post a COGS reversal while the customer
+    // stays billed for the returned material. The auditor send-back is the
+    // only reopening path. (acknowledgeStockReturn enforces the same rule
+    // for returns filed before the lock.)
+    if (job.finalizedAt || ["Finalized", "Verified", "Cancelled"].includes(job.status)) {
+      throw new Error(
+        `Stock returns cannot be recorded on Job ${job.jobNumber} in status '${job.status}'. The job's billing is locked.`
+      );
+    }
+
     const qty = Number(qtyReturned);
     if (!qty || qty <= 0) throw new Error("Quantity returned must be greater than zero");
 
@@ -3173,6 +3391,37 @@ export class JobsService {
       qtyReturned: qty,
     });
 
+    // Rollback snapshot (entityType StockReturn): the AuditService rollback
+    // engine's exact inverse reverses the inventory_return journal, takes
+    // the restocked quantity back out and deletes the return row. Without
+    // this entry a stock return could never be rolled back at all.
+    try {
+      const returnJournal = await prisma.journalEntry.findFirst({
+        where: { refType: "inventory_return", refId: acknowledged.id },
+        select: { id: true },
+      });
+      await AuditService.recordCrudAction({
+        actorName: storekeeperName || "Storekeeper",
+        actorRole: "storekeeper",
+        entityType: "StockReturn",
+        entityId: acknowledged.id,
+        entityNumber: job.jobNumber,
+        actionType: "INVENTORY",
+        description: `Stock return recorded & acknowledged: ${qty}x ${product.name} from Job #${job.jobNumber}`,
+        stateBefore: null,
+        stateAfter: {
+          stockReturnId: acknowledged.id,
+          jobId,
+          productId: product.id,
+          qtyReturned: qty,
+          journalEntryId: returnJournal?.id || null,
+        },
+        canRollback: true,
+      });
+    } catch (err) {
+      console.error("[JobsService] Failed recording audit rollback for stock return:", err);
+    }
+
     return acknowledged;
   }
 
@@ -3207,12 +3456,56 @@ export class JobsService {
     }
 
     const qty = Number(qtyMisplaced);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      throw new Error("Quantity misplaced must be a positive number.");
+    }
+    // Cap: cumulative misplaced quantity for an item can never exceed what
+    // was actually issued to this job. Prior records live in the job's
+    // status-history metas (there is no misplaced-items table).
+    {
+      const product = await InventoryService.resolveReturnProduct(prisma, { item }).catch(() => null);
+      if (product) {
+        const outRows = await prisma.stockLedger.findMany({
+          where: {
+            productId: product.id,
+            direction: "out",
+            refType: "job_consumption",
+            OR: [{ refId: jobId }, { notes: { contains: job.jobNumber } }],
+          },
+          select: { qty: true },
+        });
+        const totalIssued = outRows.reduce((s, e) => s + e.qty, 0);
+        if (totalIssued > 0) {
+          const priorMeta = await prisma.jobStatusHistory.findMany({
+            where: { jobId, metaJson: { contains: "misplaced_item_by_technician" } },
+            select: { metaJson: true },
+          });
+          let alreadyMisplaced = 0;
+          for (const row of priorMeta) {
+            try {
+              const meta = JSON.parse(row.metaJson || "{}");
+              if (meta.action === "misplaced_item_by_technician" && meta.item === item) {
+                alreadyMisplaced += Number(meta.qtyMisplaced) || 0;
+              }
+            } catch { /* unparseable legacy meta — ignore */ }
+          }
+          if (alreadyMisplaced + qty > totalIssued + 1e-9) {
+            throw new Error(
+              `Cannot record ${qty} more of '${item}' as misplaced: ${totalIssued} were issued to Job ${job.jobNumber} and ${alreadyMisplaced} are already recorded misplaced.`
+            );
+          }
+        }
+      }
+    }
     const techId = technicianId || job.assignedTechnicianId;
 
     let cashRecoveryResult = null;
     let receivedIntoAccountCode: string | null = null;
     if (cashCollection && cashCollection.amount > 0 && techId) {
       const recoveredAmt = Number(cashCollection.amount);
+      if (!Number.isFinite(recoveredAmt) || recoveredAmt <= 0) {
+        throw new Error("Cash recovery amount must be a positive number.");
+      }
       // The collected cash must reach the GL, not only the technician sub-ledger:
       // Dr receiving account (the account the recorder chose; the mapped settlement
       // collection vault 11105 when none was chosen) / Cr job revenue receivable
@@ -3220,11 +3513,29 @@ export class JobsService {
       // fails the whole recording fails with that error — the money is never
       // silently lost.
       await prisma.$transaction(async (tx) => {
-        // Resolve the receiving account FIRST: a caller-chosen account must be a
-        // valid posting account (active, level-4 leaf) — getAccountByCode throws
-        // otherwise, the transaction rolls back, and nothing is recorded.
+        // Duplicate guard: the same on-the-spot collection (same job,
+        // technician, item and amount) must never be recorded twice — a
+        // replay previously credited AR again for money collected once.
+        const alreadyCollected = await tx.technicianLedgerEntry.findFirst({
+          where: {
+            technicianId: techId,
+            type: "hisaab_received",
+            refJobId: jobId,
+            amount: recoveredAmt,
+            notes: { contains: `misplaced item (${qty}x ${item})` },
+          },
+          select: { id: true },
+        });
+        if (alreadyCollected) {
+          throw new Error(
+            `A cash recovery of PKR ${recoveredAmt} for ${qty}x ${item} is already recorded on Job ${job.jobNumber}. Refusing to collect it twice.`
+          );
+        }
+        // Resolve the receiving account FIRST: cash received must land in a
+        // real cash/bank account — getCashBankAccountByCode enforces that (a
+        // caller-chosen code previously only had to be any active leaf).
         const receivingAccount = cashCollection.accountCode
-          ? await AccountsPostingService.getAccountByCode(cashCollection.accountCode, tx)
+          ? await AccountsPostingService.getCashBankAccountByCode(cashCollection.accountCode, tx)
           : await AccountMappingService.resolveAccount({
               transactionType: "settlement_collection_vault",
               prismaClient: tx,
@@ -3250,6 +3561,7 @@ export class JobsService {
           memo: `Misplaced item cash recovery on Job ${job.jobNumber}: ${qty}x ${item} collected from technician by ${reportedBy}`,
           refType: "misplaced_item_collection",
           refId: ledgerEntry.id,
+          idempotencyKey: `misplaced_item_collection:${ledgerEntry.id}`,
           postedBy: reportedBy,
           lines: [
             { accountId: receivingAccount.id, debit: recoveredAmt, credit: 0 },
@@ -3304,143 +3616,201 @@ export class JobsService {
     });
     if (!job) throw new Error("Job not found");
 
+    // Finalize lock: once a job is finalized its invoice + GL are settled and
+    // the only way back is the auditor send-back. This path previously
+    // bypassed the lock entirely — on a Finalized/Verified job it rewrote
+    // the billed items and discount and re-issued the invoice, while the
+    // printed invoice and dashboards kept reading the old figures.
+    if (
+      job.finalizedAt ||
+      ["Finalized", "Verified", "Cancelled", "TechnicianReassigned"].includes(job.status)
+    ) {
+      throw new Error(
+        `Job ${job.jobNumber} is ${job.status} and its billing is locked. Its invoice can no longer be revised here.`
+      );
+    }
+
     // Guard: Invoices can only be raised after field work is completed
-    // Any completed status counts (Completed, AwaitingFeedback, CompletedPendingVerification, Finalized, Verified ...).
+    // Any completed status counts (Completed, AwaitingFeedback, CompletedPendingVerification ...).
     const isCompleted = isJobCompleted(job);
-    const existingInv = await prisma.invoice.findFirst({ where: { jobId: job.id } });
-    if (!existingInv && !isCompleted) {
+    // The job's own live invoice (resolved by JOB, not by the requested
+    // number): keying on the number let a re-issue under a different number
+    // create a SECOND invoice for the same job and double-debit the
+    // customer sub-ledger.
+    const jobInvoice = await prisma.invoice.findFirst({
+      where: { jobId: job.id, status: { not: "cancelled" } },
+      orderBy: { createdAt: "desc" },
+    });
+    if (!jobInvoice && !isCompleted) {
       throw new Error(
         `Cannot generate an invoice for Work Order #${job.jobNumber} while status is "${job.status}". The job must be completed ("CompletedPendingVerification" or "Finalized") before an invoice can be issued.`
       );
     }
 
-    // If manual items are provided by accounting, update JobItem records
-    if (Array.isArray(manualItems) && manualItems.length > 0) {
-      await prisma.jobItem.deleteMany({ where: { jobId: job.id } });
-      await prisma.jobItem.createMany({
-        data: manualItems.map((it) => ({
-          jobId: job.id,
-          description: it.description?.trim() || "Service Item",
-          quantityPlanned: Number(it.quantity) || 1,
-          quantityActual: Number(it.quantity) || 1,
-          unitRate: Number(it.unitRate) || 0,
-        })),
-      });
+    const invoiceNum = customInvoiceNumber?.trim() || jobInvoice?.invoiceNumber || `INV-${job.jobNumber}`;
+    if (jobInvoice && jobInvoice.invoiceNumber !== invoiceNum) {
+      throw new Error(
+        `Job ${job.jobNumber} already has invoice '${jobInvoice.invoiceNumber}'. Revise that invoice — a job cannot carry two invoices.`
+      );
     }
-
-    if (discountAmount !== undefined && discountAmount !== null) {
-      await prisma.job.update({
-        where: { id: job.id },
-        data: { discountAmount: Math.max(0, Number(discountAmount) || 0) },
-      });
+    if (jobInvoice?.status === "paid") {
+      throw new Error(`Invoice '${invoiceNum}' is already marked paid and cannot be modified.`);
     }
-
-    // Reload job with fresh items
-    const freshJob = await prisma.job.findUnique({
-      where: { id: jobId },
-      include: { customer: true, items: true },
+    const numberOwner = await prisma.invoice.findUnique({
+      where: { invoiceNumber: invoiceNum },
+      select: { jobId: true },
     });
-    if (!freshJob) throw new Error("Job not found");
-
-    // Compute billable total
-    let total = 0;
-    for (const it of freshJob.items) {
-      const q = it.quantityActual !== null && it.quantityActual !== undefined ? it.quantityActual : it.quantityPlanned;
-      total += q * it.unitRate;
-    }
-    const grossTotal = Math.round(total * 100) / 100;
-    const disc = Math.round(Math.min(Math.max(0, freshJob.discountAmount || 0), grossTotal) * 100) / 100;
-    // Sales tax per Settings > Taxes (an existing invoice keeps its own tax snapshot)
-    const taxRes = freshJob.isFoc ? null : await TaxSettingsService.forJob(freshJob, grossTotal, disc);
-    const net = freshJob.isFoc ? 0 : taxRes ? taxRes.total : Math.max(0, grossTotal - disc);
-    const taxFields = {
-      subtotal: grossTotal,
-      discountAmount: disc,
-      taxAmount: taxRes?.tax || 0,
-    };
-
-    const invoiceNum = customInvoiceNumber?.trim() || `INV-${freshJob.jobNumber}`;
-
-    const existing = await prisma.invoice.findUnique({ where: { invoiceNumber: invoiceNum } });
-    if (existing) {
-      if (existing.jobId && existing.jobId !== freshJob.id) {
-        throw new Error(
-          `Invoice '${invoiceNum}' is already assigned to another Job. Duplicate invoice numbers across different jobs are not permitted.`
-        );
-      }
-      if (existing.status === "paid") {
-        throw new Error(`Invoice '${invoiceNum}' is already marked paid and cannot be modified.`);
-      }
+    if (numberOwner && numberOwner.jobId && numberOwner.jobId !== job.id) {
+      throw new Error(
+        `Invoice '${invoiceNum}' is already assigned to another Job. Duplicate invoice numbers across different jobs are not permitted.`
+      );
     }
 
-    // The invoice voucher (Dr AR / Cr Revenue / Cr Output tax) is posted together with the invoice
-    // ("Accounts Linking" #1): an invoice can no longer exist without its journal, so a later receipt
-    // never drives AR negative while revenue stays 0. FOC jobs keep their voucher at finalize.
-    const prep = freshJob.isFoc ? null : await this.prepareJobRevenuePosting(freshJob);
+    // Everything below is ONE transaction: the manual-item wipe, the
+    // discount change, the totals, the invoice write, the GL sync and the
+    // sub-ledger delta commit or roll back together. Previously the wipe
+    // and discount update ran outside the transaction, so a failed invoice
+    // (duplicate number, unmapped account) left the job's billed items
+    // already replaced with no invoice to show for it.
+    const { invoice, gl, advanceAdjusted, net, freshStatus, itemsCount, isRevision } =
+      await prisma.$transaction(async (tx) => {
+        // Re-check the lock on a fresh in-tx read.
+        const locked = await tx.job.findUnique({
+          where: { id: jobId },
+          select: { finalizedAt: true, status: true, jobNumber: true },
+        });
+        if (
+          !locked ||
+          locked.finalizedAt ||
+          ["Finalized", "Verified", "Cancelled", "TechnicianReassigned"].includes(locked.status)
+        ) {
+          throw new Error(
+            `Job ${locked?.jobNumber || ""} was finalized or cancelled while the invoice was being prepared. Refresh and retry.`
+          );
+        }
 
-    const { invoice, gl, advanceAdjusted } = await prisma.$transaction(async (tx) => {
-      let invoice;
-      let amountBefore = 0;
-      if (existing) {
-        amountBefore = existing.status === "cancelled" ? 0 : existing.amount || 0;
-        invoice = await tx.invoice.update({
-          where: { invoiceNumber: invoiceNum },
-          data: {
-            amount: net,
-            jobId: freshJob.id,
+        // If manual items are provided by accounting, replace the JobItem records
+        if (Array.isArray(manualItems) && manualItems.length > 0) {
+          await tx.jobItem.deleteMany({ where: { jobId } });
+          await tx.jobItem.createMany({
+            data: manualItems.map((it) => ({
+              jobId,
+              description: it.description?.trim() || "Service Item",
+              quantityPlanned: Number(it.quantity) || 1,
+              quantityActual: Number(it.quantity) || 1,
+              unitRate: Number(it.unitRate) || 0,
+            })),
+          });
+        }
+
+        if (discountAmount !== undefined && discountAmount !== null) {
+          await tx.job.update({
+            where: { id: jobId },
+            data: { discountAmount: Math.max(0, Number(discountAmount) || 0) },
+          });
+        }
+
+        // Reload job with fresh items
+        const freshJob = await tx.job.findUnique({
+          where: { id: jobId },
+          include: { customer: true, items: true },
+        });
+        if (!freshJob) throw new Error("Job not found");
+
+        // Compute billable total
+        let total = 0;
+        for (const it of freshJob.items) {
+          const q = it.quantityActual !== null && it.quantityActual !== undefined ? it.quantityActual : it.quantityPlanned;
+          total += q * it.unitRate;
+        }
+        const grossTotal = Math.round(total * 100) / 100;
+        const disc = Math.round(Math.min(Math.max(0, freshJob.discountAmount || 0), grossTotal) * 100) / 100;
+        // Sales tax per Settings > Taxes (an existing invoice keeps its own tax snapshot)
+        const taxRes = freshJob.isFoc ? null : await TaxSettingsService.forJob(freshJob, grossTotal, disc);
+        const net = freshJob.isFoc ? 0 : taxRes ? taxRes.total : Math.max(0, grossTotal - disc);
+        const taxFields = {
+          subtotal: grossTotal,
+          discountAmount: disc,
+          taxAmount: taxRes?.tax || 0,
+        };
+
+        // The invoice voucher (Dr AR / Cr Revenue / Cr Output tax) is posted together with the invoice
+        // ("Accounts Linking" #1): an invoice can no longer exist without its journal, so a later receipt
+        // never drives AR negative while revenue stays 0. FOC jobs keep their voucher at finalize.
+        const prep = freshJob.isFoc ? null : await this.prepareJobRevenuePosting(freshJob);
+
+        const existingInTx = jobInvoice
+          ? await tx.invoice.findUnique({ where: { id: jobInvoice.id } })
+          : null;
+        const amountBefore =
+          existingInTx && existingInTx.status !== "cancelled" ? existingInTx.amount || 0 : 0;
+        let invoice;
+        if (existingInTx) {
+          invoice = await tx.invoice.update({
+            where: { id: existingInTx.id },
+            data: {
+              amount: net,
+              jobId: freshJob.id,
+              customerId: freshJob.customerId,
+              customerName: freshJob.customer.name,
+              ...(existingInTx.taxApplied ? taxFields : {}),
+            },
+          });
+        } else {
+          invoice = await tx.invoice.create({
+            data: {
+              invoiceNumber: invoiceNum,
+              jobId: freshJob.id,
+              customerId: freshJob.customerId,
+              customerName: freshJob.customer.name,
+              amount: net,
+              status: "unpaid",
+              taxApplied: true,
+              ...taxFields,
+              ...invoiceTaxSnapshot(taxRes, taxFields.taxAmount),
+            },
+          });
+        }
+
+        const gl = prep ? await JobsService.syncJobRevenueGL(tx, freshJob, prep, createdBy) : null;
+
+        // Customer sub-ledger follows the invoice amount (first issue, or the change on re-issue).
+        const delta = Math.round((net - amountBefore) * 100) / 100;
+        if (prep && freshJob.customerId && Math.abs(delta) >= 0.005) {
+          await SubLedgerService.recordCustomerEntry({
             customerId: freshJob.customerId,
-            customerName: freshJob.customer.name,
-            ...(existing.status === "cancelled" ? { status: "unpaid" } : {}),
-            ...(existing.taxApplied ? taxFields : {}),
-          },
-        });
-      } else {
-        invoice = await tx.invoice.create({
-          data: {
-            invoiceNumber: invoiceNum,
-            jobId: freshJob.id,
-            customerId: freshJob.customerId,
-            customerName: freshJob.customer.name,
-            amount: net,
-            status: "unpaid",
-            taxApplied: true,
-            ...taxFields,
-            ...invoiceTaxSnapshot(taxRes, taxFields.taxAmount),
-          },
-        });
-      }
+            entryType: delta > 0 ? "invoice" : "credit_note",
+            documentNumber: amountBefore > 0 ? `${invoiceNum}-ADJ` : invoiceNum,
+            journalEntryId: gl?.revenueEntryId || undefined,
+            debit: delta > 0 ? delta : 0,
+            credit: delta < 0 ? Math.abs(delta) : 0,
+            notes: amountBefore > 0
+              ? `Invoice ${invoiceNum} revised for Job ${freshJob.jobNumber}: ${amountBefore} -> ${net}`
+              : `Invoice ${invoiceNum} for Job ${freshJob.jobNumber}`,
+            tx,
+          });
+        }
 
-      const gl = prep ? await JobsService.syncJobRevenueGL(tx, freshJob, prep, createdBy) : null;
+        // Money the customer paid in advance (21105) is adjusted against the new invoice.
+        const advanceAdjusted =
+          prep && net > 0 ? await CustomerReceiptService.applyAdvancesToInvoice(tx, { invoiceId: invoice.id, postedBy: createdBy }) : 0;
 
-      // Customer sub-ledger follows the invoice amount (first issue, or the change on re-issue).
-      const delta = Math.round((net - amountBefore) * 100) / 100;
-      if (prep && freshJob.customerId && Math.abs(delta) >= 0.005) {
-        await SubLedgerService.recordCustomerEntry({
-          customerId: freshJob.customerId,
-          entryType: delta > 0 ? "invoice" : "credit_note",
-          documentNumber: amountBefore > 0 ? `${invoiceNum}-ADJ` : invoiceNum,
-          journalEntryId: gl?.revenueEntryId || undefined,
-          debit: delta > 0 ? delta : 0,
-          credit: delta < 0 ? Math.abs(delta) : 0,
-          notes: amountBefore > 0
-            ? `Invoice ${invoiceNum} revised for Job ${freshJob.jobNumber}: ${amountBefore} -> ${net}`
-            : `Invoice ${invoiceNum} for Job ${freshJob.jobNumber}`,
-          tx,
-        });
-      }
+        return {
+          invoice,
+          gl,
+          advanceAdjusted,
+          net,
+          freshStatus: freshJob.status,
+          itemsCount: freshJob.items.length,
+          isRevision: Boolean(existingInTx),
+        };
+      }, TX_OPTS);
 
-      // Money the customer paid in advance (21105) is adjusted against the new invoice.
-      const advanceAdjusted =
-        prep && net > 0 ? await CustomerReceiptService.applyAdvancesToInvoice(tx, { invoiceId: invoice.id, postedBy: createdBy }) : 0;
-
-      return { invoice, gl, advanceAdjusted };
-    }, TX_OPTS);
-
-    await this.logStatusChange(jobId, freshJob.status, freshJob.status, createdBy, {
-      action: existing ? "custom_invoice_updated" : "custom_invoice_generated",
+    await this.logStatusChange(jobId, freshStatus, freshStatus, createdBy, {
+      action: isRevision ? "custom_invoice_updated" : "custom_invoice_generated",
       invoiceNumber: invoiceNum,
       amount: net,
-      itemsCount: freshJob.items.length,
+      itemsCount,
       revenueEntryId: gl?.revenueEntryId || null,
       reversedEntryIds: gl?.reversedEntryIds || [],
       advanceAdjusted,
@@ -3636,6 +4006,19 @@ export class JobsService {
           await tx.hisaabSettlement.findMany({ where: { jobId }, orderBy: { settledAt: "desc" } })
         ).filter(isFieldReportedSettlement);
         target = fieldReports[0] || null;
+      }
+
+      // Still none: fall back to the job's latest live settlement (e.g. one
+      // the hisaab POST already created and posted). Creating a fresh row
+      // here instead made syncSettlementCollectionGL post the FULL
+      // collection GL a second time under the new settlement's id — the
+      // same double-post class as the hisaab replay. Targeting the existing
+      // row keeps the GL sync delta-only.
+      if (!target) {
+        target = await tx.hisaabSettlement.findFirst({
+          where: { jobId, status: { not: "superseded" } },
+          orderBy: { settledAt: "desc" },
+        });
       }
 
       let saved;
@@ -3855,14 +4238,35 @@ export class JobsService {
     if (invoice.status === "paid") throw new Error(`Invoice ${invoice.invoiceNumber} is already fully paid.`);
 
     const receiptResult = await prisma.$transaction(async (tx) => {
+      // Serialize receipts per invoice: alreadyPaid is derived from posted
+      // journals, and two concurrent receipts could both read the same
+      // prior set under READ COMMITTED and both pass the outstanding check.
+      await tx.$executeRawUnsafe(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        `invoice_receipt:${invoice.id}`
+      );
+      const arAcc = await AccountMappingService.resolveAccount({
+        transactionType: "customer_payment_receivable",
+        prismaClient: tx,
+      });
       const prior = await tx.journalEntry.findMany({
         where: { refType: "customer_payment", refId: invoice.id, status: "posted" },
         include: { lines: true },
       });
-      const alreadyPaid = prior.reduce((sum, je) => {
-        const arLine = je.lines.find((l) => l.credit > 0);
-        return sum + (arLine?.credit || 0);
-      }, 0);
+      // Paid-to-date = net movement on the AR account's own lines
+      // (credit − debit), not "the first credit line of each journal" —
+      // that heuristic breaks whenever a journal's line order or shape
+      // differs (WHT splits, adjustments, reversals).
+      const alreadyPaid = Math.round(
+        prior.reduce(
+          (sum, je) =>
+            sum +
+            je.lines
+              .filter((l) => l.accountId === arAcc.id)
+              .reduce((s, l) => s + (l.credit - l.debit), 0),
+          0
+        ) * 100
+      ) / 100;
       const outstanding = Math.round((invoice.amount - alreadyPaid) * 100) / 100;
       if (settled > outstanding + 0.01) {
         throw new Error(
@@ -3878,10 +4282,6 @@ export class JobsService {
       if (!cashAcc || !cashAcc.isActive || cashAcc.type !== "asset" || cashAcc.level < 4) {
         throw new Error("Receiving account must be an active level-4 asset (cash/bank) account.");
       }
-      const arAcc = await AccountMappingService.resolveAccount({
-        transactionType: "customer_payment_receivable",
-        prismaClient: tx,
-      });
       const memo =
         opts?.notes ||
         `Office receipt for Job ${job.jobNumber} / ${invoice.invoiceNumber} via ${paymentMethod.toUpperCase()} (${job.customer?.name || "Customer"})`;
@@ -3964,11 +4364,23 @@ export class JobsService {
   static async getJobReceivableStatus(jobId: string) {
     const invoice = await prisma.invoice.findFirst({ where: { jobId }, orderBy: { createdAt: "desc" } });
     if (!invoice) return null;
+    const arAcc = await AccountMappingService.resolveAccount({
+      transactionType: "customer_payment_receivable",
+    });
     const prior = await prisma.journalEntry.findMany({
       where: { refType: "customer_payment", refId: invoice.id, status: "posted" },
       include: { lines: true },
     });
-    const paid = prior.reduce((sum, je) => sum + (je.lines.find((l) => l.credit > 0)?.credit || 0), 0);
+    // Same AR-scoped measure as recordOfficeJobReceipt: net credit on the
+    // AR account's lines, not the first credit line of each journal.
+    const paid = prior.reduce(
+      (sum, je) =>
+        sum +
+        je.lines
+          .filter((l) => l.accountId === arAcc.id)
+          .reduce((s, l) => s + (l.credit - l.debit), 0),
+      0
+    );
     return {
       invoiceId: invoice.id,
       invoiceNumber: invoice.invoiceNumber,

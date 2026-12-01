@@ -867,7 +867,7 @@ export default function InventoryPurchasingPage() {
   const serviceProducts = products.filter((p) => isServiceProduct(p));
 
   const lowStockCount = physicalProducts.filter(
-    (p) => p.stockQuantity <= (p.reorderPoint || 5)
+    (p) => p.stockQuantity <= (p.reorderLevel || 5)
   ).length;
 
   const totalWarehouseUnits = physicalProducts.reduce((acc, p) => acc + (p.stockQuantity || 0), 0);
@@ -891,7 +891,7 @@ export default function InventoryPurchasingPage() {
       return !isServiceProduct(p) && (p.stockOnJob || 0) > 0;
     }
     if (stockFilter === "low") {
-      return !isServiceProduct(p) && p.stockQuantity <= (p.reorderPoint || 5);
+      return !isServiceProduct(p) && p.stockQuantity <= (p.reorderLevel || 5);
     }
     return true;
   });
@@ -1671,7 +1671,7 @@ export default function InventoryPurchasingPage() {
                   <tbody className="divide-y divide-[#E4E4E7]">
                     {paginatedProducts.map((p) => {
                       const isService = isServiceProduct(p);
-                      const isLow = !isService && p.stockQuantity <= (p.reorderPoint || 5);
+                      const isLow = !isService && p.stockQuantity <= (p.reorderLevel || 5);
                       const isOut = !isService && p.stockQuantity <= 0;
                       const onJobQty = p.stockOnJob || 0;
                       const totalQty = (p.stockQuantity || 0) + onJobQty;
@@ -1773,7 +1773,7 @@ export default function InventoryPurchasingPage() {
                               <span className="text-xs text-zinc-300 font-mono">—</span>
                             ) : (
                               <span className="text-xs text-zinc-600 font-medium">
-                                {p.reorderPoint || 5} <span className="text-[10px] text-zinc-400 font-normal">{formatStockUnitName(p.unit)}</span>
+                                {p.reorderLevel || 5} <span className="text-[10px] text-zinc-400 font-normal">{formatStockUnitName(p.unit)}</span>
                               </span>
                             )}
                           </td>
@@ -2687,7 +2687,7 @@ export default function InventoryPurchasingPage() {
                       >
                         Low Stock ({physicalProducts.filter((p) => {
                           const q = getProductStockInBranch(currentBranch, p);
-                          return q <= (p.reorderPoint || 5) && q > 0;
+                          return q <= (p.reorderLevel || 5) && q > 0;
                         }).length})
                       </button>
                       <button
@@ -2718,7 +2718,7 @@ export default function InventoryPurchasingPage() {
                     if (!matchesQuery) return false;
 
                     if (branchStockFilter === "low") {
-                      return q <= (p.reorderPoint || 5) && q > 0;
+                      return q <= (p.reorderLevel || 5) && q > 0;
                     }
                     if (branchStockFilter === "out") {
                       return q === 0;
@@ -2749,7 +2749,7 @@ export default function InventoryPurchasingPage() {
                         <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
                           {filteredBranchProducts.map((p) => {
                             const bQty = getProductStockInBranch(currentBranch, p);
-                            const isLow = bQty <= (p.reorderPoint || 5) && bQty > 0;
+                            const isLow = bQty <= (p.reorderLevel || 5) && bQty > 0;
                             const isOut = bQty === 0;
                             const currentLocation = currentBranch.itemLocations?.[p.id] || currentBranch.locations[0] || "Main Bay";
 

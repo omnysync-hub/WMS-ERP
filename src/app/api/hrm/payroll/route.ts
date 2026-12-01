@@ -1,5 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { PayrollService } from "@/lib/services/PayrollService";
 import { UnifiedAttendanceService } from "@/lib/services/UnifiedAttendanceService";
@@ -96,7 +97,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ runs, employees });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "/api/hrm/payroll");
   }
 }
 
@@ -142,6 +143,6 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: `Unknown payroll action: ${action}` }, { status: 400 });
     }
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    return apiErrorResponse(err, "/api/hrm/payroll");
   }
 }

@@ -58,34 +58,53 @@ export default function TaxInvoiceDocument({
     return sum + qty * it.unitRate;
   }, 0);
 
-  const subtotal = calculatedSubtotal > 0 ? calculatedSubtotal : (job.invoice?.amount || 0);
-  const discount = customDiscount !== undefined ? customDiscount : (job.discountAmount || 0);
+  const inv = job.invoice;
+  // A RAISED invoice prints from its own stored fields, always. The old
+  // fallback used invoice.amount (the NET, after discount, incl. tax) as the
+  // "subtotal" whenever the line items summed to zero — the production norm
+  // with an unpriced catalogue — then subtracted the discount a second time
+  // and recomputed tax, so the printed total matched neither the stored
+  // invoice nor the GL posting.
+  const subtotal = inv
+    ? inv.subtotal != null
+      ? Number(inv.subtotal)
+      : calculatedSubtotal
+    : calculatedSubtotal;
+  const discount =
+    customDiscount !== undefined ? customDiscount : inv ? Number(inv.discountAmount) || 0 : job.discountAmount || 0;
   // FOC: customer is charged nothing (company-billed or truly free) — show the waiver explicitly
   const focWaiver = job?.isFoc ? Math.max(0, subtotal - discount) : 0;
-  // Sales tax: a raised invoice uses its own snapshot; a draft uses the current Settings > Taxes rule
-  // returned by the job API (billingSummary.tax). Old invoices (taxApplied=false) show no tax.
-  const inv = job.invoice;
+  // Sales tax: a raised invoice uses its own stored snapshot (below); a draft uses the current
+  // Settings > Taxes rule returned by the job API (billingSummary.tax). Old invoices
+  // (taxApplied=false) show no tax.
   const draftTax = job.billingSummary?.tax;
+  // For a raised invoice the tax rule is DISPLAY-ONLY, built from the stored
+  // snapshot (name/rate/inclusive) — the invoice's applyAfterDiscount and
+  // rounding policy are part of its stored taxAmount and are never
+  // recomputed here. The old code borrowed those two policy fields from the
+  // CURRENT draft policy, so reprinting an old invoice after a Settings >
+  // Taxes change printed different tax than was posted.
   const taxRule =
     job?.isFoc
       ? null
       : inv?.taxApplied
         ? inv.taxAmount > 0
-          ? { ratePercent: inv.taxRate, inclusive: inv.taxInclusive, name: inv.taxName || inv.taxCode, applyAfterDiscount: draftTax?.applyAfterDiscount ?? true, rounding: draftTax?.rounding ?? { mode: "nearest", decimals: 2 } }
+          ? { ratePercent: inv.taxRate, inclusive: inv.taxInclusive, name: inv.taxName || inv.taxCode }
           : null
         : !inv && draftTax?.enabled
           ? draftTax
           : null;
-  const taxCalc = taxRule
-    ? computeTax({
-        gross: subtotal,
-        discount,
-        ratePercent: Number(taxRule.ratePercent) || 0,
-        inclusive: Boolean(taxRule.inclusive),
-        applyAfterDiscount: taxRule.applyAfterDiscount !== false,
-        rounding: taxRule.rounding || { mode: "nearest", decimals: 2 },
-      })
-    : null;
+  const taxCalc =
+    !inv && taxRule
+      ? computeTax({
+          gross: subtotal,
+          discount,
+          ratePercent: Number((taxRule as any).ratePercent) || 0,
+          inclusive: Boolean((taxRule as any).inclusive),
+          applyAfterDiscount: (taxRule as any).applyAfterDiscount !== false,
+          rounding: (taxRule as any).rounding || { mode: "nearest", decimals: 2 },
+        })
+      : null;
   // Split invoice (services tax + goods tax): print the stored per-rate lines and totals as raised.
   const splitTaxLines: Array<{ part: string; name: string; ratePercent: number; tax: number }> | null = job?.isFoc
     ? null
@@ -98,12 +117,21 @@ export default function TaxInvoiceDocument({
         : null;
   const taxAmount = splitTaxLines
     ? Math.round(splitTaxLines.reduce((s, c) => s + (Number(c.tax) || 0), 0) * 100) / 100
-    : taxCalc?.tax || 0;
-  const netPayable = splitTaxLines
-    ? Number(inv ? inv.amount : draftTax?.total) || 0
-    : taxCalc
-      ? taxCalc.total
-      : Math.max(0, subtotal - discount - focWaiver);
+    : inv
+      ? Number(inv.taxAmount) || 0
+      : taxCalc?.tax || 0;
+  const netPayable = inv
+    ? Number(inv.amount) || 0
+    : splitTaxLines
+      ? Number(draftTax?.total) || 0
+      : taxCalc
+        ? taxCalc.total
+        : Math.max(0, subtotal - discount - focWaiver);
+  // Display facts for the single-tax line of a raised invoice.
+  const storedTaxDisplay =
+    inv?.taxApplied && inv.taxAmount > 0 && !splitTaxLines
+      ? { name: inv.taxName || inv.taxCode || "Sales Tax", ratePercent: Number(inv.taxRate) || 0, inclusive: Boolean(inv.taxInclusive) }
+      : null;
 
   const invoiceDate = job.invoice?.createdAt
     ? new Date(job.invoice.createdAt)
@@ -410,11 +438,15 @@ export default function TaxInvoiceDocument({
             ) : (
               <div className="flex justify-between text-zinc-600">
                 <span>
-                  {taxCalc
-                    ? `${taxRule?.name || "Sales Tax"} @ ${Number(taxRule?.ratePercent) || 0}%${taxCalc.inclusive ? " (included)" : ""}:`
-                    : "Sales Tax:"}
+                  {storedTaxDisplay
+                    ? `${storedTaxDisplay.name} @ ${storedTaxDisplay.ratePercent}%${storedTaxDisplay.inclusive ? " (included)" : ""}:`
+                    : taxCalc
+                      ? `${taxRule?.name || "Sales Tax"} @ ${Number((taxRule as any)?.ratePercent) || 0}%${taxCalc.inclusive ? " (included)" : ""}:`
+                      : "Sales Tax:"}
                 </span>
-                <span className="font-mono text-zinc-700">{taxCalc ? formatCurrency(taxAmount) : "Not charged"}</span>
+                <span className="font-mono text-zinc-700">
+                  {storedTaxDisplay || taxCalc ? formatCurrency(taxAmount) : "Not charged"}
+                </span>
               </div>
             )}
             <div className="flex justify-between font-bold text-base text-zinc-900 border-t-2 border-zinc-900 pt-2 mt-1">

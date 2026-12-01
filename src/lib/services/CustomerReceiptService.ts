@@ -121,6 +121,14 @@ export class CustomerReceiptService {
   ) {
     const amount = r2(params.amount);
     if (!(amount > 0)) throw new Error("Payment amount must be greater than zero.");
+    // Serialize on-account receipts per customer: allocation reads the
+    // sub-ledger running balance and each open invoice's paid-to-date, so
+    // two concurrent receipts for the same customer could both allocate
+    // against the same invoices and over-settle them.
+    await tx.$executeRawUnsafe(
+      "SELECT pg_advisory_xact_lock(hashtext($1))",
+      `customer_receipt:${params.customerId}`
+    );
     const last = await tx.customerLedgerEntry.findFirst({
       where: { customerId: params.customerId },
       orderBy: [{ postingDate: "desc" }, { createdAt: "desc" }, { id: "desc" }],
@@ -209,11 +217,30 @@ export class CustomerReceiptService {
 
   /** Receipts (incl. advance adjustments and WHT) already settled against an invoice. */
   static async paidToDate(tx: Tx, invoiceId: string): Promise<number> {
+    // Net movement on the AR account's own lines (credit − debit) across
+    // every posted customer_payment journal for this invoice. The old
+    // "first credit line of each journal" heuristic miscounted whenever a
+    // journal's line order or shape differed (WHT splits put other credits
+    // first; adjustments and credit notes carry AR debits/credits that a
+    // first-line pick misses entirely).
+    const arAcc = await AccountMappingService.resolveAccount({
+      transactionType: "customer_payment_receivable",
+      prismaClient: tx,
+    });
     const prior = await tx.journalEntry.findMany({
       where: { refType: "customer_payment", refId: invoiceId, status: "posted" },
       include: { lines: true },
     });
-    return r2(prior.reduce((sum, je) => sum + (je.lines.find((l) => l.credit > 0)?.credit || 0), 0));
+    return r2(
+      prior.reduce(
+        (sum, je) =>
+          sum +
+          je.lines
+            .filter((l) => l.accountId === arAcc.id)
+            .reduce((s, l) => s + (l.credit - l.debit), 0),
+        0
+      )
+    );
   }
 
   /**

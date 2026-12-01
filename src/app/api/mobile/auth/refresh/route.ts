@@ -29,15 +29,28 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const employee = await prisma.employee.findUnique({
-    where: { id: verified.employeeId },
-    select: {
-      id: true,
-      active: true,
-      mobileLoginActive: true,
-      mobileSessionId: true,
-    },
-  });
+  // A database blink here must answer 503 SESSION_CHECK_UNAVAILABLE
+  // (transient — the app retries and keeps the session), never an unhandled
+  // 500: the app treats a failed refresh as a dead session and logs the
+  // technician out. Only a genuine session mismatch is 401 SESSION_REVOKED.
+  let employee;
+  try {
+    employee = await prisma.employee.findUnique({
+      where: { id: verified.employeeId },
+      select: {
+        id: true,
+        active: true,
+        mobileLoginActive: true,
+        mobileSessionId: true,
+      },
+    });
+  } catch (err) {
+    console.error("[mobile refresh] session check unavailable:", (err as Error)?.message);
+    return NextResponse.json(
+      { error: "The server is busy for a moment. Please retry.", code: "SESSION_CHECK_UNAVAILABLE" },
+      { status: 503, headers: { "Retry-After": "3" } }
+    );
+  }
 
   if (
     !employee ||

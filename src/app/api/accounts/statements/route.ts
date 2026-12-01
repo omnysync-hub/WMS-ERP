@@ -240,14 +240,27 @@ async function directory(asOf: Date) {
     for (const job of party.jobs.filter((item) => item.createdAt <= asOf)) {
       const gross = job.items.reduce((sum, item) => sum + (item.quantityActual ?? item.quantityPlanned) * item.unitRate, 0);
       const net = Math.max(0, gross - (job.discountAmount || 0));
-      charges += net;
-      const availableSettlements = job.hisaabSettlements.filter((settlement) => settlement.settledAt <= asOf);
-      const posted = availableSettlements.filter((settlement) => settlement.status === "posted");
-      const effective = posted.length ? posted : availableSettlements.slice(-1);
-      const collected = effective.reduce((sum, settlement) => sum + settlement.amountCollected, 0);
+      // A charge exists only once the job is FINALIZED (that is when the
+      // FOC/care-of revenue posts) — every job at any status used to be
+      // charged here. Collections for FOC jobs use the canonical measure
+      // (job.focAmountReceived + legacy posted settlements'
+      // amountReceivedByAccountant) — the same one JobReportService and
+      // the Accounts parties view use; settlement.amountCollected is the
+      // TECHNICIAN's field collection and is not a company payment.
+      const isBilled = Boolean(job.finalizedAt) || ["Finalized", "Verified"].includes(job.status);
+      const charge = isBilled ? net : 0;
+      charges += charge;
+      const collected = job.isFoc
+        ? (job.focAmountReceived || 0) +
+          job.hisaabSettlements
+            .filter((settlement) => settlement.status === "posted")
+            .reduce((sum, settlement) => sum + (settlement.amountReceivedByAccountant || 0), 0)
+        : job.hisaabSettlements
+            .filter((settlement) => settlement.status === "posted" && settlement.settledAt <= asOf)
+            .reduce((sum, settlement) => sum + settlement.amountCollected, 0);
       collections += collected;
-      transactionCount += 1 + effective.length;
-      addToAging(aging, Math.max(0, net - collected), job.finalizedAt || job.createdAt, asOf, agingBuckets);
+      transactionCount += 1 + (collected > 0 ? 1 : 0);
+      addToAging(aging, Math.max(0, charge - collected), job.finalizedAt || job.createdAt, asOf, agingBuckets);
     }
     return {
       id: party.id, type: "care_of" as const, name: party.companyName,
@@ -352,11 +365,29 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
     for (const job of careOf.jobs) {
       const gross = job.items.reduce((sum, item) => sum + (item.quantityActual ?? item.quantityPlanned) * item.unitRate, 0);
       const net = Math.max(0, gross - (job.discountAmount || 0));
-      lines.push({ id: `job-${job.id}`, date: job.finalizedAt || job.createdAt, reference: job.jobNumber, type: "work_order", description: `${job.jobType} · ${job.remarks || "HVAC services"}`, debit: net, credit: 0, status: job.status, source: "Care-of jobs" });
-      const posted = job.hisaabSettlements.filter((settlement) => settlement.status === "posted");
-      const effective = posted.length ? posted : job.hisaabSettlements.slice(-1);
-      for (const settlement of effective) lines.push({ id: `settlement-${settlement.id}`, date: settlement.settledAt, reference: `SET-${job.jobNumber}`, type: "collection", description: settlement.accountantNotes || `Collection against ${job.jobNumber}`, debit: 0, credit: settlement.amountCollected, status: settlement.status, source: "Job settlements" });
-      addToAging(aging, Math.max(0, net - effective.reduce((sum, settlement) => sum + settlement.amountCollected, 0)), job.finalizedAt || job.createdAt, asOf, agingBuckets);
+      // Charge line only for finalized jobs (revenue posts at finalize);
+      // FOC collections use the canonical measure (see summary rows above).
+      const isBilled = Boolean(job.finalizedAt) || ["Finalized", "Verified"].includes(job.status);
+      if (isBilled) {
+        lines.push({ id: `job-${job.id}`, date: job.finalizedAt || job.createdAt, reference: job.jobNumber, type: "work_order", description: `${job.jobType} · ${job.remarks || "HVAC services"}`, debit: net, credit: 0, status: job.status, source: "Care-of jobs" });
+      }
+      if (job.isFoc) {
+        let focCollected = 0;
+        if ((job.focAmountReceived || 0) > 0) {
+          focCollected += job.focAmountReceived || 0;
+          lines.push({ id: `foc-${job.id}`, date: job.finalizedAt || job.createdAt, reference: `FOC-${job.jobNumber}`, type: "collection", description: `Company payment received against ${job.jobNumber}`, debit: 0, credit: job.focAmountReceived || 0, status: "posted", source: "FOC payments" });
+        }
+        for (const settlement of job.hisaabSettlements.filter((s) => s.status === "posted" && (s.amountReceivedByAccountant || 0) > 0)) {
+          focCollected += settlement.amountReceivedByAccountant || 0;
+          lines.push({ id: `settlement-${settlement.id}`, date: settlement.settledAt, reference: `SET-${job.jobNumber}`, type: "collection", description: settlement.accountantNotes || `Company payment against ${job.jobNumber}`, debit: 0, credit: settlement.amountReceivedByAccountant || 0, status: settlement.status, source: "Job settlements (legacy)" });
+        }
+        addToAging(aging, Math.max(0, (isBilled ? net : 0) - focCollected), job.finalizedAt || job.createdAt, asOf, agingBuckets);
+      } else {
+        const posted = job.hisaabSettlements.filter((settlement) => settlement.status === "posted");
+        const effective = posted.length ? posted : job.hisaabSettlements.slice(-1);
+        for (const settlement of effective) lines.push({ id: `settlement-${settlement.id}`, date: settlement.settledAt, reference: `SET-${job.jobNumber}`, type: "collection", description: settlement.accountantNotes || `Collection against ${job.jobNumber}`, debit: 0, credit: settlement.amountCollected, status: settlement.status, source: "Job settlements" });
+        addToAging(aging, Math.max(0, (isBilled ? net : 0) - effective.reduce((sum, settlement) => sum + settlement.amountCollected, 0)), job.finalizedAt || job.createdAt, asOf, agingBuckets);
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
 import { requirePermission } from "@/lib/auth/erpActor";
@@ -124,7 +125,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(created, { status: 201 });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "/api/attendance/corrections");
   }
 }
 
@@ -150,7 +151,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ requests, count: requests.length });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "/api/attendance/corrections");
   }
 }
 
@@ -262,6 +263,6 @@ export async function PATCH(req: NextRequest) {
       ...result,
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    return apiErrorResponse(err, "PATCH /api/attendance/corrections");
   }
 }

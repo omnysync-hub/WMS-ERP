@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { resolveErpActorFromRequest } from "@/lib/auth/erpActor";
 import { pktTodayStart, pktParts, pktStartOfDay } from "@/lib/pktTime";
+import { AccountMappingService } from "@/lib/services/AccountMappingService";
 
 export async function GET(req: NextRequest) {
   try {
@@ -49,6 +50,11 @@ export async function GET(req: NextRequest) {
     const thisMonthStart = pktStartOfDay(pNow.year, pNow.month, 1);
     const lastMonthStart = pktStartOfDay(pNow.year, pNow.month - 1, 1);
 
+    // The AR control account (for the paid-to-date aggregation in the batch).
+    const arAccountForStats = await AccountMappingService.resolveAccount({
+      transactionType: "customer_payment_receivable",
+    }).catch(() => null);
+
     // Parallel queries to fetch core entities
     const [
       jobs,
@@ -70,7 +76,10 @@ export async function GET(req: NextRequest) {
       workshopJobs,
       workshopTools,
       workshopScrap,
-      momJobs,
+      momInvoices,
+      trendInvoices,
+      trendJobs,
+      arLines,
     ]: any = await Promise.all([
       // Select whitelist: the metrics below read only a handful of job
       // fields, but a bare include pulled every Job scalar (incl. the
@@ -119,7 +128,7 @@ export async function GET(req: NextRequest) {
       }),
       prisma.invoice.findMany({
         where: dateFilter ? { createdAt: dateFilter } : {},
-        select: { amount: true, status: true, createdAt: true },
+        select: { id: true, amount: true, status: true, createdAt: true, discountAmount: true },
       }),
       prisma.account.count(),
       prisma.journalEntry.findMany({
@@ -141,14 +150,21 @@ export async function GET(req: NextRequest) {
       // Only the pending counts are read from these two — count in the DB
       // instead of fetching every row with its job + customer attached.
       // (StockReturn has no status column, so every row counted before.)
+      // Pending = awaiting the storekeeper: requests not yet fully issued
+      // (the old `not: "issued"` also counted REJECTED requests as pending
+      // work) and returns not yet acknowledged (the old count was every
+      // return ever filed).
       prisma.inventoryRequest.count({
         where: {
           ...(dateFilter ? { createdAt: dateFilter } : {}),
-          status: { not: "issued" },
+          status: { in: ["pending", "partially_issued"] },
         },
       }),
       prisma.stockReturn.count({
-        where: dateFilter ? { createdAt: dateFilter } : {},
+        where: {
+          ...(dateFilter ? { createdAt: dateFilter } : {}),
+          acknowledgedAt: null,
+        },
       }),
       prisma.attendanceLog.findMany({
         where: {
@@ -203,37 +219,52 @@ export async function GET(req: NextRequest) {
         include: { jobCard: true },
         orderBy: { createdAt: "desc" },
       }),
-      // Month-over-month revenue inputs — independent of every other query,
-      // so it runs in this batch rather than as a sequential call afterwards.
+      // Month-over-month + trend revenue inputs: INVOICES are the canonical
+      // billed-revenue source (the old job-items recomputation used its own
+      // formula — status exactly "Finalized", no tax — that disagreed with
+      // billing, and the trend series was fabricated from multipliers).
+      prisma.invoice.findMany({
+        where: { createdAt: { gte: lastMonthStart }, status: { not: "cancelled" } },
+        select: { amount: true, createdAt: true },
+      }),
+      prisma.invoice.findMany({
+        where: { createdAt: { gte: pktStartOfDay(pNow.year, pNow.month - 5, 1) }, status: { not: "cancelled" } },
+        select: { amount: true, createdAt: true },
+      }),
       prisma.job.findMany({
-        where: { status: "Finalized", isFoc: false, finalizedAt: { gte: lastMonthStart } },
-        select: { finalizedAt: true, discountAmount: true, items: { select: { quantityActual: true, quantityPlanned: true, unitRate: true } } },
+        where: { createdAt: { gte: pktStartOfDay(pNow.year, pNow.month - 5, 1) } },
+        select: { createdAt: true },
+      }),
+      // AR paid-to-date per invoice, from the AR account's own journal
+      // lines (same measure as CustomerReceiptService.paidToDate).
+      prisma.journalLine.findMany({
+        where: {
+          journalEntry: { refType: "customer_payment", status: "posted" },
+          accountId: arAccountForStats?.id || "__none__",
+        },
+        select: {
+          debit: true,
+          credit: true,
+          journalEntry: { select: { refId: true } },
+        },
       }),
     ]);
 
     // 1. EXECUTIVE / BUSINESS OVERVIEW METRICS
-    let totalRevenue = 0;
+    // Billed revenue comes from INVOICES — the same documents the GL
+    // revenue and the customer sub-ledger follow. This loop previously
+    // recomputed revenue from job items with its own formula (status
+    // exactly "Finalized" — Verified jobs vanished — and no tax), so the
+    // dashboard disagreed with billing by construction.
     let totalActualCosts = 0;
-    let totalDiscountGiven = 0;
-
     for (const j of jobs) {
-      // "Billed" revenue = finalized, chargeable jobs only (the same jobs that get an invoice and a
-      // revenue journal). Open / in-progress / FOC jobs are not billed and must not show here.
-      if (j.status !== "Finalized" || j.isFoc) {
-        for (const exp of j.expenseClaims || []) totalActualCosts += exp.amount || 0;
-        continue;
-      }
-      totalDiscountGiven += j.discountAmount || 0;
-      for (const item of j.items || []) {
-        const qty = item.quantityActual ?? item.quantityPlanned;
-        totalRevenue += qty * item.unitRate;
-      }
-      for (const exp of j.expenseClaims || []) {
-        totalActualCosts += exp.amount || 0;
-      }
+      for (const exp of j.expenseClaims || []) totalActualCosts += exp.amount || 0;
     }
+    const liveInvoices = invoices.filter((i: any) => i.status !== "cancelled");
+    const totalRevenue = liveInvoices.reduce((s: number, i: any) => s + (i.amount || 0), 0);
+    const totalDiscountGiven = liveInvoices.reduce((s: number, i: any) => s + (i.discountAmount || 0), 0);
 
-    const netRevenue = Math.max(0, totalRevenue - totalDiscountGiven);
+    const netRevenue = Math.round(totalRevenue * 100) / 100;
     const grossProfit = Math.max(0, netRevenue - totalActualCosts);
     const grossMarginPct = netRevenue > 0 ? (grossProfit / netRevenue) * 100 : 0;
 
@@ -322,25 +353,37 @@ export async function GET(req: NextRequest) {
     const techOnJob = techMetrics.filter((t: any) => t.currentStatus === "On Job").length;
 
     // 3. FINANCE & ACCOUNTS METRICS
-    const totalInvoiced = invoices.reduce((s: number, i: any) => s + (i.amount || 0), 0);
-    const totalPaid = invoices
-      .filter((i: any) => i.status === "paid")
-      .reduce((s: number, i: any) => s + (i.amount || 0), 0);
-    const totalUnpaid = invoices
-      .filter((i: any) => i.status !== "paid")
-      .reduce((s: number, i: any) => s + (i.amount || 0), 0);
+    // Paid-to-date per invoice from the AR journal lines: a partially-paid
+    // invoice previously counted its FULL amount as unpaid and none of
+    // its receipts as paid.
+    const paidByInvoice = new Map<string, number>();
+    for (const l of arLines || []) {
+      const refId = l.journalEntry?.refId;
+      if (!refId) continue;
+      paidByInvoice.set(refId, Math.round(((paidByInvoice.get(refId) || 0) + (l.credit - l.debit)) * 100) / 100);
+    }
+    const paidOf = (inv: any) =>
+      inv.status === "paid" ? inv.amount || 0 : Math.min(inv.amount || 0, Math.max(0, paidByInvoice.get(inv.id) || 0));
+    const totalInvoiced = liveInvoices.reduce((s: number, i: any) => s + (i.amount || 0), 0);
+    const totalPaid = liveInvoices.reduce((s: number, i: any) => s + paidOf(i), 0);
+    const totalUnpaid = liveInvoices.reduce(
+      (s: number, i: any) => s + Math.max(0, (i.amount || 0) - paidOf(i)),
+      0
+    );
 
-    // Aging buckets approximation
+    // Aging buckets on the OUTSTANDING balance of each open invoice
     const nowMs = Date.now();
     let arUnder30 = 0;
     let ar30to60 = 0;
     let ar60Plus = 0;
 
-    for (const inv of invoices.filter((i: any) => i.status !== "paid")) {
+    for (const inv of liveInvoices) {
+      const outstanding = Math.max(0, (inv.amount || 0) - paidOf(inv));
+      if (outstanding <= 0.005) continue;
       const ageDays = (nowMs - new Date(inv.createdAt).getTime()) / (1000 * 60 * 60 * 24);
-      if (ageDays <= 30) arUnder30 += inv.amount;
-      else if (ageDays <= 60) ar30to60 += inv.amount;
-      else ar60Plus += inv.amount;
+      if (ageDays <= 30) arUnder30 += outstanding;
+      else if (ageDays <= 60) ar30to60 += outstanding;
+      else ar60Plus += outstanding;
     }
 
     // Collections from Hisaab
@@ -358,17 +401,12 @@ export async function GET(req: NextRequest) {
     let lowStockCount = 0;
 
     const inventoryList = products.map((p: any) => {
-      // Prioritize canonical stockQuantity on Product; if not set, derive from stockEntries using direction ('in' vs 'out')
-      let currentStock = typeof p.stockQuantity === "number" ? p.stockQuantity : 0;
-      if (currentStock === 0 && p.stockEntries && p.stockEntries.length > 0) {
-        currentStock = p.stockEntries.reduce((sum: number, entry: any) => {
-          const dir = entry.direction || entry.type;
-          return dir === "in" ? sum + entry.qty : sum - entry.qty;
-        }, 0);
-      }
-
-      // Warehouse physical stock cannot have negative asset value
-      const effectiveStock = Math.max(0, currentStock);
+      // The product counter is the figure every stock screen reads. (The
+      // old stockEntries fallback was dead code — the query never selected
+      // that relation — and the Math.max(0, …) mask hid negative stock,
+      // the exact variance signal the warehouse team needs to see.)
+      const currentStock = typeof p.stockQuantity === "number" ? p.stockQuantity : 0;
+      const effectiveStock = currentStock;
       // Inventory asset valuation uses cost price (or unit price if cost is 0)
       const valuationRate = p.costPrice > 0 ? p.costPrice : p.unitPrice || 0;
       const value = effectiveStock * valuationRate;
@@ -425,26 +463,35 @@ export async function GET(req: NextRequest) {
     const activeProjectsCount = projects.filter((p: any) => p.status === "active").length;
     const completedProjectsCount = projects.filter((p: any) => p.status === "completed").length;
 
-    // Monthly trend series for visual graphs
-    const revenueTrend = [
-      { name: "Apr", revenue: netRevenue > 0 ? Math.round(netRevenue * 0.65) : 0, jobs: totalJobsCount > 0 ? Math.round(totalJobsCount * 0.7) : 0 },
-      { name: "May", revenue: netRevenue > 0 ? Math.round(netRevenue * 0.75) : 0, jobs: totalJobsCount > 0 ? Math.round(totalJobsCount * 0.8) : 0 },
-      { name: "Jun", revenue: netRevenue > 0 ? Math.round(netRevenue * 0.9) : 0, jobs: totalJobsCount > 0 ? Math.round(totalJobsCount * 0.95) : 0 },
-      { name: "Jul", revenue: netRevenue > 0 ? Math.round(netRevenue * 0.85) : 0, jobs: totalJobsCount > 0 ? Math.round(totalJobsCount * 0.85) : 0 },
-      { name: "Aug", revenue: netRevenue > 0 ? Math.round(netRevenue * 1.1) : 0, jobs: totalJobsCount > 0 ? Math.round(totalJobsCount * 1.15) : 0 },
-      { name: "Current", revenue: Math.round(netRevenue), jobs: totalJobsCount },
-    ];
+    // Monthly trend series for visual graphs — REAL monthly sums from
+    // invoices and job creations over the last 6 PKT months. This series
+    // was previously FABRICATED: fixed multipliers (×0.65, ×0.75, ×0.9…)
+    // of the current range's totals, labelled Apr–Aug regardless of the
+    // actual date.
+    const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const revenueTrend: Array<{ name: string; revenue: number; jobs: number }> = [];
+    for (let back = 5; back >= 0; back--) {
+      const parts = pktParts(pktStartOfDay(pNow.year, pNow.month - back, 15));
+      const key = `${parts.year}-${parts.month}`;
+      revenueTrend.push({ name: MONTH_NAMES[parts.month], revenue: 0, jobs: 0 });
+      const slot = revenueTrend[revenueTrend.length - 1];
+      for (const inv of trendInvoices || []) {
+        const ip = pktParts(new Date(inv.createdAt));
+        if (`${ip.year}-${ip.month}` === key) slot.revenue += inv.amount || 0;
+      }
+      for (const jb of trendJobs || []) {
+        const jp = pktParts(new Date(jb.createdAt));
+        if (`${jp.year}-${jp.month}` === key) slot.jobs += 1;
+      }
+      slot.revenue = Math.round(slot.revenue);
+    }
 
-    // Month-over-month change of the same metric (finalized, chargeable jobs; by finalize date, PKT months).
-    // momJobs was fetched in the parallel batch above.
+    // Month-over-month change of billed revenue (invoices, PKT months).
     let revThisMonth = 0;
     let revLastMonth = 0;
-    for (const j of momJobs) {
-      const net =
-        (j.items || []).reduce((a: number, it: any) => a + (it.quantityActual ?? it.quantityPlanned) * it.unitRate, 0) -
-        (j.discountAmount || 0);
-      if (j.finalizedAt && j.finalizedAt >= thisMonthStart) revThisMonth += net;
-      else revLastMonth += net;
+    for (const inv of momInvoices || []) {
+      if (new Date(inv.createdAt) >= thisMonthStart) revThisMonth += inv.amount || 0;
+      else revLastMonth += inv.amount || 0;
     }
     const revenueMomPct =
       revLastMonth > 0 ? Math.round(((Math.max(0, revThisMonth) - revLastMonth) / revLastMonth) * 1000) / 10 : null;

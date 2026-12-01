@@ -827,10 +827,50 @@ export class HrmService {
 
     // Journal, settlement record, claim/ledger clearing and deactivation succeed or fail together.
     const { settlement, deactivated } = await prisma.$transaction(async (tx) => {
+      // --- Server-side validation of the caller-supplied amounts --------
+      // Every figure in `data` used to be trusted: the advance deduction
+      // could exceed the advances the employee actually owes (crediting
+      // the advance account for money never advanced), the expense
+      // adjustment could exceed the accrued claims it claims to settle,
+      // and NOTHING stopped a second settlement for an already-settled
+      // employee (no existence check, no idempotency key — a double
+      // submission paid the exit package twice).
+      const existingSettlement = await tx.finalSettlement.findFirst({
+        where: { employeeId: employee.id },
+        select: { id: true },
+      });
+      if (existingSettlement) {
+        throw new Error(`Employee ${employee.name} already has a final settlement (${existingSettlement.id}). A second settlement is refused.`);
+      }
+      const openAdvances = await tx.employeeAdvance.findMany({
+        where: { employeeId: employee.id, status: "approved" },
+        orderBy: { createdAt: "asc" },
+      });
+      const openAdvanceTotal = Math.round(openAdvances.reduce((s, a) => s + a.amount, 0) * 100) / 100;
+      if (deductions > openAdvanceTotal + 0.01) {
+        throw new Error(
+          `Advance deduction (PKR ${deductions}) exceeds the employee's open advances (PKR ${openAdvanceTotal}).`
+        );
+      }
+      const accruedClaims = expAdj > 0
+        ? await tx.jobExpenseClaim.findMany({
+            where: { technicianId: employee.id, status: "pending", accruedAt: { not: null } },
+            orderBy: { createdAt: "asc" },
+          })
+        : [];
+      const accruedTotal = Math.round(accruedClaims.reduce((s, c) => s + c.amount, 0) * 100) / 100;
+      if (expAdj > accruedTotal + 0.01) {
+        throw new Error(
+          `Expense adjustment (PKR ${expAdj}) exceeds the employee's accrued unpaid expense claims (PKR ${accruedTotal}).`
+        );
+      }
+
       const journal = await AccountsPostingService.post({
         memo: `Final Exit Settlement — ${employee.name} (${employee.designation || employee.role})`,
         refType: "final_settlement",
         refId: employee.id,
+        idempotencyKey: `final_settlement:${employee.id}`,
+        postedBy: data.settledBy,
         lines,
         tx,
       });
@@ -895,20 +935,65 @@ export class HrmService {
             },
           });
         }
-        await tx.jobExpenseClaim.updateMany({
-          where: { technicianId: employee.id, status: "pending", accruedAt: { not: null } },
-          data: { status: "paid", paidAt: new Date() },
-        });
+        // Flip ONLY the claims the disbursed amount covers (oldest first,
+        // splitting the boundary claim). The old bulk updateMany marked
+        // EVERY accrued claim paid regardless of the amount actually
+        // disbursed — claims vanished from the payable queue while the
+        // 2100 liability they belonged to stayed open in the GL.
+        let remainingToPay = Math.round(expAdj * 100) / 100;
+        for (const claim of accruedClaims) {
+          if (remainingToPay <= 0.005) break;
+          if (remainingToPay >= claim.amount - 0.005) {
+            const flipped = await tx.jobExpenseClaim.updateMany({
+              where: { id: claim.id, status: "pending", accruedAt: { not: null } },
+              data: { status: "paid", paidAt: new Date() },
+            });
+            if (flipped.count === 1) {
+              remainingToPay = Math.round((remainingToPay - claim.amount) * 100) / 100;
+            }
+          } else {
+            const remainder = Math.round((claim.amount - remainingToPay) * 100) / 100;
+            const flipped = await tx.jobExpenseClaim.updateMany({
+              where: { id: claim.id, status: "pending", accruedAt: { not: null } },
+              data: {
+                amount: remainingToPay,
+                status: "paid",
+                paidAt: new Date(),
+                note: `${claim.note || ""} [Partly settled PKR ${remainingToPay} via final settlement]`.trim(),
+              },
+            });
+            if (flipped.count === 1) {
+              await tx.jobExpenseClaim.create({
+                data: {
+                  jobId: claim.jobId,
+                  technicianId: claim.technicianId,
+                  amount: remainder,
+                  note: `${claim.note || ""} [Remaining balance after final-settlement payout]`.trim(),
+                  category: claim.category,
+                  receiptUrl: claim.receiptUrl,
+                  status: "pending",
+                  accruedAt: claim.accruedAt,
+                },
+              });
+              remainingToPay = 0;
+            }
+          }
+        }
       }
 
-      // Set employee status to Inactive (soft deletion); the linked ERP login is suspended too.
-      const deactivated = await tx.employee.update({
-        where: { id: employee.id },
+      // Set employee status to Inactive (soft deletion) — as a CLAIM on
+      // the still-active row, so a concurrent settlement cannot also pass.
+      const deactivatedClaim = await tx.employee.updateMany({
+        where: { id: employee.id, active: true },
         data: {
           status: "Inactive",
           active: false,
         },
       });
+      if (deactivatedClaim.count === 0) {
+        throw new Error(`Employee ${employee.name} is already inactive. Final settlement refused.`);
+      }
+      const deactivated = await tx.employee.findUniqueOrThrow({ where: { id: employee.id } });
       return { settlement, deactivated };
     }, { maxWait: 10000, timeout: 30000 });
     await syncUserFromEmployee(prisma, deactivated).catch((e) => console.error("Linked ERP login not suspended:", e?.message));

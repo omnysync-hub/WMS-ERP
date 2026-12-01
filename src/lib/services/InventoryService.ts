@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { AccountMappingService } from "./AccountMappingService";
 import { generateGrnNumber } from "@/lib/sequenceUtils";
+import { isServiceProduct } from "@/lib/inventory/physicalStock";
 import { pktDateString } from "@/lib/pktTime";
 import { currentAccountCode } from "@/lib/constants/chartOfAccountsHierarchy";
 
@@ -51,6 +52,13 @@ export class InventoryService {
     const db = outerTx ?? prisma;
     const product = await db.product.findUnique({ where: { id: productId } });
     if (!product) throw new Error("Product not found");
+    // Services are not physical stock: the only guard used to live at
+    // inventory-request CREATION, so every other caller of this choke point
+    // (direct issue, POS, workshop paths) could decrement a service
+    // "product" and post COGS for it. Guard centrally here.
+    if (isServiceProduct(product)) {
+      throw new Error(`'${product.name}' is a service, not physical stock, and cannot be consumed from inventory.`);
+    }
 
     const costAmount = Math.round(qty * product.costPrice * 100) / 100;
     const [cogsAccount, inventoryAccount] =
@@ -140,33 +148,14 @@ export class InventoryService {
           where: { name: { equals: candidate, mode: "insensitive" } },
         });
         if (byName) return byName;
-        const byContains = await db.product.findFirst({
-          where: {
-            OR: [
-              { sku: { contains: candidate, mode: "insensitive" } },
-              { name: { contains: candidate, mode: "insensitive" } },
-            ],
-          },
-        });
-        if (byContains) return byContains;
       }
-
-      // Check sub-tokens (e.g. "R410A" from "GAS-R410A")
-      const subTokens = text
-        .split(/[^a-zA-Z0-9]+/)
-        .map((s) => s.trim())
-        .filter((s) => s.length >= 3 && !/^(gas|pipe|part|item|unit)$/i.test(s));
-      for (const tok of subTokens) {
-        const byTok = await db.product.findFirst({
-          where: {
-            OR: [
-              { sku: { contains: tok, mode: "insensitive" } },
-              { name: { contains: tok, mode: "insensitive" } },
-            ],
-          },
-        });
-        if (byTok) return byTok;
-      }
+      // NO fuzzy fallbacks beyond this point. This function previously
+      // continued into `contains` matching on the whole text and then on
+      // split sub-tokens (e.g. "R410A" from "GAS-R410A") — despite its own
+      // doc comment promising never to do that. A contains hit restocks
+      // whichever product the database returns first, i.e. silently the
+      // WRONG product. Unresolvable text returns null and the caller
+      // surfaces a clear error instead.
     }
     return null;
   }
@@ -220,6 +209,18 @@ export class InventoryService {
       if (!stockReturn) throw new Error("Stock return record not found");
       if (stockReturn.acknowledgedAt) {
         return stockReturn; // idempotent no-op
+      }
+      // Terminal-status guard (mirrors JobsService.recordStockReturn):
+      // acknowledging a return restocks and reverses COGS — never against a
+      // job whose billing is locked, or the customer stays billed for
+      // material that came back.
+      if (
+        stockReturn.job.finalizedAt ||
+        ["Finalized", "Verified", "Cancelled"].includes(stockReturn.job.status)
+      ) {
+        throw new Error(
+          `Cannot acknowledge a stock return for Job ${stockReturn.job.jobNumber} in status '${stockReturn.job.status}': its billing is locked.`
+        );
       }
 
       const product = await InventoryService.resolveReturnProduct(tx, {
@@ -612,6 +613,19 @@ export class InventoryService {
     const effectiveCost = unitCost !== undefined && unitCost > 0 ? unitCost : product.costPrice;
 
     return prisma.$transaction(async (tx) => {
+    // Opening stock is a ONE-TIME declaration: this function ADDS the
+    // quantity (and posts the equity entry) on every call, so a repeat
+    // submission double-counted both stock and GL. Later corrections go
+    // through stock adjustments, not a second opening balance.
+    const priorOpening = await tx.stockLedger.findFirst({
+      where: { productId, refType: "opening_stock" },
+      select: { id: true },
+    });
+    if (priorOpening) {
+      throw new Error(
+        `Opening stock has already been declared for '${product.name}'. Use a stock adjustment to correct it.`
+      );
+    }
     // 1. Increment product stockQuantity and update cost price
     const live = await tx.product.findUnique({ where: { id: productId } });
     const updatedProduct = await tx.product.update({

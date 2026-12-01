@@ -16,9 +16,17 @@ export async function GET(request: NextRequest) {
     return response;
   }
   // The browser uses this server-computed map for showing/hiding UI; the server enforces the same map.
-  const overrides = await signedOverridesFor(auth.user.role, auth.user.permissionOverrides);
+  // These reads sat OUTSIDE the try/catch: a DB blip here threw an unhandled
+  // 500 (HTML error page) instead of the 503 SESSION_CHECK_UNAVAILABLE shape
+  // the client retries on.
+  let overrides, role;
+  try {
+    overrides = await signedOverridesFor(auth.user.role, auth.user.permissionOverrides);
+    role = await getRoleDefinition(auth.user.role);
+  } catch {
+    return NextResponse.json({ error: "Session check unavailable. Retry.", code: "SESSION_CHECK_UNAVAILABLE" }, { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "3" } });
+  }
   const effectivePermissions = effectivePermissionMap({ role: auth.user.role, overrides });
-  const role = await getRoleDefinition(auth.user.role);
   const response = NextResponse.json({
     user: auth.user,
     expiresAt: auth.session.expiresAt,

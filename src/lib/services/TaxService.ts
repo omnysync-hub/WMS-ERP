@@ -4,6 +4,7 @@ import { AccountMappingService } from "./AccountMappingService";
 import { SubLedgerService } from "./SubLedgerService";
 import { TaxSettingsService } from "../tax/TaxSettingsService";
 import { findRate } from "../tax/taxConfig";
+import { generateSupplierPaymentNumber } from "@/lib/sequenceUtils";
 
 export interface PostVendorPaymentParams {
   vendorId: string;
@@ -91,12 +92,35 @@ export class TaxService {
       let exTaxShare = 1;
       const shareOf = (subtotal: number, totalAmount: number) =>
         totalAmount > 0 && subtotal > 0 ? subtotal / totalAmount : null;
+      // Bill-linked payment: the bill must be approved for payment, the
+      // amount is capped at its remaining balance, and the bill's
+      // paidAmount/paymentStatus are CAS-updated in this same transaction.
+      // Previously NONE of that happened — the payment posted to AP but the
+      // bill still showed fully unpaid, so the same bill could be paid a
+      // second time through ProcurementService.recordSupplierPayment.
+      let billToSettle: { id: string; invoiceNumber: string; totalAmount: number; paidAmount: number; paymentStatus: string } | null = null;
       if (supplierInvoiceId) {
         const bill = await tx.supplierInvoice.findFirst({
           where: { id: supplierInvoiceId, vendorId: vendor.id },
-          select: { subtotal: true, totalAmount: true },
+          select: { id: true, invoiceNumber: true, subtotal: true, totalAmount: true, paidAmount: true, paymentStatus: true, matchStatus: true },
         });
-        if (bill) exTaxShare = shareOf(bill.subtotal, bill.totalAmount) ?? 1;
+        if (!bill) throw new Error("Supplier bill not found for this vendor.");
+        if (bill.matchStatus !== "approved_for_payment") {
+          throw new Error(
+            `Payment rejected: bill ${bill.invoiceNumber} must be approved for payment before it can be paid (current: '${bill.matchStatus}').`
+          );
+        }
+        if (bill.paymentStatus === "paid") {
+          throw new Error(`Bill ${bill.invoiceNumber} is already fully paid.`);
+        }
+        const remaining = Math.round((bill.totalAmount - bill.paidAmount) * 100) / 100;
+        if (Math.round(grossAmount * 100) / 100 > remaining + 0.01) {
+          throw new Error(
+            `Payment amount (PKR ${grossAmount}) cannot exceed remaining balance of PKR ${remaining} on bill ${bill.invoiceNumber}.`
+          );
+        }
+        billToSettle = bill;
+        exTaxShare = shareOf(bill.subtotal, bill.totalAmount) ?? 1;
       } else {
         const openBills = await tx.supplierInvoice.findMany({
           where: { vendorId: vendor.id, matchStatus: "approved_for_payment", paymentStatus: { not: "paid" } },
@@ -145,7 +169,27 @@ export class TaxService {
         lines.push({ accountId: disbursingAccount.id, debit: 0, credit: taxCalc.netPayable });
       }
 
-      const docNumber = `PAY-${Date.now().toString().slice(-6)}`;
+      // Sequence-based document number: `PAY-${Date.now().slice(-6)}`
+      // repeated every ~17 minutes and collided across payments.
+      const docNumber = await generateSupplierPaymentNumber(tx);
+      if (billToSettle) {
+        const newPaidAmount = Math.round((billToSettle.paidAmount + grossAmount) * 100) / 100;
+        const claimed = await tx.supplierInvoice.updateMany({
+          where: {
+            id: billToSettle.id,
+            matchStatus: "approved_for_payment",
+            paidAmount: billToSettle.paidAmount,
+            paymentStatus: billToSettle.paymentStatus,
+          },
+          data: {
+            paidAmount: newPaidAmount,
+            paymentStatus: newPaidAmount >= billToSettle.totalAmount - 0.01 ? "paid" : "partially_paid",
+          },
+        });
+        if (claimed.count === 0) {
+          throw new Error("Bill balance changed while this payment was being recorded. Refresh and retry.");
+        }
+      }
       const journal = await AccountsPostingService.post({
         date: paymentDate,
         memo: memo || `Payment to ${vendor.name}: Net PKR ${taxCalc.netPayable} (WHT PKR ${taxCalc.whtAmount} withheld @ ${taxCalc.whtRate}% on ex-tax base PKR ${taxCalc.whtBaseAmount})`,

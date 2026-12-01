@@ -18,10 +18,25 @@ export async function requireUserAdmin(
   request: NextRequest,
   keys: string[]
 ): Promise<{ ctx: UserAdminContext; error?: undefined } | { ctx?: undefined; error: NextResponse }> {
-  const auth = await authenticateErpRequest(request);
-  if (!auth) return { error: NextResponse.json({ error: "Sign in required." }, { status: 401 }) };
+  // Session-check infrastructure failures answer 503
+  // SESSION_CHECK_UNAVAILABLE (retryable), never an unhandled 500.
+  let auth, overrides;
+  try {
+    auth = await authenticateErpRequest(request);
+    if (!auth) return { error: NextResponse.json({ error: "Sign in required." }, { status: 401 }) };
+    overrides = await signedOverridesFor(
+      (auth.user.role || "").toLowerCase(),
+      auth.user.permissionOverrides
+    );
+  } catch {
+    return {
+      error: NextResponse.json(
+        { error: "Session check unavailable. Retry.", code: "SESSION_CHECK_UNAVAILABLE" },
+        { status: 503, headers: { "Retry-After": "3" } }
+      ),
+    };
+  }
   const role = (auth.user.role || "").toLowerCase();
-  const overrides = await signedOverridesFor(role, auth.user.permissionOverrides);
   const actorMap = effectivePermissionMap({ role, overrides });
   const isAdmin = role === "admin";
   if (!isAdmin && !keys.some((k) => actorMap[k])) {

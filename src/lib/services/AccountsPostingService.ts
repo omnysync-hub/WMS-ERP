@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import type { Prisma } from "@prisma/client";
 import { currentAccountCode } from "@/lib/constants/chartOfAccountsHierarchy";
+import { pktTodayStart } from "@/lib/pktTime";
 
 /** Prisma client or interactive-transaction client. */
 export type DbClient = Prisma.TransactionClient | typeof prisma;
@@ -140,6 +141,13 @@ export class AccountsPostingService {
           );
         }
         targetFiscalPeriodId = activePeriod.id;
+      } else {
+        // No covering period at all: the entry used to post anyway with
+        // fiscalPeriodId null — invisible to period reports and immune to
+        // period locks. Refuse; the period must exist and be open.
+        throw new Error(
+          "Posting rejected: No fiscal period covers the entry date. Create or open the fiscal period for that date before posting."
+        );
       }
     }
 
@@ -253,7 +261,22 @@ export class AccountsPostingService {
 
       return entry;
     };
-    return outerTx ? write(outerTx) : prisma.$transaction(write);
+    try {
+      return outerTx ? await write(outerTx) : await prisma.$transaction(write);
+    } catch (err: any) {
+      // Idempotency race: the key pre-check above runs before the write
+      // transaction, so two concurrent posts with the same key could both
+      // pass it — the loser then hits the unique index (P2002). That is a
+      // successful dedupe, not an error: return the winner's entry.
+      if (idempotencyKey && err?.code === "P2002") {
+        const winner = await prisma.journalEntry.findUnique({
+          where: { idempotencyKey },
+          include: { lines: { include: { account: true } } },
+        });
+        if (winner) return winner;
+      }
+      throw err;
+    }
   }
 
   /**
@@ -286,13 +309,26 @@ export class AccountsPostingService {
       throw new Error(`Reversal rejected: Cannot reverse an existing reversal entry.`);
     }
 
-    // Check period lock for today's reversal date
-    const today = new Date();
+    // Only a POSTED entry can be reversed. Pending-approval and draft
+    // entries were reversible before — reversing an entry that never hit
+    // the ledger fabricates an opposite movement out of nothing.
+    if (originalEntry.status !== "posted") {
+      throw new Error(
+        `Reversal rejected: Journal Entry '${originalEntry.memo}' is in status '${originalEntry.status}'; only posted entries can be reversed.`
+      );
+    }
+
+    // Check period lock for today's reversal date. "Today" is the PKT
+    // calendar day (the whole ERP runs on Pakistan time), and the period
+    // pick is deterministic — latest start wins, exactly as in post(); the
+    // unordered findFirst here could pick a closed overlapping duplicate.
+    const today = pktTodayStart();
     const activePeriod = await db.fiscalPeriod.findFirst({
       where: {
         startDate: { lte: today },
         endDate: { gte: today },
       },
+      orderBy: { startDate: "desc" },
     });
 
     if (activePeriod && (activePeriod.status === "closed" || activePeriod.status === "locked")) {
@@ -319,7 +355,7 @@ export class AccountsPostingService {
           refType: "reversal",
           refId: originalEntry.id,
           postedBy: reversedBy,
-          postedAt: today,
+          postedAt: new Date(),
           status: "reversal",
           reversalOfId: originalEntry.id,
           fiscalPeriodId: activePeriod?.id || null,
@@ -340,14 +376,22 @@ export class AccountsPostingService {
         },
       });
 
-      // 2. Mark original entry as reversed
-      await tx.journalEntry.update({
-        where: { id: originalEntry.id },
+      // 2. Mark original entry as reversed — as a CLAIM: the status was
+      // read before this transaction opened, so two concurrent reversals
+      // both passed the checks and each created an opposite entry (the
+      // movement was reversed twice). Only the claim winner proceeds.
+      const claimed = await tx.journalEntry.updateMany({
+        where: { id: originalEntry.id, status: "posted" },
         data: {
           status: "reversed",
           reversedById: reversalEntry.id,
         },
       });
+      if (claimed.count === 0) {
+        throw new Error(
+          `Reversal rejected: Journal Entry '${originalEntry.memo}' was already reversed concurrently.`
+        );
+      }
 
       // 2b. Keep the party sub-ledgers and source documents in step with the GL, so AR/AP control
       //     accounts still reconcile and invoices/bills show the right status after a reversal.
