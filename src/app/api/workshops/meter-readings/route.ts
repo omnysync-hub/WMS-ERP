@@ -13,6 +13,7 @@ import {
   AutoExpenseService,
   getAutoExpenseSettings,
 } from "@/lib/services/AutoExpenseService";
+import { resolveAssignedBike, type AssignedBike } from "@/lib/assignedBike";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -308,6 +309,21 @@ export async function GET(req: NextRequest) {
       .filter((b) => b.missing.length > 0)
       .map((b) => ({ bikeRegNo: b.bikeRegNo, missing: b.missing }));
 
+    // The caller's own HR-assigned bike (HRM → Assets), so the app can
+    // pre-fill the registration instead of the rider typing it. Purely
+    // additive and best-effort: any failure leaves it null and the
+    // readings payload is served exactly as before.
+    let assignedBike: AssignedBike | null = null;
+    try {
+      const callerEmployeeId = await resolveEmployeeId(actor);
+      if (callerEmployeeId) {
+        assignedBike = await resolveAssignedBike(callerEmployeeId);
+      }
+    } catch (bikeErr) {
+      console.error("Assigned-bike lookup failed:", bikeErr);
+      assignedBike = null;
+    }
+
     return NextResponse.json({
       success: true,
       date: dateKey(readingDate),
@@ -317,6 +333,7 @@ export async function GET(req: NextRequest) {
       missing,
       suggestedStarts,
       petrolRatePerKm: petrolPerKm || null,
+      assignedBike,
     });
   } catch (err: any) {
     console.error("GET /api/workshops/meter-readings error:", err);

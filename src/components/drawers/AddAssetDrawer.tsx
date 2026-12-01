@@ -19,6 +19,7 @@ export default function AddAssetDrawer({
 }: AddAssetDrawerProps) {
   const [tag, setTag] = useState("");
   const [name, setName] = useState("");
+  const [registrationNo, setRegistrationNo] = useState("");
   const [category, setCategory] = useState("Tools & Equipment");
   const [purchaseDate, setPurchaseDate] = useState(() => pktDateString());
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -44,6 +45,7 @@ export default function AddAssetDrawer({
           name,
           category,
           purchaseDate,
+          registrationNo: registrationNo.trim() || undefined,
         }),
       });
 
@@ -55,6 +57,7 @@ export default function AddAssetDrawer({
       onAssetAdded?.();
       setTag("");
       setName("");
+      setRegistrationNo("");
       onClose();
     } catch (err: any) {
       setErrorMsg(err.message);
@@ -157,6 +160,23 @@ export default function AddAssetDrawer({
               className="w-full h-9 px-3 text-xs font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none"
             />
           </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-[#18181B] mb-1">
+            Registration No — bikes &amp; vehicles only
+          </label>
+          <input
+            type="text"
+            placeholder="e.g. LEA-1234"
+            value={registrationNo}
+            onChange={(e) => setRegistrationNo(e.target.value)}
+            className="w-full h-9 px-3 text-xs font-mono font-bold bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none uppercase"
+          />
+          <p className="text-[11px] text-[#71717A] mt-1">
+            For a bike or vehicle: the technician it is assigned to gets this
+            number pre-filled in the app&apos;s Bike Meter — no typing.
+          </p>
         </div>
       </form>
     </SideDrawer>

@@ -32,6 +32,7 @@ export async function POST(req: NextRequest) {
         name: body.name,
         category: body.category,
         purchaseDate: body.purchaseDate,
+        registrationNo: body.registrationNo,
       });
       return NextResponse.json({ asset }, { status: 201 });
     } else if (action === "assign") {

@@ -1844,7 +1844,14 @@ function HrmPayrollContent() {
                     return (
                       <tr key={ast.id} className="hover:bg-[#F9FAFB] transition">
                         <td className="p-3 font-mono font-bold text-[#18181B]">{ast.tag}</td>
-                        <td className="p-3 font-bold text-[#18181B]">{ast.name}</td>
+                        <td className="p-3 font-bold text-[#18181B]">
+                          {ast.name}
+                          {ast.registrationNo ? (
+                            <span className="block text-[11px] font-mono font-bold text-[#0D7A5F]">
+                              Reg: {ast.registrationNo}
+                            </span>
+                          ) : null}
+                        </td>
                         <td className="p-3 text-[#71717A]">{ast.category}</td>
                         <td className="p-3">
                           {ast.status === "Assigned" && currentAssignment ? (

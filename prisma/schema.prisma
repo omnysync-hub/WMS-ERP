@@ -1676,6 +1676,12 @@ model Asset {
   id                String            @id @default(uuid())
   tag               String            @unique // AST-2026-001
   name              String
+  /// Vehicle registration / plate number (bikes & company vehicles),
+  /// recorded by HR at registration so the technician's app can
+  /// pre-fill it in the meter-reading flow. NULL for non-vehicle
+  /// assets and for vehicles registered before this field existed
+  /// (the API then falls back to a plate written in the asset name).
+  registrationNo    String?
   category          String // Laptop, Hand Tools, HVAC Gauges, Company Vehicle
   status            String            @default("In Storage") // Assigned, In Storage, Under Repair
   purchaseDate      DateTime?

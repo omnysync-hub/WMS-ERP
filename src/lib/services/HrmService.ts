@@ -561,6 +561,7 @@ export class HrmService {
     name: string;
     category: string;
     purchaseDate?: string;
+    registrationNo?: string;
   }) {
     return await prisma.asset.create({
       data: {
@@ -568,6 +569,9 @@ export class HrmService {
         name: data.name,
         category: data.category,
         status: "In Storage",
+        registrationNo: data.registrationNo?.trim()
+          ? data.registrationNo.trim().toUpperCase()
+          : null,
         purchaseDate: data.purchaseDate ? new Date(data.purchaseDate) : new Date(),
       },
     });
