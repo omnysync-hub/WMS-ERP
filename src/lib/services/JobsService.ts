@@ -3324,9 +3324,23 @@ export class JobsService {
     }
     const remainingPreview = this.claimRemaining(claimPreview);
     const requestedPreview = Number(amountToPay);
+    // Pay-now must be > 0 and ≤ remaining (OBS-1 design): an amount
+    // ABOVE the remaining balance is a mis-keyed figure — refuse it
+    // loudly instead of silently capping (the hisaab/bulk planner,
+    // planClaimPayments, refuses identically).
+    if (
+      amountToPay !== undefined &&
+      amountToPay !== null &&
+      Number.isFinite(requestedPreview) &&
+      requestedPreview > remainingPreview + 0.005
+    ) {
+      throw new Error(
+        `Pay-now amount PKR ${requestedPreview} exceeds the remaining balance PKR ${remainingPreview} of this claim.`
+      );
+    }
     const plannedPayNow = Math.round(
       (amountToPay !== undefined && amountToPay !== null && requestedPreview > 0
-        ? Math.min(requestedPreview, remainingPreview)
+        ? requestedPreview
         : remainingPreview) * 100
     ) / 100;
     if (!Number.isFinite(plannedPayNow) || plannedPayNow <= 0) {

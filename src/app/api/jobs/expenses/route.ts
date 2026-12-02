@@ -11,6 +11,24 @@ import { apiErrorResponse } from "@/lib/apiError";
 import { isJobCompleted } from "@/lib/jobStatus";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 
+// realtimeSync is a CLIENT module ("use client": BroadcastChannel /
+// localStorage cross-tab bus). In a server route bundle its export is a
+// client-reference stub and `.publish` is not callable — every successful
+// clearance below used to post the payment and THEN throw
+// "realtimeSync.publish is not a function", returning an error response
+// for money that had already moved (the OBS-1 misleading-error pattern,
+// found live during the 2026-12-02 decisions verification; present since
+// before f4845ea). Cross-tab sync is a browser concern — the accounts
+// pages refetch after clearance — so publish best-effort and never let
+// it fail a completed payment.
+function safePublishCleared(data: Record<string, unknown>) {
+  try {
+    realtimeSync.publish("EXPENSE_CLEARED", data as any);
+  } catch {
+    // server bundle / stub — nothing to notify from here
+  }
+}
+
 function pakistanDayRange(dateText?: unknown) {
   const value =
     typeof dateText === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateText)
@@ -461,7 +479,7 @@ export async function POST(req: NextRequest) {
         paymentNotes
       );
 
-      realtimeSync.publish("EXPENSE_CLEARED", {
+      safePublishCleared({
         jobId,
         claimId,
         actor: actorName,
@@ -484,7 +502,7 @@ export async function POST(req: NextRequest) {
         claimPayments && typeof claimPayments === "object" ? claimPayments : undefined
       );
 
-      realtimeSync.publish("EXPENSE_CLEARED", {
+      safePublishCleared({
         jobId,
         actor: actorName,
         message: `Job expense claims cleared by ${actorName}.`,
@@ -587,7 +605,7 @@ export async function POST(req: NextRequest) {
         remainingFund = Math.round((remainingFund - payThis) * 100) / 100;
       }
 
-      realtimeSync.publish("EXPENSE_CLEARED", {
+      safePublishCleared({
         technicianId,
         actor: actorName,
         message: `Technician daily expenses cleared by ${actorName}.`,
@@ -710,7 +728,7 @@ export async function POST(req: NextRequest) {
       }
 
       const cleared = results.filter((r) => r.success);
-      realtimeSync.publish("EXPENSE_CLEARED", {
+      safePublishCleared({
         actor: actorName,
         message: `Bulk expense clearance by ${actorName}: ${cleared.length} claim(s) paid.`,
       });
