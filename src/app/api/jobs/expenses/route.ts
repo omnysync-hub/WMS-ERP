@@ -115,6 +115,18 @@ export async function GET(req: NextRequest) {
         : [];
       const techNameById = new Map(techs.map((t) => [t.id, t.name]));
 
+      // Client rule 2026-12-02: leftover-stock clearance state per job, so
+      // the queue renders blocked claims as blocked (disabled + reason)
+      // instead of failing only at pay time. JobsService.clearExpense
+      // enforces the identical state server-side.
+      const clearanceByJob = new Map<
+        string,
+        { blocked: boolean; outstanding: Array<{ description: string; qty: number }> }
+      >();
+      for (const jid of [...new Set(pageRows.map((c) => c.jobId).filter(Boolean))] as string[]) {
+        clearanceByJob.set(jid, await JobsService.getJobStockClearance(jid));
+      }
+
       const claims = pageRows.map((c) => {
         const receiptCount =
           c.receiptUrls && c.receiptUrls.length > 0
@@ -140,6 +152,10 @@ export async function GET(req: NextRequest) {
           // A jobless (unallocated) auto claim has no job to complete —
           // it is attendance-based, so it is clearable as-is.
           isJobCompleted: c.job ? isJobCompleted(c.job) : true,
+          // Leftover-stock block (client rule 2026-12-02): claims of a job
+          // whose technician still holds unaccounted stock cannot clear.
+          stockBlocked: c.jobId ? (clearanceByJob.get(c.jobId)?.blocked ?? false) : false,
+          stockOutstanding: c.jobId ? (clearanceByJob.get(c.jobId)?.outstanding ?? []) : [],
           jobStatus: c.job?.status,
           isPartial:
             c.note?.includes("[Partially Cleared") ||
@@ -207,6 +223,17 @@ export async function GET(req: NextRequest) {
       },
       orderBy: { createdAt: "desc" },
     });
+
+    // Client rule 2026-12-02: leftover-stock clearance state per job,
+    // attached to each claim so the grouped clearance UI renders blocked
+    // claims as blocked (the queue payload above carries the same fields).
+    const clearanceByJob = new Map<
+      string,
+      { blocked: boolean; outstanding: Array<{ description: string; qty: number }> }
+    >();
+    for (const jid of [...new Set(claims.map((c) => c.jobId).filter(Boolean))] as string[]) {
+      clearanceByJob.set(jid, await JobsService.getJobStockClearance(jid));
+    }
 
     // Find jobs handled by each technician on this date (or currently active)
     const technicianData = await Promise.all(
@@ -316,6 +343,8 @@ export async function GET(req: NextRequest) {
               c.note?.includes("[Partially Cleared") ||
               c.note?.includes("[Remaining Balance"),
             isJobCompleted: c.jobId == null ? true : isJobCompleted(c.job),
+            stockBlocked: c.jobId ? (clearanceByJob.get(c.jobId)?.blocked ?? false) : false,
+            stockOutstanding: c.jobId ? (clearanceByJob.get(c.jobId)?.outstanding ?? []) : [],
             jobStatus: c.job?.status,
             // FIX-ALL #4: late-adjustment + void state for the clearance UI.
             lateAdjustment: (c as any).lateAdjustment ?? false,
@@ -461,9 +490,42 @@ export async function POST(req: NextRequest) {
       // Claims can only be cleared if the underlying job is completed —
       // except unallocated claims (jobId NULL), which have no job and
       // are attendance-based, so they are clearable directly.
-      const eligibleClaims = pendingClaims.filter(
+      const completedClaims = pendingClaims.filter(
         (c) => c.jobId == null || isJobCompleted(c.job)
       );
+
+      // Client rule 2026-12-02: claims of a job whose leftover stock is
+      // still unaccounted are excluded — ONLY that job's claims block;
+      // the technician's other jobs' claims clear normally.
+      const stockBlockedByJob = new Map<
+        string,
+        { jobNumber: string; outstanding: Array<{ description: string; qty: number }> }
+      >();
+      for (const jid of [...new Set(completedClaims.map((c) => c.jobId).filter(Boolean))] as string[]) {
+        const sc = await JobsService.getJobStockClearance(jid);
+        if (sc.blocked) {
+          const jobNumber =
+            completedClaims.find((c) => c.jobId === jid)?.job?.jobNumber || jid;
+          stockBlockedByJob.set(jid, { jobNumber, outstanding: sc.outstanding });
+        }
+      }
+      const stockBlockedClaims = completedClaims.filter(
+        (c) => c.jobId && stockBlockedByJob.has(c.jobId)
+      );
+      const eligibleClaims = completedClaims.filter(
+        (c) => !(c.jobId && stockBlockedByJob.has(c.jobId))
+      );
+
+      if (eligibleClaims.length === 0 && stockBlockedClaims.length > 0) {
+        const first = [...stockBlockedByJob.values()][0];
+        return NextResponse.json(
+          {
+            error: JobsService.stockClearanceBlockMessage(first.jobNumber, first.outstanding),
+            code: "STOCK_NOT_RETURNED",
+          },
+          { status: 400 }
+        );
+      }
 
       if (eligibleClaims.length === 0) {
         return NextResponse.json(
@@ -516,6 +578,12 @@ export async function POST(req: NextRequest) {
         success: true,
         clearedCount: clearedClaims.length,
         disbursed: amountToPay || totalPending,
+        ...(stockBlockedClaims.length > 0
+          ? {
+              stockBlockedClaims: stockBlockedClaims.length,
+              stockBlockedJobs: [...stockBlockedByJob.values()].map((b) => b.jobNumber),
+            }
+          : {}),
       });
     }
 

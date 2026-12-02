@@ -730,7 +730,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.edit_job": true,
     "jobs.reassign_tech": false,
     "jobs.add_service": true,
-    "jobs.issue_stock": true,
+    // Client rule 2026-12-02: issuing warehouse stock is a STORE function —
+    // the accountant must not hold this permission (and must not even see
+    // the Issue Warehouse Stock action). Storekeeper keeps it.
+    "jobs.issue_stock": false,
     "jobs.stock_return": false,
     "jobs.misplaced_item": true,
     "jobs.generate_invoice": true,

@@ -57,6 +57,7 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     JOB_NOT_IN_PROGRESS: 400,
     REQUEST_PRODUCT_MISMATCH: 400,
     LATE_CLAIM_UNAPPROVED: 400,
+    STOCK_NOT_RETURNED: 400,
   };
   if (err?.code && BUSINESS_ERROR_CODES[err.code]) {
     return NextResponse.json(

@@ -51,6 +51,9 @@ interface ClaimItem {
   createdAt: string;
   isPartial: boolean;
   isJobCompleted?: boolean;
+  // Leftover-stock block (client rule 2026-12-02), attached by the API.
+  stockBlocked?: boolean;
+  stockOutstanding?: Array<{ description: string; qty: number }>;
   jobStatus?: string;
   lateAdjustment?: boolean;
   approvedBy?: string | null;
@@ -183,6 +186,11 @@ export default function TechnicianExpensesPage() {
     hasReceipt: boolean;
     receiptCount: number;
     isJobCompleted: boolean;
+    // Leftover-stock block (client rule 2026-12-02): the claim's job still
+    // has unaccounted stock out with the technician — clearance is refused
+    // server-side until it is returned (or reported misplaced).
+    stockBlocked: boolean;
+    stockOutstanding: Array<{ description: string; qty: number }>;
     jobStatus?: string;
     isPartial: boolean;
   }
@@ -208,7 +216,9 @@ export default function TechnicianExpensesPage() {
       const rows: QueueClaim[] = json.queue || [];
       setQueueClaims(rows);
       setQueueTruncated(Boolean(json.summary?.truncated));
-      setSelectedQueueIds((prev) => prev.filter((id) => rows.some((c) => c.id === id)));
+      setSelectedQueueIds((prev) =>
+        prev.filter((id) => rows.some((c) => c.id === id && c.isJobCompleted && !c.stockBlocked))
+      );
     } catch {
       // keep the last good queue on screen
     } finally {
@@ -457,15 +467,27 @@ export default function TechnicianExpensesPage() {
   };
 
   const openClearTechnician = (tech: TechnicianSummary) => {
+    // Leftover-stock block (client rule 2026-12-02): claims of jobs with
+    // unaccounted stock are not payable in this sweep either — the server
+    // excludes them; the modal's ceiling excludes them too so the entered
+    // amount can never silently cover a blocked claim.
+    const blockedPending = (tech.claims || [])
+      .filter((c) => c.status === "pending" && c.stockBlocked)
+      .reduce((s, c) => s + c.amount, 0);
+    const clearablePending = Math.max(0, Math.round((tech.totalPending - blockedPending) * 100) / 100);
     setClearanceTarget({
       type: "technician",
       technicianId: tech.id,
       technicianName: tech.name,
-      maxAmount: tech.totalPending,
-      noteLabel: `All pending claims for ${tech.name} on ${isAllDates ? "all dates" : dateParam}`,
+      maxAmount: clearablePending,
+      noteLabel:
+        `All pending claims for ${tech.name} on ${isAllDates ? "all dates" : dateParam}` +
+        (blockedPending > 0
+          ? ` — excluding ${formatCurrency(blockedPending)} blocked by unreturned stock`
+          : ""),
     });
     setClearanceMode("full");
-    setPartialAmount(String(tech.totalPending));
+    setPartialAmount(String(clearablePending));
     setPaymentNotes("");
     setClearanceModalOpen(true);
   };
@@ -593,7 +615,7 @@ export default function TechnicianExpensesPage() {
         // mirroring the server) so the grouped view updates without a refetch.
         const tech = data?.technicians.find((t) => t.id === clearanceTarget.technicianId);
         const pendingOldestFirst = (tech?.claims || [])
-          .filter((c) => c.status === "pending" && c.isJobCompleted !== false)
+          .filter((c) => c.status === "pending" && c.isJobCompleted !== false && !c.stockBlocked)
           .slice()
           .sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt));
         let remaining = amountToPay;
@@ -660,7 +682,7 @@ export default function TechnicianExpensesPage() {
       c.note.toLowerCase().includes(q)
     );
   });
-  const selectableVisible = visibleQueue.filter((c) => c.isJobCompleted);
+  const selectableVisible = visibleQueue.filter((c) => c.isJobCompleted && !c.stockBlocked);
   const visibleQueueTotal = visibleQueue.reduce((s, c) => s + c.amount, 0);
   const selectedQueueClaims = queueClaims.filter((c) => selectedQueueIds.includes(c.id));
   const selectedQueueTotal = selectedQueueClaims.reduce((s, c) => s + c.amount, 0);
@@ -1022,10 +1044,16 @@ export default function TechnicianExpensesPage() {
                         <input
                           type="checkbox"
                           checked={checked}
-                          disabled={!claim.isJobCompleted}
+                          disabled={!claim.isJobCompleted || claim.stockBlocked}
                           onChange={(e) => toggleQueueClaim(claim.id, e.target.checked)}
                           className="w-4 h-4 rounded accent-[#0D7A5F] disabled:opacity-30"
-                          title={claim.isJobCompleted ? "Select claim" : "Job not completed yet — cannot clear"}
+                          title={
+                            claim.stockBlocked
+                              ? "Leftover stock not returned for this job — cannot clear"
+                              : claim.isJobCompleted
+                                ? "Select claim"
+                                : "Job not completed yet — cannot clear"
+                          }
                         />
                       </td>
                       <td className="py-2 px-3 whitespace-nowrap text-[#52525B]">
@@ -1043,6 +1071,17 @@ export default function TechnicianExpensesPage() {
                         {!claim.isJobCompleted && (
                           <span className="inline-flex items-center gap-1 mt-0.5 text-[9px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-full">
                             <Clock className="w-2.5 h-2.5" /> Job incomplete
+                          </span>
+                        )}
+                        {claim.stockBlocked && (
+                          <span
+                            className="inline-flex items-center gap-1 mt-0.5 text-[9px] font-bold text-rose-800 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-full"
+                            title={`Clearance blocked — leftover stock not returned: ${claim.stockOutstanding
+                              .map((o) => `${o.description} (${o.qty})`)
+                              .join(", ")}`}
+                          >
+                            <Lock className="w-2.5 h-2.5" /> Stock not returned:{" "}
+                            {claim.stockOutstanding.map((o) => `${o.description} (${o.qty})`).join(", ")}
                           </span>
                         )}
                       </td>
@@ -1623,6 +1662,16 @@ export default function TechnicianExpensesPage() {
                                           >
                                             <Clock className="w-3 h-3 text-amber-500" />
                                             Job Incomplete
+                                          </span>
+                                        ) : claim.stockBlocked ? (
+                                          <span
+                                            className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
+                                            title={`Clearance blocked — leftover stock not returned for Job ${claim.jobNumber}: ${(claim.stockOutstanding || [])
+                                              .map((o) => `${o.description} (${o.qty})`)
+                                              .join(", ")}. The stock must be returned to the warehouse (or reported misplaced) first.`}
+                                          >
+                                            <Lock className="w-3 h-3 text-rose-500" />
+                                            Stock Not Returned
                                           </span>
                                         ) : (
                                           <button

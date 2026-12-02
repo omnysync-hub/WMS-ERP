@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { canAddServiceOrItem } from "@/lib/jobStatus";
+import { canAddServiceOrItem, isCompletedJobStatus } from "@/lib/jobStatus";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { Plus, Trash2, Wrench, Check, AlertCircle } from "lucide-react";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -221,6 +221,22 @@ export default function AddServiceDrawer({
       }
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+        {job && isCompletedJobStatus(job.status) && !job.finalizedAt && (
+          <div className="p-3 bg-indigo-50 border border-indigo-200 rounded-lg text-indigo-900 text-xs flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+            <span>
+              <strong>Post-completion addition (office correction).</strong> This job is already
+              completed, so lines added now are flagged “Added by you · after completion” on the
+              job and audit-logged. They update the job total and the amount due immediately —
+              any amount already collected stays as-is, and the added amount remains collectable
+              as the balance due. The revenue and invoice are posted when the job is finalized;
+              if an invoice was already generated, finalizing (or regenerating the invoice)
+              updates it. Once a job is finalized this window closes — an auditor send-back
+              reopens it.
+            </span>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs flex items-start gap-2">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />

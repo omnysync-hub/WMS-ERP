@@ -78,7 +78,12 @@ export default function JobDetailPage() {
   const isRestrictedRole = isDispatcher || isCallCenter;
   const canViewFinancials = hasPermission("jobs.view_financials");
   const canAddService = hasPermission("jobs.add_service");
-  const canIssueStock = hasPermission("jobs.issue_stock") || isAccountant || isAdmin;
+  // Client rule 2026-12-02: issuing stock is a store function. The gate is
+  // the permission ONLY — the former `|| isAccountant || isAdmin` role
+  // bypass made every accountant see Issue Warehouse Stock even without
+  // the permission. Admin still passes: hasPermission is always true for
+  // the admin role, and storekeepers hold jobs.issue_stock by default.
+  const canIssueStock = hasPermission("jobs.issue_stock");
   const canStockReturn = hasPermission("jobs.stock_return");
   const canMisplacedItem = hasPermission("jobs.misplaced_item");
   const canGenerateInvoice = hasPermission("jobs.generate_invoice");
@@ -1067,7 +1072,14 @@ export default function JobDetailPage() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  {!isJobCompleted && canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
+                  {/* Client rule 2026-12-02: the accountant (jobs.add_service)
+                      may add services AFTER completion too — the office
+                      correction window runs until finalization. The old
+                      `!isJobCompleted` condition hid the button exactly
+                      then; canAddServiceOrItem is now the only status gate
+                      (not finalized, not terminal — the service layer
+                      enforces the same rule). */}
+                  {canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
                   <button
                     type="button"
                     onClick={() => setAddServiceDrawerOpen(true)}
@@ -1182,9 +1194,48 @@ export default function JobDetailPage() {
               };
             };
 
+            // Audit visibility for later-added lines (client feedback
+            // 2026-12-02): JobsService.addJobServiceOrItem stamps the line
+            // "[Service Added by <name>]" and logs a `service_added` history
+            // entry (itemId, actor, timestamp). Surface both here: an
+            // "Added by" chip on the line, flagged "after completion" when
+            // the addition postdates the job's first completion transition
+            // (the accountant's post-completion correction window).
+            const serviceAddedByItemId = new Map<string, { by: string; at: number }>();
+            let firstCompletionAt: number | null = null;
+            for (const h of Array.isArray(job.statusHistory) ? job.statusHistory : []) {
+              const at = h?.changedAt ? new Date(h.changedAt).getTime() : NaN;
+              if (
+                firstCompletionAt === null &&
+                Number.isFinite(at) &&
+                ["Completed", "AwaitingFeedback", "CompletedPendingVerification"].includes(String(h?.toStatus || ""))
+              ) {
+                firstCompletionAt = at;
+              }
+              if (!h?.metaJson || !String(h.metaJson).includes("service_added")) continue;
+              try {
+                const meta = JSON.parse(h.metaJson);
+                if (meta.action === "service_added" && meta.itemId) {
+                  serviceAddedByItemId.set(String(meta.itemId), {
+                    by: String(h.changedBy || meta.addedBy || ""),
+                    at: Number.isFinite(at) ? at : 0,
+                  });
+                }
+              } catch { /* unparseable legacy meta — the description stamp still renders */ }
+            }
+
             const renderItemRow = (item: any) => {
               const isService = isServiceItem(item);
               const pricing = parseItemPricing(item);
+              const addedStamp = String(item.description || "").match(/\[Service Added by\s+([^\]]+)\]/i);
+              const addedMeta = serviceAddedByItemId.get(String(item.id));
+              const addedByName = addedMeta?.by || (addedStamp ? addedStamp[1].trim() : "");
+              // Only the timestamped history entry can prove an addition
+              // happened after completion; the description stamp alone
+              // (older lines) renders the plain "Added by" chip.
+              const addedAfterCompletion = Boolean(
+                addedMeta && firstCompletionAt !== null && addedMeta.at >= firstCompletionAt
+              );
 
               const cleanTitle = (item.description || "")
                 .replace(/^\s*\[Service\]\s*/gi, "")
@@ -1214,6 +1265,19 @@ export default function JobDetailPage() {
                       {isService && (
                         <span className="text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
                           Service Task
+                        </span>
+                      )}
+                      {addedByName && (
+                        <span
+                          className="text-[10px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.2 rounded"
+                          title={
+                            addedAfterCompletion
+                              ? "Added after the job was completed (office correction). The addition is audit-logged in the job history."
+                              : "Added after the job was created. The addition is audit-logged in the job history."
+                          }
+                        >
+                          Added by {addedByName}
+                          {addedAfterCompletion ? " · after completion" : ""}
                         </span>
                       )}
                       {extractedBrand && !isService && (
@@ -1461,7 +1525,7 @@ export default function JobDetailPage() {
                                 className="py-8 text-center text-[#71717A] text-xs bg-white"
                               >
                                 <p className="italic">No technical service or labor items recorded.</p>
-                                {!isJobCompleted && canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
+                                {canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
                                   <button
                                     type="button"
                                     onClick={() => setAddServiceDrawerOpen(true)}

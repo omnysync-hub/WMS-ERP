@@ -1258,9 +1258,17 @@ export default function AccountsPage() {
       const techCollects = !settlementJob.isFoc && settlementJob.paymentCollectionMode !== "office";
       const finalExpected = techCollects ? Math.max(0, expected - (settlementJob.discountAmount || 0)) : 0;
 
-      const pendingClaimIds = (settlementJob.expenseClaims || [])
-        .filter((c: any) => !selectedPaidExpenses.includes(c.id))
-        .map((c: any) => c.id);
+      // Leftover-stock block (client rule 2026-12-02): while this job has
+      // unaccounted stock out with the technician, NO claim ids are sent —
+      // the settlement records cash only and the claims stay pending. The
+      // hisaab API enforces the same rule (STOCK_NOT_RETURNED) if any
+      // claim id were sent for a blocked job.
+      const stockBlocked = Boolean(settlementJob.stockClearance?.blocked);
+      const pendingClaimIds = stockBlocked
+        ? []
+        : (settlementJob.expenseClaims || [])
+            .filter((c: any) => !selectedPaidExpenses.includes(c.id))
+            .map((c: any) => c.id);
 
       const res = await fetch("/api/hisaab", {
         method: "POST",
@@ -1272,7 +1280,7 @@ export default function AccountsPage() {
           amountCollected: customerPaymentMeans === "unmarked" ? 0 : Number(amountCollected) || 0,
           paymentMeans: customerPaymentMeans,
           nextVisitDate: nextVisitDate || null,
-          paidExpenseClaimIds: selectedPaidExpenses,
+          paidExpenseClaimIds: stockBlocked ? [] : selectedPaidExpenses,
           pendingExpenseClaimIds: pendingClaimIds,
           disbursingAccountCode,
           partialPayoutAmount: isPartialPayoutEnabled ? Number(partialPayoutAmount) : undefined,
@@ -4799,6 +4807,33 @@ export default function AccountsPage() {
                 </div>
               )}
 
+              {/* Leftover-stock block (client rule 2026-12-02): claim
+                  clearance for this job is locked until the technician's
+                  unaccounted stock is returned to the warehouse (or
+                  reported misplaced). Cash settlement above is unaffected;
+                  the hisaab API enforces the same block server-side. */}
+              {settlementJob.stockClearance?.blocked && (
+                <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 space-y-1.5">
+                  <div className="flex items-center gap-2 font-bold text-sm text-rose-900">
+                    <Lock className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>Expense Clearance Locked — Leftover Stock Not Returned</span>
+                  </div>
+                  <p className="text-[11px] text-rose-800 leading-relaxed">
+                    The technician still holds stock from this job that is neither used, returned
+                    nor reported misplaced. This job&rsquo;s expense claims cannot be cleared until
+                    it is accounted for:
+                  </p>
+                  <div className="p-2.5 bg-white rounded-lg border border-rose-200 text-[#18181B] space-y-1">
+                    {(settlementJob.stockClearance.outstanding || []).map((o: any) => (
+                      <div key={o.itemId} className="text-xs flex items-center justify-between">
+                        <span className="font-semibold">{o.description}</span>
+                        <span className="font-mono text-[11px] text-[#71717A]">Outstanding: {o.qty}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Part B: Technician In-App Logged Expense Claims — split
                   into Expenses and Commission sub-lists (client feedback
                   2026-12-02). ONE shared selection set (selectedPaidExpenses)
@@ -4846,6 +4881,7 @@ export default function AccountsPage() {
                                 <input
                                   type="checkbox"
                                   checked={selectedPaidExpenses.includes(claim.id)}
+                                  disabled={Boolean(settlementJob.stockClearance?.blocked)}
                                   onChange={(e) => {
                                     if (e.target.checked) {
                                       setSelectedPaidExpenses([...selectedPaidExpenses, claim.id]);
@@ -4855,7 +4891,7 @@ export default function AccountsPage() {
                                       );
                                     }
                                   }}
-                                  className="w-4 h-4 rounded text-[#0D7A5F] accent-[#0D7A5F]"
+                                  className="w-4 h-4 rounded text-[#0D7A5F] accent-[#0D7A5F] disabled:opacity-40"
                                 />
                                 <span className="font-medium text-[#18181B]">
                                   {claim.category ? `${claim.category} · ` : ""}{claim.note}

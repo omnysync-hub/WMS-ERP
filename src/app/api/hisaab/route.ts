@@ -43,7 +43,18 @@ export async function GET(req: NextRequest) {
       orderBy: { createdAt: "desc" },
     });
 
-    return NextResponse.json(pendingJobs);
+    // Client rule 2026-12-02: attach the leftover-stock clearance state so
+    // the settlement UI can show claim clearance as blocked (with the
+    // outstanding items) instead of failing only at submit. The POST below
+    // enforces the same state server-side.
+    const withStockClearance = await Promise.all(
+      pendingJobs.map(async (j) => ({
+        ...j,
+        stockClearance: await JobsService.getJobStockClearance(j.id),
+      }))
+    );
+
+    return NextResponse.json(withStockClearance);
   } catch (err: any) {
     return apiErrorResponse(err, "GET /api/hisaab");
   }
@@ -118,6 +129,23 @@ async function postHisaab(req: NextRequest) {
           {
             error: `${unapprovedLate.length} late-adjustment claim(s) are awaiting manager approval and cannot be settled yet. Approve them first.`,
             code: "LATE_CLAIM_UNAPPROVED",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    // Client rule 2026-12-02: this job's claims cannot be cleared at
+    // hisaab (paid now OR carried forward as accrued) while the technician
+    // still holds unaccounted leftover stock from the job. A settlement
+    // that clears no claims (cash only) is unaffected.
+    if (requestedClaimIds.length > 0) {
+      const stockClearance = await JobsService.getJobStockClearance(jobId);
+      if (stockClearance.blocked) {
+        return NextResponse.json(
+          {
+            error: JobsService.stockClearanceBlockMessage(jobBilling.jobNumber, stockClearance.outstanding),
+            code: "STOCK_NOT_RETURNED",
           },
           { status: 400 }
         );

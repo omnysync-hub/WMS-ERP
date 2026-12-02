@@ -1,4 +1,5 @@
 import { pktTodayStart } from "@/lib/pktTime";
+import { isServiceItem } from "@/lib/utils";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { goodsShareOfItems, jobRevenueRole } from "@/lib/jobRevenue";
@@ -2988,6 +2989,107 @@ export class JobsService {
     return prisma.jobExpenseClaim.findUnique({ where: { id: claimId } });
   }
 
+  /** Fuzzy item-text match — the same rule the ERP stock pickers use:
+   *  stock-return rows and misplaced-history metas store the item as free
+   *  text, so match on containment either way. */
+  private static stockTextMatches(storedItem: string, description: string): boolean {
+    if (!storedItem || !description) return false;
+    const a = storedItem.toLowerCase();
+    const b = description.toLowerCase();
+    return a.includes(b) || b.includes(a.split(" [unused")[0].trim());
+  }
+
+  private static cleanStockDescription(desc: string): string {
+    return (desc || "")
+      .replace(/\s*\[Service Added by.*?\]/gi, "")
+      .replace(/\s*\[Discount.*?\]/gi, "")
+      .trim();
+  }
+
+  /**
+   * Leftover-stock accounting for one job (client rule 2026-12-02): for
+   * every PHYSICAL inventory line, outstanding = issued − used − returned
+   * − misplaced. "Returned" counts only storekeeper-ACKNOWLEDGED returns
+   * (receipt-only crediting — an unacknowledged return has not restocked
+   * anything); "misplaced" counts quantities reported through the
+   * misplaced-item flow (status-history metas), which are accounted via
+   * their own cash-collection path. Services are never stock. The math
+   * mirrors ReportMisplacedItemDrawer exactly, so what the office sees in
+   * the pickers is what clearance enforces.
+   */
+  static async getJobStockClearance(jobId: string): Promise<{
+    blocked: boolean;
+    outstanding: Array<{ itemId: string; description: string; qty: number }>;
+  }> {
+    const job = await prisma.job.findUnique({
+      where: { id: jobId },
+      include: { items: true, stockReturns: true, statusHistory: true },
+    });
+    if (!job) return { blocked: false, outstanding: [] };
+
+    const misplacedMetas: Array<{ item: string; qty: number }> = [];
+    for (const h of job.statusHistory || []) {
+      if (!h?.metaJson || !String(h.metaJson).includes("misplaced_item_by_technician")) continue;
+      try {
+        const meta = JSON.parse(h.metaJson);
+        if (meta.action === "misplaced_item_by_technician" && meta.item) {
+          misplacedMetas.push({ item: String(meta.item), qty: Number(meta.qtyMisplaced) || 0 });
+        }
+      } catch { /* unparseable legacy meta — ignore */ }
+    }
+
+    const outstanding: Array<{ itemId: string; description: string; qty: number }> = [];
+    for (const it of job.items || []) {
+      const desc = this.cleanStockDescription(it.description);
+      if (!desc || desc.includes("[Discount Requested:")) continue;
+      if (isServiceItem(it)) continue;
+      const issued = Number(it.quantityPlanned) || 0;
+      const used =
+        it.quantityActual !== null && it.quantityActual !== undefined
+          ? Number(it.quantityActual)
+          : issued;
+      const returned = (job.stockReturns || [])
+        .filter((r) => r.acknowledgedAt && this.stockTextMatches(String(r.item || ""), desc))
+        .reduce((s, r) => s + (Number(r.qtyReturned) || 0), 0);
+      const misplaced = misplacedMetas
+        .filter((m) => this.stockTextMatches(m.item, desc))
+        .reduce((s, m) => s + m.qty, 0);
+      const qty = Math.round((issued - used - returned - misplaced) * 100) / 100;
+      if (qty > 0.001) outstanding.push({ itemId: it.id, description: desc, qty });
+    }
+    return { blocked: outstanding.length > 0, outstanding };
+  }
+
+  /** Shared wording for the clearance block (service throw + route responses). */
+  static stockClearanceBlockMessage(
+    jobNumber: string,
+    outstanding: Array<{ description: string; qty: number }>
+  ): string {
+    const list = outstanding
+      .map((o) => `${o.description} (${o.qty % 1 === 0 ? o.qty.toFixed(0) : o.qty})`)
+      .join(", ");
+    return (
+      `Expense clearance is blocked for Job ${jobNumber}: leftover stock has not been returned ` +
+      `to the warehouse — ${list}. The stock must be returned to the warehouse (or reported ` +
+      `misplaced) before this job's expense claims can be cleared.`
+    );
+  }
+
+  /**
+   * Gate used by every claim-clearance path (clearExpense, clearJobExpenses,
+   * hisaab). Throws a coded STOCK_NOT_RETURNED error — apiErrorResponse maps
+   * the code to HTTP 400 (same pattern as LATE_CLAIM_UNAPPROVED).
+   */
+  static async assertJobStockReturnedForClearance(job: { id: string; jobNumber: string }) {
+    const clearance = await this.getJobStockClearance(job.id);
+    if (clearance.blocked) {
+      const err: any = new Error(this.stockClearanceBlockMessage(job.jobNumber, clearance.outstanding));
+      err.code = "STOCK_NOT_RETURNED";
+      throw err;
+    }
+    return clearance;
+  }
+
   /**
    * Clear (fully or partially) one technician expense claim.
    * Atomic: the claim update, remainder claim and GL journal are written in ONE transaction.
@@ -3014,6 +3116,11 @@ export class JobsService {
     if (job && !isJobCompleted(job)) {
       throw new Error(`Technician expenses cannot be cleared before work order ${job.jobNumber} is completed.`);
     }
+    // Client rule 2026-12-02: a job's claims cannot be cleared while the
+    // technician still holds unaccounted leftover stock from that job
+    // (issued − used − acknowledged-returned − misplaced > 0 on any
+    // physical line). Coded STOCK_NOT_RETURNED → HTTP 400.
+    if (job) await this.assertJobStockReturnedForClearance(job);
     const jobLabel = job ? `Job ${job.jobNumber}` : "no job (daily auto expense)";
 
     const { disbursingAccount, expenseCostingAccount } = await this.resolveExpensePayoutAccounts(disbursingAccountCode);
@@ -3170,6 +3277,8 @@ export class JobsService {
     if (!isJobCompleted(job)) {
       throw new Error(`Technician expenses cannot be cleared before work order ${job.jobNumber} is completed.`);
     }
+    // Client rule 2026-12-02: same leftover-stock gate as clearExpense.
+    await this.assertJobStockReturnedForClearance(job);
 
     const { disbursingAccount, expenseCostingAccount } = await this.resolveExpensePayoutAccounts(disbursingAccountCode);
     const paymentRefLabel = paymentNotes ? ` [Ref: ${paymentNotes}]` : "";
