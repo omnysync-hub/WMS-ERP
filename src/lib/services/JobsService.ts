@@ -2,7 +2,7 @@ import { pktTodayStart } from "@/lib/pktTime";
 import { isServiceItem } from "@/lib/utils";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
-import { goodsShareOfItems, jobRevenueRole } from "@/lib/jobRevenue";
+import { goodsShareOfItems, isGoodsLine, jobRevenueRole } from "@/lib/jobRevenue";
 import { prisma } from "../prisma";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { AccountMappingService } from "./AccountMappingService";
@@ -3007,6 +3007,101 @@ export class JobsService {
   }
 
   /**
+   * DEFECT-A1 (full audit 2026-12-02) — candidate planned line for linking a
+   * warehouse issue. A job created with a product-linked item carries BOTH a
+   * planned JobItem and an InventoryRequest for the same material (the
+   * request's `item` text is the planned line's description, copied at
+   * creation). Fulfilling that request must bill the material ONCE, so the
+   * issue links to the planned line instead of creating a second billable
+   * line for the same product.
+   *
+   * Deterministic match, strongest first:
+   *  1. Exact pairing — the request's own item text equals the line's
+   *     cleaned description (the creation-time pairing; no service skip:
+   *     the request names this line by construction).
+   *  2. Product identity — the line's cleaned description text-matches the
+   *     product's canonical "Name - SKU" text (or the request text) in
+   *     either direction; service lines are excluded here so a service
+   *     that merely mentions the product is never swallowed.
+   * Within a tier, a line not yet carrying a goods marker wins (each
+   * fulfilment links one more planned line); remaining ties break by the
+   * job's item order. Linking only flips the line's goods marker — every
+   * candidate carries its own quantities — so a tie can never move money.
+   * Discount placeholder lines never qualify.
+   */
+  private static findPlannedLineForIssue(
+    items: Array<{ id: string; description: string }>,
+    product: { name: string; sku?: string | null },
+    requestItem?: string | null
+  ): { id: string; description: string } | null {
+    const canonical = `${product.name}${product.sku ? ` - ${product.sku}` : ""}`;
+    const reqText = requestItem ? this.cleanStockDescription(requestItem) : "";
+    const matchesText = (cleanDesc: string, target: string) =>
+      !!target &&
+      (this.stockTextMatches(cleanDesc, target) || this.stockTextMatches(target, cleanDesc));
+    let best: { line: { id: string; description: string }; tier: number; marked: boolean } | null =
+      null;
+    for (const it of items) {
+      const cleanDesc = this.cleanStockDescription(it.description);
+      if (!cleanDesc || cleanDesc.includes("[Discount Requested:")) continue;
+      let tier = 0;
+      if (reqText && cleanDesc === reqText) tier = 1;
+      else if (
+        !isServiceItem(it) &&
+        (matchesText(cleanDesc, canonical) || matchesText(cleanDesc, reqText))
+      )
+        tier = 2;
+      if (!tier) continue;
+      const marked = isGoodsLine(it.description);
+      if (!best || tier < best.tier || (tier === best.tier && best.marked && !marked)) {
+        best = { line: it, tier, marked };
+      }
+    }
+    return best?.line ?? null;
+  }
+
+  /**
+   * Link a warehouse issue of `product` on `jobId` to the job's existing
+   * planned line for that product (DEFECT-A1): no new billable line is
+   * created; the planned line gains the storekeeper-issued marker so the
+   * revenue split (lib/jobRevenue isGoodsLine) classifies it as goods —
+   * the material WAS issued by the storekeeper — and every text-matching
+   * reader (stock clearance, returns, misplaced pickers) keeps matching
+   * it by containment. Quantities are NOT touched: planned qty stays the
+   * line's own, quantityActual stays owned by the technician's usage
+   * save, and the issued qty lives on the InventoryRequest / StockLedger
+   * exactly as before. The line's own unitRate (the rate the job was
+   * created with) is never repriced by an issue.
+   * Returns the line + its pre-issue description (for the caller's
+   * rollback snapshot), or null when the job carries no planned line for
+   * the product — the caller then creates the issued line as before
+   * (technician-request flow: the issue IS the only line).
+   */
+  static async linkIssueToPlannedLine(
+    tx: Prisma.TransactionClient,
+    jobId: string,
+    product: { name: string; sku?: string | null },
+    requestItem?: string | null
+  ): Promise<{ line: { id: string; description: string }; previousDescription: string } | null> {
+    const items = await tx.jobItem.findMany({
+      where: { jobId },
+      select: { id: true, description: true },
+    });
+    const candidate = this.findPlannedLineForIssue(items, product, requestItem);
+    if (!candidate) return null;
+    const previousDescription = candidate.description;
+    if (isGoodsLine(previousDescription)) {
+      return { line: candidate, previousDescription };
+    }
+    const line = await tx.jobItem.update({
+      where: { id: candidate.id },
+      data: { description: `${previousDescription} - Issued by Storekeeper` },
+      select: { id: true, description: true },
+    });
+    return { line, previousDescription };
+  }
+
+  /**
    * Leftover-stock accounting for one job (client rule 2026-12-02): for
    * every PHYSICAL inventory line, outstanding = issued − used − returned
    * − misplaced. "Returned" counts only storekeeper-ACKNOWLEDGED returns
@@ -3594,21 +3689,29 @@ export class JobsService {
         tx
       );
 
-      // 3. Add item to JobItem line items
-      const item = await tx.jobItem.create({
-        data: {
-          jobId,
-          description: `${product.name}${product.sku ? ` - ${product.sku}` : ""} - Issued by Storekeeper`,
-          quantityPlanned: qty,
-          quantityActual: qty,
-          unitRate: product.unitPrice,
-        },
-      });
+      // 3. Attach the issue to the job's line items — WITHOUT duplicating a
+      //    planned line (DEFECT-A1): when the job already carries a planned
+      //    line for this product (job created with a product-linked item),
+      //    the issue links to it and no second billable line is created.
+      //    Only when no planned line exists (technician-request flow) does
+      //    the issue create the line, exactly as before.
+      const link = await this.linkIssueToPlannedLine(tx, jobId, product, reqRow?.item);
+      const item = link
+        ? await tx.jobItem.findUnique({ where: { id: link.line.id } })
+        : await tx.jobItem.create({
+            data: {
+              jobId,
+              description: `${product.name}${product.sku ? ` - ${product.sku}` : ""} - Issued by Storekeeper`,
+              quantityPlanned: qty,
+              quantityActual: qty,
+              unitRate: product.unitPrice,
+            },
+          });
 
       const updatedRequest = reqRow
         ? await tx.inventoryRequest.findUnique({ where: { id: reqRow.id } })
         : null;
-      return { updatedRequest, newItem: item, stockLedger, reqBefore };
+      return { updatedRequest, newItem: item, stockLedger, reqBefore, linkedFromIssue: link };
     }, { maxWait: 10000, timeout: 30000 });
     const { updatedRequest, newItem } = txResult;
 
@@ -3638,13 +3741,22 @@ export class JobsService {
             qtyIssued: txResult.reqBefore.qtyIssued,
             productId,
             quantity: qty,
+            // DEFECT-A1: a linked issue created no line — the rollback
+            // inverse restores this recorded pre-issue description instead
+            // of deleting anything.
+            ...(txResult.linkedFromIssue
+              ? { jobItemDescription: txResult.linkedFromIssue.previousDescription }
+              : {}),
           },
           stateAfter: {
             status: updatedRequest?.status || "issued",
             qtyIssued: Number(updatedRequest?.qtyIssued) || 0,
             productId,
             quantity: qty,
-            jobItemId: newItem?.id,
+            jobItemId: txResult.linkedFromIssue ? undefined : newItem?.id,
+            ...(txResult.linkedFromIssue
+              ? { linkedJobItemId: newItem?.id, jobItemDescription: newItem?.description }
+              : {}),
             stockLedgerId: txResult.stockLedger?.id || null,
             journalEntryId: cogsJournal?.id || null,
           },

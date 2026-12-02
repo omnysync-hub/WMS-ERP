@@ -602,6 +602,53 @@ export class AuditService {
               where: { id: log.entityId },
               data: { qtyIssued: beforeQtyIssued, status: stateBefore.status },
             });
+
+            // 6. Un-link a planned line this issue linked instead of
+            //    creating one (DEFECT-A1 fix): the issue only appended the
+            //    storekeeper marker to the line's description, so the exact
+            //    inverse restores the recorded pre-issue description. The
+            //    marker stays while any request on the job is still issued
+            //    for the same material — that issue must be reversed first,
+            //    or the line must remain marked for it. This runs after
+            //    step 5, so this request's own restored qtyIssued no
+            //    longer counts itself; a partially-reversed request (an
+            //    earlier issue of the same request still standing) keeps
+            //    the marker through its own qtyIssued.
+            if (
+              stateAfter?.linkedJobItemId &&
+              typeof stateBefore?.jobItemDescription === "string" &&
+              typeof stateAfter?.jobItemDescription === "string"
+            ) {
+              const line = await tx.jobItem.findUnique({
+                where: { id: stateAfter.linkedJobItemId },
+                select: { id: true, jobId: true, description: true },
+              });
+              if (line && line.description === stateAfter.jobItemDescription) {
+                const baseDesc = stateBefore.jobItemDescription.toLowerCase();
+                const stillIssued = await tx.inventoryRequest.findMany({
+                  where: {
+                    jobId: line.jobId,
+                    qtyIssued: { gt: 0 },
+                    status: { in: ["issued", "partially_issued"] },
+                  },
+                  select: { item: true },
+                });
+                const stillLinked = stillIssued.some((r) => {
+                  const t = String(r.item || "").toLowerCase();
+                  return (
+                    !!t &&
+                    (t.includes(baseDesc) ||
+                      baseDesc.includes(t.split(" [unused")[0].trim()))
+                  );
+                });
+                if (!stillLinked) {
+                  await tx.jobItem.update({
+                    where: { id: line.id },
+                    data: { description: stateBefore.jobItemDescription },
+                  });
+                }
+              }
+            }
             break;
           }
 

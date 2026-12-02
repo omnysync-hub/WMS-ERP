@@ -4,6 +4,7 @@ import { apiErrorResponse } from "@/lib/apiError";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
+import { JobsService } from "@/lib/services/JobsService";
 import { generateTransferNumber } from "@/lib/sequenceUtils";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
@@ -580,7 +581,7 @@ async function postInventory(req: NextRequest) {
 
         // Consume + COGS posting + request status + job line item commit or
         // roll back together in a single transaction.
-        let txResult: { invReq: any; product: any; createdJobItem: any; stockLedger: any };
+        let txResult: { invReq: any; product: any; createdJobItem: any; stockLedger: any; linkedJobItem: any };
         try {
           txResult = await prisma.$transaction(
             async (tx) => {
@@ -661,22 +662,44 @@ async function postInventory(req: NextRequest) {
                 include: { job: true },
               });
 
-              // Automatically add the issued physical inventory item to the job's line items
+              // Attach the issued physical inventory item to the job's line
+              // items — WITHOUT duplicating a planned line (DEFECT-A1): when
+              // the job already carries a planned line for this product (job
+              // created with a product-linked item, which is also where this
+              // request came from), the issue links to it and no second
+              // billable line is created. Only when no planned line exists
+              // (technician-request flow) does the issue create the line,
+              // exactly as before.
               const prod = await tx.product.findUnique({ where: { id: productId } });
               let jobItem = null;
+              let linkedJobItem: { id: string; previousDescription: string } | null = null;
               if (prod && updatedReq?.jobId) {
-                jobItem = await tx.jobItem.create({
-                  data: {
-                    jobId: updatedReq.jobId,
-                    description: `${prod.name}${prod.sku ? ` - ${prod.sku}` : ""} - Issued by Storekeeper`,
-                    quantityPlanned: qty,
-                    quantityActual: qty,
-                    unitRate: prod.unitPrice,
-                  },
-                });
+                const link = await JobsService.linkIssueToPlannedLine(
+                  tx,
+                  updatedReq.jobId,
+                  prod,
+                  updatedReq.item
+                );
+                if (link) {
+                  jobItem = await tx.jobItem.findUnique({ where: { id: link.line.id } });
+                  linkedJobItem = {
+                    id: link.line.id,
+                    previousDescription: link.previousDescription,
+                  };
+                } else {
+                  jobItem = await tx.jobItem.create({
+                    data: {
+                      jobId: updatedReq.jobId,
+                      description: `${prod.name}${prod.sku ? ` - ${prod.sku}` : ""} - Issued by Storekeeper`,
+                      quantityPlanned: qty,
+                      quantityActual: qty,
+                      unitRate: prod.unitPrice,
+                    },
+                  });
+                }
               }
 
-              return { invReq: updatedReq, product: prod, createdJobItem: jobItem, stockLedger };
+              return { invReq: updatedReq, product: prod, createdJobItem: jobItem, stockLedger, linkedJobItem };
             },
             { maxWait: 10000, timeout: 30000 }
           );
@@ -689,7 +712,7 @@ async function postInventory(req: NextRequest) {
           }
           throw txError;
         }
-        const { invReq, product, createdJobItem } = txResult;
+        const { invReq, product, createdJobItem, linkedJobItem } = txResult;
 
         // The COGS journal consumeStock posted against this issue's ledger
         // row (absent when the issued stock had zero cost). Its id is recorded
@@ -719,13 +742,22 @@ async function postInventory(req: NextRequest) {
             qtyIssued: Number(existingRequest.qtyIssued) || 0,
             productId,
             quantity: qty,
+            // DEFECT-A1: a linked issue created no line — the rollback
+            // inverse restores this recorded pre-issue description instead
+            // of deleting anything.
+            ...(linkedJobItem
+              ? { jobItemDescription: linkedJobItem.previousDescription }
+              : {}),
           },
           stateAfter: {
             status: invReq?.status || "issued",
             qtyIssued: Number(invReq?.qtyIssued) || 0,
             productId,
             quantity: qty,
-            jobItemId: createdJobItem?.id,
+            jobItemId: linkedJobItem ? undefined : createdJobItem?.id,
+            ...(linkedJobItem
+              ? { linkedJobItemId: linkedJobItem.id, jobItemDescription: createdJobItem?.description }
+              : {}),
             stockLedgerId: txResult.stockLedger?.id || null,
             journalEntryId: cogsJournal?.id || null,
           },
