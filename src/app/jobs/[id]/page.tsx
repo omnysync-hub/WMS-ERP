@@ -78,6 +78,7 @@ export default function JobDetailPage() {
   const isRestrictedRole = isDispatcher || isCallCenter;
   const canViewFinancials = hasPermission("jobs.view_financials");
   const canAddService = hasPermission("jobs.add_service");
+  const canRemoveService = hasPermission("jobs.remove_service");
   // Client rule 2026-12-02: issuing stock is a store function. The gate is
   // the permission ONLY — the former `|| isAccountant || isAdmin` role
   // bypass made every accountant see Issue Warehouse Stock even without
@@ -443,6 +444,24 @@ export default function JobDetailPage() {
     await patchJobAction(
       { action: "void_expense_claim", claimId: claim.id },
       "Expense claim voided."
+    );
+  };
+
+  // Item 11: remove a service line that was added through Add Service.
+  // The confirmation is deliberate (client rule: no accidental removals) —
+  // the server independently enforces the permission, the finalization
+  // boundary and the over-collection guard.
+  const handleRemoveServiceItem = async (item: any, title: string, lineTotal: number) => {
+    if (
+      !confirm(
+        `Remove ${title} — ${formatCurrency(lineTotal)}? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+    await patchJobAction(
+      { action: "remove_service", itemId: item.id },
+      "Service removed from the job."
     );
   };
 
@@ -1337,38 +1356,55 @@ export default function JobDetailPage() {
                         {formatCurrency(pricing.lineTotal)}
                       </td>
 
-                      {/* 7. Discount Action */}
+                      {/* 7. Discount Action (+ Remove for added service lines) */}
                       {showDiscountColumn && (
                         <td className="py-2.5 px-4 text-right">
-                          {pricing.isPendingDiscount ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedItemToDiscount(item);
-                                const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
-                                setApprovedDiscountAmount(match ? match[1] : "");
-                                setItemDiscountModalOpen(true);
-                              }}
-                              className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-amber-600 hover:bg-amber-700 text-white"
-                            >
-                              Authorize Discount
-                            </button>
-                          ) : !job.finalizedAt ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSelectedItemToDiscount(item);
-                                const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
-                                setApprovedDiscountAmount(match ? match[1] : "");
-                                setItemDiscountModalOpen(true);
-                              }}
-                              className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#18181B]"
-                            >
-                              Give Discount
-                            </button>
-                          ) : (
-                            <span className="text-[#A1A1AA] text-xs font-mono">—</span>
-                          )}
+                          <div className="flex flex-col items-end gap-1">
+                            {pricing.isPendingDiscount ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedItemToDiscount(item);
+                                  const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
+                                  setApprovedDiscountAmount(match ? match[1] : "");
+                                  setItemDiscountModalOpen(true);
+                                }}
+                                className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-amber-600 hover:bg-amber-700 text-white"
+                              >
+                                Authorize Discount
+                              </button>
+                            ) : !job.finalizedAt ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedItemToDiscount(item);
+                                  const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
+                                  setApprovedDiscountAmount(match ? match[1] : "");
+                                  setItemDiscountModalOpen(true);
+                                }}
+                                className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#18181B]"
+                              >
+                                Give Discount
+                              </button>
+                            ) : (
+                              <span className="text-[#A1A1AA] text-xs font-mono">—</span>
+                            )}
+                            {canRemoveService &&
+                              !isRestrictedRole &&
+                              canAddServiceOrItem(job) &&
+                              (addedMeta || addedStamp) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRemoveServiceItem(item, cleanTitle, pricing.lineTotal)
+                                  }
+                                  className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-white border border-rose-300 text-rose-700 hover:bg-rose-50"
+                                  title="Remove this added service line (office correction). You will be asked to confirm."
+                                >
+                                  Remove
+                                </button>
+                              )}
+                          </div>
                         </td>
                       )}
                     </>

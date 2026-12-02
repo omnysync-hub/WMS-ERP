@@ -3763,6 +3763,162 @@ export class JobsService {
   }
 
   /**
+   * Accountant or Admin removes a service line that was added through
+   * addJobServiceOrItem (client rule 2026-12-02, companion to item 9).
+   *
+   * Boundary mirrors the add path exactly: the same canAddServiceOrItem
+   * gate (not finalized, not terminal) — once a job is finalized its lines
+   * are locked and the auditor send-back is the only reopening path.
+   * Planned scope lines (created with the job) are NOT removable here;
+   * only lines carrying a `service_added` audit entry (or the legacy
+   * "[Service Added by …]" description stamp) qualify. Inventory lines are
+   * never removable here — they carry stock and belong to the
+   * return / misplaced flows.
+   *
+   * Money integrity: job totals are derived live from the remaining lines
+   * and revenue posts only at finalize, so a pre-finalize removal needs no
+   * GL entry. Collections already recorded against the job are NEVER
+   * rewritten: if removing the line would drop the amount due (the same
+   * tax-inclusive total the completion flow records as the settlement's
+   * amountExpected) below what has already been collected, the removal is
+   * refused with a coded SERVICE_REMOVAL_OVER_COLLECTED error (HTTP 400) —
+   * the excess collection must be resolved in Accounts first; there is no
+   * job-level over-collection / credit representation to park it in.
+   * The delete + due recomputation run in ONE transaction, so a refused
+   * removal leaves the line untouched. Pending discount requests for the
+   * line are cancelled (the grant workflow must not decide a dead line);
+   * an already-granted per-line discount lives on the line itself and
+   * disappears with it. The removal is audit-logged (`service_removed`)
+   * and the pending auto commission is re-synced from the remaining
+   * lines, symmetric with the add path (paid/accrued claims stay locked).
+   */
+  static async removeJobServiceItem(jobId: string, itemId: string, removedBy: string) {
+    const job = await prisma.job.findUnique({
+      where: { id: jobId },
+      include: { items: true },
+    });
+    if (!job) throw new Error("Job not found");
+    if (!canAddServiceOrItem(job)) {
+      throw new Error(
+        job.finalizedAt
+          ? "Job is finalized and locked. Services/items cannot be removed (auditor send-back reopens it for correction)."
+          : `Cannot remove services/items from a job in status '${job.status}'.`
+      );
+    }
+    if (!itemId || !String(itemId).trim()) {
+      throw new Error("itemId is required.");
+    }
+    const item = job.items.find((it) => it.id === itemId);
+    if (!item) throw new Error("Item not found on job.");
+    if (!isServiceItem(item)) {
+      throw new Error(
+        "Only service lines can be removed here. Inventory lines are handled through stock returns or misplaced-item reports."
+      );
+    }
+
+    // Only lines added through the Add Service flow qualify: a
+    // `service_added` history entry for this item, or the description
+    // stamp older builds wrote. Planned scope lines have neither.
+    const history = await prisma.jobStatusHistory.findMany({
+      where: { jobId },
+      select: { metaJson: true },
+    });
+    const hasAddEntry = history.some((h) => {
+      if (!h.metaJson || !String(h.metaJson).includes("service_added")) return false;
+      try {
+        const meta = JSON.parse(h.metaJson);
+        return meta.action === "service_added" && String(meta.itemId || "") === String(item.id);
+      } catch {
+        return false;
+      }
+    });
+    const hasAddStamp = /\[Service Added by\s+[^\]]+\]/i.test(item.description || "");
+    if (!hasAddEntry && !hasAddStamp) {
+      throw new Error(
+        "Only services added through Add Service can be removed here. Planned job lines are part of the original work order scope."
+      );
+    }
+
+    const cleanDesc = String(item.description || "")
+      .replace(/\s*\[[^\]]*\]/g, "")
+      .replace(/\s{2,}/g, " ")
+      .trim();
+    const qty = item.quantityActual ?? item.quantityPlanned;
+    const lineTotal = Math.round(qty * item.unitRate * 100) / 100;
+
+    const { newDue, collected } = await prisma.$transaction(
+      async (tx) => {
+        await tx.jobItem.delete({ where: { id: item.id } });
+
+        const remaining = await tx.jobItem.findMany({ where: { jobId } });
+        const t = JobsService.computeJobTotals({
+          items: remaining,
+          discountAmount: job.discountAmount,
+        });
+        // Same amount-due basis the completion flow records as the
+        // settlement's amountExpected (tax-inclusive total).
+        const due = (await TaxSettingsService.forJob(job, t.gross, t.discount, tx)).total;
+
+        const settlements = await tx.hisaabSettlement.findMany({
+          where: { jobId, status: { not: "superseded" } },
+          select: { amountCollected: true },
+        });
+        const collectedTotal =
+          Math.round(settlements.reduce((sum, s) => sum + (s.amountCollected || 0), 0) * 100) / 100;
+
+        if (collectedTotal > due + 0.005) {
+          const err: any = new Error(
+            `Cannot remove '${cleanDesc}' from Job ${job.jobNumber}: PKR ${collectedTotal.toLocaleString()} has already been collected on this job, but removing the service would drop the amount due to PKR ${due.toLocaleString()}. The collected amount cannot be rewritten here — resolve the excess collection in Accounts before removing this service.`
+          );
+          err.code = "SERVICE_REMOVAL_OVER_COLLECTED";
+          throw err;
+        }
+
+        // A pending discount request must not outlive its line.
+        await tx.jobDiscountRequest.updateMany({
+          where: { jobId, itemId: item.id, status: "pending" },
+          data: {
+            status: "cancelled",
+            decidedBy: removedBy,
+            decidedAt: new Date(),
+            decisionNote: "Service line removed by office; request no longer applicable.",
+          },
+        });
+
+        return { newDue: due, collected: collectedTotal };
+      },
+      { maxWait: 10000, timeout: 30000 }
+    );
+
+    await this.logStatusChange(jobId, job.status, job.status, removedBy, {
+      action: "service_removed",
+      itemId: item.id,
+      description: cleanDesc,
+      quantity: qty,
+      unitRate: item.unitRate,
+      lineTotal,
+    });
+
+    // Symmetric with the add path: recompute the pending auto commission
+    // from the remaining lines, so a removed service never pays commission.
+    // Never throws.
+    await AutoExpenseService.syncCommissionForJob(jobId);
+
+    return {
+      success: true,
+      removedItem: {
+        id: item.id,
+        description: cleanDesc,
+        quantity: qty,
+        unitRate: item.unitRate,
+        lineTotal,
+      },
+      amountDue: newDue,
+      amountCollected: collected,
+    };
+  }
+
+  /**
    * Storekeeper records stock returned by technician upon job completion or pause.
    * Creates the StockReturn AND acknowledges it (restock + ledger + GL) in ONE transaction,
    * so a failed product match / GL posting leaves no half-recorded return.

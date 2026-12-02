@@ -206,6 +206,7 @@ const ACTION_PERMISSION: Record<string, string> = {
   receive_technician_cash: "jobs.collect_payment",
   issue_inventory: "jobs.issue_stock",
   add_service: "jobs.add_service",
+  remove_service: "jobs.remove_service",
   record_stock_return: "jobs.stock_return",
   record_misplaced_item: "jobs.misplaced_item",
   generate_custom_invoice: "jobs.generate_invoice",
@@ -717,6 +718,23 @@ async function patchJob(
           );
         }
         result = isBatch ? addedItems : addedItems[0];
+        break;
+      }
+
+      case "remove_service": {
+        // Companion to add_service (item 11): removes ONE line that was
+        // added through Add Service. Gated by jobs.remove_service — a
+        // dedicated key, NOT jobs.add_service, because technicians hold
+        // add_service for the mobile on-site add flow and must not be
+        // able to remove lines. Boundary, over-collection guard and
+        // audit logging live in JobsService.removeJobServiceItem.
+        if (!payload.itemId || !String(payload.itemId).trim()) {
+          return NextResponse.json(
+            { error: "itemId is required to remove a service line." },
+            { status: 400 }
+          );
+        }
+        result = await JobsService.removeJobServiceItem(params.id, payload.itemId, actor);
         break;
       }
 

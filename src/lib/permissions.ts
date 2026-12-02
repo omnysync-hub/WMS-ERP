@@ -63,6 +63,12 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         module: "jobs",
       },
       {
+        key: "jobs.remove_service",
+        label: "Remove Added Services from a Job",
+        description: "Allow accountants to remove a service line that was added through Add Service (office correction, incl. after completion). Separate from jobs.add_service on purpose: technicians hold add_service for the mobile on-site add flow and must not be able to remove lines",
+        module: "jobs",
+      },
+      {
         key: "jobs.issue_stock",
         label: "Issue Warehouse Inventory to Job",
         description: "Allow storekeeper to issue physical parts from warehouse directly to job",
@@ -730,6 +736,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.edit_job": true,
     "jobs.reassign_tech": false,
     "jobs.add_service": true,
+    "jobs.remove_service": true,
     // Client rule 2026-12-02: issuing warehouse stock is a STORE function —
     // the accountant must not hold this permission (and must not even see
     // the Issue Warehouse Stock action). Storekeeper keeps it.
@@ -827,6 +834,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.edit_job": false,
     "jobs.reassign_tech": false,
     "jobs.add_service": false,
+    "jobs.remove_service": false,
     "jobs.issue_stock": true,
     "jobs.stock_return": true, // Storekeeper records unused/returnable stock check-in from technicians
     "jobs.misplaced_item": false,
@@ -906,6 +914,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.edit_job": true,
     "jobs.reassign_tech": true,
     "jobs.add_service": false,
+    "jobs.remove_service": false,
     "jobs.issue_stock": false,
     "jobs.stock_return": false,
     "jobs.misplaced_item": false,
@@ -988,6 +997,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.edit_job": false,
     "jobs.reassign_tech": false,
     "jobs.add_service": false,
+    "jobs.remove_service": false,
     "jobs.issue_stock": false,
     "jobs.stock_return": false,
     "jobs.misplaced_item": false,
@@ -1065,6 +1075,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.edit_job": true,
     "jobs.reassign_tech": true,
     "jobs.add_service": false,
+    "jobs.remove_service": false,
     "jobs.issue_stock": false,
     "jobs.stock_return": false,
     "jobs.misplaced_item": false,
@@ -1290,6 +1301,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.edit_job": false,
     "jobs.reassign_tech": false,
     "jobs.add_service": false,
+    "jobs.remove_service": false,
     "jobs.issue_stock": false,
     "jobs.stock_return": false,
     "jobs.misplaced_item": false,
@@ -1363,6 +1375,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.expense_claim": true,
     // Mobile "Add services" screen adds catalog service lines while on site
     "jobs.add_service": true,
+    // Removing lines is an office correction (accountant/admin) — never a field action
+    "jobs.remove_service": false,
     "dispatch.view_map": false,
     "inventory.view_stock": true,
     "inventory.view_costs": false,
