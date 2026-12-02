@@ -3927,7 +3927,7 @@ export class JobsService {
       accountCode?: string;
     }
   ) {
-    const job = await prisma.job.findUnique({ where: { id: jobId } });
+    const job = await prisma.job.findUnique({ where: { id: jobId }, include: { items: true } });
     if (!job) throw new Error("Job not found");
 
     // Job Card SOP (2026-12-01): NO payment collection before job completion.
@@ -3943,6 +3943,21 @@ export class JobsService {
     const qty = Number(qtyMisplaced);
     if (!Number.isFinite(qty) || qty <= 0) {
       throw new Error("Quantity misplaced must be a positive number.");
+    }
+    // Only physical stock can be misplaced (client rule 2026-12-02, item 3):
+    // the ERP picker already filters service lines out, but the API accepted
+    // them, writing a meaningless misplaced record for a service (and, via
+    // the clearance maths, for a line that can never hold stock). Refuse a
+    // report that names one of this job's service lines.
+    const namedLine = (job.items || []).find(
+      (it) =>
+        this.stockTextMatches(String(item || ""), this.cleanStockDescription(it.description)) ||
+        this.stockTextMatches(this.cleanStockDescription(it.description), String(item || ""))
+    );
+    if (namedLine && isServiceItem(namedLine)) {
+      throw new Error(
+        `'${item}' is a service on Job ${job.jobNumber}. Only physical inventory items can be reported as misplaced.`
+      );
     }
     // Cap: cumulative misplaced quantity for an item can never exceed what
     // was actually issued to this job. Prior records live in the job's
