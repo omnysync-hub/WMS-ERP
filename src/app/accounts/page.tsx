@@ -315,6 +315,11 @@ export default function AccountsPage() {
   const [journalEntries, setJournalEntries] = useState<any[]>([]);
   const [showManualJournalModal, setShowManualJournalModal] = useState(false);
   const [manualMemo, setManualMemo] = useState("");
+  // Voucher date (client feedback 2026-12-02): the API has accepted an
+  // optional PKT `date` for manual_journal_entry since the Dec-01 C3 fix,
+  // but the form never exposed it — every voucher posted at the server's
+  // current instant. Defaults to today (Asia/Karachi).
+  const [manualDate, setManualDate] = useState(() => pktDateString());
   const [manualLines, setManualLines] = useState<Array<{ accountId: string; debit: string; credit: string }>>([
     { accountId: "", debit: "", credit: "" },
     { accountId: "", debit: "", credit: "" },
@@ -1118,6 +1123,7 @@ export default function AccountsPage() {
         body: JSON.stringify({
           action: "manual_journal_entry",
           memo: manualMemo || "Manual General Journal Adjustment",
+          date: manualDate || undefined,
           lines: manualLines.filter((l) => l.accountId && (Number(l.debit) > 0 || Number(l.credit) > 0)),
           actorName: currentActor,
         }),
@@ -1130,6 +1136,7 @@ export default function AccountsPage() {
 
       setShowManualJournalModal(false);
       setManualMemo("");
+      setManualDate(pktDateString());
       setManualLines([
         { accountId: "", debit: "", credit: "" },
         { accountId: "", debit: "", credit: "" },
@@ -3437,7 +3444,10 @@ export default function AccountsPage() {
             {canPostEntries && (
               <button
                 type="button"
-                onClick={() => setShowManualJournalModal(true)}
+                onClick={() => {
+                  setManualDate(pktDateString());
+                  setShowManualJournalModal(true);
+                }}
                 className="px-4 py-2 bg-[#18181B] hover:bg-black text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs"
               >
                 <Plus className="w-4 h-4" /> + New Journal Entry
@@ -4498,6 +4508,20 @@ export default function AccountsPage() {
                 />
               </div>
 
+              <div>
+                <label className="text-xs font-semibold text-[#71717A] block mb-1">Voucher Date (PKT)</label>
+                <input
+                  type="date"
+                  value={manualDate}
+                  onChange={(e) => setManualDate(e.target.value)}
+                  className="w-full bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs"
+                  required
+                />
+                <p className="text-[11px] text-[#A1A1AA] mt-1">
+                  The voucher posts into the fiscal period containing this date — set it to the day the entry belongs to, not necessarily today.
+                </p>
+              </div>
+
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-[#18181B]">Voucher Lines (Dr / Cr)</span>
@@ -4775,43 +4799,76 @@ export default function AccountsPage() {
                 </div>
               )}
 
-              {/* Part B: Technician In-App Logged Expense Claims */}
+              {/* Part B: Technician In-App Logged Expense Claims — split
+                  into Expenses and Commission sub-lists (client feedback
+                  2026-12-02). ONE shared selection set (selectedPaidExpenses)
+                  and the settlement maths are unchanged; only the grouping
+                  and per-group selected subtotals are new. */}
               {settlementJob.expenseClaims?.length > 0 && (
                 <div className="bg-[#FAFAFA] p-3.5 rounded-xl border border-[#E4E4E7] space-y-2">
-                  <span className="text-xs font-bold text-[#18181B] uppercase tracking-wider block">
-                    B. Mobile-Logged Technician Expenses
-                  </span>
-                  <div className="space-y-1.5 pt-1">
-                    {settlementJob.expenseClaims.map((claim: any) => (
-                      <label
-                        key={claim.id}
-                        className="flex items-center justify-between p-2.5 bg-white rounded-lg border border-[#E4E4E7] text-xs cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="checkbox"
-                            checked={selectedPaidExpenses.includes(claim.id)}
-                            onChange={(e) => {
-                              if (e.target.checked) {
-                                setSelectedPaidExpenses([...selectedPaidExpenses, claim.id]);
-                              } else {
-                                setSelectedPaidExpenses(
-                                  selectedPaidExpenses.filter((id) => id !== claim.id)
-                                );
-                              }
-                            }}
-                            className="w-4 h-4 rounded text-[#0D7A5F] accent-[#0D7A5F]"
-                          />
-                          <span className="font-medium text-[#18181B]">
-                            {claim.category ? `${claim.category} · ` : ""}{claim.note}
+                  {[
+                    {
+                      key: "expenses",
+                      title: "B. Mobile-Logged Technician Expenses",
+                      claims: (settlementJob.expenseClaims || []).filter(
+                        (c: any) => !(c.category === "Commission" || c.source === "auto_commission")
+                      ),
+                    },
+                    {
+                      key: "commission",
+                      title: "B2. Commission",
+                      claims: (settlementJob.expenseClaims || []).filter(
+                        (c: any) => c.category === "Commission" || c.source === "auto_commission"
+                      ),
+                    },
+                  ]
+                    .filter((group) => group.claims.length > 0)
+                    .map((group) => (
+                      <div key={group.key} className="space-y-2">
+                        <span className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center justify-between">
+                          <span>{group.title}</span>
+                          <span className="font-mono normal-case tracking-normal">
+                            Selected:{" "}
+                            {formatCurrency(
+                              group.claims
+                                .filter((c: any) => selectedPaidExpenses.includes(c.id))
+                                .reduce((s: number, c: any) => s + c.amount, 0)
+                            )}
                           </span>
-                        </div>
-                        <span className="font-mono font-bold text-[#18181B]">
-                          {formatCurrency(claim.amount)}
                         </span>
-                      </label>
+                        <div className="space-y-1.5 pt-1">
+                          {group.claims.map((claim: any) => (
+                            <label
+                              key={claim.id}
+                              className="flex items-center justify-between p-2.5 bg-white rounded-lg border border-[#E4E4E7] text-xs cursor-pointer"
+                            >
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  checked={selectedPaidExpenses.includes(claim.id)}
+                                  onChange={(e) => {
+                                    if (e.target.checked) {
+                                      setSelectedPaidExpenses([...selectedPaidExpenses, claim.id]);
+                                    } else {
+                                      setSelectedPaidExpenses(
+                                        selectedPaidExpenses.filter((id) => id !== claim.id)
+                                      );
+                                    }
+                                  }}
+                                  className="w-4 h-4 rounded text-[#0D7A5F] accent-[#0D7A5F]"
+                                />
+                                <span className="font-medium text-[#18181B]">
+                                  {claim.category ? `${claim.category} · ` : ""}{claim.note}
+                                </span>
+                              </div>
+                              <span className="font-mono font-bold text-[#18181B]">
+                                {formatCurrency(claim.amount)}
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+                      </div>
                     ))}
-                  </div>
                 </div>
               )}
 

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { Fragment, useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import PageHeader from "@/components/layout/PageHeader";
@@ -43,6 +43,7 @@ interface ClaimItem {
   amount: number;
   note: string;
   category: string;
+  source?: string | null;
   receiptUrl: string | null;
   receiptUrls?: string[];
   status: string;
@@ -84,9 +85,21 @@ interface TechnicianSummary {
   hasPartial: boolean;
   isAllCleared: boolean;
   claimsCount: number;
+  // Commission split (client feedback 2026-12-02): commission claims are
+  // presented in their own section, never inside Expense Claims.
+  commissionClaimsCount?: number;
+  commissionTotalClaimed?: number;
+  commissionTotalPending?: number;
+  commissionTotalPaid?: number;
   claims: ClaimItem[];
   jobs: HandledJob[];
 }
+
+/** Commission claims (auto per-job commission + manual commission claims)
+ *  are identified by category / source — the same grouping key the ERP
+ *  uses everywhere (GL 52103). Presentation only; clearance is unchanged. */
+const isCommissionClaim = (c: { category?: string | null; source?: string | null }) =>
+  c.category === "Commission" || c.source === "auto_commission";
 
 export default function TechnicianExpensesPage() {
   const router = useRouter();
@@ -165,6 +178,7 @@ export default function TechnicianExpensesPage() {
     amount: number;
     note: string;
     category: string;
+    source?: string | null;
     createdAt: string;
     hasReceipt: boolean;
     receiptCount: number;
@@ -654,6 +668,29 @@ export default function TechnicianExpensesPage() {
     selectableVisible.length > 0 &&
     selectableVisible.every((c) => selectedQueueIds.includes(c.id));
 
+  // Commission separation in the queue (client feedback 2026-12-02): rows
+  // render in two groups — Expense Claims, then Commission — each with its
+  // own count/subtotal. One shared selection set; bulk clearance mechanics
+  // are unchanged. Order inside each group stays oldest-first.
+  const queueGroups = [
+    { key: "expenses", title: "Expense Claims", rows: visibleQueue.filter((c) => !isCommissionClaim(c)) },
+    { key: "commission", title: "Commission", rows: visibleQueue.filter((c) => isCommissionClaim(c)) },
+  ]
+    .filter((g) => g.rows.length > 0)
+    .map((g) => ({ ...g, subtotal: g.rows.reduce((s, c) => s + c.amount, 0) }));
+
+  // Same split for one technician's itemized breakdown table.
+  const techClaimGroups = (tech: TechnicianSummary) => {
+    const expenses = tech.claims.filter((c) => !isCommissionClaim(c));
+    const commissions = tech.claims.filter((c) => isCommissionClaim(c));
+    return [
+      { key: "expenses", title: "Expense Claims", rows: expenses },
+      { key: "commission", title: "Commission", rows: commissions },
+    ]
+      .filter((g) => g.rows.length > 0)
+      .map((g) => ({ ...g, subtotal: g.rows.reduce((s, c) => s + c.amount, 0) }));
+  };
+
   const toggleQueueClaim = (claimId: string, checked: boolean) => {
     setSelectedQueueIds((prev) =>
       checked ? [...new Set([...prev, claimId])] : prev.filter((id) => id !== claimId)
@@ -970,7 +1007,14 @@ export default function TechnicianExpensesPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E4E4E7]">
-                {visibleQueue.map((claim) => {
+                {queueGroups.map((g) => (
+                  <Fragment key={g.key}>
+                    <tr className="bg-[#F4F4F5]">
+                      <td colSpan={8} className="py-1.5 px-3 text-[11px] font-bold uppercase tracking-wider text-[#52525B] border-y border-[#E4E4E7]">
+                        {g.title} ({g.rows.length}) · {formatCurrency(g.subtotal)}
+                      </td>
+                    </tr>
+                    {g.rows.map((claim) => {
                   const checked = selectedQueueIds.includes(claim.id);
                   return (
                     <tr key={claim.id} className={cn("transition", checked ? "bg-emerald-50/60" : "hover:bg-[#FAFAFA]")}>
@@ -1041,7 +1085,9 @@ export default function TechnicianExpensesPage() {
                       </td>
                     </tr>
                   );
-                })}
+                    })}
+                  </Fragment>
+                ))}
               </tbody>
             </table>
           </div>
@@ -1291,7 +1337,12 @@ export default function TechnicianExpensesPage() {
                           {tech.jobs.length} Active / Handled Jobs Today
                         </span>
                         <span>•</span>
-                        <span>{tech.claimsCount} Itemized Expenses Logged</span>
+                        <span>
+                          {tech.claims.filter((c) => !isCommissionClaim(c)).length} Itemized Expenses Logged
+                          {tech.claims.some((c) => isCommissionClaim(c)) && (
+                            <> · {tech.claims.filter((c) => isCommissionClaim(c)).length} Commission</>
+                          )}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -1403,10 +1454,10 @@ export default function TechnicianExpensesPage() {
                       <div className="flex items-center justify-between pb-2 mb-3 border-b border-[#F4F4F5]">
                         <h4 className="text-xs font-bold uppercase tracking-wider text-[#18181B] flex items-center gap-1.5">
                           <Receipt className="w-3.5 h-3.5 text-amber-700" />
-                          Itemized Expense Claims Breakdown ({tech.claims.length})
+                          Itemized Claims Breakdown ({tech.claims.length})
                         </h4>
                         <span className="text-[11px] text-[#71717A]">
-                          Individual mobile claims submitted by technician with receipts, categories & status.
+                          Individual mobile claims submitted by technician with receipts, categories & status. Commission is listed in its own group below the expense claims.
                         </span>
                       </div>
 
@@ -1429,7 +1480,14 @@ export default function TechnicianExpensesPage() {
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#E4E4E7]">
-                              {tech.claims.map((claim) => (
+                              {techClaimGroups(tech).map((g) => (
+                                <Fragment key={g.key}>
+                                  <tr className="bg-[#F4F4F5]">
+                                    <td colSpan={7} className="py-1.5 px-4 text-[11px] font-bold uppercase tracking-wider text-[#52525B] border-y border-[#E4E4E7]">
+                                      {g.title} ({g.rows.length}) · Subtotal {formatCurrency(g.subtotal)}
+                                    </td>
+                                  </tr>
+                                  {g.rows.map((claim) => (
                                 <tr key={claim.id} className="hover:bg-[#FAFAFA] transition">
                                   {/* Work Order */}
                                   <td className="py-2.5 px-4 font-mono font-bold text-[#0D7A5F]">
@@ -1584,6 +1642,8 @@ export default function TechnicianExpensesPage() {
                                     )}
                                   </td>
                                 </tr>
+                                  ))}
+                                </Fragment>
                               ))}
                             </tbody>
                           </table>

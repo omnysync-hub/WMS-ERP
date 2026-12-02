@@ -18,7 +18,7 @@ import ReceiveTechnicianCashDrawer from "@/components/drawers/ReceiveTechnicianC
 import JobRemarksCard from "@/components/jobs/JobRemarksCard";
 import JobBillingDiscountPanel from "@/components/jobs/JobBillingDiscountPanel";
 import { cn, formatCurrency, formatDateTime, formatJobType, isServiceItem } from "@/lib/utils";
-import { isJobCompleted as checkJobCompleted } from "@/lib/jobStatus";
+import { isJobCompleted as checkJobCompleted, isTerminalJobStatus } from "@/lib/jobStatus";
 import {
   ArrowLeft,
   User,
@@ -274,6 +274,11 @@ export default function JobDetailPage() {
     : Math.max(0, actualTotal - (job.discountAmount || 0));
 
   const isJobCompleted = checkJobCompleted(job);
+  // Client feedback 2026-12-02: "+ Issue Warehouse Stock" must not appear
+  // on finished/completed/cancelled jobs — previously it was gated ONLY by
+  // the jobs.issue_stock permission and rendered at every job status.
+  const canIssueStockForJob =
+    canIssueStock && !isJobCompleted && !isTerminalJobStatus(job.status);
 
   // Build state machine timeline steps
   const standardStatuses = [
@@ -920,7 +925,7 @@ export default function JobDetailPage() {
                   </p>
                 </div>
               </div>
-              {canIssueStock && (
+              {canIssueStockForJob && (
                 <button
                   type="button"
                   onClick={() => openIssueInventoryModal()}
@@ -942,7 +947,7 @@ export default function JobDetailPage() {
                   <p className="text-xs text-[#A1A1AA]">
                     No material requests logged for this work order.
                   </p>
-                  {canIssueStock && (
+                  {canIssueStockForJob && (
                     <button
                       type="button"
                       onClick={() => openIssueInventoryModal()}
@@ -996,7 +1001,7 @@ export default function JobDetailPage() {
                                 : "pending"
                             }
                           />
-                          {!isFullyIssued && req.status !== "rejected" && canIssueStock && (
+                          {!isFullyIssued && req.status !== "rejected" && canIssueStockForJob && (
                             <button
                               type="button"
                               onClick={() => openIssueInventoryModal(req)}
@@ -1498,7 +1503,7 @@ export default function JobDetailPage() {
                             Subtotal: {formatCurrency(inventoryActualTotal)}
                           </span>
                         )}
-                        {canIssueStock && (
+                        {canIssueStockForJob && (
                           <button
                             type="button"
                             onClick={() => openIssueInventoryModal()}
@@ -1570,7 +1575,7 @@ export default function JobDetailPage() {
                                     ? "No warehouse materials have been issued by the storekeeper yet."
                                     : "No physical spare parts or inventory items assigned to this work order."}
                                 </p>
-                                {canIssueStock && (
+                                {canIssueStockForJob && (
                                   <button
                                     type="button"
                                     onClick={() => openIssueInventoryModal()}
@@ -1717,17 +1722,38 @@ export default function JobDetailPage() {
             </div>
           )}
 
-          {/* Expense claims on this job (late adjustments + voided) */}
+          {/* Expense claims on this job (late adjustments + voided).
+              Commission claims render in their OWN card — never inside
+              Expense Claims (client feedback 2026-12-02). */}
           {canViewFinancials && !isRestrictedRole && (job.expenseClaims || []).length > 0 && (
-            <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+            <>
+              {[
+                {
+                  key: "expenses",
+                  title: "Expense Claims",
+                  claims: (job.expenseClaims || []).filter(
+                    (c: any) => !(c.category === "Commission" || c.source === "auto_commission")
+                  ),
+                },
+                {
+                  key: "commission",
+                  title: "Commission",
+                  claims: (job.expenseClaims || []).filter(
+                    (c: any) => c.category === "Commission" || c.source === "auto_commission"
+                  ),
+                },
+              ]
+                .filter((group) => group.claims.length > 0)
+                .map((group) => (
+            <div key={group.key} className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
               <div className="px-5 py-2.5 bg-zinc-50 border-b border-[#E4E4E7] flex items-center gap-2">
                 <Receipt className="w-4 h-4 text-[#0D7A5F]" />
                 <h3 className="text-sm font-bold text-[#18181B]">
-                  Expense Claims ({(job.expenseClaims || []).length})
+                  {group.title} ({group.claims.length})
                 </h3>
               </div>
               <div className="divide-y divide-zinc-100 text-xs">
-                {(job.expenseClaims || []).map((claim: any) => {
+                {group.claims.map((claim: any) => {
                   const isVoided = claim.status === "voided";
                   const awaitingLateApproval =
                     claim.lateAdjustment && !claim.approvedAt && claim.status === "pending";
@@ -1800,6 +1826,8 @@ export default function JobDetailPage() {
                 })}
               </div>
             </div>
+                ))}
+            </>
           )}
 
           {/* Field Settlements & Customer Collections (Hidden if Office Collection, FOC, lacks permission, or restricted role) */}

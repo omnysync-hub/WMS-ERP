@@ -42,6 +42,13 @@ export default function TechnicianReportDetail({
   dateRangeLabel,
   onBack,
 }: TechnicianReportDetailProps) {
+  // Commission separation (client feedback 2026-12-02): commission claims
+  // render in their own section inside the Expenses tab — never mixed into
+  // the expense claims list. Grouping key: category / source.
+  const isCommissionClaim = (c: { category?: string | null; source?: string | null }) =>
+    c.category === "Commission" || c.source === "auto_commission";
+  const expenseClaimsOnly = technician.expenseClaims.filter((c) => !isCommissionClaim(c));
+  const commissionClaims = technician.expenseClaims.filter(isCommissionClaim);
   const [subTab, setSubTab] = useState<"jobs" | "expenses" | "materials">("jobs");
   const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
 
@@ -295,7 +302,7 @@ export default function TechnicianReportDetail({
               }`}
             >
               <Receipt className="w-3.5 h-3.5" />
-              Expenses & Reimbursements ({technician.expenseClaims.length})
+              Expenses & Reimbursements ({expenseClaimsOnly.length})
             </button>
             <button
               type="button"
@@ -701,7 +708,7 @@ export default function TechnicianReportDetail({
               </div>
             </div>
 
-            {technician.expenseClaims.length === 0 ? (
+            {expenseClaimsOnly.length === 0 ? (
               <div className="py-16 text-center text-xs text-[#71717A]">
                 <Receipt className="w-8 h-8 mx-auto text-[#A1A1AA] mb-2" />
                 <p className="font-semibold text-[#18181B]">No expenses submitted by {technician.name}</p>
@@ -719,7 +726,7 @@ export default function TechnicianReportDetail({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#EDEDED]">
-                  {technician.expenseClaims.map((claim) => (
+                  {expenseClaimsOnly.map((claim) => (
                     <tr key={claim.id} className="hover:bg-[#F9FAFB] transition">
                       <td className="py-2.5 px-3 font-mono text-[#71717A]">
                         {formatDateTime(claim.createdAt)}
@@ -760,6 +767,80 @@ export default function TechnicianReportDetail({
                 </tbody>
               </table>
             )}
+
+            {/* Commission — its own section, never inside Expense Claims
+                (client feedback 2026-12-02) */}
+            <div className="border-t-2 border-violet-200">
+              <div className="p-3 bg-violet-50/70 border-b border-violet-200 text-xs text-violet-950 flex items-center justify-between">
+                <span>
+                  <strong>Commission ({commissionClaims.length}):</strong> Earned per completed job by <strong>{technician.name}</strong> — separate from expense claims.
+                </span>
+                <div className="flex items-center gap-3 font-mono">
+                  <span>Total: <strong>{formatCurrency(technician.totalCommissionClaimed)}</strong></span>
+                  <span className="text-emerald-800">Paid: <strong>{formatCurrency(technician.totalCommissionPaid)}</strong></span>
+                  <span className="text-amber-800">Pending: <strong>{formatCurrency(technician.totalCommissionPending)}</strong></span>
+                </div>
+              </div>
+
+              {commissionClaims.length === 0 ? (
+                <div className="py-10 text-center text-xs text-[#71717A]">
+                  <p className="font-semibold text-[#18181B]">No commission earned by {technician.name} in this period</p>
+                </div>
+              ) : (
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-violet-50/50 text-[#52525B] font-semibold border-b border-[#EDEDED]">
+                      <th className="py-2.5 px-3">Date Submitted</th>
+                      <th className="py-2.5 px-3">Linked Job #</th>
+                      <th className="py-2.5 px-3">Commission / Description</th>
+                      <th className="py-2.5 px-3 text-right">Amount</th>
+                      <th className="py-2.5 px-3 text-center">Status</th>
+                      <th className="py-2.5 px-3">Clearance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EDEDED]">
+                    {commissionClaims.map((claim) => (
+                      <tr key={claim.id} className="hover:bg-[#F9FAFB] transition">
+                        <td className="py-2.5 px-3 font-mono text-[#71717A]">
+                          {formatDateTime(claim.createdAt)}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-bold text-[#0D7A5F]">
+                          <Link href={`/jobs/${claim.jobId}`} className="hover:underline">
+                            {claim.jobNumber}
+                          </Link>
+                        </td>
+                        <td className="py-2.5 px-3 font-medium text-[#18181B]">
+                          {claim.category ? `${claim.category} · ` : ""}{claim.note}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono font-bold text-violet-900">
+                          {formatCurrency(claim.amount)}
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          <span
+                            className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
+                              claim.status === "paid"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : "bg-amber-100 text-amber-800"
+                            }`}
+                          >
+                            {claim.status === "paid" ? "Paid" : "Pending Clearance"}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-[#71717A] font-mono text-[11px]">
+                          {claim.paidAt ? (
+                            <span className="text-emerald-700 font-semibold">
+                              Cleared on {formatDateTime(claim.paidAt)}
+                            </span>
+                          ) : (
+                            <span className="text-amber-700 italic">Awaiting accounts voucher approval</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         )}
 

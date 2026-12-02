@@ -265,6 +265,21 @@ export async function GET(req: NextRequest) {
             c.note?.includes("[Remaining Balance")
         );
 
+        // Commission split (client feedback 2026-12-02): commission claims
+        // are presented in their own section everywhere, so the totals are
+        // shipped split as well as combined. Grouping key: category /
+        // source, same as the AutoExpenseService writes them.
+        const commissionClaims = techClaims.filter(
+          (c) => c.category === "Commission" || (c as any).source === "auto_commission"
+        );
+        const commissionTotalClaimed = commissionClaims.reduce((s, c) => s + c.amount, 0);
+        const commissionTotalPending = commissionClaims
+          .filter((c) => c.status === "pending")
+          .reduce((s, c) => s + c.amount, 0);
+        const commissionTotalPaid = commissionClaims
+          .filter((c) => c.status === "paid")
+          .reduce((s, c) => s + c.amount, 0);
+
         return {
           id: tech.id,
           name: tech.name,
@@ -278,6 +293,10 @@ export async function GET(req: NextRequest) {
           hasPartial,
           isAllCleared: totalPending === 0 && totalClaimed > 0,
           claimsCount: techClaims.length,
+          commissionClaimsCount: commissionClaims.length,
+          commissionTotalClaimed,
+          commissionTotalPending,
+          commissionTotalPaid,
           claims: techClaims.map((c) => ({
             id: c.id,
             jobId: c.jobId,
@@ -323,6 +342,7 @@ export async function GET(req: NextRequest) {
               amount: c.amount,
               note: c.note,
               category: c.category || "General",
+              source: (c as any).source || null,
               receiptUrl: null,
               receiptUrls: [] as string[],
               hasReceipt: Boolean(c.receiptUrl) || (c.receiptUrls?.length || 0) > 0,
@@ -355,6 +375,10 @@ export async function GET(req: NextRequest) {
         totalClaimed: grandClaimed,
         totalPending: grandPending,
         totalPaid: grandPaid,
+        commissionTotalClaimed: activeTechnicians.reduce((s, t) => s + (t.commissionTotalClaimed || 0), 0),
+        commissionTotalPending: activeTechnicians.reduce((s, t) => s + (t.commissionTotalPending || 0), 0),
+        commissionTotalPaid: activeTechnicians.reduce((s, t) => s + (t.commissionTotalPaid || 0), 0),
+        commissionClaimsCount: activeTechnicians.reduce((s, t) => s + (t.commissionClaimsCount || 0), 0),
         activeTechniciansCount: activeTechnicians.length,
         pendingTechniciansCount: techniciansWithPending,
         totalClaimsCount: claims.length,

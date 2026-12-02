@@ -135,6 +135,11 @@ export interface TechnicianReportItem {
   totalExpensesClaimed: number;
   totalExpensesPaid: number;
   totalExpensesPending: number;
+  // Commission split (client feedback 2026-12-02): commission claims are
+  // totalled and listed separately — totalExpenses* above EXCLUDE them.
+  totalCommissionClaimed: number;
+  totalCommissionPaid: number;
+  totalCommissionPending: number;
   totalCashCollected: number;
   totalCashBalanceDue: number;
   materialsDrawnCount: number;
@@ -149,6 +154,7 @@ export interface TechnicianReportItem {
     amount: number;
     note: string;
     category?: string | null;
+    source?: string | null;
     status: string;
     paidAt?: string | null;
     createdAt: string;
@@ -468,6 +474,9 @@ export class JobReportService {
         totalExpensesClaimed: 0,
         totalExpensesPaid: 0,
         totalExpensesPending: 0,
+        totalCommissionClaimed: 0,
+        totalCommissionPaid: 0,
+        totalCommissionPending: 0,
         totalCashCollected: 0,
         totalCashBalanceDue: 0,
         materialsDrawnCount: 0,
@@ -703,6 +712,7 @@ export class JobReportService {
         amount: exp.amount,
         note: exp.note,
         category: exp.category,
+        source: (exp as any).source ?? null,
         status: exp.status,
         paidAt: exp.paidAt ? exp.paidAt.toISOString() : null,
         createdAt: exp.createdAt.toISOString(),
@@ -713,6 +723,23 @@ export class JobReportService {
         .reduce((acc, e) => acc + e.amount, 0);
       const jobExpensesPendingTotal = jobExpensesTotal - jobExpensesPaidTotal;
       totalExpenses += jobExpensesTotal;
+
+      // Commission split (client feedback 2026-12-02): per-technician
+      // expense totals EXCLUDE commission; commission is totalled on its
+      // own. The report-wide totalExpenses above (a P&L costing figure
+      // feeding gross margin) still includes commission — it is a real
+      // job cost (GL 52103); only the claims presentation is split.
+      const isCommissionExp = (e: (typeof jobExpenses)[number]) =>
+        e.category === "Commission" || e.source === "auto_commission";
+      const jobCommission = jobExpenses.filter(isCommissionExp);
+      const jobCommissionTotal = jobCommission.reduce((acc, e) => acc + e.amount, 0);
+      const jobCommissionPaidTotal = jobCommission
+        .filter((e) => e.status === "paid")
+        .reduce((acc, e) => acc + e.amount, 0);
+      const jobCommissionPendingTotal = jobCommissionTotal - jobCommissionPaidTotal;
+      const jobExpensesOnlyTotal = jobExpensesTotal - jobCommissionTotal;
+      const jobExpensesOnlyPaidTotal = jobExpensesPaidTotal - jobCommissionPaidTotal;
+      const jobExpensesOnlyPendingTotal = jobExpensesPendingTotal - jobCommissionPendingTotal;
 
       // 5b. Completed-jobs collections (C5 definitions above): posted
       // settlements of done jobs only.
@@ -828,6 +855,9 @@ export class JobReportService {
             totalExpensesClaimed: 0,
             totalExpensesPaid: 0,
             totalExpensesPending: 0,
+            totalCommissionClaimed: 0,
+            totalCommissionPaid: 0,
+            totalCommissionPending: 0,
             totalCashCollected: 0,
             totalCashBalanceDue: 0,
             materialsDrawnCount: 0,
@@ -852,9 +882,12 @@ export class JobReportService {
           tech.leftCount++;
         }
 
-        tech.totalExpensesClaimed += jobExpensesTotal;
-        tech.totalExpensesPaid += jobExpensesPaidTotal;
-        tech.totalExpensesPending += jobExpensesPendingTotal;
+        tech.totalExpensesClaimed += jobExpensesOnlyTotal;
+        tech.totalExpensesPaid += jobExpensesOnlyPaidTotal;
+        tech.totalExpensesPending += jobExpensesOnlyPendingTotal;
+        tech.totalCommissionClaimed += jobCommissionTotal;
+        tech.totalCommissionPaid += jobCommissionPaidTotal;
+        tech.totalCommissionPending += jobCommissionPendingTotal;
 
         if (latestHisaab) {
           tech.totalCashCollected += latestHisaab.amountCollected;
@@ -876,6 +909,7 @@ export class JobReportService {
             amount: exp.amount,
             note: exp.note,
             category: exp.category,
+            source: exp.source,
             status: exp.status,
             paidAt: exp.paidAt,
             createdAt: exp.createdAt,

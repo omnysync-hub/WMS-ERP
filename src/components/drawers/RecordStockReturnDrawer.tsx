@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { Package, RotateCcw, CheckCircle2, AlertTriangle } from "lucide-react";
 import { realtimeSync } from "@/lib/realtimeSync";
+import { isServiceItem } from "@/lib/utils";
 
 export type ReturnLineState = {
   key: string;
@@ -49,6 +50,10 @@ function buildLines(job: any): ReturnLineState[] {
     const description = String(it.description || "Item");
     // Skip pure discount / note lines
     if (description.includes("[Discount Requested:")) continue;
+    // Services are not physical stock and can never be returned to the
+    // store (client feedback 2026-12-02 — same defect class as the
+    // misplaced-item picker; same isServiceItem split the job page uses).
+    if (isServiceItem(it)) continue;
 
     const qtyIssued = Number(it.quantityPlanned) || 0;
     const hasActual = it.quantityActual !== null && it.quantityActual !== undefined;

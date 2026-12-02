@@ -24,6 +24,18 @@ interface ReceiveTechnicianCashDrawerProps {
   onSuccess?: () => void;
 }
 
+type DepositAccountOption = { value: string; label: string; isDefault?: boolean };
+
+// Offline fallback only — the live list is the configured cash/bank
+// financial accounts (see the loader effect below). These three legacy
+// labels are what this select hardcoded before the fix (client feedback
+// 2026-12-02: "show all cash and bank accounts here").
+const FALLBACK_DEPOSIT_ACCOUNTS: DepositAccountOption[] = [
+  { value: "1000 - Cash on Hand (Main Office Safe)", label: "1000 — Cash on Hand (Main Office Safe / Vault)" },
+  { value: "1010 - Petty Cash Drawer (Accounts)", label: "1010 — Petty Cash Drawer (Accounts)" },
+  { value: "1020 - Direct Bank Deposit", label: "1020 — Bank Account Direct Deposit" },
+];
+
 export default function ReceiveTechnicianCashDrawer({
   isOpen,
   onClose,
@@ -48,6 +60,7 @@ export default function ReceiveTechnicianCashDrawer({
 
   const [amountReceived, setAmountReceived] = useState<string>(String(defaultHandover || ""));
   const [depositAccount, setDepositAccount] = useState("1000 - Cash on Hand (Main Office Safe)");
+  const [depositAccounts, setDepositAccounts] = useState<DepositAccountOption[]>(FALLBACK_DEPOSIT_ACCOUNTS);
   const [receivedBy, setReceivedBy] = useState(currentAccountantName);
   const [notes, setNotes] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -67,6 +80,74 @@ export default function ReceiveTechnicianCashDrawer({
       setErrorMsg("");
     }
   }, [isOpen, settlement, defaultHandover, currentAccountantName]);
+
+  // Deposit destinations come from the real chart: configured cash/bank
+  // financial accounts (/api/accounting-config financialAccounts — the
+  // same source ReportMisplacedItemDrawer loads its receiving accounts
+  // from), falling back to the accounts cashbook view (the server's
+  // cash/bank leaf set), falling back to the legacy built-ins above.
+  // The posted contract is unchanged: depositAccount stays a
+  // "<code> - <name>" label stored on the settlement (the GL posting
+  // resolves its account via AccountMappingService, not this label).
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    (async () => {
+      let list: DepositAccountOption[] = [];
+      try {
+        const res = await fetch("/api/accounting-config");
+        if (res.ok) {
+          const data = await res.json();
+          list = (data.financialAccounts || [])
+            .filter(
+              (fa: any) =>
+                fa.isActive !== false &&
+                fa.ledgerAccount?.code &&
+                (!fa.kind || fa.kind === "cash" || fa.kind === "bank")
+            )
+            .map((fa: any) => {
+              const name = fa.name || fa.ledgerAccount.name;
+              return {
+                value: `${fa.ledgerAccount.code} - ${name}`,
+                label: `${fa.ledgerAccount.code} — ${name}`,
+                isDefault: Boolean(fa.isDefault),
+              };
+            });
+        }
+      } catch {
+        // fall through to the cashbook view
+      }
+      if (list.length === 0) {
+        try {
+          const res = await fetch("/api/accounts?view=cashbook");
+          if (res.ok) {
+            const data = await res.json();
+            list = (data.cashAccounts || []).map((a: any) => ({
+              value: `${a.code} - ${a.name}`,
+              label: `${a.code} — ${a.name}`,
+            }));
+          }
+        } catch {
+          // keep the built-in defaults
+        }
+      }
+      if (cancelled || list.length === 0) return;
+      setDepositAccounts(list);
+      // Keep an existing settlement's stored label untouched; otherwise
+      // move the untouched selection to the configured default account.
+      if (!settlement?.accountantDepositAccount) {
+        setDepositAccount((current) =>
+          list.some((a) => a.value === current)
+            ? current
+            : list.find((a) => a.isDefault)?.value || list[0].value
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   const numReceived = Number(amountReceived) || 0;
   const numCollected = technicianCollectedAmount || defaultHandover;
@@ -256,15 +337,14 @@ export default function ReceiveTechnicianCashDrawer({
             onChange={(e) => setDepositAccount(e.target.value)}
             className="w-full bg-white p-2.5 rounded-lg border border-[#D4D4D8] focus:border-[#0D7A5F] focus:outline-none text-xs text-[#18181B]"
           >
-            <option value="1000 - Cash on Hand (Main Office Safe)">
-              1000 — Cash on Hand (Main Office Safe / Vault)
-            </option>
-            <option value="1010 - Petty Cash Drawer (Accounts)">
-              1010 — Petty Cash Drawer (Accounts)
-            </option>
-            <option value="1020 - Direct Bank Deposit">
-              1020 — Bank Account Direct Deposit
-            </option>
+            {depositAccount && !depositAccounts.some((a) => a.value === depositAccount) && (
+              <option value={depositAccount}>{depositAccount}</option>
+            )}
+            {depositAccounts.map((a) => (
+              <option key={a.value} value={a.value}>
+                {a.label}
+              </option>
+            ))}
           </select>
         </div>
 

@@ -3,15 +3,28 @@
 import React, { useEffect, useMemo, useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { AlertTriangle, Check, AlertCircle, Banknote } from "lucide-react";
+import { isServiceItem } from "@/lib/utils";
 
 interface MisplacedLineItem {
   id: string;
   item: string;
   qtyIssued: number;
   qtyUsed: number;
+  qtyReturned: number;
+  qtyMisplaced: number;
   maxReturnable: number;
   selected: boolean;
   quantity: number;
+}
+
+/** Fuzzy item-name match (same rule as RecordStockReturnDrawer's matcher):
+ *  stock-return rows and misplaced-history metas store the item as free
+ *  text, so match on containment either way. */
+function itemTextMatches(storedItem: string, description: string): boolean {
+  if (!storedItem || !description) return false;
+  const a = storedItem.toLowerCase();
+  const b = description.toLowerCase();
+  return a.includes(b) || b.includes(a.split(" [unused")[0].trim());
 }
 
 interface ReportMisplacedItemDrawerProps {
@@ -73,25 +86,54 @@ export default function ReportMisplacedItemDrawer({
     setAdHocQty("1");
 
     const items: any[] = Array.isArray(job.items) ? job.items : [];
+    const returns: any[] = Array.isArray(job.stockReturns) ? job.stockReturns : [];
+    // Prior misplaced records live in the job's status-history metas (there
+    // is no misplaced-items table — JobsService.reportMisplacedItem reads
+    // the same metas for its server-side cap).
+    const misplacedMetas: Array<{ item: string; qty: number }> = [];
+    for (const h of Array.isArray(job.statusHistory) ? job.statusHistory : []) {
+      if (!h?.metaJson || !String(h.metaJson).includes("misplaced_item_by_technician")) continue;
+      try {
+        const meta = JSON.parse(h.metaJson);
+        if (meta.action === "misplaced_item_by_technician" && meta.item) {
+          misplacedMetas.push({ item: String(meta.item), qty: Number(meta.qtyMisplaced) || 0 });
+        }
+      } catch { /* unparseable legacy meta — ignore */ }
+    }
     const parsedLines: MisplacedLineItem[] = [];
 
     for (const it of items) {
       const desc = cleanDescription(it.description);
       if (!desc || desc.includes("[Discount Requested:")) continue;
+      // Client feedback 2026-12-02: services are not physical stock and can
+      // never be "misplaced" — the picker lists physical inventory only
+      // (same isServiceItem split the job page itself uses).
+      if (isServiceItem(it)) continue;
 
       const qtyIssued = Number(it.quantityPlanned) || 1;
       const hasActual = it.quantityActual !== null && it.quantityActual !== undefined;
       const qtyUsed = hasActual ? Number(it.quantityActual) : qtyIssued;
-      const unused = Math.max(1, qtyIssued - (hasActual ? Number(it.quantityActual) : 0));
+      const qtyReturned = returns
+        .filter((r) => r.acknowledgedAt && itemTextMatches(String(r.item || ""), desc))
+        .reduce((s: number, r: any) => s + (Number(r.qtyReturned) || 0), 0);
+      const qtyMisplaced = misplacedMetas
+        .filter((m) => itemTextMatches(m.item, desc))
+        .reduce((s, m) => s + m.qty, 0);
+      // Default + cap = what is still out with the technician: issued,
+      // minus used, minus already returned, minus already misplaced.
+      const unreturned = Math.max(0, qtyIssued - qtyUsed - qtyReturned - qtyMisplaced);
+      if (unreturned <= 0) continue;
 
       parsedLines.push({
         id: it.id,
         item: desc,
         qtyIssued,
         qtyUsed,
-        maxReturnable: qtyIssued,
+        qtyReturned,
+        qtyMisplaced,
+        maxReturnable: unreturned,
         selected: false,
-        quantity: Math.min(1, unused),
+        quantity: unreturned,
       });
     }
 
@@ -159,7 +201,7 @@ export default function ReportMisplacedItemDrawer({
         if (l.id !== id) return l;
         const updated = { ...l, ...patch };
         if (typeof patch.quantity === "number") {
-          updated.quantity = Math.max(1, patch.quantity);
+          updated.quantity = Math.min(Math.max(1, patch.quantity), l.maxReturnable);
         }
         return updated;
       })
@@ -288,7 +330,7 @@ export default function ReportMisplacedItemDrawer({
         <div className="space-y-2">
           {lines.length === 0 ? (
             <div className="py-6 text-center border border-dashed border-[#E4E4E7] rounded-xl bg-[#FAFAFA] p-4">
-              <p className="text-xs text-[#71717A]">No material line items recorded on this work order yet.</p>
+              <p className="text-xs text-[#71717A]">No unused material items left to report on this work order.</p>
               <p className="text-[11px] text-[#A1A1AA] mt-0.5">Use the unlisted item option below to report missing equipment.</p>
             </div>
           ) : (
@@ -324,6 +366,18 @@ export default function ReportMisplacedItemDrawer({
                         <span>Issued: <strong className="font-mono text-[#18181B]">{line.qtyIssued}</strong></span>
                         <span>•</span>
                         <span>Used: <strong className="font-mono text-[#18181B]">{line.qtyUsed}</strong></span>
+                        {line.qtyReturned > 0 && (
+                          <>
+                            <span>•</span>
+                            <span>Returned: <strong className="font-mono text-[#18181B]">{line.qtyReturned}</strong></span>
+                          </>
+                        )}
+                        {line.qtyMisplaced > 0 && (
+                          <>
+                            <span>•</span>
+                            <span>Misplaced: <strong className="font-mono text-[#18181B]">{line.qtyMisplaced}</strong></span>
+                          </>
+                        )}
                       </div>
                     </div>
                     <div className="text-right">
