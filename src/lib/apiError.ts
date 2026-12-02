@@ -13,7 +13,18 @@ import { NextResponse } from "next/server";
  * (message-prefix rules) and the procurement route (status mapping). The
  * case-sensitive `cannot` check is deliberate: service messages use
  * lowercase "cannot" mid-sentence, while JS TypeErrors start with capital
- * "Cannot" and must remain 500s. An explicit `err.code` always wins.
+ * "Cannot" and must remain 500s. Capital-"Cannot" SERVICE messages are
+ * recognised separately below, by domain verb ("Cannot complete/verify/
+ * issue/…"), with the one runtime collision ("Cannot assign to read only
+ * property") explicitly excluded — runtime phrasings (read/set/convert/
+ * create properties, access before initialization, …) never match.
+ *
+ * An explicit `err.code` always wins: services mark deliberate business
+ * blocks with a SCREAMING_SNAKE code (FEEDBACK_REQUIRED, JOB_NOT_ASSIGNED,
+ * LATE_CLAIM_UNAPPROVED, …), and BUSINESS_ERROR_CODES maps those to their
+ * status before any message matching runs. Prisma codes (P####) and
+ * infrastructure codes are never in the map, so a coded fault stays 500
+ * unless its message independently classifies as a business rejection.
  */
 export function apiErrorResponse(err: any, logLabel: string): NextResponse {
   const message = String(err?.message || "Request failed.");
@@ -36,8 +47,30 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     );
   }
 
+  // Deliberate business blocks carry an explicit code from the service
+  // layer — it decides the status outright (the hisaab route returns
+  // LATE_CLAIM_UNAPPROVED by hand for the same block the jobs service now
+  // throws with that code; both surfaces must agree).
+  const BUSINESS_ERROR_CODES: Record<string, number> = {
+    FEEDBACK_REQUIRED: 400,
+    JOB_NOT_ASSIGNED: 400,
+    JOB_NOT_IN_PROGRESS: 400,
+    REQUEST_PRODUCT_MISMATCH: 400,
+    LATE_CLAIM_UNAPPROVED: 400,
+  };
+  if (err?.code && BUSINESS_ERROR_CODES[err.code]) {
+    return NextResponse.json(
+      { error: message, code: err.code },
+      { status: BUSINESS_ERROR_CODES[err.code] }
+    );
+  }
+
   let status = 500;
-  if (/segregation of duties/i.test(message) || /forbidden|not allowed|permission/i.test(message)) {
+  if (
+    /segregation of duties/i.test(message) ||
+    /forbidden|not allowed|permission/i.test(message) ||
+    /not assigned to this job/i.test(message)
+  ) {
     status = 403;
   } else if (/not found/i.test(message)) {
     status = 404;
@@ -46,6 +79,28 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
       message
     ) ||
     /cannot/.test(message) ||
+    // Capital-"Cannot" service blocks, by domain verb. Runtime errors
+    // never use these verbs after "Cannot" (the single collision,
+    // "Cannot assign to read only property", is excluded explicitly).
+    /^Cannot (complete|verify|start|pause|resume|reassign|change|issue|record|finalize|cancel|approve|reject|clear|disapprove)\b/.test(
+      message
+    ) ||
+    /^Cannot assign (?!to read only property)/.test(message) ||
+    // Concurrency conflicts the service asks the caller to retry.
+    /refresh and (retry|try again)/i.test(message) ||
+    // Entity-belongs-to-another-job mismatches.
+    /does not belong|belongs to a different|do not belong/i.test(message) ||
+    // Restriction / nothing-to-do / advisory business phrasings.
+    /can only be |^Only |no pending|nothing to (request|discount)|needs no approval|before finalizing|same as the current rate|inactive\/disabled|group account|not saved:|^Please |^Insufficient |instead\.$|\bFOC job\b|Free-of-Charge job/i.test(
+      message
+    ) ||
+    // Service validation style: "Invalid payment date.", "Invalid
+    // send-back target status …" — the noun guard keeps RangeError's
+    // "Invalid time value" and SyntaxError's "Invalid or unexpected
+    // token" on the 500 side.
+    /^Invalid [^.]*\b(date|status|target)\b/.test(message) ||
+    // Terse validation style: "jobIds required", "newTechnicianId required".
+    /\brequired\.?$/.test(message) ||
     /^(Posting|Reversal) rejected|rejected:/.test(message)
   ) {
     status = 400;

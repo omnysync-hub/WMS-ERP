@@ -3028,11 +3028,16 @@ export class JobsService {
         if (claim.status === "voided") throw new Error("Expense claim was voided and cannot be cleared.");
         if (claim.status !== "pending") throw new Error(`Expense claim cannot be cleared from status '${claim.status}'.`);
         // Late-adjustment claims (filed after finalize) stay unpayable
-        // until a manager approves them (FIX-ALL #4a).
+        // until a manager approves them (FIX-ALL #4a). Coded
+        // LATE_CLAIM_UNAPPROVED — the same code the hisaab route returns
+        // for this exact block, so every clearance surface reports it
+        // identically (apiErrorResponse maps the code to 400).
         if (claim.lateAdjustment && !claim.approvedAt) {
-          throw new Error(
+          const lateError: any = new Error(
             "This is a late-adjustment claim (filed after the job was finalized). A manager must approve it before it can be cleared."
           );
+          lateError.code = "LATE_CLAIM_UNAPPROVED";
+          throw lateError;
         }
 
         const totalClaimAmount = claim.amount;
@@ -3181,9 +3186,11 @@ export class JobsService {
         // unapproved late claim is never swept into a bulk payout.
         const unapprovedLate = pendingClaims.filter((c) => c.lateAdjustment && !c.approvedAt);
         if (unapprovedLate.length > 0) {
-          throw new Error(
+          const lateError: any = new Error(
             `${unapprovedLate.length} late-adjustment claim(s) on this job are awaiting manager approval and cannot be cleared yet. Approve them first, or clear the other claims individually.`
           );
+          lateError.code = "LATE_CLAIM_UNAPPROVED";
+          throw lateError;
         }
 
         const totalPending = Math.round(pendingClaims.reduce((sum, c) => sum + c.amount, 0) * 100) / 100;

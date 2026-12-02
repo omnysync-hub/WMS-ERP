@@ -7,6 +7,7 @@ import { JobsService } from "@/lib/services/JobsService";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { realtimeSync } from "@/lib/realtimeSync";
+import { apiErrorResponse } from "@/lib/apiError";
 import { isJobCompleted } from "@/lib/jobStatus";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 
@@ -361,8 +362,7 @@ export async function GET(req: NextRequest) {
       technicians: activeTechnicians,
     });
   } catch (err: any) {
-    console.error("[GET /api/jobs/expenses] Error:", err);
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    return apiErrorResponse(err, "GET /api/jobs/expenses");
   }
 }
 
@@ -616,7 +616,6 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   } catch (err: any) {
-    console.error("[POST /api/jobs/expenses] Error:", err);
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    return apiErrorResponse(err, "POST /api/jobs/expenses");
   }
 }
