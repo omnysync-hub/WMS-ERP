@@ -61,6 +61,9 @@ export default function ReceiveTechnicianCashDrawer({
   const [amountReceived, setAmountReceived] = useState<string>(String(defaultHandover || ""));
   const [depositAccount, setDepositAccount] = useState("1000 - Cash on Hand (Main Office Safe)");
   const [depositAccounts, setDepositAccounts] = useState<DepositAccountOption[]>(FALLBACK_DEPOSIT_ACCOUNTS);
+  // DEC-1 (2026-12-02): the effective posting behaviour from Settings →
+  // Posting & Payments, shown as a hint under the Deposit Into select.
+  const [depositPostingMode, setDepositPostingMode] = useState<"cash_on_hand" | "selected_account">("cash_on_hand");
   const [receivedBy, setReceivedBy] = useState(currentAccountantName);
   const [notes, setNotes] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -80,6 +83,28 @@ export default function ReceiveTechnicianCashDrawer({
       setErrorMsg("");
     }
   }, [isOpen, settlement, defaultHandover, currentAccountantName]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/app-settings", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && data?.settings?.deposit_into_posting === "selected_account") {
+          setDepositPostingMode("selected_account");
+        } else if (!cancelled) {
+          setDepositPostingMode("cash_on_hand");
+        }
+      } catch {
+        // hint only — the server enforces the real behaviour either way
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
 
   // Deposit destinations come from the real chart: configured cash/bank
   // financial accounts (/api/accounting-config financialAccounts — the
@@ -346,6 +371,11 @@ export default function ReceiveTechnicianCashDrawer({
               </option>
             ))}
           </select>
+          <p className="text-[11px] text-[#71717A] leading-relaxed">
+            {depositPostingMode === "selected_account"
+              ? "Posting: the handover will be posted to the account selected here (Settings → Posting & Payments)."
+              : "Posting: always to Cash in Hand (11101) — this selection is kept as a note (Settings → Posting & Payments)."}
+          </p>
         </div>
 
         {/* Received By Field */}

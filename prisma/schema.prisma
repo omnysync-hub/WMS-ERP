@@ -28,6 +28,7 @@ model Account {
   createdAt        DateTime              @default(now())
   updatedAt        DateTime              @default(now()) @updatedAt
   journalLines     JournalLine[]
+  expenseClaimPayments JobExpenseClaimPayment[]
   mappings         AccountMapping[]
   auditSuggestions AccountMappingAudit[]
   financialAccount FinancialAccount?
@@ -382,8 +383,17 @@ model JobExpenseClaim {
   allocationGroupId String?
   receiptUrl        String?
   receiptUrls       String[]  @default([])
-  status            String    @default("pending") // pending, paid, voided
+  status            String    @default("pending") // pending, partially_paid, paid, voided
   paidAt            DateTime?
+  /// Paid-to-date (OBS-1 partial payments, 2026-12-02): a claim is paid in
+  /// instalments on THIS row — `amount` is never mutated, and at all times
+  /// amount = paidAmount + remaining (remaining is derived, never stored).
+  /// Status follows paidAmount: 0 = pending, in between = partially_paid,
+  /// equal to amount = paid. Each instalment has its own audit row in
+  /// JobExpenseClaimPayment. (Pre-2026-12-02 partials were SPLIT rows; those
+  /// legacy rows are ordinary claims under this model.)
+  paidAmount        Float     @default(0)
+  payments          JobExpenseClaimPayment[]
   /// Late-adjustment path (FIX-ALL #4, 2026-12-01): a claim filed against an
   /// already-FINALIZED/Verified job is a late adjustment. It cannot be
   /// cleared until a manager approves it (approvedBy/approvedAt set by
@@ -418,6 +428,31 @@ model JobExpenseClaim {
   @@index([sourceKey])
 }
 
+/// One instalment paid against a JobExpenseClaim (OBS-1 partial payments,
+/// 2026-12-02). The claim-level audit trail for partial payments: who paid
+/// how much, when, out of which disbursing account, under which hisaab
+/// settlement (when paid at hisaab) and in which journal entry. The GL
+/// (JournalLine) remains the ledger — this table only explains, per claim,
+/// how its paidAmount was reached.
+model JobExpenseClaimPayment {
+  id                   String          @id @default(uuid())
+  claimId              String
+  claim                JobExpenseClaim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  settlementId         String?
+  settlement           HisaabSettlement? @relation(fields: [settlementId], references: [id], onDelete: SetNull)
+  amount               Float
+  disbursingAccountId  String?
+  disbursingAccount    Account?        @relation(fields: [disbursingAccountId], references: [id], onDelete: SetNull)
+  disbursingAccountCode String?
+  journalEntryId       String?
+  paidBy               String
+  notes                String?
+  createdAt            DateTime        @default(now())
+
+  @@index([claimId])
+  @@index([settlementId])
+}
+
 model HisaabSettlement {
   id                         String    @id @default(uuid())
   jobId                      String
@@ -439,6 +474,7 @@ model HisaabSettlement {
   /// field_reported = technician-declared at completeJob (NO GL yet); posted = confirmed by accountant (GL posted once);
   /// superseded = duplicate field report folded into another settlement (excluded from totals)
   status                     String    @default("posted")
+  claimPayments              JobExpenseClaimPayment[]
 }
 
 // ==========================================

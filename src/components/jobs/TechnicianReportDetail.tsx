@@ -5,6 +5,7 @@ import Link from "next/link";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { formatCurrency, formatDateTime, formatJobType } from "@/lib/utils";
 import { TechnicianReportItem, DetailedJobReportItem } from "@/lib/services/JobReportService";
+import TechnicianLedgerView from "@/components/jobs/TechnicianLedgerView";
 import {
   ChevronLeft,
   Briefcase,
@@ -49,7 +50,7 @@ export default function TechnicianReportDetail({
     c.category === "Commission" || c.source === "auto_commission";
   const expenseClaimsOnly = technician.expenseClaims.filter((c) => !isCommissionClaim(c));
   const commissionClaims = technician.expenseClaims.filter(isCommissionClaim);
-  const [subTab, setSubTab] = useState<"jobs" | "expenses" | "materials">("jobs");
+  const [subTab, setSubTab] = useState<"jobs" | "expenses" | "materials" | "ledger">("jobs");
   const [expandedJobIds, setExpandedJobIds] = useState<Record<string, boolean>>({});
 
   const toggleExpand = (jobId: string) => {
@@ -315,6 +316,18 @@ export default function TechnicianReportDetail({
             >
               <Package className="w-3.5 h-3.5" />
               Warehouse Materials Drawn ({technician.materialsDrawn.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSubTab("ledger")}
+              className={`pb-3 px-2 text-xs font-bold border-b-2 transition flex items-center gap-1.5 cursor-pointer ${
+                subTab === "ledger"
+                  ? "border-[#0D7A5F] text-[#0D7A5F]"
+                  : "border-transparent text-[#71717A] hover:text-[#18181B]"
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Ledger (Khata)
             </button>
           </div>
 
@@ -747,14 +760,24 @@ export default function TechnicianReportDetail({
                           className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
                             claim.status === "paid"
                               ? "bg-emerald-100 text-emerald-800"
-                              : "bg-amber-100 text-amber-800"
+                              : claim.status === "partially_paid"
+                                ? "bg-blue-100 text-blue-800"
+                                : "bg-amber-100 text-amber-800"
                           }`}
                         >
-                          {claim.status === "paid" ? "Paid / Reimbursed" : "Pending Clearance"}
+                          {claim.status === "paid"
+                            ? "Paid / Reimbursed"
+                            : claim.status === "partially_paid"
+                              ? "Partially Paid"
+                              : "Pending Clearance"}
                         </span>
                       </td>
                       <td className="py-2.5 px-3 text-[#71717A] font-mono text-[11px]">
-                        {claim.paidAt ? (
+                        {claim.status === "partially_paid" ? (
+                          <span className="text-blue-700 font-semibold">
+                            Paid {formatCurrency(claim.paidAmount)} · Remaining {formatCurrency(claim.remainingAmount)}
+                          </span>
+                        ) : claim.paidAt ? (
                           <span className="text-emerald-700 font-semibold">
                             Cleared on {formatDateTime(claim.paidAt)}
                           </span>
@@ -820,14 +843,24 @@ export default function TechnicianReportDetail({
                             className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${
                               claim.status === "paid"
                                 ? "bg-emerald-100 text-emerald-800"
-                                : "bg-amber-100 text-amber-800"
+                                : claim.status === "partially_paid"
+                                  ? "bg-blue-100 text-blue-800"
+                                  : "bg-amber-100 text-amber-800"
                             }`}
                           >
-                            {claim.status === "paid" ? "Paid" : "Pending Clearance"}
+                            {claim.status === "paid"
+                              ? "Paid"
+                              : claim.status === "partially_paid"
+                                ? "Partially Paid"
+                                : "Pending Clearance"}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-[#71717A] font-mono text-[11px]">
-                          {claim.paidAt ? (
+                          {claim.status === "partially_paid" ? (
+                            <span className="text-blue-700 font-semibold">
+                              Paid {formatCurrency(claim.paidAmount)} · Remaining {formatCurrency(claim.remainingAmount)}
+                            </span>
+                          ) : claim.paidAt ? (
                             <span className="text-emerald-700 font-semibold">
                               Cleared on {formatDateTime(claim.paidAt)}
                             </span>
@@ -841,6 +874,16 @@ export default function TechnicianReportDetail({
                 </table>
               )}
             </div>
+          </div>
+        )}
+
+        {/* Tab 4: Per-technician Ledger (Khata) — C6 Q2, 2026-12-02.
+            Live view from TechnicianLedgerService (claims + instalments
+            + sub-ledger, reconciled to GL 21103); not part of the
+            report-range payload above. */}
+        {subTab === "ledger" && (
+          <div className="p-4">
+            <TechnicianLedgerView technicianId={technician.technicianId} />
           </div>
         )}
 

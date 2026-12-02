@@ -59,6 +59,9 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     LATE_CLAIM_UNAPPROVED: 400,
     STOCK_NOT_RETURNED: 400,
     MISPLACED_SERVICE_ITEM: 400,
+    MISPLACED_JOB_FINALIZED: 400,
+    DEPOSIT_ACCOUNT_UNMAPPED: 400,
+    INSUFFICIENT_FUNDS: 400,
     SERVICE_REMOVAL_OVER_COLLECTED: 400,
   };
   if (err?.code && BUSINESS_ERROR_CODES[err.code]) {

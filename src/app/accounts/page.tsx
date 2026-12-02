@@ -331,6 +331,11 @@ export default function AccountsPage() {
   const [amountCollected, setAmountCollected] = useState("");
   const [customerPaymentMeans, setCustomerPaymentMeans] = useState("cash");
   const [selectedPaidExpenses, setSelectedPaidExpenses] = useState<string[]>([]);
+  // Per-claim pay-now amounts for the hisaab modal (partial payments,
+  // OBS-1 2026-12-02). Keyed by claim id; default = the claim's full
+  // remaining balance. Sent as claimPayments; the server funds-checks
+  // the total BEFORE posting anything.
+  const [claimPayAmounts, setClaimPayAmounts] = useState<Record<string, string>>({});
   const [disbursingAccountCode, setDisbursingAccountCode] = useState("11101");
   const [adhocExpenses, setAdhocExpenses] = useState<{ amount: number; note: string }[]>([]);
   const [newAdhocAmount, setNewAdhocAmount] = useState("");
@@ -361,6 +366,11 @@ export default function AccountsPage() {
     receiptCount: number;
     isJobCompleted: boolean;
     isPartial: boolean;
+    // Partial payments (OBS-1, 2026-12-02): payable figure is the
+    // REMAINING balance; amount stays the original claim total.
+    status: string;
+    paidAmount: number;
+    remainingAmount: number;
   }
   const [quickQueue, setQuickQueue] = useState<QuickQueueClaim[]>([]);
   const [quickQueueLoading, setQuickQueueLoading] = useState(false);
@@ -441,7 +451,6 @@ export default function AccountsPage() {
 
       const results: Array<{ claimId: string; success: boolean; isPartial?: boolean; error?: string }> =
         json.results || [];
-      const succeededIds = new Set(results.filter((r) => r.success).map((r) => r.claimId));
       const errors: Record<string, string> = {};
       results
         .filter((r) => !r.success)
@@ -449,9 +458,11 @@ export default function AccountsPage() {
           errors[r.claimId] = r.error || "Failed";
         });
       setQuickErrors(errors);
-      // Local update: paid rows leave the queue immediately, failed rows stay with the reason.
-      setQuickQueue((prev) => prev.filter((c) => !succeededIds.has(c.id)));
-      setQuickSelected((prev) => prev.filter((id) => !succeededIds.has(id)));
+      // Refresh from the server: fully-paid rows leave the queue, and
+      // rows that became Partially Paid stay with their fresh remaining
+      // balance (instalment model, 2026-12-02) — a local filter would
+      // wrongly drop them.
+      await fetchQuickQueue();
       setQuickPartial("");
       setActionSuccessMsg(
         `Quick clearance: paid ${formatCurrency(json.totalPaid || 0)} across ${json.clearedCount} claim(s)` +
@@ -1214,8 +1225,14 @@ export default function AccountsPage() {
 
     if (job.expenseClaims) {
       setSelectedPaidExpenses(job.expenseClaims.map((c: any) => c.id));
+      const payNow: Record<string, string> = {};
+      for (const c of job.expenseClaims as any[]) {
+        payNow[c.id] = String(Math.max(0, c.amount - (c.paidAmount || 0)));
+      }
+      setClaimPayAmounts(payNow);
     } else {
       setSelectedPaidExpenses([]);
+      setClaimPayAmounts({});
     }
 
     setAdhocExpenses([]);
@@ -1270,6 +1287,21 @@ export default function AccountsPage() {
             .filter((c: any) => !selectedPaidExpenses.includes(c.id))
             .map((c: any) => c.id);
 
+      // Per-claim pay-now (partial payments): checked claims carry an
+      // explicit instalment amount (default = full remaining). A pay-now
+      // of 0 skips the claim — it stays unpaid, not an error.
+      const claimPayments = stockBlocked
+        ? []
+        : (settlementJob.expenseClaims || [])
+            .filter((c: any) => selectedPaidExpenses.includes(c.id))
+            .map((c: any) => {
+              const remaining = Math.max(0, c.amount - (c.paidAmount || 0));
+              const raw = claimPayAmounts[c.id];
+              const amount = raw === undefined || raw === "" ? remaining : Number(raw);
+              return { claimId: c.id, amount: Number.isFinite(amount) ? amount : remaining };
+            })
+            .filter((p: any) => p.amount > 0);
+
       const res = await fetch("/api/hisaab", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1281,6 +1313,7 @@ export default function AccountsPage() {
           paymentMeans: customerPaymentMeans,
           nextVisitDate: nextVisitDate || null,
           paidExpenseClaimIds: stockBlocked ? [] : selectedPaidExpenses,
+          claimPayments,
           pendingExpenseClaimIds: pendingClaimIds,
           disbursingAccountCode,
           partialPayoutAmount: isPartialPayoutEnabled ? Number(partialPayoutAmount) : undefined,
@@ -1981,7 +2014,7 @@ export default function AccountsPage() {
                   <Receipt className="w-4 h-4 text-amber-700" />
                   Quick Expense Clearance — Pending Technician Claims
                   <span className="text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full normal-case tracking-normal">
-                    {quickQueue.length} pending · {formatCurrency(quickQueue.reduce((s, c) => s + c.amount, 0))}
+                    {quickQueue.length} pending · {formatCurrency(quickQueue.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0))} remaining
                   </span>
                 </h3>
                 <p className="text-[11px] text-[#71717A] mt-0.5">
@@ -2014,7 +2047,7 @@ export default function AccountsPage() {
                   {formatCurrency(
                     quickQueue
                       .filter((c) => quickSelected.includes(c.id))
-                      .reduce((s, c) => s + c.amount, 0)
+                      .reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0)
                   )}
                 </strong>
               </div>
@@ -2150,9 +2183,11 @@ export default function AccountsPage() {
                           </td>
                           <td className="py-2 px-3 whitespace-nowrap text-[#52525B]">
                             {formatDateTime(claim.createdAt)}
-                            {claim.isPartial && (
+                            {claim.status === "partially_paid" ? (
+                              <span className="block text-[10px] font-bold text-blue-700">Partially Paid</span>
+                            ) : claim.isPartial ? (
                               <span className="block text-[10px] font-bold text-blue-700">Instalment remainder</span>
-                            )}
+                            ) : null}
                           </td>
                           <td className="py-2 px-3 font-semibold text-zinc-900 whitespace-nowrap">{claim.technicianName}</td>
                           <td className="py-2 px-3">
@@ -2202,7 +2237,16 @@ export default function AccountsPage() {
                             )}
                           </td>
                           <td className="py-2 px-3 text-right font-mono font-bold text-zinc-900 text-sm whitespace-nowrap">
-                            {formatCurrency(claim.amount)}
+                            {claim.status === "partially_paid" ? (
+                              <>
+                                {formatCurrency(claim.remainingAmount)}
+                                <span className="block text-[10px] font-semibold text-[#71717A]">
+                                  of {formatCurrency(claim.amount)} · paid {formatCurrency(claim.paidAmount)}
+                                </span>
+                              </>
+                            ) : (
+                              formatCurrency(claim.amount)
+                            )}
                           </td>
                         </tr>
                       );
@@ -4859,28 +4903,35 @@ export default function AccountsPage() {
                   ]
                     .filter((group) => group.claims.length > 0)
                     .map((group) => (
-                      <div key={group.key} className="space-y-2">
-                        <span className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center justify-between">
+                      <div key={group.key} className="space-y-2">                        <span className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center justify-between">
                           <span>{group.title}</span>
                           <span className="font-mono normal-case tracking-normal">
-                            Selected:{" "}
+                            Pay now:{" "}
                             {formatCurrency(
                               group.claims
                                 .filter((c: any) => selectedPaidExpenses.includes(c.id))
-                                .reduce((s: number, c: any) => s + c.amount, 0)
+                                .reduce((s: number, c: any) => {
+                                  const remaining = Math.max(0, c.amount - (c.paidAmount || 0));
+                                  const raw = claimPayAmounts[c.id];
+                                  const v = raw === undefined || raw === "" ? remaining : Number(raw);
+                                  return s + (Number.isFinite(v) ? Math.min(Math.max(v, 0), remaining) : remaining);
+                                }, 0)
                             )}
                           </span>
                         </span>
                         <div className="space-y-1.5 pt-1">
-                          {group.claims.map((claim: any) => (
+                          {group.claims.map((claim: any) => {
+                            const remaining = Math.max(0, claim.amount - (claim.paidAmount || 0));
+                            const checked = selectedPaidExpenses.includes(claim.id);
+                            return (
                             <label
                               key={claim.id}
-                              className="flex items-center justify-between p-2.5 bg-white rounded-lg border border-[#E4E4E7] text-xs cursor-pointer"
+                              className="flex items-center justify-between gap-2 p-2.5 bg-white rounded-lg border border-[#E4E4E7] text-xs cursor-pointer"
                             >
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
                                 <input
                                   type="checkbox"
-                                  checked={selectedPaidExpenses.includes(claim.id)}
+                                  checked={checked}
                                   disabled={Boolean(settlementJob.stockClearance?.blocked)}
                                   onChange={(e) => {
                                     if (e.target.checked) {
@@ -4895,17 +4946,47 @@ export default function AccountsPage() {
                                 />
                                 <span className="font-medium text-[#18181B]">
                                   {claim.category ? `${claim.category} · ` : ""}{claim.note}
+                                  {claim.status === "partially_paid" && (
+                                    <span className="block text-[10px] font-bold text-blue-700">
+                                      Partially Paid — paid {formatCurrency(claim.paidAmount || 0)} · remaining {formatCurrency(remaining)}
+                                    </span>
+                                  )}
                                 </span>
                               </div>
-                              <span className="font-mono font-bold text-[#18181B]">
-                                {formatCurrency(claim.amount)}
+                              <span className="flex items-center gap-1.5 shrink-0">
+                                <span className="text-[10px] font-semibold text-[#71717A]">Pay now</span>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  max={remaining}
+                                  step="any"
+                                  value={claimPayAmounts[claim.id] ?? String(remaining)}
+                                  disabled={!checked || Boolean(settlementJob.stockClearance?.blocked)}
+                                  onClick={(e) => e.preventDefault()}
+                                  onChange={(e) =>
+                                    setClaimPayAmounts((prev) => ({ ...prev, [claim.id]: e.target.value }))
+                                  }
+                                  className="w-24 bg-white p-1.5 rounded-lg border border-[#D4D4D8] font-mono font-bold text-xs text-right disabled:opacity-40"
+                                  title={`Remaining balance ${formatCurrency(remaining)} — lower it to pay part now; the rest stays pending for the technician`}
+                                />
+                                <span className="font-mono text-[10px] text-[#71717A] w-20 text-right">
+                                  of {formatCurrency(remaining)}
+                                </span>
                               </span>
                             </label>
-                          ))}
+                            );
+                          })}
                         </div>
                       </div>
                     ))}
-                </div>
+                <p className="text-[11px] text-[#52525B]">
+                  Pay-now defaults to each claim&apos;s full remaining balance. Lower it to pay part now — the
+                  unpaid remainder stays pending under Technician Payable and can be cleared later from the
+                  expenses queue. The total pay-now is checked against the disbursing account <em>before</em>{" "}
+                  anything posts: if the money is not there, nothing is recorded and you can lower the amounts
+                  and submit again.
+                </p>
+              </div>
               )}
 
               {/* Part C: Verbal Expenses */}

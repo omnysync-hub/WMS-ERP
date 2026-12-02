@@ -50,6 +50,10 @@ interface ClaimItem {
   paidAt: string | null;
   createdAt: string;
   isPartial: boolean;
+  // Partial payments (OBS-1, 2026-12-02): instalments against the SAME
+  // claim row — paidAmount paid so far, remainingAmount still owed.
+  paidAmount?: number;
+  remainingAmount?: number;
   isJobCompleted?: boolean;
   // Leftover-stock block (client rule 2026-12-02), attached by the API.
   stockBlocked?: boolean;
@@ -193,6 +197,9 @@ export default function TechnicianExpensesPage() {
     stockOutstanding: Array<{ description: string; qty: number }>;
     jobStatus?: string;
     isPartial: boolean;
+    status: string;
+    paidAmount: number;
+    remainingAmount: number;
   }
   const canCollectPayment = hasPermission("jobs.collect_payment");
   const [queueClaims, setQueueClaims] = useState<QueueClaim[]>([]);
@@ -254,64 +261,6 @@ export default function TechnicianExpensesPage() {
     if (urls.length > 0) openLightbox(urls);
   }
 
-  // Mirror paid claims into the grouped technician view locally — no full refetch.
-  function applyPaidToGroupedData(
-    results: Array<{ claimId: string; success: boolean; paidNow?: number }>
-  ) {
-    const paidNowById = new Map(
-      results.filter((r) => r.success).map((r) => [r.claimId, r.paidNow])
-    );
-    if (paidNowById.size === 0) return;
-    setData((prev) => {
-      if (!prev) return prev;
-      const technicians = prev.technicians.map((t) => {
-        const claims = t.claims.map((c) =>
-          paidNowById.has(c.id)
-            ? {
-                ...c,
-                status: "paid",
-                paidAt: new Date().toISOString(),
-                amount: paidNowById.get(c.id) ?? c.amount,
-              }
-            : c
-        );
-        const jobs = t.jobs.map((j) => ({
-          ...j,
-          claims: j.claims.map((c) =>
-            paidNowById.has(c.id) ? { ...c, status: "paid" } : c
-          ),
-        }));
-        const totalClaimed = claims.reduce((s, c) => s + c.amount, 0);
-        const totalPending = claims
-          .filter((c) => c.status === "pending")
-          .reduce((s, c) => s + c.amount, 0);
-        const totalPaid = claims
-          .filter((c) => c.status === "paid")
-          .reduce((s, c) => s + c.amount, 0);
-        return {
-          ...t,
-          claims,
-          jobs,
-          totalClaimed,
-          totalPending,
-          totalPaid,
-          hasPending: totalPending > 0,
-          isAllCleared: totalPending === 0 && totalClaimed > 0,
-        };
-      });
-      return {
-        ...prev,
-        technicians,
-        summary: {
-          ...prev.summary,
-          totalClaimed: technicians.reduce((s, t) => s + t.totalClaimed, 0),
-          totalPending: technicians.reduce((s, t) => s + t.totalPending, 0),
-          totalPaid: technicians.reduce((s, t) => s + t.totalPaid, 0),
-          pendingTechniciansCount: technicians.filter((t) => t.totalPending > 0).length,
-        },
-      };
-    });
-  }
 
   async function executeBulkClearance(partialAmount?: number) {
     if (selectedQueueIds.length === 0 || bulkProcessing) return;
@@ -350,13 +299,14 @@ export default function TechnicianExpensesPage() {
         });
       setQueueErrors(errors);
 
-      // Local update only: paid rows leave the queue, failed rows stay with the reason.
-      setQueueClaims((prev) => prev.filter((c) => !succeededIds.has(c.id)));
-      setSelectedQueueIds((prev) => prev.filter((id) => !succeededIds.has(id)));
-      applyPaidToGroupedData(results);
-      // A partial split creates a new pending remainder claim server-side — pull the
-      // slim queue once to surface it (cheap; not a page reload).
-      if (results.some((r) => r.success && r.isPartial)) fetchQueue();
+      // Instalment model (2026-12-02): a succeeded claim may be fully
+      // paid (leaves the queue) or Partially Paid (stays with a reduced
+      // remaining balance on the SAME row). Refetch both views so the
+      // numbers on screen are exactly the server's — no local rewriting.
+      if (succeededIds.size > 0) {
+        fetchQueue();
+        fetchExpenses();
+      }
 
       setBulkConfirmOpen(false);
       setBulkPartialAmount("");
@@ -472,8 +422,8 @@ export default function TechnicianExpensesPage() {
     // excludes them; the modal's ceiling excludes them too so the entered
     // amount can never silently cover a blocked claim.
     const blockedPending = (tech.claims || [])
-      .filter((c) => c.status === "pending" && c.stockBlocked)
-      .reduce((s, c) => s + c.amount, 0);
+      .filter((c) => (c.status === "pending" || c.status === "partially_paid") && c.stockBlocked)
+      .reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
     const clearablePending = Math.max(0, Math.round((tech.totalPending - blockedPending) * 100) / 100);
     setClearanceTarget({
       type: "technician",
@@ -499,11 +449,15 @@ export default function TechnicianExpensesPage() {
       jobId: claim.jobId,
       jobNumber: claim.jobNumber,
       technicianName: techName,
-      maxAmount: claim.amount,
-      noteLabel: `${claim.category} (${claim.note}) on Job #${claim.jobNumber}`,
+      maxAmount: claim.remainingAmount ?? Math.max(0, claim.amount - (claim.paidAmount || 0)),
+      noteLabel:
+        `${claim.category} (${claim.note}) on Job #${claim.jobNumber}` +
+        (claim.status === "partially_paid"
+          ? ` — partially paid: ${formatCurrency(claim.paidAmount || 0)} of ${formatCurrency(claim.amount)} already disbursed`
+          : ""),
     });
     setClearanceMode("full");
-    setPartialAmount(String(claim.amount));
+    setPartialAmount(String(claim.remainingAmount ?? Math.max(0, claim.amount - (claim.paidAmount || 0))));
     setPaymentNotes("");
     setClearanceModalOpen(true);
   };
@@ -600,37 +554,10 @@ export default function TechnicianExpensesPage() {
       );
       setTimeout(() => setSuccessMsg(""), 6000);
 
-      // Local update instead of a full page refetch: mark what was just paid in the
-      // grouped view and drop it from the fast queue. Partial splits create a new
-      // pending remainder claim server-side, so refresh only the slim queue then.
-      if (clearanceTarget.type === "claim" && clearanceTarget.claimId) {
-        applyPaidToGroupedData([
-          { claimId: clearanceTarget.claimId, success: true, paidNow: amountToPay },
-        ]);
-        setQueueClaims((prev) => prev.filter((c) => c.id !== clearanceTarget.claimId));
-        setSelectedQueueIds((prev) => prev.filter((id) => id !== clearanceTarget.claimId));
-        if (amountToPay < clearanceTarget.maxAmount) fetchQueue();
-      } else if (clearanceTarget.type === "technician" && clearanceTarget.technicianId) {
-        // Rebuild the per-claim results from local data (oldest-first allocation,
-        // mirroring the server) so the grouped view updates without a refetch.
-        const tech = data?.technicians.find((t) => t.id === clearanceTarget.technicianId);
-        const pendingOldestFirst = (tech?.claims || [])
-          .filter((c) => c.status === "pending" && c.isJobCompleted !== false && !c.stockBlocked)
-          .slice()
-          .sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt));
-        let remaining = amountToPay;
-        const results: Array<{ claimId: string; success: boolean; paidNow?: number }> = [];
-        for (const c of pendingOldestFirst) {
-          if (remaining <= 0) break;
-          const payThis = Math.min(remaining, c.amount);
-          results.push({ claimId: c.id, success: true, paidNow: payThis });
-          remaining = Math.round((remaining - payThis) * 100) / 100;
-        }
-        applyPaidToGroupedData(results);
-        fetchQueue(); // slim queue refresh keeps the queue exact after tech-level clears
-      } else {
-        fetchExpenses();
-      }
+      // Instalment model (2026-12-02): refetch both views so partially
+      // paid claims show their exact paid/remaining state.
+      fetchExpenses();
+      fetchQueue();
     } catch (err: any) {
       alert(err.message);
     } finally {
@@ -683,9 +610,9 @@ export default function TechnicianExpensesPage() {
     );
   });
   const selectableVisible = visibleQueue.filter((c) => c.isJobCompleted && !c.stockBlocked);
-  const visibleQueueTotal = visibleQueue.reduce((s, c) => s + c.amount, 0);
+  const visibleQueueTotal = visibleQueue.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
   const selectedQueueClaims = queueClaims.filter((c) => selectedQueueIds.includes(c.id));
-  const selectedQueueTotal = selectedQueueClaims.reduce((s, c) => s + c.amount, 0);
+  const selectedQueueTotal = selectedQueueClaims.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
   const allVisibleSelected =
     selectableVisible.length > 0 &&
     selectableVisible.every((c) => selectedQueueIds.includes(c.id));
@@ -887,7 +814,7 @@ export default function TechnicianExpensesPage() {
               <Receipt className="w-4 h-4 text-amber-700" />
               Pending Clearance Queue
               <span className="text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full">
-                {queueClaims.length} pending · {formatCurrency(queueClaims.reduce((s, c) => s + c.amount, 0))}
+                {queueClaims.length} pending · {formatCurrency(queueClaims.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0))} remaining
               </span>
             </h3>
             <p className="text-[11px] text-[#71717A] mt-0.5">
@@ -1058,9 +985,11 @@ export default function TechnicianExpensesPage() {
                       </td>
                       <td className="py-2 px-3 whitespace-nowrap text-[#52525B]">
                         {formatDateTime(claim.createdAt)}
-                        {claim.isPartial && (
+                        {claim.status === "partially_paid" ? (
+                          <span className="block text-[10px] font-bold text-blue-700">Partially Paid</span>
+                        ) : claim.isPartial ? (
                           <span className="block text-[10px] font-bold text-blue-700">Instalment remainder</span>
-                        )}
+                        ) : null}
                       </td>
                       <td className="py-2 px-3 font-semibold text-zinc-900 whitespace-nowrap">{claim.technicianName}</td>
                       <td className="py-2 px-3">
@@ -1120,7 +1049,16 @@ export default function TechnicianExpensesPage() {
                         )}
                       </td>
                       <td className="py-2 px-3 text-right font-mono font-bold text-zinc-900 text-sm whitespace-nowrap">
-                        {formatCurrency(claim.amount)}
+                        {claim.status === "partially_paid" ? (
+                          <>
+                            {formatCurrency(claim.remainingAmount)}
+                            <span className="block text-[10px] font-semibold text-[#71717A]">
+                              of {formatCurrency(claim.amount)} · paid {formatCurrency(claim.paidAmount)}
+                            </span>
+                          </>
+                        ) : (
+                          formatCurrency(claim.amount)
+                        )}
                       </td>
                     </tr>
                   );
@@ -1584,6 +1522,11 @@ export default function TechnicianExpensesPage() {
                                   {/* Amount */}
                                   <td className="py-2.5 px-4 text-right font-mono font-bold text-zinc-900 text-sm">
                                     {formatCurrency(claim.amount)}
+                                    {claim.status === "partially_paid" && (
+                                      <span className="block text-[10px] font-semibold text-blue-700">
+                                        Paid {formatCurrency(claim.paidAmount || 0)} · Remaining {formatCurrency(claim.remainingAmount ?? Math.max(0, claim.amount - (claim.paidAmount || 0)))}
+                                      </span>
+                                    )}
                                   </td>
 
                                   {/* Status */}
@@ -1599,6 +1542,10 @@ export default function TechnicianExpensesPage() {
                                       <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold text-[10px] inline-flex items-center gap-1">
                                         <Check className="w-3 h-3" />
                                         Cleared
+                                      </span>
+                                    ) : claim.status === "partially_paid" ? (
+                                      <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200 font-bold text-[10px]">
+                                        Partially Paid
                                       </span>
                                     ) : claim.isPartial ? (
                                       <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 border border-blue-200 font-bold text-[10px]">
@@ -1627,7 +1574,7 @@ export default function TechnicianExpensesPage() {
                                   <td className="py-2.5 px-4 text-right">
                                     {claim.status === "voided" ? (
                                       <span className="text-zinc-400 text-[11px]">—</span>
-                                    ) : claim.status === "pending" ? (
+                                    ) : claim.status === "pending" || claim.status === "partially_paid" ? (
                                       <div className="flex flex-col items-end gap-1.5">
                                         {claim.lateAdjustment === true && !claim.approvedAt && (
                                           <>

@@ -70,7 +70,7 @@ export async function GET(req: NextRequest) {
       const technicianFilter = searchParams.get("technicianId") || undefined;
       const rows = await prisma.jobExpenseClaim.findMany({
         where: {
-          status: "pending",
+          status: { in: ["pending", "partially_paid"] },
           ...(technicianFilter ? { technicianId: technicianFilter } : {}),
         },
         orderBy: { createdAt: "asc" },
@@ -80,6 +80,8 @@ export async function GET(req: NextRequest) {
           jobId: true,
           technicianId: true,
           amount: true,
+          paidAmount: true,
+          status: true,
           note: true,
           category: true,
           createdAt: true,
@@ -142,6 +144,11 @@ export async function GET(req: NextRequest) {
           technicianId: c.technicianId,
           technicianName: techNameById.get(c.technicianId) || "Technician",
           amount: c.amount,
+          // Instalment state (OBS-1, 2026-12-02): amount is the claim
+          // total; paidAmount is paid-to-date; remainingAmount is what
+          // can still be paid.
+          paidAmount: c.paidAmount || 0,
+          remainingAmount: JobsService.claimRemaining(c),
           note: c.note,
           category: c.category || "General",
           createdAt: c.createdAt,
@@ -158,6 +165,7 @@ export async function GET(req: NextRequest) {
           stockOutstanding: c.jobId ? (clearanceByJob.get(c.jobId)?.outstanding ?? []) : [],
           jobStatus: c.job?.status,
           isPartial:
+            c.status === "partially_paid" ||
             c.note?.includes("[Partially Cleared") ||
             c.note?.includes("[Remaining Balance"),
           // FIX-ALL #4: late-adjustment + void state for the clearance UI.
@@ -174,7 +182,7 @@ export async function GET(req: NextRequest) {
         queue: claims,
         summary: {
           pendingCount: claims.length,
-          pendingTotal: Math.round(claims.reduce((s, c) => s + c.amount, 0) * 100) / 100,
+          pendingTotal: Math.round(claims.reduce((s, c) => s + c.remainingAmount, 0) * 100) / 100,
           truncated,
         },
       });
@@ -278,16 +286,21 @@ export async function GET(req: NextRequest) {
           orderBy: { createdAt: "desc" },
         });
 
+        // Instalment-aware totals (OBS-1, 2026-12-02): pending = Σ
+        // remaining over payable claims; paid = Σ paid-to-date (a fully
+        // paid claim's paid-to-date is its amount — legacy paid rows
+        // predate the paidAmount column and read 0 there).
+        const effectivePaid = (c: { status: string; amount: number; paidAmount?: number | null }) =>
+          c.status === "paid" ? c.amount : c.paidAmount || 0;
         const totalClaimed = techClaims.reduce((s, c) => s + c.amount, 0);
         const totalPending = techClaims
-          .filter((c) => c.status === "pending")
-          .reduce((s, c) => s + c.amount, 0);
-        const totalPaid = techClaims
-          .filter((c) => c.status === "paid")
-          .reduce((s, c) => s + c.amount, 0);
+          .filter((c) => c.status === "pending" || c.status === "partially_paid")
+          .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        const totalPaid = techClaims.reduce((s, c) => s + effectivePaid(c), 0);
 
         const hasPartial = techClaims.some(
           (c) =>
+            c.status === "partially_paid" ||
             c.note?.includes("[Partially Cleared") ||
             c.note?.includes("[Remaining Balance")
         );
@@ -301,11 +314,9 @@ export async function GET(req: NextRequest) {
         );
         const commissionTotalClaimed = commissionClaims.reduce((s, c) => s + c.amount, 0);
         const commissionTotalPending = commissionClaims
-          .filter((c) => c.status === "pending")
-          .reduce((s, c) => s + c.amount, 0);
-        const commissionTotalPaid = commissionClaims
-          .filter((c) => c.status === "paid")
-          .reduce((s, c) => s + c.amount, 0);
+          .filter((c) => c.status === "pending" || c.status === "partially_paid")
+          .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        const commissionTotalPaid = commissionClaims.reduce((s, c) => s + effectivePaid(c), 0);
 
         return {
           id: tech.id,
@@ -330,6 +341,8 @@ export async function GET(req: NextRequest) {
             jobNumber: c.job?.jobNumber || "—",
             customerName: c.job?.customer?.name || "Customer",
             amount: c.amount,
+            paidAmount: effectivePaid(c),
+            remainingAmount: JobsService.claimRemaining(c),
             note: c.note,
             category: c.category || "General",
             receiptUrl: c.receiptUrl,
@@ -340,6 +353,7 @@ export async function GET(req: NextRequest) {
             allocationGroupId: c.allocationGroupId,
             source: (c as any).source || null,
             isPartial:
+              c.status === "partially_paid" ||
               c.note?.includes("[Partially Cleared") ||
               c.note?.includes("[Remaining Balance"),
             isJobCompleted: c.jobId == null ? true : isJobCompleted(c.job),
@@ -369,6 +383,8 @@ export async function GET(req: NextRequest) {
             claims: (j.expenseClaims || []).map((c) => ({
               id: c.id,
               amount: c.amount,
+              paidAmount: effectivePaid(c),
+              remainingAmount: JobsService.claimRemaining(c),
               note: c.note,
               category: c.category || "General",
               source: (c as any).source || null,
@@ -379,6 +395,7 @@ export async function GET(req: NextRequest) {
               paidAt: c.paidAt,
               createdAt: c.createdAt,
               isPartial:
+                c.status === "partially_paid" ||
                 c.note?.includes("[Partially Cleared") ||
                 c.note?.includes("[Remaining Balance"),
             })),
@@ -426,7 +443,7 @@ export async function POST(req: NextRequest) {
 
   try {
     const body = await req.json();
-    const { action, claimId, jobId, technicianId, amountToPay, disbursingAccountCode, paymentNotes } = body;
+    const { action, claimId, jobId, technicianId, amountToPay, disbursingAccountCode, paymentNotes, claimPayments } = body;
     const actorName = gate.actor.name || "Accountant";
 
     if (action === "clear_claim" && claimId) {
@@ -462,7 +479,9 @@ export async function POST(req: NextRequest) {
         amountToPay !== undefined && amountToPay !== null && amountToPay !== ""
           ? Number(amountToPay)
           : undefined,
-        paymentNotes
+        paymentNotes,
+        // OBS-1 (2026-12-02): optional per-claim pay-now amounts.
+        claimPayments && typeof claimPayments === "object" ? claimPayments : undefined
       );
 
       realtimeSync.publish("EXPENSE_CLEARED", {
@@ -480,7 +499,7 @@ export async function POST(req: NextRequest) {
       const pendingClaims = await prisma.jobExpenseClaim.findMany({
         where: {
           technicianId,
-          status: "pending",
+          status: { in: ["pending", "partially_paid"] },
           ...(day ? { createdAt: { gte: day.start, lt: day.end } } : {}),
         },
         include: { job: true },
@@ -538,7 +557,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const totalPending = eligibleClaims.reduce((sum, c) => sum + c.amount, 0);
+      const totalPending = eligibleClaims.reduce((sum, c) => sum + JobsService.claimRemaining(c), 0);
       let remainingFund =
         amountToPay !== undefined && amountToPay !== null && Number(amountToPay) > 0
           ? Math.min(Number(amountToPay), totalPending)
@@ -555,7 +574,7 @@ export async function POST(req: NextRequest) {
       const clearedClaims = [];
       for (const claim of eligibleClaims) {
         if (remainingFund <= 0) break;
-        const payThis = Math.min(remainingFund, claim.amount);
+        const payThis = Math.min(remainingFund, JobsService.claimRemaining(claim));
         const updated = await JobsService.clearExpense(
           claim.jobId,
           claim.id,
@@ -611,17 +630,18 @@ export async function POST(req: NextRequest) {
 
       const claims = await prisma.jobExpenseClaim.findMany({
         where: { id: { in: claimIds } },
-        select: { id: true, jobId: true, amount: true, status: true, createdAt: true },
+        select: { id: true, jobId: true, amount: true, paidAmount: true, status: true, createdAt: true },
         orderBy: { createdAt: "asc" }, // oldest first, same fairness as the queue
       });
       const foundIds = new Set(claims.map((c) => c.id));
 
       // Optional partial disbursement: allocate the given amount across the selected
-      // claims oldest-first (same split pattern as clear_technician); claims beyond
-      // the funded amount are reported back as skipped, untouched.
+      // claims oldest-first (same allocation as clear_technician); claims beyond
+      // the funded amount are reported back as skipped, untouched. Amounts are
+      // pay-now against each claim's REMAINING balance (OBS-1, 2026-12-02).
       const totalSelected = claims
-        .filter((c) => c.status === "pending")
-        .reduce((s, c) => s + c.amount, 0);
+        .filter((c) => c.status === "pending" || c.status === "partially_paid")
+        .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
       let remainingFund =
         amountToPay !== undefined && amountToPay !== null && amountToPay !== ""
           ? Math.min(Number(amountToPay), totalSelected)
@@ -648,10 +668,11 @@ export async function POST(req: NextRequest) {
       }
 
       for (const claim of claims) {
-        if (claim.status !== "pending") {
+        if (claim.status !== "pending" && claim.status !== "partially_paid") {
           results.push({ claimId: claim.id, success: false, error: "Claim is already cleared/paid" });
           continue;
         }
+        const claimRemaining = JobsService.claimRemaining(claim);
         let payThis: number | undefined;
         if (remainingFund !== null) {
           if (remainingFund <= 0) {
@@ -662,7 +683,7 @@ export async function POST(req: NextRequest) {
             });
             continue;
           }
-          payThis = Math.min(remainingFund, claim.amount);
+          payThis = Math.min(remainingFund, claimRemaining);
         }
         try {
           await JobsService.clearExpense(
@@ -673,7 +694,7 @@ export async function POST(req: NextRequest) {
             payThis,
             paymentNotes
           );
-          const paidNow = payThis !== undefined ? payThis : claim.amount;
+          const paidNow = payThis !== undefined ? payThis : claimRemaining;
           if (remainingFund !== null) {
             remainingFund = Math.round((remainingFund - paidNow) * 100) / 100;
           }
@@ -681,7 +702,7 @@ export async function POST(req: NextRequest) {
             claimId: claim.id,
             success: true,
             paidNow,
-            isPartial: paidNow < claim.amount,
+            isPartial: paidNow < claimRemaining,
           });
         } catch (err: any) {
           results.push({ claimId: claim.id, success: false, error: err.message || "Clearance failed" });

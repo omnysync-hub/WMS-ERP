@@ -30,7 +30,7 @@ export async function GET(req: NextRequest) {
         assignedTechnician: true,
         items: true,
         expenseClaims: {
-          where: { status: "pending" },
+          where: { status: { in: ["pending", "partially_paid"] } },
         },
         stockReturns: {
           orderBy: { createdAt: "desc" },
@@ -87,6 +87,9 @@ async function postHisaab(req: NextRequest) {
       pendingExpenseClaimIds = [],
       disbursingAccountCode,
       partialPayoutAmount,
+      // OBS-1 (2026-12-02): optional per-claim pay-now amounts
+      // [{ claimId, amount }] — amount 0 / absent skips the claim.
+      claimPayments = [],
       adhocExpenses = [], // Verbal expenses written down by accountant [{ amount, note }]
       paymentMeans = "cash",
       finalizeAndLock = false,
@@ -121,7 +124,7 @@ async function postHisaab(req: NextRequest) {
     const requestedClaimIds = [...(paidExpenseClaimIds || []), ...(pendingExpenseClaimIds || [])];
     if (requestedClaimIds.length > 0) {
       const unapprovedLate = await prisma.jobExpenseClaim.findMany({
-        where: { id: { in: requestedClaimIds }, lateAdjustment: true, approvedAt: null, status: "pending" },
+        where: { id: { in: requestedClaimIds }, lateAdjustment: true, approvedAt: null, status: { in: ["pending", "partially_paid"] } },
         select: { id: true, amount: true },
       });
       if (unapprovedLate.length > 0) {
@@ -216,6 +219,79 @@ async function postHisaab(req: NextRequest) {
 
     // Combine any paid claims + adhoc claims selected for payment
     const allClaimsToPay = [...paidExpenseClaimIds, ...createdAdhocClaimIds];
+
+    // ── OBS-1 (2026-12-02): payout plan + FUNDS CHECK FIRST ──────────────
+    // The payout plan (which claims, how much each, out of which account)
+    // is computed and the disbursing account's funds are validated BEFORE
+    // the settlement transaction below posts anything. Previously the
+    // settlement + collection GL committed first and a payout-leg funds
+    // failure surfaced afterwards — the settlement was already posted and
+    // re-submitting "completed" it. Now an insufficient-funds request is
+    // refused up front with the shortfall named, and NOTHING posts.
+    let payoutPlan: Map<string, number> | null = null;
+    let plannedDisbursingAccount: any = null;
+    let plannedTotalPayout = 0;
+    if (allClaimsToPay.length > 0) {
+      // Only THIS job's + technician's PAYABLE claims can be paid by this
+      // settlement (audit fix, 2026-12-01, extended to partially_paid).
+      const payableClaims = await prisma.jobExpenseClaim.findMany({
+        where: {
+          id: { in: allClaimsToPay },
+          status: { in: ["pending", "partially_paid"] },
+          jobId,
+          ...(technicianId ? { technicianId } : {}),
+        },
+        orderBy: { createdAt: "asc" },
+      });
+      if (payableClaims.length > 0) {
+        let stage = "plan";
+        try {
+          const perClaim = new Map<string, number>();
+          if (Array.isArray(claimPayments)) {
+            for (const cp of claimPayments) {
+              if (cp && cp.claimId) perClaim.set(String(cp.claimId), Number(cp.amount));
+            }
+          }
+          const planRows =
+            perClaim.size > 0
+              ? JobsService.planClaimPayments(payableClaims, undefined, Object.fromEntries(perClaim))
+              : JobsService.planClaimPayments(
+                  payableClaims,
+                  partialPayoutAmount !== undefined && partialPayoutAmount !== null && partialPayoutAmount !== ""
+                    ? Number(partialPayoutAmount)
+                    : undefined,
+                  undefined
+                );
+          payoutPlan = new Map(planRows.map((p) => [p.claimId, p.amount]));
+          plannedTotalPayout = Math.round([...payoutPlan.values()].reduce((s, a) => s + a, 0) * 100) / 100;
+          if (plannedTotalPayout > 0) {
+            stage = "accounts";
+            // Default: paid out of the technician's field collection (Cr 11105). If he collected nothing,
+            // the office pays him from petty cash (expense_reimbursement_disbursing) instead.
+            plannedDisbursingAccount = disbursingAccountCode
+              ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode)
+              : await AccountMappingService.resolveAccount({
+                  transactionType: collected > 0 ? "tech_expense_settlement_vault" : "expense_reimbursement_disbursing",
+                });
+            stage = "funds";
+            await AccountsPostingService.assertSufficientFunds(plannedDisbursingAccount, plannedTotalPayout);
+          }
+        } catch (planErr: any) {
+          // Nothing has posted yet. Remove the adhoc claims this request
+          // just created so a corrected re-submit does not duplicate them.
+          if (createdAdhocClaimIds.length > 0) {
+            await prisma.jobExpenseClaim.deleteMany({ where: { id: { in: createdAdhocClaimIds } } });
+          }
+          if (planErr?.code === "INSUFFICIENT_FUNDS" || stage === "plan") {
+            return NextResponse.json(
+              { error: planErr.message, ...(planErr?.code ? { code: planErr.code } : {}) },
+              { status: 400 }
+            );
+          }
+          throw planErr;
+        }
+      }
+    }
 
     // 2+3. Settlement + customer-collection GL, in ONE transaction.
     // If the technician already reported a field collection at completeJob, that row is
@@ -356,142 +432,108 @@ async function postHisaab(req: NextRequest) {
       claimsCarriedForward: pendingExpenseClaimIds.length,
     });
 
-    // 4. Handle Expense Reimbursements & Partial Payouts
-    // Allocate funds across selected claims (clearExpense / clearJobExpenses split pattern):
-    // fully covered -> paid; partially covered -> split paid portion vs remaining pending claim;
-    // uncovered -> stay pending. Never mark all claims paid on a partial payout.
-    if (allClaimsToPay.length > 0) {
-      // Only THIS job's + technician's PENDING claims can be paid by
-      // this settlement (audit fix, 2026-12-01: the fetch previously
-      // took any claim id in any state, so replaying a settlement POST
-      // re-paid already-paid claims and posted their GL a second time).
-      const claimsToPay = await prisma.jobExpenseClaim.findMany({
-        where: {
-          id: { in: allClaimsToPay },
-          status: "pending",
-          jobId,
-          ...(technicianId ? { technicianId } : {}),
-        },
-        orderBy: { createdAt: "asc" },
-      });
+    // 4. Handle Expense Reimbursements & Partial Payouts — INSTALMENTS
+    // (OBS-1, 2026-12-02). The plan was computed and funds-checked before
+    // the settlement posted (see above). Each claim is paid on its own
+    // row: paidAmount grows, the status moves pending → partially_paid →
+    // paid, and every instalment gets a JobExpenseClaimPayment audit row.
+    // No split rows are created any more. GL + payment rows + the
+    // technician ledger entry commit together (all or nothing).
+    if (payoutPlan && plannedTotalPayout > 0 && plannedDisbursingAccount) {
+      const disbursingAccount = plannedDisbursingAccount;
+      const expenseCostingAccount = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_expense" });
 
-      const totalApprovedExpenses = claimsToPay.reduce((sum, c) => sum + c.amount, 0);
+      await prisma.$transaction(async (tx) => {
+        // Each claim is posted to the account of ITS expense category (fuel, meals, ...).
+        const categoryAccountFor = await loadExpenseCategoryAccounts(tx);
+        const paidByAccount = new Map<string, number>();
+        // Claims already expensed when carried forward (accruedAt) clear the 2100 payable instead.
+        const accruedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
+        const addPaid = (claimRow: { category: string | null; accruedAt?: Date | null }, amt: number) => {
+          const acc = claimRow.accruedAt ? accruedPayable : categoryAccountFor(claimRow.category) || expenseCostingAccount;
+          paidByAccount.set(acc.id, Math.round(((paidByAccount.get(acc.id) || 0) + amt) * 100) / 100);
+        };
 
-      if (totalApprovedExpenses > 0) {
-        const amountDisbursed =
-          partialPayoutAmount !== undefined && partialPayoutAmount !== null && partialPayoutAmount !== ""
-            ? Math.max(0, Math.min(Number(partialPayoutAmount) || 0, totalApprovedExpenses))
-            : totalApprovedExpenses;
-
-        const remainingUnpaid = Math.max(0, Math.round((totalApprovedExpenses - amountDisbursed) * 100) / 100);
-        const isPartial = amountDisbursed < totalApprovedExpenses;
-
-        // Accounts lookup via AccountMappingService
-        const expenseCostingAccount = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_expense" });
-        // Default: paid out of the technician's field collection (Cr 11105). If he collected nothing,
-        // the office pays him from petty cash (expense_reimbursement_disbursing) instead.
-        const disbursingAccount = disbursingAccountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode)
-          : await AccountMappingService.resolveAccount({
-              transactionType: collected > 0 ? "tech_expense_settlement_vault" : "expense_reimbursement_disbursing",
-            });
-
-        // Claim updates, the GL entry and the technician ledger are saved together (all or nothing).
-        await prisma.$transaction(async (tx) => {
-          // Each claim is posted to the account of ITS expense category (fuel, meals, ...).
-          const categoryAccountFor = await loadExpenseCategoryAccounts(tx);
-          const paidByAccount = new Map<string, number>();
-          // Claims already expensed when carried forward (accruedAt) clear the 2100 payable instead.
-          const accruedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
-          const addPaid = (claimRow: { category: string | null; accruedAt?: Date | null }, amt: number) => {
-            const acc = claimRow.accruedAt ? accruedPayable : categoryAccountFor(claimRow.category) || expenseCostingAccount;
-            paidByAccount.set(acc.id, Math.round(((paidByAccount.get(acc.id) || 0) + amt) * 100) / 100);
-          };
-          // Allocate disbursement across claims in creation order (same as clearJobExpenses)
-          let remainingToAllocate = amountDisbursed;
-          let actuallyDisbursed = 0;
-          for (const claim of claimsToPay) {
-            if (remainingToAllocate <= 0) {
-              // No more funds - claim stays pending for a later clearance
-              break;
-            }
-
-            if (remainingToAllocate >= claim.amount) {
-              // Conditional flip: only the request that moves the claim
-              // out of "pending" pays it — a replayed or concurrent
-              // settlement finds count 0 and pays nothing a second time.
-              const flipped = await tx.jobExpenseClaim.updateMany({
-                where: { id: claim.id, status: "pending" },
-                data: { status: "paid", paidAt: new Date() },
-              });
-              if (flipped.count !== 1) continue;
-              addPaid(claim, claim.amount);
-              actuallyDisbursed = Math.round((actuallyDisbursed + claim.amount) * 100) / 100;
-              remainingToAllocate = Math.round((remainingToAllocate - claim.amount) * 100) / 100;
-            } else {
-              // Partial cover: paid portion vs remaining unpaid claim
-              const partialPaid = remainingToAllocate;
-              const claimRemainder = Math.round((claim.amount - partialPaid) * 100) / 100;
-              const originalNote = claim.note;
-
-              const flipped = await tx.jobExpenseClaim.updateMany({
-                where: { id: claim.id, status: "pending" },
-                data: {
-                  amount: partialPaid,
-                  status: "paid",
-                  paidAt: new Date(),
-                  note: `${originalNote} [Partially Cleared: PKR ${partialPaid.toLocaleString()} via ${disbursingAccount.name} (${disbursingAccount.code}) at hisaab]`,
-                },
-              });
-              if (flipped.count !== 1) continue;
-              addPaid(claim, partialPaid);
-              actuallyDisbursed = Math.round((actuallyDisbursed + partialPaid) * 100) / 100;
-
-              await tx.jobExpenseClaim.create({
-                data: {
-                  jobId: claim.jobId,
-                  technicianId: claim.technicianId,
-                  amount: claimRemainder,
-                  note: `${originalNote} [Remaining Balance after PKR ${partialPaid.toLocaleString()} partial payout at hisaab]`,
-                  category: claim.category,
-                  receiptUrl: claim.receiptUrl,
-                  status: "pending",
-                  accruedAt: claim.accruedAt,
-                  lateAdjustment: claim.lateAdjustment,
-                  approvedBy: claim.approvedBy,
-                  approvedAt: claim.approvedAt,
-                },
-              });
-
-              remainingToAllocate = 0;
-            }
-          }
-
-          // GL + ledger only for the amount actually disbursed now (remainder stays as pending claims)
-          if (actuallyDisbursed > 0) {
-            await AccountsPostingService.post({
-              memo: `Technician expense settlement: PKR ${actuallyDisbursed} disbursed via ${disbursingAccount.name}${isPartial ? ` (PKR ${remainingUnpaid} remains as pending claims)` : ""}`,
-              refType: "tech_expense_settlement",
-              refId: settlement.id,
-              lines: [
-                ...Array.from(paidByAccount.entries()).map(([accountId, amt]) => ({ accountId, debit: amt, credit: 0 })),
-                { accountId: disbursingAccount.id, debit: 0, credit: actuallyDisbursed },
-              ],
-              tx,
-            });
-
-            await tx.technicianLedgerEntry.create({
-              data: {
-                technicianId,
-                type: "expense_paid",
-                amount: actuallyDisbursed,
-                refJobId: jobId,
-                notes: `Expense reimbursement paid via ${disbursingAccount.name} (${disbursingAccount.code}) at settlement`,
-              },
-            });
-          }
+        // Fresh in-transaction read of the settlement's payable claims:
+        // instalments are capped at the CURRENT remaining balance, so a
+        // concurrent payment can never overpay a claim.
+        const freshClaims = await tx.jobExpenseClaim.findMany({
+          where: {
+            id: { in: allClaimsToPay },
+            status: { in: ["pending", "partially_paid"] },
+            jobId,
+            ...(technicianId ? { technicianId } : {}),
+          },
+          orderBy: { createdAt: "asc" },
         });
-      }
+        const totalRemainingBefore = Math.round(freshClaims.reduce((s, c) => s + JobsService.claimRemaining(c), 0) * 100) / 100;
+        const freshById = new Map(freshClaims.map((c) => [c.id, c]));
+        const paymentRowIds: string[] = [];
+        let actuallyDisbursed = 0;
+
+        for (const [claimId, plannedAmount] of payoutPlan) {
+          const claim = freshById.get(claimId);
+          if (!claim) continue;
+          const amt = Math.min(plannedAmount, JobsService.claimRemaining(claim));
+          if (amt <= 0) continue;
+          await JobsService.applyClaimInstalment(tx, claim, amt, {
+            disbursingAccountName: disbursingAccount.name,
+            disbursingAccountCode: disbursingAccount.code,
+          });
+          addPaid(claim, amt);
+          const payment = await JobsService.recordClaimPayment(tx, {
+            claimId: claim.id,
+            amount: amt,
+            disbursingAccount,
+            paidBy: settledBy,
+            settlementId: settlement.id,
+          });
+          paymentRowIds.push(payment.id);
+          actuallyDisbursed = Math.round((actuallyDisbursed + amt) * 100) / 100;
+        }
+
+        // GL + ledger only for the amount actually disbursed now (the
+        // remainder stays outstanding on the same claim rows).
+        if (actuallyDisbursed > 0) {
+          const remainingUnpaid = Math.max(0, Math.round((totalRemainingBefore - actuallyDisbursed) * 100) / 100);
+          const journalEntry = await AccountsPostingService.post({
+            memo: `Technician expense settlement: PKR ${actuallyDisbursed} disbursed via ${disbursingAccount.name}${remainingUnpaid > 0.005 ? ` (PKR ${remainingUnpaid} remains outstanding on the claims)` : ""}`,
+            refType: "tech_expense_settlement",
+            refId: settlement.id,
+            lines: [
+              ...Array.from(paidByAccount.entries()).map(([accountId, amt]) => ({
+                accountId,
+                debit: amt,
+                credit: 0,
+                // Accrued instalments settle the 21103 payable for THIS
+                // technician (the settlement is single-technician): tag
+                // the line so the per-technician party balance reconciles.
+                ...(accountId === accruedPayable.id && technicianId
+                  ? { partyType: "technician", partyId: technicianId }
+                  : {}),
+              })),
+              { accountId: disbursingAccount.id, debit: 0, credit: actuallyDisbursed },
+            ],
+            tx,
+          });
+          for (const pid of paymentRowIds) {
+            await tx.jobExpenseClaimPayment.update({
+              where: { id: pid },
+              data: { journalEntryId: journalEntry.id },
+            });
+          }
+
+          await tx.technicianLedgerEntry.create({
+            data: {
+              technicianId,
+              type: "expense_paid",
+              amount: actuallyDisbursed,
+              refJobId: jobId,
+              notes: `Expense reimbursement paid via ${disbursingAccount.name} (${disbursingAccount.code}) at settlement`,
+            },
+          });
+        }
+      });
     }
 
     // 5. Handle deferred pending expenses (carried into technician running balance).
@@ -503,7 +545,7 @@ async function postHisaab(req: NextRequest) {
       const pendingClaims = await prisma.jobExpenseClaim.findMany({
         where: {
           id: { in: pendingExpenseClaimIds },
-          status: "pending",
+          status: { in: ["pending", "partially_paid"] },
           accruedAt: null,
           jobId,
           ...(technicianId ? { technicianId } : {}),
@@ -513,25 +555,33 @@ async function postHisaab(req: NextRequest) {
 
       for (const claim of pendingClaims) {
         await prisma.$transaction(async (tx) => {
+          // OBS-1 (2026-12-02): a partially-paid claim accrues only its
+          // REMAINING balance — the instalment already paid was expensed
+          // when it was paid, so accruing the full amount would expense
+          // it twice. The fresh in-transaction read + conditional mark
+          // keep the accrued amount equal to the remainder at this moment.
+          const fresh = await tx.jobExpenseClaim.findUnique({ where: { id: claim.id } });
+          if (!fresh || fresh.accruedAt || (fresh.status !== "pending" && fresh.status !== "partially_paid")) return;
+          const accrueAmount = JobsService.claimRemaining(fresh);
           const marked = await tx.jobExpenseClaim.updateMany({
-            where: { id: claim.id, status: "pending", accruedAt: null },
+            where: { id: claim.id, status: { in: ["pending", "partially_paid"] }, accruedAt: null, paidAmount: fresh.paidAmount },
             data: { accruedAt: new Date() },
           });
           if (marked.count !== 1) return;
           const categoryAccountFor = await loadExpenseCategoryAccounts(tx);
           const fallback = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_expense", prismaClient: tx });
           const payable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
-          const expenseAcc = categoryAccountFor(claim.category) || fallback;
-          if (claim.amount > 0) {
+          const expenseAcc = categoryAccountFor(fresh.category) || fallback;
+          if (accrueAmount > 0) {
             await AccountsPostingService.post({
-              memo: `Technician expense carried forward to payroll (Job ${jobRef?.jobNumber || jobId}): ${claim.note}`,
+              memo: `Technician expense carried forward to payroll (Job ${jobRef?.jobNumber || jobId}): ${fresh.note}`,
               refType: "tech_expense_accrual",
               refId: claim.id,
               postedBy: settledBy,
               idempotencyKey: `claim_accrue:${claim.id}`,
               lines: [
-                { accountId: expenseAcc.id, debit: claim.amount, credit: 0 },
-                { accountId: payable.id, debit: 0, credit: claim.amount, partyType: "technician", partyId: technicianId },
+                { accountId: expenseAcc.id, debit: accrueAmount, credit: 0 },
+                { accountId: payable.id, debit: 0, credit: accrueAmount, partyType: "technician", partyId: technicianId },
               ],
               tx,
             });
@@ -540,9 +590,9 @@ async function postHisaab(req: NextRequest) {
             data: {
               technicianId,
               type: "expense_owed",
-              amount: claim.amount,
+              amount: accrueAmount,
               refJobId: jobId,
-              notes: `Pending expense voucher carried forward: ${claim.note}`,
+              notes: `Pending expense voucher carried forward: ${fresh.note}`,
             },
           });
         }, { maxWait: 10000, timeout: 30000 });

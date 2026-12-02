@@ -1887,6 +1887,12 @@ export default function JobDetailPage() {
                         {!isVoided && claim.lateAdjustment && claim.approvedAt && (
                           <div className="text-zinc-500">Approved by {claim.approvedBy}</div>
                         )}
+                        {!isVoided && claim.status === "partially_paid" && (
+                          <div className="text-blue-700 font-semibold">
+                            Paid {formatCurrency(claim.paidAmount || 0)} · Remaining{" "}
+                            {formatCurrency(Math.max(0, claim.amount - (claim.paidAmount || 0)))}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         <span
@@ -1895,10 +1901,12 @@ export default function JobDetailPage() {
                               ? "bg-emerald-100 text-emerald-800"
                               : isVoided
                                 ? "bg-zinc-200 text-zinc-700"
-                                : "bg-amber-100 text-amber-900"
+                                : claim.status === "partially_paid"
+                                  ? "bg-blue-100 text-blue-800"
+                                  : "bg-amber-100 text-amber-900"
                           }`}
                         >
-                          {claim.status}
+                          {claim.status === "partially_paid" ? "Partially Paid" : claim.status}
                         </span>
                         {awaitingLateApproval && canApproveLateClaim && (
                           <button

@@ -88,8 +88,11 @@ export interface DetailedJobReportItem {
   expenses: Array<{
     id: string;
     amount: number;
+    paidAmount: number;
+    remainingAmount: number;
     note: string;
     category?: string | null;
+    source?: string | null;
     status: string;
     paidAt?: string | null;
     createdAt: string;
@@ -152,6 +155,8 @@ export interface TechnicianReportItem {
     jobId: string;
     jobNumber: string;
     amount: number;
+    paidAmount: number;
+    remainingAmount: number;
     note: string;
     category?: string | null;
     source?: string | null;
@@ -710,6 +715,11 @@ export class JobReportService {
       const jobExpenses = (job.expenseClaims || []).map((exp) => ({
         id: exp.id,
         amount: exp.amount,
+        // Instalment state (OBS-1, 2026-12-02): paid-to-date + remaining.
+        // Legacy paid rows predate paidAmount and read 0 — for a paid
+        // claim the paid-to-date IS its amount.
+        paidAmount: exp.status === "paid" ? exp.amount : (exp as any).paidAmount || 0,
+        remainingAmount: Math.max(0, Math.round((exp.amount - (exp.status === "paid" ? exp.amount : (exp as any).paidAmount || 0)) * 100) / 100),
         note: exp.note,
         category: exp.category,
         source: (exp as any).source ?? null,
@@ -718,9 +728,7 @@ export class JobReportService {
         createdAt: exp.createdAt.toISOString(),
       }));
       const jobExpensesTotal = jobExpenses.reduce((acc, e) => acc + e.amount, 0);
-      const jobExpensesPaidTotal = jobExpenses
-        .filter((e) => e.status === "paid")
-        .reduce((acc, e) => acc + e.amount, 0);
+      const jobExpensesPaidTotal = jobExpenses.reduce((acc, e) => acc + e.paidAmount, 0);
       const jobExpensesPendingTotal = jobExpensesTotal - jobExpensesPaidTotal;
       totalExpenses += jobExpensesTotal;
 
@@ -733,9 +741,7 @@ export class JobReportService {
         e.category === "Commission" || e.source === "auto_commission";
       const jobCommission = jobExpenses.filter(isCommissionExp);
       const jobCommissionTotal = jobCommission.reduce((acc, e) => acc + e.amount, 0);
-      const jobCommissionPaidTotal = jobCommission
-        .filter((e) => e.status === "paid")
-        .reduce((acc, e) => acc + e.amount, 0);
+      const jobCommissionPaidTotal = jobCommission.reduce((acc, e) => acc + e.paidAmount, 0);
       const jobCommissionPendingTotal = jobCommissionTotal - jobCommissionPaidTotal;
       const jobExpensesOnlyTotal = jobExpensesTotal - jobCommissionTotal;
       const jobExpensesOnlyPaidTotal = jobExpensesPaidTotal - jobCommissionPaidTotal;
@@ -907,6 +913,8 @@ export class JobReportService {
             jobId: job.id,
             jobNumber: job.jobNumber,
             amount: exp.amount,
+            paidAmount: exp.paidAmount,
+            remainingAmount: exp.remainingAmount,
             note: exp.note,
             category: exp.category,
             source: exp.source,

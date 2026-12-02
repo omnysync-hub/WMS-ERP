@@ -46,7 +46,7 @@ export class PayrollService {
         // Remember exactly which carried-forward claims this payslip settles, so a claim added
         // after the payslip is worked out is not marked paid at disbursement.
         const accrued = await prisma.jobExpenseClaim.findMany({
-          where: { technicianId: emp.id, status: "pending", accruedAt: { not: null } },
+          where: { technicianId: emp.id, status: { in: ["pending", "partially_paid"] }, accruedAt: { not: null } },
           select: { id: true },
         });
         settledClaimIds = accrued.map((c) => c.id);
@@ -314,13 +314,24 @@ export class PayrollService {
           const ids = (slip as any).settledClaimIds as string[] | undefined;
           // (Payslips calculated before this tracking existed fall back to claims carried forward
           //  no later than the payslip's calculation time.)
-          await tx.jobExpenseClaim.updateMany({
+          // OBS-1 (2026-12-02): a captured claim may be partially_paid
+          // (an instalment was already paid in cash; payroll settles the
+          // remainder — the payslip's expenseAdjustment is the sub-ledger
+          // NET, so the money already agrees). Close each claim with
+          // paidAmount = amount so its remainder can never be paid twice.
+          const settleable = await tx.jobExpenseClaim.findMany({
             where:
               ids && ids.length > 0
-                ? { id: { in: ids }, technicianId: slip.employeeId, status: "pending" }
-                : { technicianId: slip.employeeId, status: "pending", accruedAt: { not: null, lte: slip.createdAt } },
-            data: { status: "paid", paidAt: new Date() },
+                ? { id: { in: ids }, technicianId: slip.employeeId, status: { in: ["pending", "partially_paid"] }, accruedAt: { not: null } }
+                : { technicianId: slip.employeeId, status: { in: ["pending", "partially_paid"] }, accruedAt: { not: null, lte: slip.createdAt } },
+            select: { id: true, amount: true, paidAmount: true },
           });
+          for (const claim of settleable) {
+            await tx.jobExpenseClaim.updateMany({
+              where: { id: claim.id, status: { in: ["pending", "partially_paid"] }, paidAmount: claim.paidAmount },
+              data: { status: "paid", paidAt: new Date(), paidAmount: claim.amount },
+            });
+          }
         }
 
         if (slip.advanceDeduction > 0) {

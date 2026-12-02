@@ -39,9 +39,11 @@ import {
   AlertTriangle,
   Sparkles,
   Camera,
+  Layers,
 } from "lucide-react";
 
 import EditEmployeeDrawer from "@/components/drawers/EditEmployeeDrawer";
+import TechnicianLedgerView from "@/components/jobs/TechnicianLedgerView";
 import PasswordField from "@/components/ui/PasswordField";
 import { passwordSatisfiesPolicy } from "@/lib/passwordRules";
 
@@ -65,7 +67,7 @@ export default function EmployeeProfilePage() {
   const [loading, setLoading] = useState(true);
   const [showEditDrawer, setShowEditDrawer] = useState(false);
   const [activeSection, setActiveSection] = useState<
-    "overview" | "employment" | "related" | "offboarding" | "mobile_access"
+    "overview" | "employment" | "related" | "offboarding" | "mobile_access" | "ledger"
   >("overview");
 
   // Notification
@@ -851,6 +853,23 @@ export default function EmployeeProfilePage() {
             <ArrowRight className="w-3 h-3 opacity-60" />
           </button>
 
+          {(employee.role || "").toLowerCase() === "technician" && (
+            <button
+              onClick={() => setActiveSection("ledger")}
+              className={`w-full text-left px-3 py-2.5 rounded-lg text-xs font-semibold flex items-center justify-between transition ${
+                activeSection === "ledger"
+                  ? "bg-[#0D7A5F] text-white"
+                  : "text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B]"
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Layers className="w-3.5 h-3.5" />
+                Technician Ledger (Khata)
+              </span>
+              <ArrowRight className="w-3 h-3 opacity-60" />
+            </button>
+          )}
+
 
           <button
             onClick={() => setActiveSection("offboarding")}
@@ -1548,6 +1567,20 @@ export default function EmployeeProfilePage() {
                   <p className="text-xs text-[#71717A]">No historical payslips generated yet.</p>
                 )}
               </div>
+            </div>
+          )}
+
+
+          {/* SECTION: TECHNICIAN LEDGER (KHATA) — C6 Q2, 2026-12-02.
+              The roster entry point for the per-technician ledger view
+              (TechnicianLedgerService; read-only, reconciled to GL 21103). */}
+          {activeSection === "ledger" && (employee.role || "").toLowerCase() === "technician" && (
+            <div className="bg-white rounded-xl border border-[#E4E4E7] p-6 shadow-xs space-y-4">
+              <h2 className="text-sm font-bold text-[#18181B] pb-2 border-b border-[#E4E4E7] flex items-center gap-2">
+                <Layers className="w-4 h-4 text-[#0D7A5F]" />
+                Technician Ledger (Khata) — {employee.name}
+              </h2>
+              <TechnicianLedgerView technicianId={employee.id} />
             </div>
           )}
 

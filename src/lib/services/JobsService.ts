@@ -13,6 +13,11 @@ import { DocumentSequenceService } from "./DocumentSequenceService";
 import { MobilePushService } from "./MobilePushService";
 import { AuditService } from "./AuditService";
 import { TaxSettingsService } from "../tax/TaxSettingsService";
+import {
+  getDepositIntoPostingMode,
+  getMisplacedOnFinalizedAllowed,
+  getMisplacedRecoveryAccountCode,
+} from "@/lib/behaviourSettings";
 import { computeTax, jobTaxRate } from "../tax/taxConfig";
 import { Prisma } from "@prisma/client";
 import type { TaxComponent } from "../tax/taxConfig";
@@ -2903,6 +2908,84 @@ export class JobsService {
     return { disbursingAccount, expenseCostingAccount };
   }
 
+  /** Remaining payable balance of a claim under the instalment model
+   *  (OBS-1 partial payments, 2026-12-02): amount − paid-to-date. */
+  static claimRemaining(claim: { amount: number; paidAmount?: number | null }): number {
+    return Math.max(0, Math.round((claim.amount - (claim.paidAmount || 0)) * 100) / 100);
+  }
+
+  /**
+   * Apply ONE instalment to a claim inside a money transaction: bumps
+   * paidAmount and moves the status pending → partially_paid → paid.
+   * The claim row is claimed conditionally on the paidAmount the caller
+   * read, so a concurrent instalment (or a void) makes this fail instead
+   * of overpaying. Returns the post-instalment state.
+   */
+  static async applyClaimInstalment(
+    tx: Prisma.TransactionClient,
+    claim: { id: string; amount: number; paidAmount?: number | null; note: string },
+    instalmentAmount: number,
+    opts: { disbursingAccountName: string; disbursingAccountCode: string; refLabel?: string }
+  ): Promise<{ newPaidAmount: number; remainingAfter: number; isFullyPaid: boolean }> {
+    const paidBefore = Math.round((claim.paidAmount || 0) * 100) / 100;
+    const newPaidAmount = Math.round((paidBefore + instalmentAmount) * 100) / 100;
+    const remainingAfter = Math.max(0, Math.round((claim.amount - newPaidAmount) * 100) / 100);
+    const isFullyPaid = remainingAfter <= 0.005;
+    const refLabel = opts.refLabel || "";
+    const updated = await tx.jobExpenseClaim.updateMany({
+      where: {
+        id: claim.id,
+        status: { in: ["pending", "partially_paid"] },
+        paidAmount: claim.paidAmount || 0,
+      },
+      data: isFullyPaid
+        ? {
+            paidAmount: claim.amount,
+            status: "paid",
+            paidAt: new Date(),
+            ...(refLabel ? { note: `${claim.note}${refLabel}` } : {}),
+          }
+        : {
+            paidAmount: newPaidAmount,
+            status: "partially_paid",
+            note: `${claim.note} [Instalment: PKR ${instalmentAmount.toLocaleString()} via ${opts.disbursingAccountName} (${opts.disbursingAccountCode}) — PKR ${remainingAfter.toLocaleString()} remaining${refLabel}]`,
+          },
+    });
+    if (updated.count !== 1) {
+      throw new Error("Expense claim changed while it was being paid (already cleared, voided or paid concurrently). Refresh and retry.");
+    }
+    return { newPaidAmount: isFullyPaid ? claim.amount : newPaidAmount, remainingAfter, isFullyPaid };
+  }
+
+  /** The auditable instalment record (JobExpenseClaimPayment). Created
+   *  inside the money transaction; journalEntryId is filled in once the
+   *  caller's journal entry exists. */
+  static async recordClaimPayment(
+    tx: Prisma.TransactionClient,
+    params: {
+      claimId: string;
+      amount: number;
+      disbursingAccount: { id: string; code: string };
+      paidBy: string;
+      settlementId?: string | null;
+      journalEntryId?: string | null;
+      notes?: string | null;
+    }
+  ) {
+    return tx.jobExpenseClaimPayment.create({
+      data: {
+        claimId: params.claimId,
+        settlementId: params.settlementId || null,
+        amount: params.amount,
+        disbursingAccountId: params.disbursingAccount.id,
+        disbursingAccountCode: params.disbursingAccount.code,
+        journalEntryId: params.journalEntryId || null,
+        paidBy: params.paidBy,
+        notes: params.notes || null,
+      },
+    });
+  }
+
   /**
    * Manager approval of a LATE expense claim (FIX-ALL #4a): a claim filed
    * against an already-finalized job is an adjustment, not a normal claim —
@@ -3221,6 +3304,36 @@ export class JobsService {
     const { disbursingAccount, expenseCostingAccount } = await this.resolveExpensePayoutAccounts(disbursingAccountCode);
     const paymentRefLabel = paymentNotes ? ` [Ref: ${paymentNotes}]` : "";
 
+    // FUNDS CHECK FIRST + instalment planning (OBS-1, 2026-12-02): the
+    // pay-now amount is computed against the claim's REMAINING balance and
+    // the disbursing account's funds are validated before anything posts.
+    const claimPreview = await prisma.jobExpenseClaim.findUnique({ where: { id: claimId } });
+    if (!claimPreview) throw new Error("Expense claim not found");
+    if (claimPreview.jobId !== jobId) throw new Error("Claim does not belong to this job");
+    if (claimPreview.status === "paid") throw new Error("Expense claim is already cleared/paid");
+    if (claimPreview.status === "voided") throw new Error("Expense claim was voided and cannot be cleared.");
+    if (claimPreview.status !== "pending" && claimPreview.status !== "partially_paid") {
+      throw new Error(`Expense claim cannot be cleared from status '${claimPreview.status}'.`);
+    }
+    if (claimPreview.lateAdjustment && !claimPreview.approvedAt) {
+      const lateError: any = new Error(
+        "This is a late-adjustment claim (filed after the job was finalized). A manager must approve it before it can be cleared."
+      );
+      lateError.code = "LATE_CLAIM_UNAPPROVED";
+      throw lateError;
+    }
+    const remainingPreview = this.claimRemaining(claimPreview);
+    const requestedPreview = Number(amountToPay);
+    const plannedPayNow = Math.round(
+      (amountToPay !== undefined && amountToPay !== null && requestedPreview > 0
+        ? Math.min(requestedPreview, remainingPreview)
+        : remainingPreview) * 100
+    ) / 100;
+    if (!Number.isFinite(plannedPayNow) || plannedPayNow <= 0) {
+      throw new Error("Disbursement amount must be greater than 0");
+    }
+    await AccountsPostingService.assertSufficientFunds(disbursingAccount, plannedPayNow);
+
     const result = await prisma.$transaction(
       async (tx) => {
         const claim = await tx.jobExpenseClaim.findUnique({ where: { id: claimId } });
@@ -3228,7 +3341,9 @@ export class JobsService {
         if (claim.jobId !== jobId) throw new Error("Claim does not belong to this job");
         if (claim.status === "paid") throw new Error("Expense claim is already cleared/paid");
         if (claim.status === "voided") throw new Error("Expense claim was voided and cannot be cleared.");
-        if (claim.status !== "pending") throw new Error(`Expense claim cannot be cleared from status '${claim.status}'.`);
+        if (claim.status !== "pending" && claim.status !== "partially_paid") {
+          throw new Error(`Expense claim cannot be cleared from status '${claim.status}'.`);
+        }
         // Late-adjustment claims (filed after finalize) stay unpayable
         // until a manager approves them (FIX-ALL #4a). Coded
         // LATE_CLAIM_UNAPPROVED — the same code the hisaab route returns
@@ -3242,62 +3357,31 @@ export class JobsService {
           throw lateError;
         }
 
-        const totalClaimAmount = claim.amount;
+        const remainingBalance0 = this.claimRemaining(claim);
         const requested = Number(amountToPay);
         const paidNow = Math.round(
           (amountToPay !== undefined && amountToPay !== null && requested > 0
-            ? Math.min(requested, totalClaimAmount)
-            : totalClaimAmount) * 100
+            ? Math.min(requested, remainingBalance0)
+            : remainingBalance0) * 100
         ) / 100;
         if (!Number.isFinite(paidNow) || paidNow <= 0) throw new Error("Disbursement amount must be greater than 0");
 
-        const isPartial = paidNow < totalClaimAmount;
-        const remainingBalance = Math.round((totalClaimAmount - paidNow) * 100) / 100;
+        const applied = await this.applyClaimInstalment(tx, claim, paidNow, {
+          disbursingAccountName: disbursingAccount.name,
+          disbursingAccountCode: disbursingAccount.code,
+          refLabel: paymentRefLabel,
+        });
+        const isPartial = !applied.isFullyPaid;
+        const remainingBalance = applied.remainingAfter;
         const originalNote = claim.note;
 
-        // Claim the row: only a still-PENDING claim can flip to paid, and
-        // only one concurrent request can do it (a voided claim can never
-        // be paid — the old `not: "paid"` guard would have flipped it).
-        const claimed = await tx.jobExpenseClaim.updateMany({
-          where: { id: claimId, status: "pending" },
-          data: isPartial
-            ? {
-                amount: paidNow,
-                status: "paid",
-                paidAt: new Date(),
-                note: `${originalNote} [Partially Cleared: PKR ${paidNow.toLocaleString()} via ${disbursingAccount.name} (${disbursingAccount.code})${paymentRefLabel}]`,
-              }
-            : {
-                status: "paid",
-                paidAt: new Date(),
-                note: paymentRefLabel ? `${originalNote}${paymentRefLabel}` : originalNote,
-              },
+        const payment = await this.recordClaimPayment(tx, {
+          claimId: claim.id,
+          amount: paidNow,
+          disbursingAccount,
+          paidBy: accountantName,
+          notes: paymentNotes || null,
         });
-        if (claimed.count !== 1) throw new Error("Expense claim is already cleared/paid");
-
-        let remainingClaimId: string | null = null;
-        if (isPartial) {
-          const remainingClaim = await tx.jobExpenseClaim.create({
-            data: {
-              jobId: claim.jobId,
-              technicianId: claim.technicianId,
-              amount: remainingBalance,
-              note: `${originalNote} [Remaining Balance after PKR ${paidNow.toLocaleString()} partial payout]`,
-              category: claim.category,
-              allocationGroupId: claim.allocationGroupId,
-              receiptUrl: claim.receiptUrl,
-              status: "pending",
-              accruedAt: claim.accruedAt,
-              expenseDate: claim.expenseDate,
-              // A partially-paid late claim's remainder is the same
-              // approved adjustment — it keeps its approval (FIX-ALL #4a).
-              lateAdjustment: claim.lateAdjustment,
-              approvedBy: claim.approvedBy,
-              approvedAt: claim.approvedAt,
-            },
-          });
-          remainingClaimId = remainingClaim.id;
-        }
 
         // A claim already expensed when carried forward at hisaab (accruedAt) settles the 2100 payable instead.
         const categoryAccount = claim.accruedAt
@@ -3314,23 +3398,35 @@ export class JobsService {
             },
           });
         }
-        await AccountsPostingService.post({
+        const journalEntry = await AccountsPostingService.post({
           memo: isPartial
-            ? `Partial technician expense payout (PKR ${paidNow.toLocaleString()} of PKR ${totalClaimAmount.toLocaleString()}) for ${jobLabel}: ${originalNote}${paymentRefLabel}`
+            ? `Partial technician expense payout (PKR ${paidNow.toLocaleString()} of PKR ${claim.amount.toLocaleString()} claim) for ${jobLabel}: ${originalNote}${paymentRefLabel}`
             : `Technician expense clearance for ${jobLabel}: ${originalNote}${paymentRefLabel}`,
           refType: "expense_reimbursement",
           refId: claim.id,
           postedBy: accountantName,
-          idempotencyKey: `expense_clear:${claim.id}`,
+          idempotencyKey: `expense_clear:${payment.id}`,
           lines: [
-            { accountId: categoryAccount.id, debit: paidNow, credit: 0 },
+            {
+              accountId: categoryAccount.id,
+              debit: paidNow,
+              credit: 0,
+              // Accrued claims settle the 21103 payable: tag the line with
+              // the technician so the per-technician party balance on
+              // 21103 is complete (Phase 5 ledger reconciliation).
+              ...(claim.accruedAt ? { partyType: "technician", partyId: claim.technicianId } : {}),
+            },
             { accountId: disbursingAccount.id, debit: 0, credit: paidNow },
           ],
           tx,
         });
+        await tx.jobExpenseClaimPayment.update({
+          where: { id: payment.id },
+          data: { journalEntryId: journalEntry.id },
+        });
 
         const updatedClaim = await tx.jobExpenseClaim.findUnique({ where: { id: claimId } });
-        return { updatedClaim, paidNow, isPartial, remainingBalance, remainingClaimId, note: originalNote };
+        return { updatedClaim, paidNow, isPartial, remainingBalance, remainingClaimId: null as string | null, note: originalNote };
       },
       { maxWait: 10000, timeout: 30000 }
     );
@@ -3365,7 +3461,8 @@ export class JobsService {
     accountantName: string,
     disbursingAccountCode?: string,
     amountToPay?: number,
-    paymentNotes?: string
+    paymentNotes?: string,
+    claimPayments?: Record<string, number>
   ) {
     const job = await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } });
     if (!job) throw new Error("Job not found");
@@ -3378,10 +3475,35 @@ export class JobsService {
     const { disbursingAccount, expenseCostingAccount } = await this.resolveExpensePayoutAccounts(disbursingAccountCode);
     const paymentRefLabel = paymentNotes ? ` [Ref: ${paymentNotes}]` : "";
 
+    // Instalment planning (OBS-1, 2026-12-02): payable claims are the
+    // job's pending + partially_paid claims; every amount is a pay-now
+    // against a claim's REMAINING balance. Per-claim amounts win when
+    // supplied; otherwise the pot is allocated oldest-first over
+    // remainders. Funds are checked on the planned total BEFORE the
+    // money transaction opens.
+    const previewClaims = await prisma.jobExpenseClaim.findMany({
+      where: { jobId, status: { in: ["pending", "partially_paid"] } },
+      orderBy: { createdAt: "asc" },
+    });
+    if (previewClaims.length === 0) throw new Error("No pending expense claims to clear on this job");
+    const previewUnapprovedLate = previewClaims.filter((c) => c.lateAdjustment && !c.approvedAt);
+    if (previewUnapprovedLate.length > 0) {
+      const lateError: any = new Error(
+        `${previewUnapprovedLate.length} late-adjustment claim(s) on this job are awaiting manager approval and cannot be cleared yet. Approve them first, or clear the other claims individually.`
+      );
+      lateError.code = "LATE_CLAIM_UNAPPROVED";
+      throw lateError;
+    }
+    const previewTotalRemaining = Math.round(previewClaims.reduce((s, c) => s + this.claimRemaining(c), 0) * 100) / 100;
+    const previewPlan = this.planClaimPayments(previewClaims, amountToPay, claimPayments);
+    const previewPlannedTotal = Math.round(previewPlan.reduce((s, p) => s + p.amount, 0) * 100) / 100;
+    if (previewPlannedTotal <= 0) throw new Error("Disbursement amount must be greater than 0");
+    await AccountsPostingService.assertSufficientFunds(disbursingAccount, previewPlannedTotal);
+
     const result = await prisma.$transaction(
       async (tx) => {
         const pendingClaims = await tx.jobExpenseClaim.findMany({
-          where: { jobId, status: "pending" },
+          where: { jobId, status: { in: ["pending", "partially_paid"] } },
           orderBy: { createdAt: "asc" },
         });
         if (pendingClaims.length === 0) throw new Error("No pending expense claims to clear on this job");
@@ -3397,92 +3519,75 @@ export class JobsService {
           throw lateError;
         }
 
-        const totalPending = Math.round(pendingClaims.reduce((sum, c) => sum + c.amount, 0) * 100) / 100;
-        const requested = Number(amountToPay);
-        const paidNow = Math.round(
-          (amountToPay !== undefined && amountToPay !== null && requested > 0
-            ? Math.min(requested, totalPending)
-            : totalPending) * 100
-        ) / 100;
-        if (!Number.isFinite(paidNow) || paidNow <= 0) throw new Error("Disbursement amount must be greater than 0");
+        const totalRemaining = Math.round(pendingClaims.reduce((s, c) => s + this.claimRemaining(c), 0) * 100) / 100;
+        const plan = this.planClaimPayments(pendingClaims, amountToPay, claimPayments);
+        const plannedTotal = Math.round(plan.reduce((s, p) => s + p.amount, 0) * 100) / 100;
+        if (plannedTotal <= 0) throw new Error("Disbursement amount must be greater than 0");
 
-        const isPartial = paidNow < totalPending;
-        const remainingBalance = Math.round((totalPending - paidNow) * 100) / 100;
-        let remainingToAllocate = paidNow;
-        const clearedIds: string[] = [];
         const categoryAccountFor = await loadExpenseCategoryAccounts(tx);
         const paidByAccount = new Map<string, number>();
         const accruedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
         const accruedPaidByTech = new Map<string, number>();
-        const addPaid = (claimRow: { category: string | null; accruedAt: Date | null; technicianId: string }, amt: number) => {
-          const acc = claimRow.accruedAt ? accruedPayable : categoryAccountFor(claimRow.category) || expenseCostingAccount;
-          paidByAccount.set(acc.id, Math.round(((paidByAccount.get(acc.id) || 0) + amt) * 100) / 100);
-          if (claimRow.accruedAt) {
-            accruedPaidByTech.set(claimRow.technicianId, Math.round(((accruedPaidByTech.get(claimRow.technicianId) || 0) + amt) * 100) / 100);
-          }
-        };
+        const claimById = new Map(pendingClaims.map((c) => [c.id, c]));
+        const paymentRows: Array<{ id: string }> = [];
+        let actuallyPaid = 0;
 
-        for (const claim of pendingClaims) {
-          if (remainingToAllocate <= 0) break;
-          const fullyCovered = remainingToAllocate >= claim.amount;
-          const partialPaid = fullyCovered ? claim.amount : remainingToAllocate;
-          const claimed = await tx.jobExpenseClaim.updateMany({
-            where: { id: claim.id, status: "pending" },
-            data: fullyCovered
-              ? {
-                  status: "paid",
-                  paidAt: new Date(),
-                  note: paymentRefLabel ? `${claim.note}${paymentRefLabel}` : claim.note,
-                }
-              : {
-                  amount: partialPaid,
-                  status: "paid",
-                  paidAt: new Date(),
-                  note: `${claim.note} [Partially Cleared: PKR ${partialPaid.toLocaleString()} via ${disbursingAccount.name} (${disbursingAccount.code})${paymentRefLabel}]`,
-                },
+        for (const step of plan) {
+          const claim = claimById.get(step.claimId);
+          if (!claim) continue;
+          await this.applyClaimInstalment(tx, claim, step.amount, {
+            disbursingAccountName: disbursingAccount.name,
+            disbursingAccountCode: disbursingAccount.code,
+            refLabel: paymentRefLabel,
           });
-          if (claimed.count !== 1) {
-            throw new Error("Another payout cleared some of these claims at the same time. Refresh and try again.");
-          }
-          clearedIds.push(claim.id);
-          addPaid(claim, partialPaid);
-          if (!fullyCovered) {
-            await tx.jobExpenseClaim.create({
-              data: {
-                jobId: claim.jobId,
-                technicianId: claim.technicianId,
-                amount: Math.round((claim.amount - partialPaid) * 100) / 100,
-                note: `${claim.note} [Remaining Balance after PKR ${partialPaid.toLocaleString()} partial payout]`,
-                category: claim.category,
-                allocationGroupId: claim.allocationGroupId,
-                receiptUrl: claim.receiptUrl,
-                status: "pending",
-                accruedAt: claim.accruedAt,
-                expenseDate: claim.expenseDate,
-                lateAdjustment: claim.lateAdjustment,
-                approvedBy: claim.approvedBy,
-                approvedAt: claim.approvedAt,
-              },
-            });
-            remainingToAllocate = 0;
+          if (claim.accruedAt) {
+            accruedPaidByTech.set(claim.technicianId, Math.round(((accruedPaidByTech.get(claim.technicianId) || 0) + step.amount) * 100) / 100);
           } else {
-            remainingToAllocate = Math.round((remainingToAllocate - claim.amount) * 100) / 100;
+            const acc = categoryAccountFor(claim.category) || expenseCostingAccount;
+            paidByAccount.set(acc.id, Math.round(((paidByAccount.get(acc.id) || 0) + step.amount) * 100) / 100);
           }
+          const payment = await this.recordClaimPayment(tx, {
+            claimId: claim.id,
+            amount: step.amount,
+            disbursingAccount,
+            paidBy: accountantName,
+            notes: paymentNotes || null,
+          });
+          paymentRows.push({ id: payment.id });
+          actuallyPaid = Math.round((actuallyPaid + step.amount) * 100) / 100;
         }
 
-        await AccountsPostingService.post({
-          memo: `Technician field expense payout (PKR ${paidNow.toLocaleString()}${isPartial ? ` of total PKR ${totalPending.toLocaleString()}` : ""}) for Job ${job.jobNumber}${paymentRefLabel}`,
+        const journalEntry = await AccountsPostingService.post({
+          memo: `Technician field expense payout (PKR ${actuallyPaid.toLocaleString()}${actuallyPaid < totalRemaining ? ` of total PKR ${totalRemaining.toLocaleString()} outstanding` : ""}) for Job ${job.jobNumber}${paymentRefLabel}`,
           refType: "expense_reimbursement",
           refId: job.id,
           postedBy: accountantName,
-          // Same set of claims can only be paid once.
-          idempotencyKey: `expense_clear_batch:${clearedIds.slice().sort().join(",")}`.slice(0, 900),
+          // Per-instalment-batch key: the same claims can be paid again
+          // later (their remainder), so the key names THIS batch's
+          // payment rows, not the claim set.
+          idempotencyKey: `expense_clear_batch:${paymentRows.map((p) => p.id).join(",")}`.slice(0, 900),
           lines: [
             ...Array.from(paidByAccount.entries()).map(([accountId, amt]) => ({ accountId, debit: amt, credit: 0 })),
-            { accountId: disbursingAccount.id, debit: 0, credit: paidNow },
+            // Accrued instalments settle 21103 per technician: one tagged
+            // line per technician so the party balance on the payable
+            // reconciles per person (Phase 5 ledger).
+            ...Array.from(accruedPaidByTech.entries()).map(([techId, amt]) => ({
+              accountId: accruedPayable.id,
+              debit: amt,
+              credit: 0,
+              partyType: "technician",
+              partyId: techId,
+            })),
+            { accountId: disbursingAccount.id, debit: 0, credit: actuallyPaid },
           ],
           tx,
         });
+        for (const row of paymentRows) {
+          await tx.jobExpenseClaimPayment.update({
+            where: { id: row.id },
+            data: { journalEntryId: journalEntry.id },
+          });
+        }
 
         for (const [technicianId, amt] of accruedPaidByTech) {
           await tx.technicianLedgerEntry.create({
@@ -3496,7 +3601,14 @@ export class JobsService {
           });
         }
 
-        return { paidNow, isPartial, remainingBalance, totalPending, claimsClearedCount: clearedIds.length };
+        const remainingBalance = Math.round((totalRemaining - actuallyPaid) * 100) / 100;
+        return {
+          paidNow: actuallyPaid,
+          isPartial: remainingBalance > 0.005,
+          remainingBalance,
+          totalPending: totalRemaining,
+          claimsClearedCount: plan.length,
+        };
       },
       { maxWait: 10000, timeout: 30000 }
     );
@@ -3519,6 +3631,53 @@ export class JobsService {
       totalPending: result.totalPending,
       claimsClearedCount: result.claimsClearedCount,
     };
+  }
+
+  /**
+   * Plan instalments over payable claims (OBS-1, 2026-12-02). With a
+   * per-claim map, each named claim gets exactly its pay-now (0/absent =
+   * skip; more than the remaining balance is a caller error). Without
+   * one, the pot (amountToPay, default = everything outstanding) is
+   * allocated oldest-first over remainders.
+   */
+  static planClaimPayments(
+    claims: Array<{ id: string; amount: number; paidAmount?: number | null }>,
+    amountToPay?: number,
+    claimPayments?: Record<string, number>
+  ): Array<{ claimId: string; amount: number }> {
+    const plan: Array<{ claimId: string; amount: number }> = [];
+    if (claimPayments && Object.keys(claimPayments).length > 0) {
+      for (const claim of claims) {
+        const raw = claimPayments[claim.id];
+        if (raw === undefined || raw === null) continue;
+        const amt = Math.round(Number(raw) * 100) / 100;
+        if (!Number.isFinite(amt) || amt <= 0) continue; // pay-now 0 = skip the claim
+        const remaining = this.claimRemaining(claim);
+        if (amt > remaining + 0.005) {
+          throw new Error(
+            `Pay-now amount PKR ${amt.toLocaleString()} exceeds the remaining balance PKR ${remaining.toLocaleString()} of a claim on this job.`
+          );
+        }
+        plan.push({ claimId: claim.id, amount: Math.min(amt, remaining) });
+      }
+      return plan;
+    }
+    const totalRemaining = Math.round(claims.reduce((s, c) => s + this.claimRemaining(c), 0) * 100) / 100;
+    const requested = Number(amountToPay);
+    let pot = Math.round(
+      (amountToPay !== undefined && amountToPay !== null && requested > 0
+        ? Math.min(requested, totalRemaining)
+        : totalRemaining) * 100
+    ) / 100;
+    for (const claim of claims) {
+      if (pot <= 0) break;
+      const remaining = this.claimRemaining(claim);
+      if (remaining <= 0) continue;
+      const amt = Math.min(pot, remaining);
+      plan.push({ claimId: claim.id, amount: amt });
+      pot = Math.round((pot - amt) * 100) / 100;
+    }
+    return plan;
   }
 
   /**
@@ -4198,6 +4357,20 @@ export class JobsService {
     const job = await prisma.job.findUnique({ where: { id: jobId }, include: { items: true } });
     if (!job) throw new Error("Job not found");
 
+    // DEC-2 (2026-12-02): Settings → Posting & Payments can block
+    // misplaced-item reports on finalized jobs (the stock-return rule).
+    // Default stays "allow" — the deliberate Dec-01 any-status design.
+    if (
+      !(await getMisplacedOnFinalizedAllowed()) &&
+      (job.finalizedAt || job.status === "Finalized" || job.status === "Verified")
+    ) {
+      const err: any = new Error(
+        `Job ${job.jobNumber} is finalized. Misplaced items cannot be reported on a finalized job (Settings → Posting & Payments).`
+      );
+      err.code = "MISPLACED_JOB_FINALIZED";
+      throw err;
+    }
+
     // Job Card SOP (2026-12-01): NO payment collection before job completion.
     // Recording the misplaced item itself stays allowed at any status, but
     // collecting cash for it (collectCashNow) is a collection against the job
@@ -4322,10 +4495,37 @@ export class JobsService {
           },
         });
 
-        const receivableAccount = await AccountMappingService.resolveAccount({
-          transactionType: "job_revenue_receivable",
-          prismaClient: tx,
-        });
+        // C6 Q1 (2026-12-02): Settings → Posting & Payments can name the
+        // account a misplaced-item recovery is credited to. Unselected
+        // (default) = the job revenue receivable (11201) with the customer
+        // as party, exactly as before. A stored code that no longer
+        // resolves to a postable leaf account fails the collection loudly
+        // rather than posting somewhere silently.
+        const recoveryAccountCode = await getMisplacedRecoveryAccountCode();
+        let creditAccount;
+        let creditParty: { partyType: string; partyId: string } | Record<string, never> = {};
+        if (recoveryAccountCode) {
+          creditAccount = await tx.account.findFirst({
+            where: { code: recoveryAccountCode, isActive: true },
+          });
+          if (!creditAccount) {
+            throw new Error(
+              `The misplaced-item recovery account set in Settings (${recoveryAccountCode}) does not exist or is inactive. Fix it in Settings → Posting & Payments.`
+            );
+          }
+          const childCount = await tx.account.count({ where: { parentId: creditAccount.id } });
+          if (childCount > 0) {
+            throw new Error(
+              `The misplaced-item recovery account set in Settings (${recoveryAccountCode}) is a group account. Choose a posting (leaf) account in Settings → Posting & Payments.`
+            );
+          }
+        } else {
+          creditAccount = await AccountMappingService.resolveAccount({
+            transactionType: "job_revenue_receivable",
+            prismaClient: tx,
+          });
+          creditParty = job.customerId ? { partyType: "customer", partyId: job.customerId } : {};
+        }
 
         await AccountsPostingService.post({
           memo: `Misplaced item cash recovery on Job ${job.jobNumber}: ${qty}x ${item} collected from technician by ${reportedBy}`,
@@ -4336,10 +4536,10 @@ export class JobsService {
           lines: [
             { accountId: receivingAccount.id, debit: recoveredAmt, credit: 0 },
             {
-              accountId: receivableAccount.id,
+              accountId: creditAccount.id,
               debit: 0,
               credit: recoveredAmt,
-              ...(job.customerId ? { partyType: "customer", partyId: job.customerId } : {}),
+              ...creditParty,
             },
           ],
           tx,
@@ -4626,10 +4826,22 @@ export class JobsService {
    */
   static async sweepTechnicianCashToVault(
     tx: Prisma.TransactionClient,
-    params: { settlementId: string; postedBy: string; memo: string; technicianId?: string | null }
+    params: {
+      settlementId: string;
+      postedBy: string;
+      memo: string;
+      technicianId?: string | null;
+      /** DEC-1 (2026-12-02): when the Deposit Into posting setting is
+       *  "selected_account", the handover's surrender posts to THIS account
+       *  (the one staff selected) instead of the settlement_cash_surrender
+       *  mapping (11101). Absent = mapped behaviour, unchanged. */
+      vaultAccountOverrideId?: string | null;
+    }
   ) {
     const techCash = await AccountMappingService.resolveAccount({ transactionType: "settlement_collection_vault", prismaClient: tx });
-    const vault = await AccountMappingService.resolveAccountOptional({ transactionType: "settlement_cash_surrender", prismaClient: tx });
+    const vault = params.vaultAccountOverrideId
+      ? await tx.account.findUnique({ where: { id: params.vaultAccountOverrideId } })
+      : await AccountMappingService.resolveAccountOptional({ transactionType: "settlement_cash_surrender", prismaClient: tx });
     if (!vault || vault.id === techCash.id) return { posted: false, amount: 0 };
     const agg = await tx.journalLine.aggregate({
       where: { accountId: techCash.id, journalEntry: { refId: params.settlementId, status: "posted" } },
@@ -4760,6 +4972,28 @@ export class JobsService {
     const depositAccount = options?.depositAccount || "Cash on Hand (Office Safe)";
     const notes = options?.notes || `Cash collection handed over to Accounts (${actor}) from technician`;
 
+    // DEC-1 (2026-12-02): Settings → Posting & Payments can switch the
+    // handover's surrender posting from the mapped Cash on Hand (11101) to
+    // the account staff actually selected in Deposit Into. The selection is
+    // the stored "<code> - <name>" label; its code must resolve to a real
+    // cash/bank posting account. An unresolvable selection is a coded
+    // block BEFORE anything posts — never a silent fallback to 11101.
+    let surrenderAccountOverrideId: string | null = null;
+    if ((await getDepositIntoPostingMode()) === "selected_account") {
+      const selectedCode = String(depositAccount).split(" - ")[0]?.trim();
+      try {
+        if (!selectedCode) throw new Error("no code in selection");
+        const selected = await AccountsPostingService.getCashBankAccountByCode(selectedCode);
+        surrenderAccountOverrideId = selected.id;
+      } catch {
+        const err: any = new Error(
+          `The Deposit Into selection "${depositAccount}" cannot be posted to: it does not match an active cash/bank account in the chart of accounts. Choose a configured cash or bank account, or switch the Deposit Into posting setting back to "Always post to Cash in Hand".`
+        );
+        err.code = "DEPOSIT_ACCOUNT_UNMAPPED";
+        throw err;
+      }
+    }
+
     // Field collection is booked to 11105 Cash with Technician, then surrendered to the vault below.
     const cashAccount = await AccountMappingService.resolveAccount({ transactionType: "settlement_collection_vault" });
 
@@ -4847,6 +5081,7 @@ export class JobsService {
         postedBy: actor,
         technicianId: saved.technicianId,
         memo: `Technician cash surrendered to ${depositAccount} (received by ${actor}) for Job ${job.jobNumber}`,
+        vaultAccountOverrideId: surrenderAccountOverrideId,
       });
 
       if (target && amount > target.amountCollected) {

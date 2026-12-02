@@ -17,6 +17,7 @@ import {
   Cpu,
   Briefcase,
   Wallet,
+  Landmark,
 } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
 
@@ -71,6 +72,18 @@ export default function SettingsHubPage() {
       badgeColor: "bg-blue-50 text-blue-800 border-blue-200",
       enabled: hasPermission("settings.accounting"),
       statText: "GAAP Ledger Engine",
+    },
+    {
+      title: "Posting & Payments",
+      subtitle: "Deposit Into, Misplaced Items & Recovery Account",
+      description:
+        "Choose where technician cash handovers are posted (always Cash in Hand, or the account picked in Deposit Into), whether misplaced items can be reported on finalized jobs, and which account misplaced-item recoveries are credited to.",
+      href: "/settings/posting",
+      icon: Landmark,
+      badge: "Finance & Audit",
+      badgeColor: "bg-blue-50 text-blue-800 border-blue-200",
+      enabled: hasPermission("settings.accounting") || hasPermission("jobs.manage"),
+      statText: "Posting Behaviour",
     },
     {
       title: "Taxes (GST, PST/PRA, WHT)",

@@ -796,6 +796,8 @@ export class HrmService {
         accountId: claimsAcc.id,
         debit: expAdj,
         credit: 0,
+        partyType: "technician",
+        partyId: employee.id,
       });
     } else if (expAdj < 0) {
       lines.push({
@@ -854,11 +856,13 @@ export class HrmService {
       }
       const accruedClaims = expAdj > 0
         ? await tx.jobExpenseClaim.findMany({
-            where: { technicianId: employee.id, status: "pending", accruedAt: { not: null } },
+            where: { technicianId: employee.id, status: { in: ["pending", "partially_paid"] }, accruedAt: { not: null } },
             orderBy: { createdAt: "asc" },
           })
         : [];
-      const accruedTotal = Math.round(accruedClaims.reduce((s, c) => s + c.amount, 0) * 100) / 100;
+      const accruedTotal = Math.round(
+        accruedClaims.reduce((s, c) => s + Math.max(0, c.amount - (c.paidAmount || 0)), 0) * 100
+      ) / 100;
       if (expAdj > accruedTotal + 0.01) {
         throw new Error(
           `Expense adjustment (PKR ${expAdj}) exceeds the employee's accrued unpaid expense claims (PKR ${accruedTotal}).`
@@ -943,40 +947,25 @@ export class HrmService {
         let remainingToPay = Math.round(expAdj * 100) / 100;
         for (const claim of accruedClaims) {
           if (remainingToPay <= 0.005) break;
-          if (remainingToPay >= claim.amount - 0.005) {
-            const flipped = await tx.jobExpenseClaim.updateMany({
-              where: { id: claim.id, status: "pending", accruedAt: { not: null } },
-              data: { status: "paid", paidAt: new Date() },
-            });
-            if (flipped.count === 1) {
-              remainingToPay = Math.round((remainingToPay - claim.amount) * 100) / 100;
-            }
-          } else {
-            const remainder = Math.round((claim.amount - remainingToPay) * 100) / 100;
-            const flipped = await tx.jobExpenseClaim.updateMany({
-              where: { id: claim.id, status: "pending", accruedAt: { not: null } },
-              data: {
-                amount: remainingToPay,
-                status: "paid",
-                paidAt: new Date(),
-                note: `${claim.note || ""} [Partly settled PKR ${remainingToPay} via final settlement]`.trim(),
-              },
-            });
-            if (flipped.count === 1) {
-              await tx.jobExpenseClaim.create({
-                data: {
-                  jobId: claim.jobId,
-                  technicianId: claim.technicianId,
-                  amount: remainder,
-                  note: `${claim.note || ""} [Remaining balance after final-settlement payout]`.trim(),
-                  category: claim.category,
-                  receiptUrl: claim.receiptUrl,
-                  status: "pending",
-                  accruedAt: claim.accruedAt,
+          // Instalment model (OBS-1, 2026-12-02): pay against the
+          // claim's remaining balance on the SAME row — no split rows.
+          const claimRemaining = Math.round((claim.amount - (claim.paidAmount || 0)) * 100) / 100;
+          if (claimRemaining <= 0.005) continue;
+          const payNow = Math.min(remainingToPay, claimRemaining);
+          const newPaid = Math.round(((claim.paidAmount || 0) + payNow) * 100) / 100;
+          const fullyPaid = newPaid >= claim.amount - 0.005;
+          const flipped = await tx.jobExpenseClaim.updateMany({
+            where: { id: claim.id, status: { in: ["pending", "partially_paid"] }, accruedAt: { not: null }, paidAmount: claim.paidAmount },
+            data: fullyPaid
+              ? { paidAmount: claim.amount, status: "paid", paidAt: new Date() }
+              : {
+                  paidAmount: newPaid,
+                  status: "partially_paid",
+                  note: `${claim.note || ""} [Instalment: PKR ${payNow} via final settlement — PKR ${Math.round((claim.amount - newPaid) * 100) / 100} remaining]`.trim(),
                 },
-              });
-              remainingToPay = 0;
-            }
+          });
+          if (flipped.count === 1) {
+            remainingToPay = Math.round((remainingToPay - payNow) * 100) / 100;
           }
         }
       }

@@ -30,6 +30,11 @@ export const SCALAR_SETTING_PERMISSIONS: Record<string, string[]> = {
   // server-side by AutoExpenseService/CommissionCalculator. Seeded with the
   // Excel values by the deploy SQL; empty = the seeded defaults apply.
   tech_commission_rates: ["settings.accounting", "jobs.manage"],
+  // Posting & Payments behaviour (decisions 2026-12-02). Each defaults to
+  // the pre-setting behaviour; see src/lib/behaviourSettings.ts.
+  deposit_into_posting: ["settings.accounting", "jobs.manage"],
+  misplaced_on_finalized: ["settings.accounting", "jobs.manage"],
+  misplaced_recovery_account: ["settings.accounting", "jobs.manage"],
 };
 
 export const SCALAR_SETTING_KEYS = Object.keys(SCALAR_SETTING_PERMISSIONS);
@@ -38,6 +43,9 @@ export const STOREKEEPER_PHONE_KEY = "storekeeper_phone";
 export const FOOD_EXPENSE_PER_DAY_KEY = "food_expense_per_day";
 export const PETROL_RATE_PER_KM_KEY = "petrol_rate_per_km";
 export const TECH_COMMISSION_RATES_KEY = "tech_commission_rates";
+export const DEPOSIT_INTO_POSTING_KEY = "deposit_into_posting";
+export const MISPLACED_ON_FINALIZED_KEY = "misplaced_on_finalized";
+export const MISPLACED_RECOVERY_ACCOUNT_KEY = "misplaced_recovery_account";
 
 function broadcast(key: string, value: unknown) {
   window.dispatchEvent(new Event("storage"));

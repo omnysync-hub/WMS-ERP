@@ -610,4 +610,46 @@ export class AccountsPostingService {
       (account.parent?.code === "1110" || !!account.financialAccount)
     );
   }
+
+  /** Posted balance of one account — the exact definition post() step 2b
+   *  uses for its no-negative-cash/bank check (posted + reversed + reversal
+   *  entries only). */
+  static async getPostedAccountBalance(accountId: string, db: DbClient = prisma): Promise<number> {
+    const bal = await db.journalLine.aggregate({
+      where: { accountId, journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
+      _sum: { debit: true, credit: true },
+    });
+    return Math.round(((bal._sum.debit || 0) - (bal._sum.credit || 0)) * 100) / 100;
+  }
+
+  /**
+   * FUNDS CHECK FIRST (OBS-1 fix, 2026-12-02): validate that paying
+   * `amount` out of `account` will not drive it negative, using the same
+   * definition as the check inside post() — BEFORE anything posts.
+   * Exemptions mirror post() step 2b exactly: 11105 Cash with Technicians
+   * is a clearing account and is never checked; non-cash/bank accounts are
+   * not balance-checked. Throws a coded INSUFFICIENT_FUNDS error naming
+   * the account, the available balance and the shortfall.
+   */
+  static async assertSufficientFunds(
+    account: { id: string; code: string; name: string },
+    amount: number,
+    db: DbClient = prisma
+  ): Promise<void> {
+    if (!account || account.code === "11105" || !(amount > 0)) return;
+    const full = await db.account.findUnique({
+      where: { id: account.id },
+      include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
+    });
+    if (!full || !AccountsPostingService.isCashBankAccount(full)) return;
+    const available = await AccountsPostingService.getPostedAccountBalance(account.id, db);
+    if (available - amount < -0.005) {
+      const shortfall = Math.round((amount - available) * 100) / 100;
+      const err: any = new Error(
+        `Insufficient funds in ${full.name} (${full.code}): available PKR ${available.toLocaleString()}, this payment needs PKR ${amount.toLocaleString()} — short by PKR ${shortfall.toLocaleString()}. Lower the pay-now amounts or choose another disbursing account. Nothing has been posted.`
+      );
+      err.code = "INSUFFICIENT_FUNDS";
+      throw err;
+    }
+  }
 }

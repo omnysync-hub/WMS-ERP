@@ -72,6 +72,32 @@ export default function ReportMisplacedItemDrawer({
   const [receivingAccountsLoaded, setReceivingAccountsLoaded] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  // DEC-2 (2026-12-02): Settings → Posting & Payments can block misplaced
+  // reports on finalized jobs; the API enforces it, this only mirrors the
+  // state so the accountant sees why before submitting.
+  const [finalizedBlocked, setFinalizedBlocked] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || !job) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/app-settings", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => ({}));
+        const isFinalized =
+          Boolean(job.finalizedAt) || job.status === "Finalized" || job.status === "Verified";
+        if (!cancelled) {
+          setFinalizedBlocked(data?.settings?.misplaced_on_finalized === "block" && isFinalized);
+        }
+      } catch {
+        // mirror only — the server enforces the rule either way
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, job]);
 
   useEffect(() => {
     if (!isOpen || !job) return;
@@ -307,7 +333,7 @@ export default function ReportMisplacedItemDrawer({
             <button
               type="button"
               onClick={handleSubmit}
-              disabled={isSubmitting || totalCount === 0}
+              disabled={isSubmitting || totalCount === 0 || finalizedBlocked}
               className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition shadow-xs inline-flex items-center gap-1.5"
             >
               <Check className="w-3.5 h-3.5" />
@@ -318,6 +344,15 @@ export default function ReportMisplacedItemDrawer({
       }
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+        {finalizedBlocked && (
+          <div className="p-3 bg-amber-50 border border-amber-200 rounded-lg text-amber-900 text-xs flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <span>
+              This job is finalized. Misplaced-item reports on finalized jobs are switched off in
+              Settings → Posting & Payments, so this report cannot be logged.
+            </span>
+          </div>
+        )}
         {errorMsg && (
           <div className="p-3 bg-rose-50 border border-rose-200 rounded-lg text-rose-800 text-xs flex items-start gap-2">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />

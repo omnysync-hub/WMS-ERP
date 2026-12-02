@@ -210,20 +210,26 @@ export default function JobsKpiDashboard({
     return sum + Math.max(0, itemsTotal - (j.discountAmount || 0));
   }, 0);
 
-  // 14. Partially Cleared Technician Expenses
+  // 14. Partially Cleared Technician Expenses — since the instalment
+  // model (2026-12-02) a partially paid claim carries status
+  // "partially_paid" + paidAmount on the SAME row; the legacy note-marker
+  // detection is kept for historical split rows.
   const jobsWithPartiallyClearedExpenses = jobs.filter((j) => {
     const hasPaid = j.expenseClaims?.some((c: any) => c.status === "paid");
     const hasPending = j.expenseClaims?.some((c: any) => c.status === "pending");
+    const hasPartialStatus = j.expenseClaims?.some((c: any) => c.status === "partially_paid");
     const hasPartialNote = j.expenseClaims?.some(
       (c: any) =>
         c.note?.includes("[Partially Cleared") || c.note?.includes("[Remaining Balance")
     );
-    return (hasPaid && hasPending) || hasPartialNote;
+    return hasPartialStatus || (hasPaid && hasPending) || hasPartialNote;
   });
   const partiallyClearedDisbursedTotal = jobsWithPartiallyClearedExpenses.reduce((sum, j) => {
-    const paid = (j.expenseClaims || [])
-      .filter((c: any) => c.status === "paid")
-      .reduce((s: number, c: any) => s + (Number(c.amount) || 0), 0);
+    const paid = (j.expenseClaims || []).reduce((s: number, c: any) => {
+      if (c.status === "paid") return s + (Number(c.amount) || 0);
+      if (c.status === "partially_paid") return s + (Number(c.paidAmount) || 0);
+      return s;
+    }, 0);
     return sum + paid;
   }, 0);
 
@@ -240,12 +246,16 @@ export default function JobsKpiDashboard({
 
   // 16. Technician Expenses Left / Pending Clearance
   const jobsWithPendingExpenses = jobs.filter((j) =>
-    j.expenseClaims?.some((c: any) => c.status === "pending")
+    j.expenseClaims?.some((c: any) => c.status === "pending" || c.status === "partially_paid")
   );
   const pendingExpensesTotal = jobs.reduce((sum, j) => {
-    const jobPending = (j.expenseClaims || [])
-      .filter((c: any) => c.status === "pending")
-      .reduce((s: number, c: any) => s + (Number(c.amount) || 0), 0);
+    const jobPending = (j.expenseClaims || []).reduce((s: number, c: any) => {
+      if (c.status === "pending") return s + (Number(c.amount) || 0);
+      // Partially paid: only the REMAINING balance is still pending.
+      if (c.status === "partially_paid")
+        return s + Math.max(0, (Number(c.amount) || 0) - (Number(c.paidAmount) || 0));
+      return s;
+    }, 0);
     return sum + jobPending;
   }, 0);
 

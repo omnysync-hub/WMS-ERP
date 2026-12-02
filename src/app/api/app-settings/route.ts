@@ -78,6 +78,24 @@ function validateScalar(key: string, value: unknown): string | null {
     const max = key === "food_expense_per_day" ? 100_000 : 10_000;
     if (amount > max) return `That amount is too large (max ${max.toLocaleString()}).`;
   }
+  if (key === "deposit_into_posting") {
+    if (!trimmed) return null; // empty clears back to the default
+    if (trimmed !== "cash_on_hand" && trimmed !== "selected_account") {
+      return "Deposit Into posting must be 'cash_on_hand' or 'selected_account'.";
+    }
+  }
+  if (key === "misplaced_on_finalized") {
+    if (!trimmed) return null; // empty clears back to the default (allow)
+    if (trimmed !== "allow" && trimmed !== "block") {
+      return "Misplaced-on-finalized must be 'allow' or 'block'.";
+    }
+  }
+  if (key === "misplaced_recovery_account") {
+    if (!trimmed) return null; // empty = unselected (pre-setting behaviour)
+    if (trimmed.length > 20 || !/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(trimmed)) {
+      return "Enter a valid chart-of-accounts code.";
+    }
+  }
   if (key === "tech_commission_rates") {
     if (!trimmed) return null; // empty clears back to the seeded defaults
     let parsed: unknown;
