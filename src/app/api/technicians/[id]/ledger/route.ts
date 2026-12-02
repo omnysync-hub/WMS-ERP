@@ -11,7 +11,7 @@ import { TechnicianLedgerService } from "@/lib/services/TechnicianLedgerService"
  * reconciled against the technician's party balance on GL 21103.
  * Optional ?from=YYYY-MM-DD&to=YYYY-MM-DD (Pakistan days).
  */
-export async function GET(req: NextRequest, { params }: { params: { id: string } }) {
+export async function GET(req: NextRequest, context: { params: Promise<{ id: string }> }) {
   const gate = await requireJobsPermission(req, [
     "jobs.view_financials",
     "accounts.view_reports",
@@ -19,6 +19,7 @@ export async function GET(req: NextRequest, { params }: { params: { id: string }
   ]);
   if (gate.error) return gate.error;
   try {
+    const params = await context.params;
     const { searchParams } = new URL(req.url);
     const parseDay = (value: string | null, endOfDay: boolean): Date | null => {
       if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
