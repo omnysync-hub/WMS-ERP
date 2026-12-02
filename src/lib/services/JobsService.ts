@@ -3955,9 +3955,11 @@ export class JobsService {
         this.stockTextMatches(this.cleanStockDescription(it.description), String(item || ""))
     );
     if (namedLine && isServiceItem(namedLine)) {
-      throw new Error(
+      const err: any = new Error(
         `'${item}' is a service on Job ${job.jobNumber}. Only physical inventory items can be reported as misplaced.`
       );
+      err.code = "MISPLACED_SERVICE_ITEM";
+      throw err;
     }
     // Cap: cumulative misplaced quantity for an item can never exceed what
     // was actually issued to this job. Prior records live in the job's

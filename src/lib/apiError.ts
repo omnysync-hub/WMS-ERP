@@ -58,6 +58,7 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     REQUEST_PRODUCT_MISMATCH: 400,
     LATE_CLAIM_UNAPPROVED: 400,
     STOCK_NOT_RETURNED: 400,
+    MISPLACED_SERVICE_ITEM: 400,
   };
   if (err?.code && BUSINESS_ERROR_CODES[err.code]) {
     return NextResponse.json(
