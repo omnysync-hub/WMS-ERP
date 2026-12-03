@@ -1221,6 +1221,24 @@ export default function FastJobIntakePage() {
                               </div>
                             );
                           })()}
+                          {/* External Job # — the care-of partner's own job /
+                              reference number, typed in by staff. Restored
+                              2026-12-03: the Fast Intake redesign (4b178eb)
+                              dropped this input while the state, the submit
+                              payload and the API all kept carrying
+                              manualJobNumber end-to-end. */}
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                              External Job #
+                            </label>
+                            <input
+                              type="text"
+                              placeholder="e.g. APX-9981"
+                              value={manualJobNumber}
+                              onChange={(e) => setManualJobNumber(e.target.value)}
+                              className="w-full h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 transition font-mono"
+                            />
+                          </div>
                         </div>
                       )}
                     </div>
