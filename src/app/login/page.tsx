@@ -119,17 +119,6 @@ export default function LoginPage() {
         {/* Left Section Footer: Powered by OmnySync */}
         <div className="relative pt-6 border-t border-white/10 flex items-center justify-between text-xs text-slate-400">
           <span>Authorized staff only</span>
-          <span className="flex items-center gap-1.5">
-            <span>Powered by</span>
-            <a
-              href="https://omnysync.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-bold text-emerald-400 hover:text-emerald-300 underline underline-offset-2 transition-colors"
-            >
-              OmnySync
-            </a>
-          </span>
         </div>
       </section>
 
