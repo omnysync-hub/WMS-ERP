@@ -116,7 +116,7 @@ export default function LoginPage() {
           </p>
         </div>
 
-        {/* Left Section Footer: Powered by OmnySync */}
+        {/* Left Section Footer */}
         <div className="relative pt-6 border-t border-white/10 flex items-center justify-between text-xs text-slate-400">
           <span>Authorized staff only</span>
         </div>
@@ -222,17 +222,6 @@ export default function LoginPage() {
           <p className="mt-5 text-center text-[11px] text-slate-400">
             Your session is limited to one browser at a time and expires automatically.
           </p>
-          <div className="mt-3 text-center text-xs text-slate-400">
-            Powered by{" "}
-            <a
-              href="https://omnysync.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-semibold text-[#0D7A5F] hover:underline transition-colors"
-            >
-              OmnySync
-            </a>
-          </div>
         </div>
       </section>
     </main>
