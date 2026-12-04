@@ -966,7 +966,16 @@ export default function TechnicianExpensesPage() {
                     {g.rows.map((claim) => {
                   const checked = selectedQueueIds.includes(claim.id);
                   return (
-                    <tr key={claim.id} className={cn("transition", checked ? "bg-emerald-50/60" : "hover:bg-[#FAFAFA]")}>
+                    <tr
+                      key={claim.id}
+                      className={cn(
+                        "transition",
+                        checked ? "bg-emerald-50/60" : "hover:bg-[#FAFAFA]",
+                        // Stock-blocked claims must LOOK inactive upfront
+                        // (owner request 2026-12-04), not just refuse at pay time.
+                        claim.stockBlocked && "opacity-60 bg-rose-50/40"
+                      )}
+                    >
                       <td className="py-2 px-3">
                         <input
                           type="checkbox"
@@ -1465,7 +1474,14 @@ export default function TechnicianExpensesPage() {
                                     </td>
                                   </tr>
                                   {g.rows.map((claim) => (
-                                <tr key={claim.id} className="hover:bg-[#FAFAFA] transition">
+                                <tr
+                                  key={claim.id}
+                                  className={
+                                    claim.stockBlocked
+                                      ? "bg-rose-50/40 opacity-60 transition"
+                                      : "hover:bg-[#FAFAFA] transition"
+                                  }
+                                >
                                   {/* Work Order */}
                                   <td className="py-2.5 px-4 font-mono font-bold text-[#0D7A5F]">
                                     <Link href={`/jobs/${claim.jobId}`} target="_blank" className="hover:underline">

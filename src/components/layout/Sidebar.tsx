@@ -437,14 +437,11 @@ export default function Sidebar({
 
   // Dedicated Accounts & Ledgers Accordion Sub-Items
   const accountingSubItems = [
-    { label: "Statements of Account", tab: "statements", icon: FileText },
-    { label: "Discount Approvals", tab: "discounts", icon: Percent },
     { label: "Party Ledgers (AR & AP)", tab: "ledgers", icon: Users },
     { label: "Expenses & Outflows", tab: "expenses", icon: TrendingDown },
     { label: "POS Sales Register", tab: "pos", icon: ShoppingBag },
     { label: "Cash & Bank Book", tab: "cashbook", icon: Wallet },
     { label: "Chart of Accounts (COA)", tab: "chart", icon: BookOpen },
-    { label: "Account Mapping", tab: "mapping", icon: Sliders },
     { label: "General Journal", tab: "journal", icon: Scale },
     { label: "Financial Statements", tab: "reports", icon: FileText },
     { label: "Bank Reconciliation", tab: "bankrec", icon: Building },
@@ -459,7 +456,7 @@ export default function Sidebar({
   // holds accounts.pos, settings.accounting and every other accounts.* key), so this
   // is an explicit role gate — mirrored by the section render guards in
   // src/app/accounts/page.tsx so a stale ?tab= URL cannot surface them either.
-  const ACCOUNTANT_HIDDEN_ACCOUNT_TABS = ["pos", "mapping", "bankrec", "fixedassets"];
+  const ACCOUNTANT_HIDDEN_ACCOUNT_TABS = ["pos", "bankrec", "fixedassets"];
   const visibleAccountingSubItems =
     activeRole === "accountant"
       ? accountingSubItems.filter((sub) => !ACCOUNTANT_HIDDEN_ACCOUNT_TABS.includes(sub.tab))

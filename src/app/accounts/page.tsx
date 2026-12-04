@@ -12,9 +12,7 @@ import SubLedgerReconciliationTab from "@/components/accounts/SubLedgerReconcili
 import FocPaymentsTab from "@/components/accounts/FocPaymentsTab";
 import ReturnsTab from "@/components/accounts/ReturnsTab";
 import ReverseJournalEntryModal from "@/components/accounts/ReverseJournalEntryModal";
-import AccountMappingTab from "@/components/accounts/AccountMappingTab";
 import CoaManagerModal from "@/components/accounts/CoaManagerModal";
-import StatementOfAccountsTab from "@/components/accounts/StatementOfAccountsTab";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import { useRole } from "@/contexts/RoleContext";
@@ -103,22 +101,19 @@ export default function AccountsPage() {
   // cannot use are not rendered at all.
   const canPostEntries = hasPermission("accounts.post_entries");
   const canManageChart = hasPermission("accounts.chart_of_accounts");
-  const canApproveDiscount = hasPermission("jobs.approve_discount");
-  // Owner rule: POS Register, Account Mapping, Bank Reconciliation and Fixed Assets
+  // Owner rule: POS Register, Bank Reconciliation and Fixed Assets
   // are hidden entirely for the accountant role. No permission key separates
   // accountant from admin/manager for these tabs (accountant holds accounts.pos,
   // settings.accounting and every other accounts.* key), so this is an explicit
   // role gate — mirrored in the Sidebar sub-item list, and enforced here so a
   // stale ?tab= URL cannot render the sections either.
-  const ACCOUNTANT_HIDDEN_TABS: string[] = ["pos", "mapping", "bankrec", "fixedassets"];
+  const ACCOUNTANT_HIDDEN_TABS: string[] = ["pos", "bankrec", "fixedassets"];
   const [activeTab, setActiveTab] = useState<
     | "ledgers"
-    | "statements"
     | "expenses"
     | "pos"
     | "cashbook"
     | "chart"
-    | "mapping"
     | "journal"
     | "reports"
     | "bankrec"
@@ -126,7 +121,6 @@ export default function AccountsPage() {
     | "subledgers"
     | "foc"
     | "returns"
-    | "discounts"
   >("ledgers");
   const activeTabHiddenForAccountant =
     activeRole === "accountant" && ACCOUNTANT_HIDDEN_TABS.includes(activeTab);
@@ -141,12 +135,10 @@ export default function AccountsPage() {
           tab &&
           [
             "ledgers",
-            "statements",
             "expenses",
             "pos",
             "cashbook",
             "chart",
-            "mapping",
             "journal",
             "reports",
             "bankrec",
@@ -154,7 +146,6 @@ export default function AccountsPage() {
             "subledgers",
             "foc",
             "returns",
-            "discounts",
           ].includes(tab)
         ) {
           setActiveTab(tab as any);
@@ -170,10 +161,6 @@ export default function AccountsPage() {
   const [partySubTab, setPartySubTab] = useState<"customers" | "care_of" | "vendors">("customers");
 
   // Data states
-  const [pendingDiscounts, setPendingDiscounts] = useState<any[]>([]);
-  const [approvedDiscounts, setApprovedDiscounts] = useState<any[]>([]);
-  const [discountLoading, setDiscountLoading] = useState(false);
-
   const [partiesData, setPartiesData] = useState<{
     customers: any[];
     careOf: any[];
@@ -346,63 +333,8 @@ export default function AccountsPage() {
   const [nextVisitDate, setNextVisitDate] = useState("");
   const [isSubmittingSettlement, setIsSubmittingSettlement] = useState(false);
 
-  // ── Quick Expense Clearance Queue ──────────────────────────────────────────
-  // Flat list of ALL pending technician expense claims (oldest first) so the
-  // accountant can clear/pay in bulk from this screen at peak time, without
-  // opening a hisaab session per job. Fed by the slim /api/jobs/expenses?queue=1
-  // payload (no receipt bodies); photos load on demand via ?receiptFor=.
-  interface QuickQueueClaim {
-    id: string;
-    jobId: string;
-    jobNumber: string;
-    customerName: string;
-    technicianId: string;
-    technicianName: string;
-    amount: number;
-    note: string;
-    category: string;
-    createdAt: string;
-    hasReceipt: boolean;
-    receiptCount: number;
-    isJobCompleted: boolean;
-    isPartial: boolean;
-    // Partial payments (OBS-1, 2026-12-02): payable figure is the
-    // REMAINING balance; amount stays the original claim total.
-    status: string;
-    paidAmount: number;
-    remainingAmount: number;
-  }
-  const [quickQueue, setQuickQueue] = useState<QuickQueueClaim[]>([]);
-  const [quickQueueLoading, setQuickQueueLoading] = useState(false);
-  const [quickQueueTruncated, setQuickQueueTruncated] = useState(false);
-  const [quickSelected, setQuickSelected] = useState<string[]>([]);
-  const [quickErrors, setQuickErrors] = useState<Record<string, string>>({});
-  const [quickAccountCode, setQuickAccountCode] = useState("");
-  const [quickNotes, setQuickNotes] = useState("");
-  const [quickPartial, setQuickPartial] = useState("");
-  const [quickProcessing, setQuickProcessing] = useState(false);
-  const [quickThumbs, setQuickThumbs] = useState<Record<string, string>>({});
-  const [quickReceiptView, setQuickReceiptView] = useState<string[] | null>(null);
-
-  const fetchQuickQueue = useCallback(async () => {
-    try {
-      setQuickQueueLoading(true);
-      const res = await fetch("/api/jobs/expenses?queue=1");
-      if (!res.ok) return;
-      const json = await res.json();
-      const rows: QuickQueueClaim[] = json.queue || [];
-      setQuickQueue(rows);
-      setQuickQueueTruncated(Boolean(json.summary?.truncated));
-      setQuickSelected((prev) => prev.filter((id) => rows.some((c) => c.id === id)));
-    } catch {
-      // keep the last good queue on screen
-    } finally {
-      setQuickQueueLoading(false);
-    }
-  }, []);
-
   // Queue-only refresh for the hisaab settlement list (1 request instead of the
-  // full tab reload) after a settlement or a bulk pay changes it.
+  // full tab reload) after a settlement changes it.
   const refreshSettlementsQueue = useCallback(async () => {
     try {
       const res = await fetch("/api/hisaab");
@@ -413,87 +345,6 @@ export default function AccountsPage() {
     }
   }, []);
 
-  async function fetchQuickReceipts(claimId: string): Promise<string[]> {
-    try {
-      const res = await fetch(`/api/jobs/expenses?receiptFor=${claimId}`);
-      if (!res.ok) return [];
-      const json = await res.json();
-      return (json.receiptUrls || []).filter(Boolean);
-    } catch {
-      return [];
-    }
-  }
-
-  async function ensureQuickThumb(claimId: string) {
-    if (quickThumbs[claimId]) return;
-    const urls = await fetchQuickReceipts(claimId);
-    if (urls[0]) setQuickThumbs((prev) => ({ ...prev, [claimId]: urls[0] }));
-  }
-
-  async function executeQuickBulk(partialAmount?: number) {
-    if (quickSelected.length === 0 || quickProcessing) return;
-    try {
-      setQuickProcessing(true);
-      setQuickErrors({});
-      const res = await fetch("/api/jobs/expenses", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "clear_claims_bulk",
-          claimIds: quickSelected,
-          disbursingAccountCode: quickAccountCode || undefined,
-          paymentNotes: quickNotes.trim(),
-          ...(partialAmount ? { amountToPay: partialAmount } : {}),
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Bulk clearance failed");
-
-      const results: Array<{ claimId: string; success: boolean; isPartial?: boolean; error?: string }> =
-        json.results || [];
-      const errors: Record<string, string> = {};
-      results
-        .filter((r) => !r.success)
-        .forEach((r) => {
-          errors[r.claimId] = r.error || "Failed";
-        });
-      setQuickErrors(errors);
-      // Refresh from the server: fully-paid rows leave the queue, and
-      // rows that became Partially Paid stay with their fresh remaining
-      // balance (instalment model, 2026-12-02) — a local filter would
-      // wrongly drop them.
-      await fetchQuickQueue();
-      setQuickPartial("");
-      setActionSuccessMsg(
-        `Quick clearance: paid ${formatCurrency(json.totalPaid || 0)} across ${json.clearedCount} claim(s)` +
-          (json.failedCount ? ` · ${json.failedCount} failed/skipped and kept in the queue.` : ".")
-      );
-      if (json.failedCount) {
-        notify.warning(
-          `Quick clearance: paid ${formatCurrency(json.totalPaid || 0)} across ${json.clearedCount} claim(s); ${json.failedCount} failed/skipped and kept in the queue.`,
-          { title: "Bulk Clearance — Partial" }
-        );
-      } else {
-        notify.success(
-          `Quick clearance: paid ${formatCurrency(json.totalPaid || 0)} across ${json.clearedCount} claim(s).`,
-          { title: "Bulk Clearance Complete" }
-        );
-      }
-      // Partial splits create remainder claims — refresh the slim queue to surface them,
-      // and refresh the settlement queue above (its per-job claim lists changed too).
-      if (results.some((r) => r.success && r.isPartial)) fetchQuickQueue();
-      refreshSettlementsQueue();
-    } catch (err: any) {
-      setActionErrorMsg(err.message);
-      notify.error(err.message);
-    } finally {
-      setQuickProcessing(false);
-    }
-  }
-
-  // Counter-offer / Modify discount modal
-  const [modifyingDiscount, setModifyingDiscount] = useState<any>(null);
-  const [modifiedDiscountAmount, setModifiedDiscountAmount] = useState("");
 
   // Drawers & Notifications
   const [showExpenseDrawer, setShowExpenseDrawer] = useState(false);
@@ -569,13 +420,6 @@ export default function AccountsPage() {
         .filter((a: any) => cashGroupId && a.parentId === cashGroupId)
         .map((a: any) => ({ id: a.id, code: a.code, name: a.name }));
 
-  // Quick-queue disbursing account: default to the first configured cash/bank account.
-  useEffect(() => {
-    if (!quickAccountCode && effectiveCashAccounts.length) {
-      setQuickAccountCode(effectiveCashAccounts[0].code);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [effectiveCashAccounts.length, quickAccountCode]);
   // Contra / allocation picker for cashbook entries: any active leaf except the cash/bank
   // accounts themselves (those are picked in the Cash / Bank Account select).
   const contraAccountOptions = chartLeafAccounts.filter((a: any) => !cashBankCodeSet.has(a.code));
@@ -629,22 +473,10 @@ export default function AccountsPage() {
         } catch (e) {
           // ignore
         }
-        // The quick clearance queue lives on this tab too — load it alongside.
-        fetchQuickQueue();
       } else if (activeTab === "expenses") {
         const res = await fetch("/api/accounts?view=expenses");
         const data = await res.json();
         if (data.expenses) setExpenses(data.expenses);
-      } else if (activeTab === "discounts") {
-        setDiscountLoading(true);
-        try {
-          const res = await fetch("/api/accounts?view=discounts");
-          const data = await res.json();
-          if (Array.isArray(data.discounts)) setPendingDiscounts(data.discounts);
-          if (Array.isArray(data.approvedDiscounts)) setApprovedDiscounts(data.approvedDiscounts);
-        } finally {
-          setDiscountLoading(false);
-        }
       } else if (activeTab === "pos") {
         const res = await fetch("/api/accounts?view=pos_sales");
         const data = await res.json();
@@ -781,102 +613,6 @@ export default function AccountsPage() {
       if (data.statement) setDetailedTechEntries(data.statement);
     } catch (e) {
       console.error("Tech statement error", e);
-    }
-  };
-
-  // 2. ACTIONS: APPROVE / REJECT DISCOUNT
-  const handleApproveDiscount = async (discount: any, overrideAmount?: number) => {
-    try {
-      const amountToApprove = overrideAmount !== undefined ? overrideAmount : discount.requestedDiscount;
-      // Technician percent/fixed requests go through the jobs approval workflow (jobs.approve_discount)
-      const res = discount.requestId
-        ? await fetch(`/api/jobs/${discount.jobId}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "approve_discount_request",
-              requestId: discount.requestId,
-              approvedAmount: overrideAmount !== undefined ? overrideAmount : undefined,
-            }),
-          })
-        : await fetch("/api/accounts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "approve_item_discount",
-          jobId: discount.jobId,
-          itemId: discount.itemId,
-          discountAmount: amountToApprove,
-          accountantName: currentActor,
-        }),
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "Approval failed");
-      }
-
-      realtimeSync.publish("DISCOUNT_GRANTED", {
-        actor: currentActor,
-        message: `Accountant approved PKR ${amountToApprove} discount on Job #${discount.jobNumber}`,
-        jobId: discount.jobId,
-        payload: {
-          itemId: discount.itemId,
-          amount: amountToApprove,
-        },
-      });
-
-      setActionSuccessMsg(`Approved discount of PKR ${amountToApprove} for ${discount.customerName} on Job #${discount.jobNumber}.`);
-      notify.success(`Approved discount of PKR ${amountToApprove} for ${discount.customerName} on Job #${discount.jobNumber}.`);
-      setModifyingDiscount(null);
-      loadData();
-    } catch (e: any) {
-      setActionErrorMsg(e.message);
-      notify.error(e.message);
-    }
-  };
-
-  const handleRejectDiscount = async (discount: any) => {
-    try {
-      const res = discount.requestId
-        ? await fetch(`/api/jobs/${discount.jobId}`, {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "reject_discount_request",
-              requestId: discount.requestId,
-              note: "Discount declined by accounting department",
-            }),
-          })
-        : await fetch("/api/accounts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "reject_item_discount",
-          jobId: discount.jobId,
-          itemId: discount.itemId,
-          reason: "Discount declined by accounting department",
-          accountantName: currentActor,
-        }),
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "Rejection failed");
-      }
-
-      realtimeSync.publish("JOB_UPDATED", {
-        actor: currentActor,
-        jobId: discount.jobId,
-        message: `Discount request declined on Job #${discount.jobNumber}`,
-      });
-
-      setActionSuccessMsg(`Discount request declined on Job #${discount.jobNumber}.`);
-      notify.success(`Discount request declined on Job #${discount.jobNumber}.`);
-      loadData();
-    } catch (e: any) {
-      setActionErrorMsg(e.message);
-      notify.error(e.message);
     }
   };
 
@@ -1336,14 +1072,12 @@ export default function AccountsPage() {
       notify.success(`Settlement clearance recorded successfully for Job ${settlementJob.jobNumber}.`);
       // No full tab reload: a finalized job leaves the queue locally right away;
       // otherwise refresh ONLY the settlement queue feed (1 request) so the row's
-      // claim states are exact. The quick clearance queue below may also have
-      // changed (this job's claims were paid/accrued) — refresh it too (slim).
+      // claim states are exact.
       if (syncAndLockJob) {
         setPendingSettlements((prev) => prev.filter((j: any) => j.id !== settlementJob.id));
       } else {
         refreshSettlementsQueue();
       }
-      fetchQuickQueue();
       setSettlementJob(null);
     } catch (e: any) {
       notify.error(e.message);
@@ -1488,196 +1222,7 @@ export default function AccountsPage() {
 
 
       {/* ========================================================================= */}
-      {/* TAB 1: PENDING TECHNICIAN DISCOUNT APPROVALS QUEUE */}
-      {/* ========================================================================= */}
-      {(activeTab as string) === "discounts" && (
-        <div className="space-y-4">
-          <div className="p-4 bg-amber-50/80 border border-amber-200 rounded-xl flex items-start gap-3">
-            <Percent className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
-            <div className="text-xs text-amber-950">
-              <p className="font-bold text-sm">Technician On-Site Discount Requests Queue</p>
-              <p className="text-amber-800 mt-0.5 leading-relaxed">
-                When technicians in the field negotiate price concessions with clients and tap <strong>"Ask Discount"</strong> on their mobile app, requests queue here.
-                Approving automatically reduces the line item rate, updates the job invoice, posts to the audit log, and pushes a real-time notification to the technician's phone.
-              </p>
-            </div>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  Pending Discount Requests
-                </h3>
-                <span className="text-[11px] font-mono font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
-                  {pendingDiscounts.length} Pending
-                </span>
-              </div>
-              <button
-                onClick={loadData}
-                className="text-xs text-[#0D7A5F] hover:underline flex items-center gap-1 font-semibold"
-              >
-                <RefreshCw className="w-3 h-3" /> Refresh
-              </button>
-            </div>
-
-            {pendingDiscounts.length === 0 ? (
-              <div className="p-12 text-center text-xs text-[#71717A]">
-                <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-                <p className="font-bold text-sm text-[#18181B]">No pending discount requests</p>
-                <p className="text-[#71717A] mt-1">All field pricing is currently approved and aligned with standard price lists.</p>
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
-                      <th className="py-2.5 px-4">Job & Customer</th>
-                      <th className="py-2.5 px-4">Technician</th>
-                      <th className="py-2.5 px-4">Line Item Scope</th>
-                      <th className="py-2.5 px-4 text-right">Current Rate</th>
-                      <th className="py-2.5 px-4 text-right">Discount Requested</th>
-                      <th className="py-2.5 px-4 text-right">Proposed Rate</th>
-                      <th className="py-2.5 px-4">Reason / Notes</th>
-                      <th className="py-2.5 px-4 text-right">Decisions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {pendingDiscounts.map((disc, idx) => (
-                      <tr key={idx} className="hover:bg-[#FAFAFA] transition">
-                        <td className="py-3 px-4">
-                          <span className="font-mono font-bold text-[#0D7A5F] block">
-                            {disc.jobNumber}
-                          </span>
-                          <span className="font-medium text-[#18181B] block">
-                            {disc.customerName}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4">
-                          <span className="font-bold text-[#18181B] block">{disc.technicianName}</span>
-                          <span className="text-[10px] text-[#71717A] font-mono">{disc.technicianPhone}</span>
-                        </td>
-                        <td className="py-3 px-4">
-                          <span className="font-medium text-[#18181B]">{disc.itemDescription}</span>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono text-[#71717A]">
-                          {formatCurrency(disc.currentRate)}
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          <span className="font-mono font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">
-                            -{formatCurrency(disc.requestedDiscount)} ({disc.discountPercent}%)
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono font-bold text-[#0D7A5F]">
-                          {formatCurrency(disc.proposedRate)}
-                        </td>
-                        <td className="py-3 px-4 text-[#52525B] max-w-xs">
-                          <span className="italic">"{disc.reason}"</span>
-                        </td>
-                        <td className="py-3 px-4 text-right">
-                          {canApproveDiscount ? (
-                            <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleApproveDiscount(disc)}
-                                className="px-2.5 py-1.5 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-[11px] inline-flex items-center gap-1 transition shadow-xs"
-                              >
-                                <Check className="w-3 h-3" /> Approve
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setModifyingDiscount(disc);
-                                  setModifiedDiscountAmount(String(disc.requestedDiscount));
-                                }}
-                                className="px-2 py-1.5 bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#18181B] rounded-lg font-bold text-[11px] transition"
-                              >
-                                Counter
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleRejectDiscount(disc)}
-                                className="px-2 py-1.5 text-rose-600 hover:bg-rose-50 rounded-lg font-bold text-[11px] transition"
-                              >
-                                Reject
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="text-[11px] text-[#71717A]">Awaiting a discount approver</span>
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          {/* The Discount List: jobs whose discount requests were APPROVED.
-              Until now approval removed a job from the pending queue and it
-              landed nowhere; this list is where discounted jobs live. */}
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center gap-2">
-              <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                Discount List — Approved Discounts
-              </h3>
-              <span className="text-[11px] font-mono font-bold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">
-                {approvedDiscounts.length} Approved
-              </span>
-            </div>
-            {approvedDiscounts.length === 0 ? (
-              <div className="p-8 text-center text-xs text-[#71717A]">
-                No discounts have been approved yet.
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
-                      <th className="py-2.5 px-4">Job & Customer</th>
-                      <th className="py-2.5 px-4">Technician</th>
-                      <th className="py-2.5 px-4 text-right">Discount Approved</th>
-                      <th className="py-2.5 px-4">Reason</th>
-                      <th className="py-2.5 px-4">Approved By</th>
-                      <th className="py-2.5 px-4">Job Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {approvedDiscounts.map((disc) => (
-                      <tr key={disc.requestId} className="hover:bg-[#FAFAFA] transition">
-                        <td className="py-3 px-4">
-                          <span className="font-mono font-bold text-[#0D7A5F] block">{disc.jobNumber}</span>
-                          <span className="font-medium text-[#18181B] block">{disc.customerName}</span>
-                        </td>
-                        <td className="py-3 px-4 font-bold text-[#18181B]">{disc.technicianName}</td>
-                        <td className="py-3 px-4 text-right">
-                          <span className="font-mono font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                            -{formatCurrency(disc.approvedAmount)}
-                          </span>
-                        </td>
-                        <td className="py-3 px-4 text-[#52525B] max-w-xs">
-                          <span className="italic">"{disc.reason}"</span>
-                        </td>
-                        <td className="py-3 px-4 text-[#52525B]">{disc.decidedBy || "—"}</td>
-                        <td className="py-3 px-4 text-[#52525B]">{disc.jobStatus}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
       {/* TAB 2: PARTY LEDGERS (Customers, Technicians, Vendors) */}
-      {/* ========================================================================= */}
-      {/* STATEMENTS OF ACCOUNT: ALL PARTY LEDGERS, AGING, PRINT & PDF */}
-      {/* ========================================================================= */}
-      {activeTab === "statements" && <StatementOfAccountsTab />}
-
       {/* ========================================================================= */}
       {activeTab === "ledgers" && (
         <div className="space-y-5">
@@ -2003,260 +1548,6 @@ export default function AccountsPage() {
               </div>
             </div>
           )}
-          {/* ── QUICK EXPENSE CLEARANCE QUEUE (bulk pay, peak-time) ─────────────
-              Flat list of every pending technician claim, oldest first. The hisaab
-              session above settles a job's collection; this queue pays the claims
-              themselves in one request when the counter is busy. */}
-          <div className="bg-white rounded-xl border border-amber-200 shadow-xs overflow-hidden ring-1 ring-amber-100 mt-4">
-            <div className="px-5 py-3.5 bg-[#FFFBEB] border-b border-amber-200/80 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
-              <div>
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
-                  <Receipt className="w-4 h-4 text-amber-700" />
-                  Quick Expense Clearance — Pending Technician Claims
-                  <span className="text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full normal-case tracking-normal">
-                    {quickQueue.length} pending · {formatCurrency(quickQueue.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0))} remaining
-                  </span>
-                </h3>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  All outstanding claims across all dates, oldest first. Tick and pay in one go — each claim posts its own balanced GL journal.
-                  {quickQueueTruncated && (
-                    <span className="text-amber-800 font-semibold"> Showing the oldest 500 — clear some to reveal the rest.</span>
-                  )}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={fetchQuickQueue}
-                disabled={quickQueueLoading}
-                className="h-8 px-3 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shrink-0"
-              >
-                <RefreshCw className={cn("w-3.5 h-3.5 text-[#0D7A5F]", quickQueueLoading && "animate-spin")} />
-                Refresh
-              </button>
-            </div>
-
-            {/* Bulk bar */}
-            <div className="px-5 py-3 bg-white border-b border-[#E4E4E7] flex flex-col xl:flex-row xl:items-center gap-3">
-              <div className="text-xs text-[#52525B] font-medium">
-                Selected:{" "}
-                <strong className="text-[#0D7A5F]">
-                  {quickQueue.filter((c) => quickSelected.includes(c.id)).length}
-                </strong>{" "}
-                ·{" "}
-                <strong className="font-mono text-[#0D7A5F]">
-                  {formatCurrency(
-                    quickQueue
-                      .filter((c) => quickSelected.includes(c.id))
-                      .reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0)
-                  )}
-                </strong>
-              </div>
-              <div className="flex items-center gap-2 flex-wrap xl:ml-auto">
-                <select
-                  value={quickAccountCode}
-                  onChange={(e) => setQuickAccountCode(e.target.value)}
-                  className="bg-[#F4F4F5] px-2.5 py-2 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
-                  title="Disbursing account"
-                >
-                  {effectiveCashAccounts.map((acc: any) => (
-                    <option key={acc.code} value={acc.code}>
-                      {acc.code} — {acc.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={quickNotes}
-                  onChange={(e) => setQuickNotes(e.target.value)}
-                  placeholder="Voucher ref (optional)"
-                  className="px-2.5 py-2 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none w-40"
-                />
-                <input
-                  type="number"
-                  min="1"
-                  value={quickPartial}
-                  onChange={(e) => setQuickPartial(e.target.value)}
-                  placeholder="Partial amount (optional)"
-                  className="px-2.5 py-2 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] text-xs font-mono focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none w-40"
-                  title="Leave blank to pay the full selected total; a smaller amount is allocated oldest-first"
-                />
-                {canPostEntries ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={quickSelected.length === 0 || quickProcessing}
-                      onClick={() => executeQuickBulk()}
-                      className="px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-40 text-white rounded-lg text-xs font-bold transition shadow-xs inline-flex items-center gap-1.5"
-                    >
-                      <Wallet className="w-3.5 h-3.5" />
-                      {quickProcessing ? "Paying..." : "Pay Selected"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={
-                        quickSelected.length === 0 ||
-                        quickProcessing ||
-                        !quickPartial ||
-                        !Number(quickPartial) ||
-                        Number(quickPartial) <= 0
-                      }
-                      onClick={() => executeQuickBulk(Number(quickPartial))}
-                      className="px-3.5 py-2 bg-white hover:bg-[#F4F4F5] disabled:opacity-40 text-zinc-800 border border-[#0D7A5F] rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
-                      title="Disburse the partial amount across the selected claims, oldest first"
-                    >
-                      <Check className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                      Clear Partial
-                    </button>
-                  </>
-                ) : (
-                  <span className="text-[11px] text-[#71717A] italic">
-                    Your role can view the queue but cannot post payments.
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {quickQueueLoading && quickQueue.length === 0 ? (
-              <div className="p-10 text-center text-xs text-[#71717A]">Loading pending claims...</div>
-            ) : quickQueue.length === 0 ? (
-              <div className="p-10 text-center space-y-1.5">
-                <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
-                <p className="text-xs font-bold text-[#18181B]">No pending technician claims — all clear.</p>
-              </div>
-            ) : (
-              <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="sticky top-0 z-10">
-                    <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
-                      <th className="py-2.5 px-3 w-10">
-                        <input
-                          type="checkbox"
-                          checked={
-                            quickQueue.filter((c) => c.isJobCompleted).length > 0 &&
-                            quickQueue
-                              .filter((c) => c.isJobCompleted)
-                              .every((c) => quickSelected.includes(c.id))
-                          }
-                          onChange={(e) => {
-                            const selectableIds = quickQueue
-                              .filter((c) => c.isJobCompleted)
-                              .map((c) => c.id);
-                            setQuickSelected((prev) =>
-                              e.target.checked
-                                ? [...new Set([...prev, ...selectableIds])]
-                                : prev.filter((id) => !selectableIds.includes(id))
-                            );
-                          }}
-                          className="w-4 h-4 rounded accent-[#0D7A5F]"
-                          title="Select all clearable claims"
-                        />
-                      </th>
-                      <th className="py-2.5 px-3">Logged</th>
-                      <th className="py-2.5 px-3">Technician</th>
-                      <th className="py-2.5 px-3">Work Order</th>
-                      <th className="py-2.5 px-3">Category</th>
-                      <th className="py-2.5 px-3">Description</th>
-                      <th className="py-2.5 px-3 text-center">Receipt</th>
-                      <th className="py-2.5 px-3 text-right">Amount</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {quickQueue.map((claim) => {
-                      const checked = quickSelected.includes(claim.id);
-                      return (
-                        <tr key={claim.id} className={cn("transition", checked ? "bg-emerald-50/60" : "hover:bg-[#FAFAFA]")}>
-                          <td className="py-2 px-3">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              disabled={!claim.isJobCompleted}
-                              onChange={(e) =>
-                                setQuickSelected((prev) =>
-                                  e.target.checked
-                                    ? [...new Set([...prev, claim.id])]
-                                    : prev.filter((id) => id !== claim.id)
-                                )
-                              }
-                              className="w-4 h-4 rounded accent-[#0D7A5F] disabled:opacity-30"
-                              title={claim.isJobCompleted ? "Select claim" : "Job not completed yet — cannot clear"}
-                            />
-                          </td>
-                          <td className="py-2 px-3 whitespace-nowrap text-[#52525B]">
-                            {formatDateTime(claim.createdAt)}
-                            {claim.status === "partially_paid" ? (
-                              <span className="block text-[10px] font-bold text-blue-700">Partially Paid</span>
-                            ) : claim.isPartial ? (
-                              <span className="block text-[10px] font-bold text-blue-700">Instalment remainder</span>
-                            ) : null}
-                          </td>
-                          <td className="py-2 px-3 font-semibold text-zinc-900 whitespace-nowrap">{claim.technicianName}</td>
-                          <td className="py-2 px-3">
-                            <span className="font-mono font-bold text-[#0D7A5F]">{claim.jobNumber}</span>
-                            <span className="block text-[10px] text-zinc-500 truncate max-w-[150px]">{claim.customerName}</span>
-                            {!claim.isJobCompleted && (
-                              <span className="inline-flex items-center gap-1 mt-0.5 text-[9px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-full">
-                                Job incomplete
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3">
-                            <span className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-800 font-semibold text-[11px] border border-zinc-200">
-                              {claim.category}
-                            </span>
-                          </td>
-                          <td className="py-2 px-3 max-w-[300px]">
-                            <p className="font-medium text-zinc-900 leading-snug line-clamp-2">{claim.note}</p>
-                            {quickErrors[claim.id] && (
-                              <p className="text-[10px] font-semibold text-rose-700 mt-0.5 flex items-center gap-1">
-                                <AlertTriangle className="w-3 h-3 shrink-0" /> {quickErrors[claim.id]}
-                              </p>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-center">
-                            {claim.hasReceipt ? (
-                              <button
-                                type="button"
-                                onMouseEnter={() => ensureQuickThumb(claim.id)}
-                                onFocus={() => ensureQuickThumb(claim.id)}
-                                onClick={async () => {
-                                  const urls = await fetchQuickReceipts(claim.id);
-                                  if (urls.length > 0) setQuickReceiptView(urls);
-                                }}
-                                className="inline-flex items-center justify-center w-10 h-10 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 overflow-hidden transition"
-                                title={`View receipt photo${claim.receiptCount > 1 ? `s (${claim.receiptCount})` : ""}`}
-                              >
-                                {quickThumbs[claim.id] ? (
-                                  // eslint-disable-next-line @next/next/no-img-element
-                                  <img src={quickThumbs[claim.id]} alt="Receipt" className="w-full h-full object-cover" />
-                                ) : (
-                                  <Receipt className="w-4 h-4 text-emerald-700" />
-                                )}
-                              </button>
-                            ) : (
-                              <span className="text-[#A1A1AA] text-[10px] italic">None</span>
-                            )}
-                          </td>
-                          <td className="py-2 px-3 text-right font-mono font-bold text-zinc-900 text-sm whitespace-nowrap">
-                            {claim.status === "partially_paid" ? (
-                              <>
-                                {formatCurrency(claim.remainingAmount)}
-                                <span className="block text-[10px] font-semibold text-[#71717A]">
-                                  of {formatCurrency(claim.amount)} · paid {formatCurrency(claim.paidAmount)}
-                                </span>
-                              </>
-                            ) : (
-                              formatCurrency(claim.amount)
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
           {/* ── FIELD SETTLEMENTS (hisaab sessions) ─────────────────────────────
               Jobs whose field work is finished, settled with the technician in
               one session: confirm the customer collection, clear the job's
@@ -2318,14 +1609,42 @@ export default function AccountsPage() {
                       const fieldReported = (job.hisaabSettlements || []).some(
                         (h: any) => h.status === "field_reported"
                       );
+                      // Leftover-stock block (client rule 2026-12-02, owner
+                      // masking request 2026-12-04): a job whose technician
+                      // still holds unreturned stock must LOOK locked here —
+                      // dimmed row + reason — instead of the accountant only
+                      // finding out inside the session. The session itself
+                      // stays openable (cash collection + stock return are
+                      // recorded there); the modal locks the claim controls.
+                      const jobStockBlocked = Boolean(job.stockClearance?.blocked);
+                      const jobStockOutstanding = job.stockClearance?.outstanding || [];
                       return (
-                        <tr key={job.id} className="hover:bg-[#FAFAFA] transition">
+                        <tr
+                          key={job.id}
+                          className={
+                            jobStockBlocked
+                              ? "bg-rose-50/40 opacity-60 transition"
+                              : "hover:bg-[#FAFAFA] transition"
+                          }
+                        >
                           <td className="py-2 px-3">
                             <span className="font-mono font-bold text-[#0D7A5F]">{job.jobNumber}</span>
                             {fieldReported && (
                               <span className="block mt-0.5">
                                 <span className="inline-flex items-center gap-1 text-[9px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded-full">
                                   Field reported
+                                </span>
+                              </span>
+                            )}
+                            {jobStockBlocked && (
+                              <span className="block mt-0.5">
+                                <span
+                                  className="inline-flex items-center gap-1 text-[9px] font-bold text-rose-800 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-full"
+                                  title={`Stock not returned to store — clearance locked: ${jobStockOutstanding
+                                    .map((o: any) => `${o.description} (${o.qty})`)
+                                    .join(", ")}`}
+                                >
+                                  <Lock className="w-2.5 h-2.5" /> Stock not returned — clearance locked
                                 </span>
                               </span>
                             )}
@@ -2380,36 +1699,6 @@ export default function AccountsPage() {
               </div>
             )}
           </div>
-
-          {/* Quick-queue receipt viewer */}
-          {quickReceiptView && (
-            <div
-              className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-              role="dialog"
-              aria-modal="true"
-              onClick={() => setQuickReceiptView(null)}
-            >
-              <div
-                className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-4 space-y-3"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold text-[#18181B]">Expense Receipt Proof</h3>
-                  <button
-                    type="button"
-                    onClick={() => setQuickReceiptView(null)}
-                    className="text-[#71717A] hover:text-[#18181B] p-1 rounded-md hover:bg-[#F4F4F5]"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                {quickReceiptView.map((url, i) => (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img key={i} src={url} alt={`Receipt ${i + 1}`} className="w-full rounded-lg border border-[#E4E4E7]" />
-                ))}
-              </div>
-            </div>
-          )}
         </div>
       )}
 
@@ -3457,30 +2746,6 @@ export default function AccountsPage() {
         </div>
       )}
 
-      {/* TAB: ACCOUNT MAPPING SETTINGS */}
-      {activeTab === "mapping" && !activeTabHiddenForAccountant && (
-        <div className="space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-gradient-to-r from-emerald-950 via-[#18181B] to-[#18181B] border border-emerald-800/40 rounded-xl text-white shadow-xs">
-            <div className="flex items-center gap-3">
-              <div className="w-8 h-8 rounded-lg bg-emerald-500/20 text-emerald-300 flex items-center justify-center shrink-0">
-                <Sliders className="w-4 h-4" />
-              </div>
-              <div>
-                <p className="text-xs font-bold">Consolidated Accounting Settings Available</p>
-                <p className="text-[11px] text-zinc-400">Manage 4-Level Chart of Accounts, system protections, deactivation guards, and transaction mappings in one place.</p>
-              </div>
-            </div>
-            <Link
-              href="/settings/accounting"
-              className="px-3 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-black rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition shrink-0 self-start sm:self-auto"
-            >
-              Open Settings <ArrowRight className="w-3.5 h-3.5" />
-            </Link>
-          </div>
-          <AccountMappingTab />
-        </div>
-      )}
-
       {/* ========================================================================= */}
       {/* TAB 7: GENERAL JOURNAL & MANUAL BALANCED POSTINGS */}
       {/* ========================================================================= */}
@@ -4478,60 +3743,6 @@ export default function AccountsPage() {
       )}
 
       {/* ========================================================================= */}
-      {/* MODAL: COUNTER-OFFER / MODIFY DISCOUNT */}
-      {/* ========================================================================= */}
-      {modifyingDiscount && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-3.5 shadow-2xl border border-[#E4E4E7] text-xs">
-            <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
-              <h3 className="text-sm font-bold text-[#18181B]">Counter-Offer / Adjust Discount</h3>
-              <button onClick={() => setModifyingDiscount(null)} className="text-[#71717A]">
-                ✕
-              </button>
-            </div>
-
-            <div className="space-y-2">
-              <p className="text-[#71717A]">
-                Tech requested: <strong>PKR {modifyingDiscount.requestedDiscount}</strong> on{" "}
-                <strong>{modifyingDiscount.itemDescription}</strong>.
-              </p>
-              <div>
-                <label className="text-xs font-semibold text-[#71717A] block mb-1">
-                  Approved Discount Amount *
-                </label>
-                <input
-                  type="number"
-                  min="1"
-                  max={modifyingDiscount.currentRate}
-                  value={modifiedDiscountAmount}
-                  onChange={(e) => setModifiedDiscountAmount(e.target.value)}
-                  className="w-full bg-white p-2 rounded-lg border border-[#D4D4D8] font-mono font-bold text-sm"
-                  required
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
-                <button
-                  type="button"
-                  onClick={() => setModifyingDiscount(null)}
-                  className="px-3 py-1.5 text-xs text-[#71717A]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleApproveDiscount(modifyingDiscount, Number(modifiedDiscountAmount))}
-                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs"
-                >
-                  Approve Adjusted Amount
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ========================================================================= */}
       {/* MODAL: MANUAL BALANCED JOURNAL ENTRY BUILDER */}
       {/* ========================================================================= */}
       {showManualJournalModal && (
@@ -4926,7 +4137,11 @@ export default function AccountsPage() {
                             return (
                             <label
                               key={claim.id}
-                              className="flex items-center justify-between gap-2 p-2.5 bg-white rounded-lg border border-[#E4E4E7] text-xs cursor-pointer"
+                              className={`flex items-center justify-between gap-2 p-2.5 bg-white rounded-lg border border-[#E4E4E7] text-xs ${
+                                settlementJob.stockClearance?.blocked
+                                  ? "opacity-60 cursor-not-allowed"
+                                  : "cursor-pointer"
+                              }`}
                             >
                               <div className="flex items-center gap-2 min-w-0">
                                 <input
