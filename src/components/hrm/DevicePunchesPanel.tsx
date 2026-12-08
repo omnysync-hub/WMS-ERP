@@ -55,6 +55,117 @@ type UnmappedCode = { empCode: string; employeeName: string | null };
 
 type EmployeeOption = { id: string; name: string; department?: string | null; designation?: string | null };
 
+/**
+ * Searchable employee picker for the unmapped-code rows. Replaces the old
+ * plain <select>: HR types to filter the roster by name, department or
+ * designation instead of scrolling one long dropdown. A pick is reported
+ * through onChange with the chosen employee; onChange(null) fires when the
+ * typed text no longer matches the current selection (pick cleared).
+ */
+function EmployeeCombobox({
+  employees,
+  value,
+  onChange,
+}: {
+  employees: EmployeeOption[];
+  value: string;
+  onChange: (emp: EmployeeOption | null) => void;
+}) {
+  const [text, setText] = useState("");
+  const [open, setOpen] = useState(false);
+  const [highlight, setHighlight] = useState(0);
+
+  const selected = employees.find((emp) => emp.id === value) || null;
+
+  const filtered = React.useMemo(() => {
+    const q = text.trim().toLowerCase();
+    if (!q) return employees;
+    return employees.filter((emp) =>
+      [emp.name, emp.department || "", emp.designation || ""]
+        .join(" ")
+        .toLowerCase()
+        .includes(q),
+    );
+  }, [employees, text]);
+
+  const pick = (emp: EmployeeOption) => {
+    onChange(emp);
+    setText(emp.name);
+    setOpen(false);
+  };
+
+  return (
+    <div className="relative min-w-56">
+      <input
+        type="text"
+        value={open ? text : selected ? selected.name : text}
+        placeholder="Select ERP employee…"
+        aria-label="Search ERP employee"
+        onFocus={() => {
+          setText(selected ? selected.name : text);
+          setHighlight(0);
+          setOpen(true);
+        }}
+        onChange={(e) => {
+          const v = e.target.value;
+          setText(v);
+          setHighlight(0);
+          setOpen(true);
+          if (selected && v !== selected.name) onChange(null);
+        }}
+        onBlur={() => setOpen(false)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setOpen(true);
+            setHighlight((h) => Math.min(h + 1, Math.max(filtered.length - 1, 0)));
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setHighlight((h) => Math.max(h - 1, 0));
+          } else if (e.key === "Enter") {
+            if (open && filtered[highlight]) {
+              e.preventDefault();
+              pick(filtered[highlight]);
+            }
+          } else if (e.key === "Escape") {
+            setOpen(false);
+          }
+        }}
+        className="h-8 px-2 rounded-lg border border-[#D4D4D8] bg-white text-xs text-[#18181B] w-full"
+      />
+      {open && (
+        <ul className="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-lg border border-[#D4D4D8] bg-white shadow-lg py-1">
+          {filtered.length === 0 ? (
+            <li className="px-2 py-1.5 text-xs text-[#71717A]">No employees match.</li>
+          ) : (
+            filtered.map((emp, i) => (
+              <li
+                key={emp.id}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  pick(emp);
+                }}
+                onMouseEnter={() => setHighlight(i)}
+                className={`px-2 py-1.5 text-xs cursor-pointer text-[#18181B] ${
+                  i === highlight ? "bg-[#F4F4F5]" : ""
+                }`}
+              >
+                {emp.name}
+                {emp.department || emp.designation ? (
+                  <span className="text-[#71717A]">
+                    {" — "}
+                    {[emp.department, emp.designation].filter(Boolean).join(" · ")}
+                  </span>
+                ) : null}
+              </li>
+            ))
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export default function DevicePunchesPanel() {
   const [punches, setPunches] = useState<DevicePunchRow[]>([]);
   const [total, setTotal] = useState(0);
@@ -189,21 +300,16 @@ export default function DevicePunchesPanel() {
                       : ""}
                   </p>
                 </div>
-                <select
+                <EmployeeCombobox
+                  employees={employees}
                   value={pickerByCode[code.empCode] || ""}
-                  onChange={(e) =>
-                    setPickerByCode((prev) => ({ ...prev, [code.empCode]: e.target.value }))
+                  onChange={(emp) =>
+                    setPickerByCode((prev) => ({
+                      ...prev,
+                      [code.empCode]: emp ? emp.id : "",
+                    }))
                   }
-                  className="h-8 px-2 rounded-lg border border-[#D4D4D8] bg-white text-xs text-[#18181B] min-w-56"
-                >
-                  <option value="">Select ERP employee…</option>
-                  {employees.map((emp) => (
-                    <option key={emp.id} value={emp.id}>
-                      {emp.name}
-                      {emp.department ? ` — ${emp.department}` : ""}
-                    </option>
-                  ))}
-                </select>
+                />
                 <button
                   type="button"
                   disabled={savingCode === code.empCode}
