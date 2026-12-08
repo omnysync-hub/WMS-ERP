@@ -134,7 +134,7 @@ function EmployeeCombobox({
         className="h-8 px-2 rounded-lg border border-[#D4D4D8] bg-white text-xs text-[#18181B] w-full"
       />
       {open && (
-        <ul className="absolute z-20 mt-1 max-h-56 w-full overflow-auto rounded-lg border border-[#D4D4D8] bg-white shadow-lg py-1">
+        <ul className="absolute left-0 right-0 top-full z-50 mt-1 max-h-56 w-full overflow-auto rounded-lg border border-[#D4D4D8] bg-white shadow-lg py-1">
           {filtered.length === 0 ? (
             <li className="px-2 py-1.5 text-xs text-[#71717A]">No employees match.</li>
           ) : (
