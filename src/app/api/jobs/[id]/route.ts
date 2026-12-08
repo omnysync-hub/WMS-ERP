@@ -233,8 +233,13 @@ const TECH_OWNED_ACTIONS = new Set([
 
 // Client-supplied idempotency (FIX-ALL #7): the money/stock actions of
 // this route honour an Idempotency-Key header — a replay returns the
-// original result instead of paying / issuing twice.
+// original result instead of paying / issuing twice. Extended by the
+// 2026-12-08 app audit (E1) to every technician field action: the app
+// sends a stable key per submit (and re-sends the stored key when its
+// offline queue drains), so a retried complete / usage save / service
+// add / discount or rate request can never apply twice.
 const IDEMPOTENT_JOB_ACTIONS = new Set([
+  ...TECH_OWNED_ACTIONS,
   "clear_expense",
   "clear_job_expenses",
   "record_technician_cash_handover",

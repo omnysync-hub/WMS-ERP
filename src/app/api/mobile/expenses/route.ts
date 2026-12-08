@@ -6,6 +6,7 @@ import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { validateReceiptUrl, validateReceiptPhotos } from "@/lib/receiptUrl";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
+import { withClientIdempotency } from "@/lib/idempotency";
 
 const EXPENSE_CATEGORIES = [
   "Food",
@@ -37,7 +38,17 @@ function pakistanDayRange(dateText?: unknown) {
   return { value, start, end };
 }
 
+// Client-supplied idempotency (app audit E1, 2026-12-08): the field app
+// sends a stable Idempotency-Key per expense row and re-sends the stored
+// key when its offline queue drains — a replay returns the original
+// result instead of filing the claim twice.
 export async function POST(req: NextRequest) {
+  return withClientIdempotency(req, "POST /api/mobile/expenses", null, () =>
+    postMobileExpense(req)
+  );
+}
+
+async function postMobileExpense(req: NextRequest) {
   const gate = await requireJobsPermission(req, "jobs.expense_claim");
   if (gate.error) return gate.error;
 

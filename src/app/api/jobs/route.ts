@@ -6,8 +6,6 @@ import { JobsService } from "@/lib/services/JobsService";
 import { AuditService } from "@/lib/services/AuditService";
 import { createCareOfParty } from "@/lib/careOfLedger";
 import { generateJobNumber } from "@/lib/sequenceUtils";
-import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
-import { pktDateString } from "@/lib/pktTime";
 
 export async function GET(req: NextRequest) {
   try {
@@ -71,10 +69,42 @@ export async function GET(req: NextRequest) {
     // GET /api/jobs/[id], which the app's detail screen already uses.
     // expenseClaims is deliberately kept: the app's Expenses tab reads
     // claims straight off the list payload and has no other data source.
+    // Items and claims are field-whitelisted too (app audit E2,
+    // 2026-12-08): a claim's receiptUrls array duplicates every receipt
+    // photo (the primary is already in receiptUrl) as base64 data-URLs,
+    // which multiplied the list payload on every poll — the list keeps
+    // the primary photo only; the full set stays on the job detail and
+    // the ERP's B4 gallery endpoints. Office-only claim bookkeeping
+    // (approvals, void and accrual stamps) is not selected either.
     // Supports limit + cursor pagination and updatedSince. NOTE: Job has
     // no updatedAt column in the schema, so updatedSince filters on
     // createdAt (the closest durable timestamp) rather than failing.
     if (searchParams.get("view") === "mobile") {
+      const LITE_ITEM_SELECT = {
+        id: true,
+        jobId: true,
+        description: true,
+        quantityPlanned: true,
+        quantityActual: true,
+        unitRate: true,
+      } as const;
+      const LITE_CLAIM_SELECT = {
+        id: true,
+        jobId: true,
+        technicianId: true,
+        amount: true,
+        note: true,
+        category: true,
+        allocationGroupId: true,
+        receiptUrl: true,
+        status: true,
+        paidAt: true,
+        paidAmount: true,
+        lateAdjustment: true,
+        source: true,
+        expenseDate: true,
+        createdAt: true,
+      } as const;
       const rawLimit = parseInt(searchParams.get("limit") || "200", 10);
       const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 200, 1), 500);
       const cursor = searchParams.get("cursor");
@@ -143,8 +173,8 @@ export async function GET(req: NextRequest) {
               technician: { select: { id: true, name: true, phone: true } },
             },
           },
-          items: true,
-          expenseClaims: true,
+          items: { select: LITE_ITEM_SELECT },
+          expenseClaims: { select: LITE_CLAIM_SELECT },
         },
         take: limit + 1,
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
@@ -159,24 +189,19 @@ export async function GET(req: NextRequest) {
       // with jobId NULL, so it is not nested under any job above. Serve
       // those claims flat, scoped to the listed technician, so the
       // app's Expenses tab can show them next to the job-nested ones.
-      // First run the scoped auto-expense sync for this technician
-      // (today + yesterday PKT) so the rows materialise on this read —
-      // his job set may have changed since the last queue/attendance
-      // trigger. The sync never throws.
+      // This read no longer materialises the rows itself (app audit E3,
+      // 2026-12-08): the two scoped auto-expense sync passes that ran
+      // here made every phone's 30s poll pay write work on the server.
+      // Materialisation stays with the attendance / expense triggers
+      // that already run the same sync, so a claim can appear one
+      // trigger later than before — never lost, just not forced by a
+      // list read.
       let unallocatedExpenseClaims: unknown[] = [];
       if (technicianId) {
         try {
-          const now = new Date();
-          await AutoExpenseService.syncAutoExpensesForEmployeeDay(
-            technicianId,
-            pktDateString(now)
-          );
-          await AutoExpenseService.syncAutoExpensesForEmployeeDay(
-            technicianId,
-            pktDateString(new Date(now.getTime() - 24 * 60 * 60 * 1000))
-          );
           unallocatedExpenseClaims = await prisma.jobExpenseClaim.findMany({
             where: { technicianId, jobId: null },
+            select: LITE_CLAIM_SELECT,
             orderBy: { createdAt: "desc" },
             take: 50,
           });

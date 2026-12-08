@@ -3,8 +3,23 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
+import { withClientIdempotency } from "@/lib/idempotency";
 
+// Client-supplied idempotency (app audit E1, 2026-12-08): the field app
+// sends a stable Idempotency-Key per return submit and re-sends the
+// stored key when its offline queue drains — a replay returns the
+// original result instead of recording the return twice.
 export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  const { id } = await context.params;
+  return withClientIdempotency(req, `POST /api/jobs/${id}/stock-return`, null, () =>
+    postStockReturn(req, context)
+  );
+}
+
+async function postStockReturn(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
