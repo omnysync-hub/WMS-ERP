@@ -1,4 +1,5 @@
 import { pktTodayStart } from "@/lib/pktTime";
+import { isJobPhotoRef } from "@/lib/jobPhotos";
 import { isServiceItem } from "@/lib/utils";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
@@ -947,7 +948,7 @@ export class JobsService {
       paymentMeans?: string; // cash, online, cheque, unmarked
       paymentNotes?: string;
       unusedReason?: string;
-      /** Proof-of-work photos as data URLs or remote URLs */
+      /** Proof-of-work photos: uploaded-photo refs (/api/mobile/photos/<id>), data URLs (legacy builds) or remote URLs */
       photos?: string[];
       /** Prefer employee UUID when available (mobile app). */
       technicianEmployeeId?: string;
@@ -1032,13 +1033,18 @@ export class JobsService {
     }
 
     // Proof-of-work photos are mandatory (server-side; mobile no longer offers "Finish without")
-    // Cap + keep only image-ish strings (data: or http) - avoid blowing the row with junk
+    // Cap + keep only image-ish strings (data:, http(s), or an uploaded-photo
+    // ref issued by POST /api/mobile/photos — app audit P8) - avoid blowing the row with junk
     const photos = (completionDetails?.photos ?? [])
-      .filter((p) => typeof p === "string" && /^(data:image\/|https?:\/\/)/i.test(p))
+      .filter(
+        (p) =>
+          typeof p === "string" &&
+          (/^(data:image\/|https?:\/\/)/i.test(p) || isJobPhotoRef(p))
+      )
       .slice(0, 4);
     if (photos.length === 0) {
       throw new Error(
-        "Cannot complete: at least one proof-of-work photo is required (data:image/... or https URL)."
+        "Cannot complete: at least one proof-of-work photo is required (uploaded photo, data:image/... or https URL)."
       );
     }
     if (photos.some((photo) => photo.startsWith("data:image/") && photo.length > 2_700_000)) {
