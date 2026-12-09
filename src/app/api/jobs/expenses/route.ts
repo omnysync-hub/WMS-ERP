@@ -526,14 +526,41 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  // Paying out money: same permission as the job-level clear_expense action (jobs.collect_payment).
-  const gate = await requireJobsPermission(req, "jobs.collect_payment");
+  // Outer gate admits EITHER permission: jobs.collect_payment for the
+  // payment actions (same permission as the job-level clear_expense
+  // action), or accounts.approve_vouchers for the item-11 auditor
+  // confirmation actions. The auditor role deliberately lacks
+  // jobs.collect_payment, so a collect-only gate locked real auditors out
+  // before the handler's own approve_vouchers check could run (defect
+  // found by live verification of the 2026-12-08 batch). Each action
+  // family still enforces its own permission inside the handler below.
+  const gate = await requireJobsPermission(req, ["jobs.collect_payment", "accounts.approve_vouchers"]);
   if (gate.error) return gate.error;
 
   try {
     const body = await req.json();
     const { action, claimId, jobId, technicianId, amountToPay, disbursingAccountCode, paymentNotes, claimPayments } = body;
     const actorName = gate.actor.name || "Accountant";
+
+    // Actors admitted on accounts.approve_vouchers alone (auditors) may
+    // ONLY run the voucher confirmation actions further below; every
+    // payment action still requires jobs.collect_payment specifically,
+    // exactly as the old collect-only outer gate enforced.
+    if (
+      action !== "approve_voucher" &&
+      action !== "send_back_voucher" &&
+      !actorHasPermission(gate.actor, "jobs.collect_payment")
+    ) {
+      return NextResponse.json(
+        {
+          error: `Forbidden: role '${gate.actor.role}' lacks permission 'jobs.collect_payment'`,
+          permission: "jobs.collect_payment",
+          role: gate.actor.role,
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
+    }
 
     if (action === "clear_claim" && claimId) {
       // jobId comes from the caller for job-linked claims; an
