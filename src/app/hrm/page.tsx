@@ -21,6 +21,7 @@ import IssueAdvanceDrawer from "@/components/drawers/IssueAdvanceDrawer";
 import GeofenceSitesPanel from "@/components/hrm/GeofenceSitesPanel";
 import CompanyOnboardingTab from "@/components/hrm/CompanyOnboardingTab";
 import DetailedAttendanceSheet from "@/components/hrm/DetailedAttendanceSheet";
+import MonthlyAttendanceRegister from "@/components/hrm/MonthlyAttendanceRegister";
 import DevicePunchesPanel from "@/components/hrm/DevicePunchesPanel";
 import {
   Users,
@@ -281,7 +282,7 @@ function HrmPayrollContent() {
   const [onboardCandidate, setOnboardCandidate] = useState<any>(null);
 
   // Existing Attendance States
-  const [attendanceViewMode, setAttendanceViewMode] = useState<"sheet" | "sites" | "logs">("sheet");
+  const [attendanceViewMode, setAttendanceViewMode] = useState<"sheet" | "register" | "sites" | "logs">("sheet");
   const [attendanceLogs, setAttendanceLogs] = useState<any[]>([]);
   const [attendanceSubTab, setAttendanceSubTab] = useState<"all" | "flagged">("all");
   const [flaggedCount, setFlaggedCount] = useState(0);
@@ -2307,6 +2308,19 @@ function HrmPayrollContent() {
 
             <button
               type="button"
+              onClick={() => setAttendanceViewMode("register")}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                attendanceViewMode === "register"
+                  ? "bg-[#0D7A5F] text-white shadow-xs"
+                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
+              }`}
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              Monthly Register
+            </button>
+
+            <button
+              type="button"
               onClick={() => setAttendanceViewMode("sites")}
               className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
                 attendanceViewMode === "sites"
@@ -2333,6 +2347,8 @@ function HrmPayrollContent() {
           </div>
 
           {attendanceViewMode === "sheet" && <DetailedAttendanceSheet />}
+
+          {attendanceViewMode === "register" && <MonthlyAttendanceRegister />}
 
           {attendanceViewMode === "sites" && (
             <GeofenceSitesPanel

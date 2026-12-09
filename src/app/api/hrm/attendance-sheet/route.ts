@@ -27,6 +27,215 @@ export async function GET(req: NextRequest) {
     const role = searchParams.get("role") || undefined;
     const search = searchParams.get("search")?.trim().toLowerCase() || "";
 
+    // ── Monthly register mode (item 14 rebuild, 2026-12-09): the client's
+    // own format — an embedded image in their doc, missed by the batch's
+    // text-only read — is the biometric software's monthly register: one
+    // calendar month, per employee a summary row (EmpCode, Name, Present,
+    // HL, WO, Absent, Leave, PaidDays, Early Going, LateHrs., WorkHrs,
+    // OvTim) over a day grid (Arrived Time, Dept.Time, Working Hrs.,
+    // O.Times Hrs., Status, Shift). ?month=YYYY-MM (PKT). This branch runs
+    // BEFORE the auto-food sync below: viewing a register is a pure read
+    // and must not trigger expense side effects.
+    //
+    // Honest derivations only — never invented values:
+    //   - EmpCode: the employee's ZLink device code from ZkbioEmployeeMap;
+    //     blank where HR has not mapped the employee.
+    //   - Present / times / hours: the unified attendance layer (app +
+    //     machine punches), same first-in / last-out rule as the range
+    //     report, so the register reconciles with the daily sheet.
+    //   - Leave: Approved LeaveRequests covering the day.
+    //   - HL: CompanyHoliday calendar days. (HL is read as "holiday";
+    //     the calendar is the only source the ERP holds.)
+    //   - WO / LateHrs / Early Going / OvTim: the ERP holds NO shift
+    //     schedule or weekly-off rule anywhere (no model, no setting), so
+    //     there is no baseline to compute these against. They render
+    //     exactly as the client's sample renders missing data — WO 0,
+    //     Early Going / LateHrs. blank, OvTim 00:00 — and are named in
+    //     `limitations` rather than silently faked.
+    //   - A day counts once, by priority: Present (any punch) → Leave →
+    //     HL → Absent. PaidDays = Present + Leave + HL + WO.
+    //   - Counted window per employee: month start (or their join date,
+    //     if later) through month end — capped at today for the running
+    //     month, so future days never count as absent.
+    const monthParam = searchParams.get("month");
+    if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+      const [my, mm] = monthParam.split("-").map(Number);
+      const daysInMonth = new Date(Date.UTC(my, mm, 0)).getUTCDate();
+      const monthStart = pktStartOfDay(my, mm - 1, 1);
+      const monthEnd = pktEndOfDay(my, mm - 1, daysInMonth);
+      const monthStartStr = `${monthParam}-01`;
+      const monthEndStr = `${monthParam}-${String(daysInMonth).padStart(2, "0")}`;
+      const todayStr = pktDateString(new Date());
+      const countedThroughStr = monthEndStr < todayStr ? monthEndStr : todayStr;
+
+      const regEmployeeWhere: any = { active: true };
+      if (department && department !== "all") {
+        regEmployeeWhere.department = { equals: department, mode: "insensitive" };
+      }
+      if (role && role !== "all") {
+        regEmployeeWhere.role = { equals: role, mode: "insensitive" };
+      }
+      if (search) {
+        regEmployeeWhere.OR = [
+          { name: { contains: search, mode: "insensitive" } },
+          { phone: { contains: search } },
+          { designation: { contains: search, mode: "insensitive" } },
+        ];
+      }
+
+      const [regEmployees, regPunches, codeMaps, leaveRows, holidayRows, company] =
+        await Promise.all([
+          prisma.employee.findMany({
+            where: regEmployeeWhere,
+            select: {
+              id: true, name: true, role: true, department: true,
+              designation: true, joinDate: true, status: true,
+            },
+            orderBy: [{ department: "asc" }, { name: "asc" }],
+          }),
+          UnifiedAttendanceService.getUnifiedPunches({ start: monthStart, end: monthEnd }),
+          prisma.zkbioEmployeeMap.findMany({ select: { employeeId: true, empCode: true } }),
+          prisma.leaveRequest.findMany({
+            where: {
+              status: "Approved",
+              startDate: { lte: monthEnd },
+              endDate: { gte: monthStart },
+            },
+            select: { employeeId: true, startDate: true, endDate: true },
+          }),
+          prisma.companyHoliday.findMany({
+            where: { date: { gte: monthStart, lte: monthEnd } },
+            select: { date: true, name: true },
+          }),
+          prisma.companySettings.findFirst({
+            select: { legalName: true, tradeName: true, addressText: true },
+          }),
+        ]);
+
+      const empCodeByEmployee = new Map(codeMaps.map((m) => [m.employeeId, m.empCode]));
+      const holidaySet = new Set(holidayRows.map((h) => pktDateString(h.date)));
+
+      // Approved-leave day sets per employee (PKT dates, clamped to month).
+      const leaveDaysByEmployee = new Map<string, Set<string>>();
+      for (const lr of leaveRows) {
+        const from = pktDateString(lr.startDate) < monthStartStr ? monthStartStr : pktDateString(lr.startDate);
+        const to = pktDateString(lr.endDate) > monthEndStr ? monthEndStr : pktDateString(lr.endDate);
+        const set = leaveDaysByEmployee.get(lr.employeeId) || new Set<string>();
+        for (let d = 1; d <= daysInMonth; d++) {
+          const ds = `${monthParam}-${String(d).padStart(2, "0")}`;
+          if (ds >= from && ds <= to) set.add(ds);
+        }
+        leaveDaysByEmployee.set(lr.employeeId, set);
+      }
+
+      const unifiedDays = UnifiedAttendanceService.groupIntoDays(regPunches);
+      const dayByKey = new Map(unifiedDays.map((d) => [`${d.employeeId}|${d.date}`, d]));
+
+      const fmtHHMM = (dt: Date) =>
+        dt.toLocaleTimeString("en-GB", {
+          timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", hour12: false,
+        });
+      const fmtDuration = (mins: number) =>
+        `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+
+      const registerEmployees = regEmployees.map((emp) => {
+        const joinStr = pktDateString(emp.joinDate);
+        const windowStartStr = joinStr > monthStartStr ? joinStr : monthStartStr;
+        const leaveSet = leaveDaysByEmployee.get(emp.id) || new Set<string>();
+        let present = 0, hl = 0, absent = 0, leave = 0, workMinutes = 0;
+        const days = [];
+        for (let d = 1; d <= 31; d++) {
+          if (d > daysInMonth) {
+            days.push({ day: d, date: null, inWindow: false, arrived: "", dept: "", workingHrs: "", otHrs: "", status: "", shift: "" });
+            continue;
+          }
+          const ds = `${monthParam}-${String(d).padStart(2, "0")}`;
+          const inWindow = ds >= windowStartStr && ds <= countedThroughStr;
+          if (!inWindow) {
+            days.push({ day: d, date: ds, inWindow: false, arrived: "", dept: "", workingHrs: "", otHrs: "", status: "", shift: "" });
+            continue;
+          }
+          const rec = dayByKey.get(`${emp.id}|${ds}`);
+          if (rec && rec.present) {
+            const firstIn = rec.firstCheckIn?.timestamp ?? null;
+            const lastOut =
+              rec.lastCheckOut?.timestamp ??
+              (rec.punches.length ? rec.punches[rec.punches.length - 1].timestamp : null);
+            const mins =
+              firstIn && lastOut ? Math.max(0, Math.floor((lastOut.getTime() - firstIn.getTime()) / 60000)) : 0;
+            present++;
+            workMinutes += mins;
+            days.push({
+              day: d, date: ds, inWindow: true,
+              arrived: firstIn ? fmtHHMM(firstIn) : "00:00",
+              dept: lastOut ? fmtHHMM(lastOut) : "00:00",
+              workingHrs: fmtDuration(mins),
+              otHrs: "00:00",
+              status: "P",
+              shift: "",
+            });
+          } else {
+            let status = "A";
+            if (leaveSet.has(ds)) { status = "L"; leave++; }
+            else if (holidaySet.has(ds)) { status = "H"; hl++; }
+            else absent++;
+            days.push({ day: d, date: ds, inWindow: true, arrived: "00:00", dept: "00:00", workingHrs: "00:00", otHrs: "00:00", status, shift: "" });
+          }
+        }
+        const wo = 0; // no weekly-off rule exists in the ERP — see limitations
+        return {
+          employee: {
+            id: emp.id,
+            name: emp.name,
+            department: emp.department,
+            designation: emp.designation || emp.role,
+            empCode: empCodeByEmployee.get(emp.id) ?? null,
+          },
+          summary: {
+            present, hl, wo, absent, leave,
+            paidDays: present + leave + hl + wo,
+            earlyGoing: null,
+            lateHrs: null,
+            workHrsMinutes: workMinutes,
+            workHrs: fmtDuration(workMinutes),
+            ovTim: "00:00",
+          },
+          days,
+        };
+      });
+
+      // Branch label: the ERP is single-branch; the client's sheet names
+      // the branch by its city. Derived from the company address on file
+      // (first segment, e.g. "Lahore" from "Lahore, Punjab, Pakistan"),
+      // falling back to the company name — never hard-coded.
+      const branchLabel =
+        (company?.addressText || "").split(",")[0]?.trim() ||
+        company?.tradeName ||
+        company?.legalName ||
+        "";
+      const monthLabel = new Date(Date.UTC(my, mm - 1, 1)).toLocaleDateString("en-US", {
+        timeZone: "UTC", month: "short", year: "numeric",
+      });
+
+      return NextResponse.json({
+        success: true,
+        mode: "register",
+        month: monthParam,
+        monthLabel,
+        branchLabel,
+        daysInMonth,
+        countedThrough: countedThroughStr >= monthStartStr ? countedThroughStr : null,
+        employees: registerEmployees,
+        limitations: [
+          "WO (weekly off): the ERP holds no weekly-off rule, so WO is 0 and no day is classified as a weekly off.",
+          "LateHrs / Early Going / OvTim: the ERP holds no shift schedule to compare punches against, so these render blank / 00:00 exactly as the sample renders missing data.",
+          "HL counts CompanyHoliday calendar days (currently the calendar is maintained in HRM); a day with punches counts as Present, not HL.",
+          "Leave counts Approved leave requests only.",
+          "EmpCode is the employee's biometric device code where HR has mapped one; blank where unmapped.",
+        ],
+      });
+    }
+
     // Parse target date boundaries (00:00:00.000 to 23:59:59.999 Pakistan
     // time — the sheet is a PKT document; the server clock is not PKT, so
     // local Date constructions would bound the wrong day).
