@@ -6,7 +6,28 @@ import { requirePermission } from "@/lib/auth/erpActor";
 import {
   UnifiedAttendanceService,
   type UnifiedPunch,
+  type UnifiedPunchSource,
 } from "@/lib/services/UnifiedAttendanceService";
+
+/** Attendance source views for the register / range report branches. */
+type AttendanceSourceView = "combined" | "geofence" | "machine";
+
+/**
+ * Keep only punches reported by the requested source. A de-duplicated
+ * punch carries BOTH provenances in `sources`, so it appears in each
+ * source's own view (both systems did report that punch) and once in the
+ * combined view. Filtering happens on the merged punch list, BEFORE
+ * groupIntoDays, so each source view groups and classifies its own days
+ * with the same rules as the combined view.
+ */
+function filterPunchesBySource(
+  punches: UnifiedPunch[],
+  view: AttendanceSourceView
+): UnifiedPunch[] {
+  if (view === "combined") return punches;
+  const want: UnifiedPunchSource = view === "geofence" ? "app" : "machine";
+  return punches.filter((p) => p.sources.includes(want));
+}
 import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 
@@ -26,6 +47,16 @@ export async function GET(req: NextRequest) {
     const department = searchParams.get("department") || undefined;
     const role = searchParams.get("role") || undefined;
     const search = searchParams.get("search")?.trim().toLowerCase() || "";
+    // Source view (register + range branches only; the daily sheet below
+    // always keeps the merged view). ?source=combined|geofence|machine —
+    // geofence = mobile-app (GPS) punches, machine = biometric device
+    // punches. Anything else falls back to the combined default, which is
+    // byte-identical to the pre-source behaviour.
+    const sourceParam = searchParams.get("source");
+    const punchSource: AttendanceSourceView =
+      sourceParam === "geofence" || sourceParam === "machine"
+        ? sourceParam
+        : "combined";
 
     // ── Monthly register mode (item 14 rebuild, 2026-12-09): the client's
     // own format — an embedded image in their doc, missed by the batch's
@@ -93,7 +124,8 @@ export async function GET(req: NextRequest) {
             },
             orderBy: [{ department: "asc" }, { name: "asc" }],
           }),
-          UnifiedAttendanceService.getUnifiedPunches({ start: monthStart, end: monthEnd }),
+          UnifiedAttendanceService.getUnifiedPunches({ start: monthStart, end: monthEnd })
+            .then((p) => filterPunchesBySource(p, punchSource)),
           prisma.zkbioEmployeeMap.findMany({ select: { employeeId: true, empCode: true } }),
           prisma.leaveRequest.findMany({
             where: {
@@ -223,10 +255,18 @@ export async function GET(req: NextRequest) {
         month: monthParam,
         monthLabel,
         branchLabel,
+        source: punchSource,
         daysInMonth,
         countedThrough: countedThroughStr >= monthStartStr ? countedThroughStr : null,
         employees: registerEmployees,
         limitations: [
+          ...(punchSource !== "combined"
+            ? [
+                punchSource === "geofence"
+                  ? "Source view: Geofence (app) — only mobile-app punches are counted in this register. Leave / HL classification is unchanged (it does not come from punches)."
+                  : "Source view: Machine — only biometric-device punches are counted in this register. Leave / HL classification is unchanged (it does not come from punches).",
+              ]
+            : []),
           "WO (weekly off): the ERP holds no weekly-off rule, so WO is 0 and no day is classified as a weekly off.",
           "LateHrs / Early Going / OvTim: the ERP holds no shift schedule to compare punches against, so these render blank / 00:00 exactly as the sample renders missing data.",
           "HL counts CompanyHoliday calendar days (currently the calendar is maintained in HRM); a day with punches counts as Present, not HL.",
@@ -297,7 +337,8 @@ export async function GET(req: NextRequest) {
           select: { id: true, name: true, phone: true, role: true, department: true, designation: true, status: true },
           orderBy: [{ department: "asc" }, { name: "asc" }],
         }),
-        UnifiedAttendanceService.getUnifiedPunches({ start: rangeStart, end: rangeEnd }),
+        UnifiedAttendanceService.getUnifiedPunches({ start: rangeStart, end: rangeEnd })
+          .then((p) => filterPunchesBySource(p, punchSource)),
       ]);
       const days = UnifiedAttendanceService.groupIntoDays(rangePunches);
       const daysByEmployee = new Map<string, typeof days>();
@@ -348,6 +389,7 @@ export async function GET(req: NextRequest) {
         mode: "range",
         from: fromParam,
         to: toParam,
+        source: punchSource,
         employees: report,
       });
     }
