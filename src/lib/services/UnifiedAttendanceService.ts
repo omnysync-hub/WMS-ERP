@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { pktDateString } from "@/lib/pktTime";
+import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 
 /**
  * UnifiedAttendanceService — read-only merge layer over the two attendance
@@ -77,6 +77,23 @@ export interface UnifiedAttendanceDay {
   punches: UnifiedPunch[];
   /** Sources that reported at least one punch that day. */
   sources: UnifiedPunchSource[];
+}
+
+/** One employee's presence for the current Pakistan day (assign surfaces). */
+export interface TodayPresence {
+  employeeId: string;
+  /** Punched in today (either source) and not checked out afterwards. */
+  present: boolean;
+  /** The day's latest punch is a typed check-out. */
+  checkedOut: boolean;
+  /** Check-in punch for display: the typed CHECK_IN, else the day's first
+   *  punch (machine punches carry no in/out type — see groupIntoDays). */
+  firstCheckIn: UnifiedPunch | null;
+  lastCheckOut: UnifiedPunch | null;
+  lastPunch: UnifiedPunch | null;
+  /** Every source that reported a punch today. */
+  sources: UnifiedPunchSource[];
+  punchCount: number;
 }
 
 /** Minimal structural shape of an AttendanceLog row this service needs. */
@@ -299,6 +316,66 @@ export class UnifiedAttendanceService {
   }): Promise<UnifiedAttendanceDay[]> {
     const punches = await UnifiedAttendanceService.getUnifiedPunches(opts);
     return UnifiedAttendanceService.groupIntoDays(punches);
+  }
+
+  /**
+   * Today-presence for the job-assign surfaces (client ask, 2026-12-09:
+   * machine attendance must be usable when assigning jobs — the dispatcher
+   * sees who is actually present before giving them work).
+   *
+   * Presence is INFORMATION for the assigner, never a gate: this helper
+   * only reports it. An employee is `present` when they have at least one
+   * punch today (Pakistan day) from EITHER source — biometric machine
+   * (DevicePunch, via the HR device-code mapping) or the app
+   * (AttendanceLog) — and have not checked out afterwards. Employees with
+   * no punch today are simply absent from the returned map; unmapped
+   * machine codes can never mark a specific employee present OR absent
+   * (mergePunches already drops them).
+   */
+  static async getTodayPresence(
+    employeeIds?: string[]
+  ): Promise<Map<string, TodayPresence>> {
+    const { year, month, day } = pktParts(new Date());
+    const days = await UnifiedAttendanceService.getUnifiedDays({
+      employeeIds,
+      start: pktStartOfDay(year, month, day),
+      end: pktEndOfDay(year, month, day),
+    });
+    const out = new Map<string, TodayPresence>();
+    for (const d of days) {
+      const lastPunch = d.punches.length ? d.punches[d.punches.length - 1] : null;
+      const checkedOut = lastPunch?.type === "CHECK_OUT";
+      out.set(d.employeeId, {
+        employeeId: d.employeeId,
+        present: d.present && !checkedOut,
+        checkedOut,
+        firstCheckIn: d.firstCheckIn,
+        lastCheckOut: d.lastCheckOut,
+        lastPunch,
+        sources: d.sources,
+        punchCount: d.punches.length,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Biometric sync freshness for assign-surface headers: when the ZLink
+   * sync last delivered punches, and the newest punch it has delivered.
+   * Nulls when no machine punch has ever been imported.
+   */
+  static async getMachineSyncStatus(): Promise<{
+    lastIngestAt: Date | null;
+    lastPunchAt: Date | null;
+  }> {
+    const last = await prisma.devicePunch.findFirst({
+      orderBy: { importedAt: "desc" },
+      select: { importedAt: true, punchTime: true },
+    });
+    return {
+      lastIngestAt: last?.importedAt ?? null,
+      lastPunchAt: last?.punchTime ?? null,
+    };
   }
 
   /**

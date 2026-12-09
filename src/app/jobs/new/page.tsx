@@ -18,6 +18,8 @@ import {
 } from "lucide-react";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { cn, formatCurrency } from "@/lib/utils";
+import { presenceLine, sortPresentFirst, techPresence } from "@/lib/presenceDisplay";
+import { formatPktTime } from "@/lib/pktTime";
 import SearchableSelect, { SelectOption } from "@/components/ui/SearchableSelect";
 import SearchableCombobox from "@/components/ui/SearchableCombobox";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
@@ -99,6 +101,8 @@ export default function FastJobIntakePage() {
   // Master Data
   const [customers, setCustomers] = useState<any[]>([]);
   const [technicians, setTechnicians] = useState<any[]>([]);
+  const [machineSync, setMachineSync] = useState<any>(null);
+  const [presentTodayOnly, setPresentTodayOnly] = useState(false);
   const [careOfParties, setCareOfParties] = useState<any[]>([]);
   const [jobTypes, setJobTypes] = useState<string[]>(DEFAULT_JOB_TYPES);
   // Services catalog from Inventory (Products flagged isService: the
@@ -197,6 +201,7 @@ export default function FastJobIntakePage() {
 
           const techData = await techRes.json();
           if (Array.isArray(techData?.technicians)) setTechnicians(techData.technicians);
+          if (techData?.machineSync) setMachineSync(techData.machineSync);
 
           const careOfData = await careOfRes.json();
           if (Array.isArray(careOfData?.careOfParties)) setCareOfParties(careOfData.careOfParties);
@@ -268,38 +273,37 @@ export default function FastJobIntakePage() {
     });
   }, [careOfParties]);
 
-  // Present Technicians only (Absent / Off-duty technicians cannot be assigned jobs)
-  const presentTechnicians = useMemo(() => {
-    return technicians.filter((t) => t.isCheckedIn);
+  // Presence (biometric machine + app) is shown for EVERY technician so
+  // the assigner sees who is actually present before giving them work
+  // (client ask, 2026-12-09). Present technicians sort first; the
+  // "Present today" chip narrows the list. Presence never blocks an
+  // assignment — a technician who has not punched in can still be chosen.
+  const presentCount = useMemo(() => {
+    return technicians.filter((t) => techPresence(t).present).length;
   }, [technicians]);
 
-  // Technician Select Options - Absent / off-duty technicians do NOT show up
+  // Technician Select Options — everyone listed, present first, each with
+  // their presence (check-in time + Machine/App source) or "Not punched in".
   const technicianOptions: SelectOption[] = useMemo(() => {
-    if (presentTechnicians.length === 0) {
-      return [
-        {
-          value: "",
-          label: "Unassigned (Queue in Dispatch - 0 Techs Present Today)",
-          badge: "Queue",
-          badgeTone: "zinc",
-        },
-      ];
-    }
-
+    const pool = presentTodayOnly
+      ? technicians.filter((t) => techPresence(t).present)
+      : technicians;
     return [
       { value: "", label: "Unassigned (Queue in Dispatch)", badge: "Queue", badgeTone: "zinc" },
-      ...presentTechnicians.map((t) => {
+      ...sortPresentFirst(pool).map((t) => {
+        const p = techPresence(t);
         const isOnJob = t.status === "On Job" || t.currentStatus === "On Job";
+        const line = presenceLine(t);
         return {
           value: t.id,
           label: t.name,
-          subLabel: t.phone ? `${t.phone} • Checked In` : "Checked In",
-          badge: isOnJob ? "On Job" : "Available",
-          badgeTone: (isOnJob ? "blue" : "green") as "blue" | "green",
+          subLabel: t.phone ? `${t.phone} • ${line}` : line,
+          badge: isOnJob ? "On Job" : p.present ? "Present" : p.checkedOut ? "Checked Out" : "Not Punched In",
+          badgeTone: (isOnJob ? "blue" : p.present ? "green" : "zinc") as "blue" | "green" | "zinc",
         };
       }),
     ];
-  }, [presentTechnicians]);
+  }, [technicians, presentTodayOnly]);
 
   // Select customer from dropdown
   function handleSelectCustomer(c: any) {
@@ -583,12 +587,8 @@ export default function FastJobIntakePage() {
 
       const primaryJobType = rows[0]?.typeOfWork || "General HVAC Service";
 
-      if (assignedTechnicianId) {
-        const isTechPresent = presentTechnicians.some((t) => t.id === assignedTechnicianId);
-        if (!isTechPresent) {
-          throw new Error("Cannot assign job: Selected technician is off duty and has not checked in today. Jobs can only be assigned to present technicians.");
-        }
-      }
+      // No presence check on submit: presence is shown in the picker as
+      // information (client ask, 2026-12-09) and never blocks assigning.
 
       const payload = {
         customerId: targetCustomerId,
@@ -1353,7 +1353,7 @@ export default function FastJobIntakePage() {
                     Assign Technician:
                   </label>
                   <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
-                    {presentTechnicians.length} Checked In
+                    {presentCount} Checked In
                   </span>
                 </div>
                 <SearchableSelect
@@ -1365,6 +1365,25 @@ export default function FastJobIntakePage() {
                   clearable={true}
                   className="h-10 bg-white"
                 />
+                <div className="flex flex-wrap items-center gap-2 mt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPresentTodayOnly((v) => !v)}
+                    className={cn(
+                      "text-[10px] font-bold px-1.5 py-0.5 rounded border transition",
+                      presentTodayOnly
+                        ? "bg-emerald-600 text-white border-emerald-600"
+                        : "bg-white text-slate-600 border-slate-300 hover:border-emerald-400"
+                    )}
+                  >
+                    {presentTodayOnly ? "✓ " : ""}Present today
+                  </button>
+                  {machineSync?.lastIngestAt && (
+                    <span className="text-[10px] text-slate-500">
+                      Machine attendance last synced {formatPktTime(machineSync.lastIngestAt)}
+                    </span>
+                  )}
+                </div>
               </div>
 
               {/* Payment Mode Toggle Pills */}

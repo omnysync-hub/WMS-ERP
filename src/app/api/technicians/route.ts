@@ -1,8 +1,9 @@
-import { pktTodayStart } from "@/lib/pktTime";
+import { formatPktTime, pktTodayStart } from "@/lib/pktTime";
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { requireOfficePermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
+import { UnifiedAttendanceService } from "@/lib/services/UnifiedAttendanceService";
 
 export async function GET(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
@@ -92,12 +93,6 @@ export async function GET(req: NextRequest) {
             where: { status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] } },
             include: { customer: true },
           },
-          attendanceLogs: {
-            where: { timestamp: { gte: startOfToday } },
-            orderBy: { timestamp: "desc" },
-            take: 10,
-            include: { geofenceZone: true },
-          },
         },
         orderBy: { name: "asc" },
       }),
@@ -116,6 +111,22 @@ export async function GET(req: NextRequest) {
       }),
     ]);
 
+    // Today's presence from the UNIFIED attendance layer — biometric
+    // machine punches merged with app punches (client ask, 2026-12-09:
+    // machine attendance must be usable when assigning jobs). Before this,
+    // presence here read AttendanceLog only, so machine-only technicians
+    // showed "Off Duty" and were filtered out of every assign picker.
+    // Presence is reported, never enforced: assignment is not blocked by
+    // absence (see JobsService.assertTechniciansExist).
+    const [presenceMap, machineSyncStatus] = await Promise.all([
+      UnifiedAttendanceService.getTodayPresence(technicians.map((t) => t.id)),
+      UnifiedAttendanceService.getMachineSyncStatus(),
+    ]);
+    const machineSync = {
+      lastIngestAt: machineSyncStatus.lastIngestAt?.toISOString() ?? null,
+      lastPunchAt: machineSyncStatus.lastPunchAt?.toISOString() ?? null,
+    };
+
     // Additive: resolve a display technician name per job (lead technician
     // first, then the primary active assignment) so dispatch map markers can
     // label by person. Null when the job truly has no technician.
@@ -129,16 +140,17 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    // Determine current status based on today's attendance and active jobs
+    // Determine current status based on today's attendance and active jobs.
+    // Attendance is the unified record (machine + app): a technician who
+    // punched the biometric terminal is checked in exactly like one who
+    // punched the app.
     const formatted = technicians.map((tech) => {
       const activeJob = tech.jobs.find((j) => j.status === "InProgress") || tech.jobs[0];
-      const todayLogs = tech.attendanceLogs || [];
-      const latestPunch = todayLogs[0] || null;
-      const isCheckedIn = latestPunch
-        ? !latestPunch.notes?.includes("[CHECK_OUT]")
-        : false;
-      const firstCheckIn = [...todayLogs].reverse().find((l) => !l.notes?.includes("[CHECK_OUT]"));
-      const lastCheckOut = todayLogs.find((l) => l.notes?.includes("[CHECK_OUT]"));
+      const presence = presenceMap.get(tech.id);
+      const isCheckedIn = presence?.present ?? false;
+      const firstCheckIn = presence?.firstCheckIn ?? null;
+      const lastCheckOut = presence?.lastCheckOut ?? null;
+      const latestPunch = presence?.lastPunch ?? null;
 
       let currentStatus = "Off Duty";
       if (isCheckedIn) {
@@ -154,6 +166,19 @@ export async function GET(req: NextRequest) {
       } else {
         currentStatus = "Off Duty";
       }
+
+      // Source of the check-in punch for the assign-surface label:
+      // "machine", "app", or "both" when the punch was reported by both
+      // (de-duplicated pair).
+      const checkInSources = firstCheckIn?.sources ?? [];
+      const presenceSource =
+        checkInSources.length === 0
+          ? null
+          : checkInSources.includes("machine") && checkInSources.includes("app")
+          ? "both"
+          : checkInSources.includes("machine")
+          ? "machine"
+          : "app";
 
       return {
         id: tech.id,
@@ -172,7 +197,22 @@ export async function GET(req: NextRequest) {
         isCheckedIn,
         checkInTime: firstCheckIn?.timestamp || null,
         checkOutTime: lastCheckOut?.timestamp || null,
-        attendanceZone: latestPunch?.geofenceZone?.name || null,
+        attendanceZone:
+          latestPunch?.geofenceZoneName ||
+          latestPunch?.terminalAlias ||
+          (latestPunch?.source === "machine" ? "Biometric Device" : null),
+        // Assign-surface presence block (2026-12-09): today's presence
+        // with the first check-in time and where it came from, so the
+        // dispatcher sees who is actually present before assigning.
+        presence: {
+          present: isCheckedIn,
+          checkedOut: presence?.checkedOut ?? false,
+          punchCount: presence?.punchCount ?? 0,
+          firstCheckInAt: firstCheckIn?.timestamp?.toISOString() ?? null,
+          firstCheckInTime: firstCheckIn ? formatPktTime(firstCheckIn.timestamp) : null,
+          source: presenceSource,
+          sources: presence?.sources ?? [],
+        },
         activeJobsCount: tech.jobs.length,
         assignedJobs: tech.jobs.map((j) => ({
           id: j.id,
@@ -205,6 +245,9 @@ export async function GET(req: NextRequest) {
       totalCount: formatted.length,
       presentCount: presentTechnicians.length,
       offDutyCount: formatted.length - presentTechnicians.length,
+      // Biometric sync freshness so assign surfaces can show how current
+      // the machine presence is (the ZLink sync runs every 10 minutes).
+      machineSync,
     });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });

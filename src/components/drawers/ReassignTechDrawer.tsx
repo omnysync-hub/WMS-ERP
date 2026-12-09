@@ -5,6 +5,7 @@ import SideDrawer from "@/components/ui/SideDrawer";
 import { Check, Users, Search } from "lucide-react";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { canChangeTechnician, isPreStartStatus, isReassignableStatus } from "@/lib/jobStatus";
+import { presenceLine, sortPresentFirst, techPresence } from "@/lib/presenceDisplay";
 
 interface ReassignTechDrawerProps {
   isOpen: boolean;
@@ -32,6 +33,20 @@ export default function ReassignTechDrawer({
     isAlreadyAssigned && Boolean(selectedTechId) && selectedTechId !== job?.assignedTechnicianId;
   const canMultiAssign = true;
   const changeAllowed = job ? canChangeTechnician(job) : false;
+
+  // Lead-technician candidates: everyone, present (machine + app) first,
+  // each card showing today's presence. Presence informs the choice; it
+  // never removes anyone from the list (client ask, 2026-12-09).
+  const leadCandidates = sortPresentFirst(technicians).filter((tech) => {
+    if (!techSearch.trim()) return true;
+    const q = techSearch.toLowerCase().trim();
+    return (
+      tech.name?.toLowerCase().includes(q) ||
+      tech.phone?.toLowerCase().includes(q) ||
+      tech.currentStatus?.toLowerCase().includes(q) ||
+      presenceLine(tech).toLowerCase().includes(q)
+    );
+  });
 
   useEffect(() => {
     if (job) {
@@ -64,11 +79,9 @@ export default function ReassignTechDrawer({
       return;
     }
 
-    const targetTech = technicians.find((t) => t.id === selectedTechId);
-    if (!targetTech?.isCheckedIn) {
-      alert(`Cannot assign job: ${targetTech?.name || "Technician"} is off duty and has not checked in today. Only present technicians can be assigned.`);
-      return;
-    }
+    // No presence block: today's presence (machine + app) is displayed in
+    // the list below as information (client ask, 2026-12-09); assigning a
+    // technician who has not punched in is allowed.
 
     try {
       setIsSubmitting(true);
@@ -203,37 +216,15 @@ export default function ReassignTechDrawer({
           </div>
 
           <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-            {technicians
-              .filter((tech) => tech.isCheckedIn || tech.id === job.assignedTechnicianId)
-              .filter((tech) => {
-                if (!techSearch.trim()) return true;
-                const q = techSearch.toLowerCase().trim();
-                return (
-                  tech.name?.toLowerCase().includes(q) ||
-                  tech.phone?.toLowerCase().includes(q) ||
-                  tech.currentStatus?.toLowerCase().includes(q)
-                );
-              })
-              .length === 0 ? (
+            {leadCandidates.length === 0 ? (
               <div className="py-6 text-center text-zinc-500">
-                <p className="text-xs font-bold text-zinc-700">No present technicians found.</p>
+                <p className="text-xs font-bold text-zinc-700">No technicians found.</p>
                 <p className="text-[11px] text-zinc-400 mt-1">
-                  Only technicians who have checked in today appear here. Off-duty technicians are hidden.
+                  Every technician is listed here, present or not — try a different search.
                 </p>
               </div>
             ) : (
-              technicians
-                .filter((tech) => tech.isCheckedIn || tech.id === job.assignedTechnicianId)
-                .filter((tech) => {
-                  if (!techSearch.trim()) return true;
-                  const q = techSearch.toLowerCase().trim();
-                  return (
-                    tech.name?.toLowerCase().includes(q) ||
-                    tech.phone?.toLowerCase().includes(q) ||
-                    tech.currentStatus?.toLowerCase().includes(q)
-                  );
-                })
-                .map((tech) => {
+              leadCandidates.map((tech) => {
                 const isSelected = selectedTechId === tech.id;
                 const isCurrent = job.assignedTechnicianId === tech.id;
 
@@ -268,6 +259,13 @@ export default function ReassignTechDrawer({
                           )}
                         </div>
                         <p className="text-[11px] text-[#71717A] font-mono mt-0.5">{tech.phone}</p>
+                        <p
+                          className={`text-[11px] font-semibold mt-0.5 ${
+                            techPresence(tech).present ? "text-emerald-700" : "text-zinc-500"
+                          }`}
+                        >
+                          {presenceLine(tech)}
+                        </p>
                       </div>
                     </div>
 
@@ -311,8 +309,8 @@ export default function ReassignTechDrawer({
               Multiple technicians can be on the same job. Assistants see and accept the job in the mobile app.
             </p>
             <div className="space-y-1.5 max-h-40 overflow-y-auto">
-              {technicians
-                .filter((t) => t.id !== selectedTechId && t.isCheckedIn)
+              {sortPresentFirst(technicians)
+                .filter((t) => t.id !== selectedTechId)
                 .map((tech) => {
                   const checked = assistantIds.includes(tech.id);
                   return (
@@ -329,6 +327,13 @@ export default function ReassignTechDrawer({
                         className="accent-[#0D7A5F]"
                       />
                       <span className="font-medium text-[#18181B]">{tech.name}</span>
+                      <span
+                        className={`text-[10px] font-semibold ${
+                          techPresence(tech).present ? "text-emerald-700" : "text-zinc-400"
+                        }`}
+                      >
+                        {presenceLine(tech)}
+                      </span>
                       <span className="text-[10px] text-[#71717A] font-mono ml-auto">{tech.phone}</span>
                     </label>
                   );

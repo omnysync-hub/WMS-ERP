@@ -8,10 +8,14 @@ import StatusBadge from "@/components/ui/StatusBadge";
 import { Users, Briefcase, MapPin, RefreshCw, CheckCircle2, ChevronRight, Phone, ShieldCheck } from "lucide-react";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
+import { presenceLine, sortPresentFirst, techPresence } from "@/lib/presenceDisplay";
+import { formatPktTime } from "@/lib/pktTime";
 
 export default function DispatchMapPage() {
   const [technicians, setTechnicians] = useState<any[]>([]);
   const [unassignedJobs, setUnassignedJobs] = useState<any[]>([]);
+  const [machineSync, setMachineSync] = useState<any>(null);
+  const [presentTodayOnly, setPresentTodayOnly] = useState(false);
   const [loading, setLoading] = useState(true);
   const [notification, setNotification] = useState("");
 
@@ -26,6 +30,7 @@ export default function DispatchMapPage() {
       const data = await res.json();
       if (data?.technicians) setTechnicians(data.technicians);
       if (data?.unassignedJobs) setUnassignedJobs(data.unassignedJobs);
+      if (data?.machineSync) setMachineSync(data.machineSync);
     } catch (e) {
       console.error("Failed loading dispatch data", e);
     } finally {
@@ -53,10 +58,9 @@ export default function DispatchMapPage() {
   const handleAssignJob = async (jobId: string, technicianId: string) => {
     try {
       const assignedTech = technicians.find((t) => t.id === technicianId);
-      if (!assignedTech?.isCheckedIn) {
-        notify.warning(`Cannot assign job: ${assignedTech?.name || "Technician"} is off duty and has not checked in today.`);
-        return;
-      }
+      // No presence block: presence (machine + app) is displayed on the
+      // board as information for the dispatcher (client ask, 2026-12-09);
+      // assigning a technician who has not punched in is allowed.
 
       const res = await fetch(`/api/jobs/${jobId}`, {
         method: "PATCH",
@@ -98,6 +102,11 @@ export default function DispatchMapPage() {
     (t) => t.currentStatus === "Available" || t.currentStatus === "Available & Ready"
   ).length;
   const onJobCount = presentTechnicians.filter((t) => t.currentStatus === "On Job").length;
+  // Roster shows everyone (present first) with their machine + app
+  // presence; the "Present today" chip narrows it to who has punched in.
+  const rosterTechnicians = sortPresentFirst(
+    presentTodayOnly ? technicians.filter((t) => techPresence(t).present) : technicians
+  );
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
@@ -185,38 +194,53 @@ export default function DispatchMapPage() {
         />
       </div>
 
-      {/* Technician Roster Bar below Map - Only present technicians show up in list */}
+      {/* Technician Roster Bar below Map — every technician with today's
+          presence (biometric machine + app); present first. Presence is
+          information for dispatching, never a block on assigning. */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs">
         <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7] mb-3">
           <div>
             <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
-              <span>Present Field Technicians</span>
+              <span>Field Technicians</span>
               <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 font-mono">
-                {presentTechnicians.length} Active
+                {presentTechnicians.length} Present
               </span>
             </h3>
             <p className="text-[11px] text-[#71717A] mt-0.5">
-              Only checked-in technicians are active on map and eligible for dispatch.
+              Presence from the biometric machine and the app — see who is actually present before assigning. Anyone can still be assigned.
+              {machineSync?.lastIngestAt && (
+                <> Machine attendance last synced {formatPktTime(machineSync.lastIngestAt)}.</>
+              )}
             </p>
           </div>
-          {technicians.length > presentTechnicians.length && (
-            <span className="text-[11px] font-medium text-zinc-500 bg-zinc-100 px-2.5 py-1 rounded-md border border-zinc-200">
-              {technicians.length - presentTechnicians.length} Off-Duty Hidden
-            </span>
-          )}
+          <button
+            type="button"
+            onClick={() => setPresentTodayOnly((v) => !v)}
+            className={`text-[11px] font-bold px-2.5 py-1 rounded-md border transition ${
+              presentTodayOnly
+                ? "bg-emerald-600 text-white border-emerald-600"
+                : "bg-zinc-100 text-zinc-600 border-zinc-200 hover:border-emerald-400"
+            }`}
+          >
+            {presentTodayOnly ? "✓ " : ""}Present today
+          </button>
         </div>
 
-        {presentTechnicians.length === 0 ? (
+        {rosterTechnicians.length === 0 ? (
           <div className="p-8 text-center bg-zinc-50 rounded-xl border border-dashed border-zinc-200">
             <Users className="w-8 h-8 text-zinc-400 mx-auto mb-2" />
-            <p className="text-xs font-bold text-zinc-700">No technicians have checked in today</p>
+            <p className="text-xs font-bold text-zinc-700">
+              {presentTodayOnly ? "No technicians have punched in today yet" : "No technicians found"}
+            </p>
             <p className="text-[11px] text-zinc-500 mt-1">
-              Off-duty technicians are hidden. Once technicians check in on mobile attendance, they will immediately appear here and on the map.
+              {presentTodayOnly
+                ? "Turn off “Present today” to see everyone — a technician who has not punched in can still be assigned."
+                : "Technicians will appear here once they are set up in HR."}
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {presentTechnicians.map((tech) => (
+            {rosterTechnicians.map((tech) => (
               <button
                 key={tech.id}
                 type="button"
@@ -224,7 +248,13 @@ export default function DispatchMapPage() {
                 className="p-3 rounded-lg border border-[#E4E4E7] hover:border-[#0D7A5F] bg-[#FAFAFA] hover:bg-white text-left transition flex items-center justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
               >
                 <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-center">
+                  <div
+                    className={`w-8 h-8 rounded-full border text-xs font-bold flex items-center justify-center ${
+                      techPresence(tech).present
+                        ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                        : "bg-zinc-50 border-zinc-200 text-zinc-500"
+                    }`}
+                  >
                     {tech.name.split(" ").map((n: string) => n[0]).join("")}
                   </div>
                   <div>
@@ -243,6 +273,13 @@ export default function DispatchMapPage() {
                         Job {tech.activeJob.jobNumber}
                       </p>
                     )}
+                    <p
+                      className={`text-[11px] font-semibold mt-0.5 ${
+                        techPresence(tech).present ? "text-emerald-700" : "text-zinc-500"
+                      }`}
+                    >
+                      {presenceLine(tech)}
+                    </p>
                   </div>
                 </div>
                 <StatusBadge status={tech.currentStatus} />

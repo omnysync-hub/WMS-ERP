@@ -1,4 +1,3 @@
-import { pktTodayStart } from "@/lib/pktTime";
 import { isJobPhotoRef } from "@/lib/jobPhotos";
 import { isServiceItem } from "@/lib/utils";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
@@ -157,26 +156,25 @@ export class JobsService {
    * Transition job to Assigned
    */
   /**
-   * Verify that technician(s) are checked in today (present) and not checked out / off duty.
+   * Verify that technician(s) exist before assigning them.
+   *
+   * Presence is deliberately NOT checked here. Since the client's
+   * 2026-12-09 ask, today's attendance (biometric machine + app, via the
+   * unified layer) is shown to the assigner on every assign surface —
+   * present, check-in time, and source — as information to pick by.
+   * Assignment itself is never blocked by absence: a technician who has
+   * not punched in yet can still be assigned (they may be on their way),
+   * so this guard validates existence only. (This replaces the former
+   * checked-in assertion, which read app punches only and rejected
+   * machine-only technicians outright.)
    */
-  static async assertTechniciansCheckedIn(technicianIds: string[]) {
+  static async assertTechniciansExist(technicianIds: string[]) {
     const ids = Array.from(new Set(technicianIds.filter(Boolean)));
     if (ids.length === 0) return;
 
-    // "Today" is the Pakistan calendar day (server clock is UTC).
-    const startOfToday = pktTodayStart();
-
     const employees = await prisma.employee.findMany({
       where: { id: { in: ids } },
-      select: {
-        id: true,
-        name: true,
-        attendanceLogs: {
-          where: { timestamp: { gte: startOfToday } },
-          orderBy: { timestamp: "desc" },
-          take: 1,
-        },
-      },
+      select: { id: true },
     });
 
     const found = new Set(employees.map((e) => e.id));
@@ -184,20 +182,10 @@ export class JobsService {
     if (missing.length > 0) {
       throw new Error(`Cannot assign job: technician not found (${missing.join(", ")}).`);
     }
-
-    for (const emp of employees) {
-      const latestPunch = emp.attendanceLogs[0];
-      const isCheckedIn = latestPunch ? !latestPunch.notes?.includes("[CHECK_OUT]") : false;
-      if (!isCheckedIn) {
-        throw new Error(
-          `Cannot assign job: Technician "${emp.name}" is off duty and has not checked in today. Only present technicians can be assigned to jobs.`
-        );
-      }
-    }
   }
 
   static async assignTechnician(jobId: string, technicianId: string, assignedBy: string) {
-    await this.assertTechniciansCheckedIn([technicianId]);
+    await this.assertTechniciansExist([technicianId]);
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) throw new Error("Job not found");
 
@@ -448,7 +436,7 @@ export class JobsService {
     }
     const ids = Array.from(new Set((technicianIds || []).filter(Boolean)));
     if (ids.length === 0) throw new Error("At least one technicianId is required");
-    await this.assertTechniciansCheckedIn(ids);
+    await this.assertTechniciansExist(ids);
 
     const primaryId = primaryTechnicianId && ids.includes(primaryTechnicianId) ? primaryTechnicianId : ids[0];
     // If primary technician is already assigned and is being changed to another technician:
@@ -566,7 +554,7 @@ export class JobsService {
       throw new Error(`Cannot reassign a job in status '${job.status}'. Reassignment is only permitted while the job is active.`);
     }
     if (!newTechnicianId) throw new Error("newTechnicianId required");
-    await this.assertTechniciansCheckedIn([newTechnicianId, ...(opts?.assistantTechnicianIds || [])]);
+    await this.assertTechniciansExist([newTechnicianId, ...(opts?.assistantTechnicianIds || [])]);
     if (job.assignedTechnicianId === newTechnicianId) {
       throw new Error("New technician is already the primary assignee.");
     }

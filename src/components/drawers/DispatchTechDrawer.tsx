@@ -5,6 +5,7 @@ import SideDrawer from "@/components/ui/SideDrawer";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { Briefcase, CheckCircle2 } from "lucide-react";
 import { formatJobType } from "@/lib/utils";
+import { presenceLine, techPresence } from "@/lib/presenceDisplay";
 
 interface DispatchTechDrawerProps {
   isOpen: boolean;
@@ -56,12 +57,11 @@ export default function DispatchTechDrawer({
             <button
               type="button"
               onClick={handleAssign}
-              disabled={!selectedJobId || isAssigning || !isPresent}
+              disabled={!selectedJobId || isAssigning}
               className="px-4 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A634D] disabled:bg-[#D4D4D8] text-white text-xs font-bold transition flex items-center gap-1.5 shadow-xs disabled:cursor-not-allowed"
-              title={!isPresent ? "Cannot dispatch: Technician is off duty" : undefined}
             >
               <Briefcase className="w-3.5 h-3.5" />
-              {isAssigning ? "Dispatching..." : !isPresent ? "Off Duty (Cannot Assign)" : "Assign & Dispatch"}
+              {isAssigning ? "Dispatching..." : "Assign & Dispatch"}
             </button>
           )}
         </>
@@ -77,14 +77,21 @@ export default function DispatchTechDrawer({
             <span className="text-sm font-bold text-[#1A1D1F] mt-0.5 block">
               {technician.currentStatus}
             </span>
+            <span
+              className={`text-[11px] font-semibold mt-0.5 block ${
+                techPresence(technician).present ? "text-emerald-700" : "text-zinc-500"
+              }`}
+            >
+              {presenceLine(technician)}
+            </span>
           </div>
           <StatusBadge status={technician.currentStatus} />
         </div>
 
         {!isPresent && (
-          <div className="p-3 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs leading-relaxed">
-            <strong className="block font-bold mb-0.5">⚠️ Technician Off Duty</strong>
-            This technician has not checked in today. In accordance with operational protocol, jobs can only be assigned to technicians who are present and checked in.
+          <div className="p-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-xl text-xs leading-relaxed">
+            <strong className="block font-bold mb-0.5">Not punched in today</strong>
+            No machine or app punch for this technician today. You can still assign — they may be on their way — but they have not marked attendance yet.
           </div>
         )}
 

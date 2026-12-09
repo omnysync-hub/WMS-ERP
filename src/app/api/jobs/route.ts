@@ -420,7 +420,7 @@ export async function POST(req: NextRequest) {
 
     if (allAssignees.length > 0) {
       try {
-        await JobsService.assertTechniciansCheckedIn(allAssignees);
+        await JobsService.assertTechniciansExist(allAssignees);
       } catch (err: any) {
         return NextResponse.json({ error: err.message }, { status: 400 });
       }

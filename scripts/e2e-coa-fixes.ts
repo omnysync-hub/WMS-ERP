@@ -58,8 +58,8 @@ async function main() {
   ok(await throws(() => AccountsPostingService.getCashBankAccountByCode("1100")), "AR 1100 is not accepted as cash/bank");
   ok(!!(await AccountsPostingService.getCashBankAccountByCode("1005")), "petty cash 1005 accepted");
 
-  console.log("== Technician check-in guard");
-  ok(await throws(() => JobsService.assertTechniciansCheckedIn(["00000000-no-such-tech"])), "unknown technician id rejected");
+  console.log("== Technician existence guard");
+  ok(await throws(() => JobsService.assertTechniciansExist(["00000000-no-such-tech"])), "unknown technician id rejected");
 
   console.log("== Tax date in PKT");
   const rates: any = [{ code: "X", active: true, rate: 1, effectiveFrom: "2026-07-01" }];
