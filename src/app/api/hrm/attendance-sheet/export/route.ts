@@ -96,17 +96,33 @@ function safeSheetName(raw: string, used: Set<string>): string {
 }
 
 async function fetchSheetJson(req: NextRequest, params: Record<string, string>): Promise<any> {
-  const origin = new URL(req.url).origin;
   const qs = new URLSearchParams(params).toString();
-  const res = await fetch(`${origin}/api/hrm/attendance-sheet?${qs}`, {
-    headers: { cookie: req.headers.get("cookie") || "" },
-    cache: "no-store",
-  });
-  const json = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new Error(json?.error || `Attendance sheet request failed (${res.status})`);
+  const path = `/api/hrm/attendance-sheet?${qs}`;
+  const headers = { cookie: req.headers.get("cookie") || "" };
+  // The request origin first; the app's own loopback port as fallback —
+  // inside the PM2/Next runtime the public-origin self-call can fail at
+  // the network layer ("fetch failed") even though the same URL answers
+  // fine from outside, so the export must not depend on that one path.
+  const bases = [new URL(req.url).origin, "http://127.0.0.1:3000"];
+  let lastErr: any = null;
+  for (const base of bases) {
+    try {
+      const res = await fetch(`${base}${path}`, { headers, cache: "no-store" });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(json?.error || `Attendance sheet request failed (${res.status})`);
+      }
+      return json;
+    } catch (err: any) {
+      lastErr = err;
+    }
   }
-  return json;
+  const cause = lastErr?.cause
+    ? ` [cause: ${lastErr.cause.code || lastErr.cause.message || String(lastErr.cause)}]`
+    : "";
+  throw new Error(
+    `${lastErr?.message || "fetch failed"}${cause} (bases tried: ${bases.join(", ")})`
+  );
 }
 
 function xlsxResponse(wb: ExcelJS.Workbook, filename: string) {
