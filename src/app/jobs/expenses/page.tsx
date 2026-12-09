@@ -34,6 +34,7 @@ import {
   Lock,
 } from "lucide-react";
 import ImageLightboxModal from "@/components/modals/ImageLightboxModal";
+import QuickExpenseDrawer from "@/components/drawers/QuickExpenseDrawer";
 
 interface ClaimItem {
   id: string;
@@ -71,6 +72,7 @@ interface HandledJob {
   jobNumber: string;
   jobType: string;
   status: string;
+  createdAt?: string;
   customer: {
     name: string;
     phone: string;
@@ -114,6 +116,10 @@ export default function TechnicianExpensesPage() {
   const isStorekeeper = activeRole === "storekeeper";
   const canViewFinancials = hasPermission("jobs.view_financials");
   const canApproveLateClaim = hasPermission("jobs.approve_late_claim");
+  // Item 10 (2026-12-08 batch): the accountant can file an expense on a
+  // technician's behalf from this screen when the technician didn't.
+  const canFileExpense = hasPermission("jobs.expense_claim");
+  const canApproveVouchers = hasPermission("accounts.approve_vouchers");
 
   const [dateParam, setDateParam] = useState<string>(() => {
     return new Intl.DateTimeFormat("en-CA", {
@@ -161,7 +167,7 @@ export default function TechnicianExpensesPage() {
   const [partialAmount, setPartialAmount] = useState<string>("");
   const [disbursingAccountCode, setDisbursingAccountCode] = useState<string>("11101");
   const [cashBankAccounts, setCashBankAccounts] = useState<
-    Array<{ code: string; name: string; isDefault?: boolean }>
+    Array<{ code: string; name: string; isDefault?: boolean; balance?: number }>
   >([]);
   const [paymentNotes, setPaymentNotes] = useState<string>("");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -214,6 +220,88 @@ export default function TechnicianExpensesPage() {
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
   const [bulkPartialAmount, setBulkPartialAmount] = useState("");
 
+  // Item 10: add-expense-on-behalf — pick one of the technician's jobs,
+  // then the shared QuickExpenseDrawer files the claim on that job.
+  const [addExpenseTarget, setAddExpenseTarget] = useState<{
+    technicianId: string;
+    technicianName: string;
+    jobs: HandledJob[];
+  } | null>(null);
+  const [addExpenseJobId, setAddExpenseJobId] = useState<string>("");
+  const [quickExpenseOpen, setQuickExpenseOpen] = useState(false);
+
+  // Item 11: auditor confirmation queue (paid vouchers awaiting the
+  // auditor's final confirmation).
+  interface AuditorVoucher {
+    journalEntryId: string;
+    memo: string;
+    postedBy: string;
+    postedAt: string;
+    total: number;
+    payments: Array<{
+      paymentId: string;
+      claimId: string;
+      amount: number;
+      category: string;
+      note: string;
+      jobNumber: string;
+      technicianName: string;
+    }>;
+  }
+  const [auditorVouchers, setAuditorVouchers] = useState<AuditorVoucher[]>([]);
+  const [auditorBusyId, setAuditorBusyId] = useState<string>("");
+  const [sendBackFor, setSendBackFor] = useState<string>("");
+  const [sendBackReason, setSendBackReason] = useState<string>("");
+
+  async function fetchAuditorQueue() {
+    try {
+      const res = await fetch("/api/jobs/expenses?auditorQueue=1");
+      if (!res.ok) return;
+      const json = await res.json();
+      setAuditorVouchers(json.vouchers || []);
+    } catch {
+      // keep the last good queue on screen
+    }
+  }
+
+  useEffect(() => {
+    fetchAuditorQueue();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function handleAuditorAction(voucher: AuditorVoucher, action: "approve_voucher" | "send_back_voucher") {
+    if (auditorBusyId) return;
+    try {
+      setAuditorBusyId(voucher.journalEntryId);
+      const res = await fetch("/api/jobs/expenses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          journalEntryId: voucher.journalEntryId,
+          ...(action === "send_back_voucher" ? { reason: sendBackReason.trim() || undefined } : {}),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Action failed");
+      setSendBackFor("");
+      setSendBackReason("");
+      setSuccessMsg(
+        action === "approve_voucher"
+          ? `Voucher confirmed by auditor: ${formatCurrency(voucher.total)} is now final.`
+          : `Voucher sent back: the payment was reversed and the claim(s) are pending again.`
+      );
+      setTimeout(() => setSuccessMsg(""), 8000);
+      fetchAuditorQueue();
+      fetchQueue();
+      fetchExpenses();
+    } catch (err: any) {
+      alert(err.message);
+    } finally {
+      setAuditorBusyId("");
+    }
+  }
+
   async function fetchQueue() {
     try {
       setQueueLoading(true);
@@ -224,7 +312,7 @@ export default function TechnicianExpensesPage() {
       setQueueClaims(rows);
       setQueueTruncated(Boolean(json.summary?.truncated));
       setSelectedQueueIds((prev) =>
-        prev.filter((id) => rows.some((c) => c.id === id && c.isJobCompleted && !c.stockBlocked))
+        prev.filter((id) => rows.some((c) => c.id === id && !c.stockBlocked))
       );
     } catch {
       // keep the last good queue on screen
@@ -306,6 +394,7 @@ export default function TechnicianExpensesPage() {
       if (succeededIds.size > 0) {
         fetchQueue();
         fetchExpenses();
+        fetchAuditorQueue();
       }
 
       setBulkConfirmOpen(false);
@@ -335,13 +424,10 @@ export default function TechnicianExpensesPage() {
       }
       const json = await res.json();
       setData(json);
-
-      // Auto-expand technicians that have pending claims
-      const initialExpanded: Record<string, boolean> = {};
-      (json.technicians || []).forEach((t: TechnicianSummary) => {
-        if (t.hasPending) initialExpanded[t.id] = true;
-      });
-      setExpandedTechIds((prev) => ({ ...initialExpanded, ...prev }));
+      // Item 9 (2026-12-08 batch): expense details stay COLLAPSED by
+      // default — the client objected to every technician's breakdown
+      // sitting open on load. Details open only when the user expands a
+      // technician or clicks the "Pending Disbursal" summary card.
     } catch (e: any) {
       setErrorMsg(e.message);
     } finally {
@@ -353,24 +439,36 @@ export default function TechnicianExpensesPage() {
     fetchExpenses();
   }, [dateParam, isAllDates]);
 
-  // Disbursing accounts for the clearance payout: the configured cash/bank
-  // accounts (/api/accounting-config financialAccounts — readable by any
-  // signed-in role), falling back to the accounts cashbook view.
+  // Disbursing accounts for the clearance payout (items 7+8, 2026-12-08
+  // batch): the FULL chart-derived cash & bank list with live balances
+  // from /api/accounting-config (cashBankAccounts — readable by any
+  // signed-in role). The older source, the onboarding-configured
+  // FinancialAccount list, only held the few accounts set up there, which
+  // is why accounts were "not showing completely". Fallbacks kept:
+  // financialAccounts, then the accounts cashbook view.
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      let list: Array<{ code: string; name: string; isDefault?: boolean }> = [];
+      let list: Array<{ code: string; name: string; isDefault?: boolean; balance?: number }> = [];
       try {
         const res = await fetch("/api/accounting-config");
         if (res.ok) {
           const data = await res.json();
-          list = (data.financialAccounts || [])
-            .filter((fa: any) => fa.isActive !== false && fa.ledgerAccount?.code)
-            .map((fa: any) => ({
-              code: fa.ledgerAccount.code,
-              name: fa.name || fa.ledgerAccount.name,
-              isDefault: Boolean(fa.isDefault),
-            }));
+          list = (data.cashBankAccounts || []).map((a: any) => ({
+            code: a.code,
+            name: a.name,
+            isDefault: Boolean(a.isDefault),
+            balance: typeof a.balance === "number" ? a.balance : undefined,
+          }));
+          if (list.length === 0) {
+            list = (data.financialAccounts || [])
+              .filter((fa: any) => fa.isActive !== false && fa.ledgerAccount?.code)
+              .map((fa: any) => ({
+                code: fa.ledgerAccount.code,
+                name: fa.name || fa.ledgerAccount.name,
+                isDefault: Boolean(fa.isDefault),
+              }));
+          }
         }
       } catch {
         // fall through to the cashbook view
@@ -558,6 +656,7 @@ export default function TechnicianExpensesPage() {
       // paid claims show their exact paid/remaining state.
       fetchExpenses();
       fetchQueue();
+      fetchAuditorQueue();
     } catch (err: any) {
       alert(err.message);
     } finally {
@@ -609,7 +708,9 @@ export default function TechnicianExpensesPage() {
       c.note.toLowerCase().includes(q)
     );
   });
-  const selectableVisible = visibleQueue.filter((c) => c.isJobCompleted && !c.stockBlocked);
+  // Item 3/5 (2026-12-08 batch): incomplete-job claims are selectable and
+  // payable; only the leftover-stock block disables a row now.
+  const selectableVisible = visibleQueue.filter((c) => !c.stockBlocked);
   const visibleQueueTotal = visibleQueue.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
   const selectedQueueClaims = queueClaims.filter((c) => selectedQueueIds.includes(c.id));
   const selectedQueueTotal = selectedQueueClaims.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
@@ -626,9 +727,17 @@ export default function TechnicianExpensesPage() {
     { key: "commission", title: "Commission", rows: visibleQueue.filter((c) => isCommissionClaim(c)) },
   ]
     .filter((g) => g.rows.length > 0)
-    .map((g) => ({ ...g, subtotal: g.rows.reduce((s, c) => s + c.amount, 0) }));
+    // Item 12 (2026-12-08 batch): group subtotals must sum the REMAINING
+    // payable amount like every other figure on this screen (queue total,
+    // KPI pending, per-technician due) — summing the full claim amount
+    // made the same screen disagree with itself on partially-paid claims.
+    .map((g) => ({ ...g, subtotal: g.rows.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0) }));
 
-  // Same split for one technician's itemized breakdown table.
+  // Same split for one technician's itemized breakdown table. This table
+  // shows claim history (paid rows included) under a "Claim Amount"
+  // column, so its subtotal stays Σ claim amount — it agrees with the
+  // header's "Total Claimed" pill; the "Due Payout" pill carries the
+  // remaining-based figure.
   const techClaimGroups = (tech: TechnicianSummary) => {
     const expenses = tech.claims.filter((c) => !isCommissionClaim(c));
     const commissions = tech.claims.filter((c) => isCommissionClaim(c));
@@ -733,8 +842,25 @@ export default function TechnicianExpensesPage() {
 
       {/* KPI Financial Overview Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        {/* Card 1: Pending Disbursal */}
-        <div className="p-4 rounded-xl bg-white border border-amber-200 shadow-xs space-y-1 relative overflow-hidden">
+        {/* Card 1: Pending Disbursal — click to open the pending
+            technicians' expense details (item 9, 2026-12-08 batch:
+            details stay closed until this is clicked). */}
+        <button
+          type="button"
+          onClick={() => {
+            const pending: Record<string, boolean> = {};
+            (data?.technicians || []).forEach((t) => {
+              if (t.hasPending) pending[t.id] = true;
+            });
+            setExpandedTechIds((prev) => ({ ...prev, ...pending }));
+            setStatusFilter("pending");
+            document
+              .getElementById("tech-breakdown")
+              ?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }}
+          className="p-4 rounded-xl bg-white border border-amber-200 shadow-xs space-y-1 relative overflow-hidden text-left hover:border-amber-400 hover:shadow-sm transition cursor-pointer"
+          title="Show the pending technicians' expense details"
+        >
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-amber-900 uppercase tracking-wider">
               Pending Disbursal
@@ -747,9 +873,9 @@ export default function TechnicianExpensesPage() {
             {formatCurrency(data?.summary.totalPending || 0)}
           </div>
           <p className="text-[11px] text-amber-800">
-            {data?.summary.pendingTechniciansCount || 0} technicians with pending payouts
+            {data?.summary.pendingTechniciansCount || 0} technicians with pending payouts — click to view details
           </p>
-        </div>
+        </button>
 
         {/* Card 2: Disbursed / Cleared */}
         <div className="p-4 rounded-xl bg-white border border-emerald-200 shadow-xs space-y-1 relative overflow-hidden">
@@ -877,6 +1003,7 @@ export default function TechnicianExpensesPage() {
               {cashBankAccounts.map((acc) => (
                 <option key={acc.code} value={acc.code}>
                   {acc.code} — {acc.name}
+                  {typeof acc.balance === "number" ? ` · Bal ${formatCurrency(acc.balance)}` : ""}
                   {acc.isDefault ? " (Default)" : ""}
                 </option>
               ))}
@@ -980,15 +1107,13 @@ export default function TechnicianExpensesPage() {
                         <input
                           type="checkbox"
                           checked={checked}
-                          disabled={!claim.isJobCompleted || claim.stockBlocked}
+                          disabled={claim.stockBlocked}
                           onChange={(e) => toggleQueueClaim(claim.id, e.target.checked)}
                           className="w-4 h-4 rounded accent-[#0D7A5F] disabled:opacity-30"
                           title={
                             claim.stockBlocked
                               ? "Leftover stock not returned for this job — cannot clear"
-                              : claim.isJobCompleted
-                                ? "Select claim"
-                                : "Job not completed yet — cannot clear"
+                              : "Select claim"
                           }
                         />
                       </td>
@@ -1079,6 +1204,98 @@ export default function TechnicianExpensesPage() {
           </div>
         )}
       </div>
+
+      {/* ══════════ AUDITOR CONFIRMATION (item 11: paid vouchers awaiting
+          the auditor's final confirmation) ══════════ */}
+      {auditorVouchers.length > 0 && (
+        <div className="bg-white rounded-xl border border-purple-200 shadow-xs overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-purple-100 bg-purple-50/60 flex items-center justify-between gap-3 flex-wrap">
+            <div>
+              <h3 className="text-sm font-bold text-purple-950 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-purple-700" />
+                Awaiting Auditor Confirmation ({auditorVouchers.length})
+              </h3>
+              <p className="text-[11px] text-purple-900/70 mt-0.5">
+                These expense vouchers are PAID and posted to the ledger. The auditor&apos;s confirmation is the final step — or send a voucher back to reverse the payment.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={fetchAuditorQueue}
+              className="h-8 px-3 rounded-lg border border-purple-200 bg-white hover:bg-purple-50 text-xs font-semibold text-purple-900 inline-flex items-center gap-1.5 transition"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+          </div>
+          <div className="divide-y divide-[#F4F4F5]">
+            {auditorVouchers.map((voucher) => (
+              <div key={voucher.journalEntryId} className="px-4 sm:px-5 py-3 space-y-2">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="text-xs">
+                    <span className="font-mono font-bold text-zinc-900">{formatCurrency(voucher.total)}</span>
+                    <span className="text-[#71717A]">
+                      {" "}· paid by {voucher.postedBy} · {formatDateTime(voucher.postedAt)}
+                    </span>
+                    <span className="block text-[11px] text-[#52525B] mt-0.5">
+                      {voucher.payments
+                        .map((p) => `${p.technicianName} — ${p.jobNumber} · ${p.category} ${formatCurrency(p.amount)}`)
+                        .join("  |  ") || voucher.memo}
+                    </span>
+                  </div>
+                  {canApproveVouchers ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={auditorBusyId === voucher.journalEntryId}
+                        onClick={() => handleAuditorAction(voucher, "approve_voucher")}
+                        className="px-3 py-1.5 bg-purple-700 hover:bg-purple-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Confirm (Final Post)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={auditorBusyId === voucher.journalEntryId}
+                        onClick={() => {
+                          setSendBackFor(sendBackFor === voucher.journalEntryId ? "" : voucher.journalEntryId);
+                          setSendBackReason("");
+                        }}
+                        className="px-3 py-1.5 bg-white hover:bg-rose-50 disabled:opacity-40 text-rose-700 border border-rose-300 rounded-lg text-xs font-bold transition"
+                      >
+                        Send Back
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-purple-800 bg-purple-50 border border-purple-200 px-2 py-1 rounded-full">
+                      Awaiting auditor
+                    </span>
+                  )}
+                </div>
+                {canApproveVouchers && sendBackFor === voucher.journalEntryId && (
+                  <div className="flex items-center gap-2 flex-wrap bg-rose-50/60 border border-rose-100 rounded-lg p-2.5">
+                    <input
+                      type="text"
+                      value={sendBackReason}
+                      onChange={(e) => setSendBackReason(e.target.value)}
+                      placeholder="Reason for sending back (shown in the audit log)"
+                      className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white text-xs focus:ring-1 focus:ring-rose-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={auditorBusyId === voucher.journalEntryId}
+                      onClick={() => handleAuditorAction(voucher, "send_back_voucher")}
+                      className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition"
+                    >
+                      Reverse payment &amp; send back
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Date & Filter Toolbar */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -1243,7 +1460,7 @@ export default function TechnicianExpensesPage() {
       </div>
 
       {/* Main Technicians & Daily Jobs Breakdown Section */}
-      <div className="space-y-4">
+      <div className="space-y-4" id="tech-breakdown">
         {loading ? (
           <div className="p-16 text-center text-xs text-[#71717A] bg-white rounded-xl border border-[#E4E4E7] flex items-center justify-center gap-2">
             <div className="w-4 h-4 border-2 border-[#0D7A5F] border-t-transparent rounded-full animate-spin" />
@@ -1260,7 +1477,11 @@ export default function TechnicianExpensesPage() {
           </div>
         ) : (
           filteredTechnicians.map((tech) => {
-            const isExpanded = Boolean(expandedTechIds[tech.id]);
+            // Item 4 (2026-12-08 batch): searching for a technician opens
+            // the matching technicians' details automatically — "select a
+            // technician and their details show below".
+            const isExpanded =
+              Boolean(expandedTechIds[tech.id]) || Boolean(searchQuery.trim());
             const initials = tech.name
               .split(" ")
               .map((n) => n[0])
@@ -1349,6 +1570,24 @@ export default function TechnicianExpensesPage() {
 
                     {/* Actions */}
                     <div className="flex items-center gap-2">
+                      {canFileExpense && tech.jobs.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAddExpenseTarget({
+                              technicianId: tech.id,
+                              technicianName: tech.name,
+                              jobs: tech.jobs,
+                            });
+                            setAddExpenseJobId(tech.jobs[0]?.id || "");
+                          }}
+                          className="px-3 py-2 bg-white hover:bg-amber-50 text-amber-900 border border-amber-300 rounded-lg text-xs font-bold transition flex items-center gap-1.5"
+                          title="File an expense for this technician (for when the technician didn't add it themselves)"
+                        >
+                          <Receipt className="w-3.5 h-3.5" />
+                          <span>Add Expense</span>
+                        </button>
+                      )}
                       {tech.hasPending && (
                         <button
                           type="button"
@@ -1420,6 +1659,16 @@ export default function TechnicianExpensesPage() {
                               <div>
                                 <p className="font-semibold text-zinc-900 truncate">{job.customer.name}</p>
                                 <p className="text-[11px] text-[#71717A] truncate">{job.customer.addressText || "Site address"}</p>
+                                {job.createdAt && (
+                                  <p className="text-[11px] text-[#71717A]">
+                                    {new Date(job.createdAt).toLocaleDateString("en-GB", {
+                                      timeZone: "Asia/Karachi",
+                                      day: "2-digit",
+                                      month: "short",
+                                      year: "numeric",
+                                    })}
+                                  </p>
+                                )}
                               </div>
 
                               <div className="pt-2 border-t border-[#E4E4E7]/70 flex items-center justify-between text-[11px]">
@@ -1618,14 +1867,6 @@ export default function TechnicianExpensesPage() {
                                             <X className="w-3 h-3" />
                                             Void claim
                                           </button>
-                                        ) : claim.isJobCompleted === false ? (
-                                          <span
-                                            className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-500 border border-zinc-200 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
-                                            title="Expenses can only be cleared after the job is completed by the technician."
-                                          >
-                                            <Clock className="w-3 h-3 text-amber-500" />
-                                            Job Incomplete
-                                          </span>
                                         ) : claim.stockBlocked ? (
                                           <span
                                             className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
@@ -1747,10 +1988,19 @@ export default function TechnicianExpensesPage() {
                   {cashBankAccounts.map((acc) => (
                     <option key={acc.code} value={acc.code}>
                       {acc.code} — {acc.name}
+                      {typeof acc.balance === "number" ? ` · Bal ${formatCurrency(acc.balance)}` : ""}
                       {acc.isDefault ? " (Default)" : ""}
                     </option>
                   ))}
                 </select>
+                {(() => {
+                  const selected = cashBankAccounts.find((a) => a.code === disbursingAccountCode);
+                  return selected && typeof selected.balance === "number" ? (
+                    <p className="text-[11px] text-[#52525B] mt-1">
+                      Current balance: <strong className="font-mono">{formatCurrency(selected.balance)}</strong>
+                    </p>
+                  ) : null;
+                })()}
                 <p className="text-[10px] text-[#71717A] mt-1 font-mono">
                   GL Impact: Dr the expense account of each claim's category (fuel, meals, other job costs ...) | Cr {disbursingAccountCode}
                 </p>
@@ -1915,6 +2165,85 @@ export default function TechnicianExpensesPage() {
         </div>
       )}
 
+      {/* ADD EXPENSE ON BEHALF (item 10): pick the technician's job, then
+          the shared QuickExpenseDrawer files the claim on that job. */}
+      {addExpenseTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl border border-[#E4E4E7] text-xs">
+            <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
+              <div>
+                <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+                  <Receipt className="w-4 h-4 text-amber-700" />
+                  Add Expense for {addExpenseTarget.technicianName}
+                </h3>
+                <p className="text-[11px] text-[#71717A] mt-0.5">
+                  For when the technician didn&apos;t add the expense themselves. The claim is filed on the selected job, in the technician&apos;s name.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddExpenseTarget(null)}
+                className="text-[#71717A] hover:text-[#18181B] p-1 rounded-md hover:bg-[#F4F4F5]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div>
+              <label className="font-bold text-[#18181B] block mb-1">Job *</label>
+              <select
+                value={addExpenseJobId}
+                onChange={(e) => setAddExpenseJobId(e.target.value)}
+                className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none"
+              >
+                {addExpenseTarget.jobs.map((job) => (
+                  <option key={job.id} value={job.id}>
+                    {job.jobNumber} — {job.customer.name} ({job.status})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setAddExpenseTarget(null)}
+                className="px-3.5 py-2 bg-white hover:bg-[#F4F4F5] text-zinc-800 border border-[#D4D4D8] rounded-lg text-xs font-bold transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!addExpenseJobId}
+                onClick={() => setQuickExpenseOpen(true)}
+                className="px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-40 text-white rounded-lg text-xs font-bold transition"
+              >
+                Continue
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {addExpenseTarget && (
+        <QuickExpenseDrawer
+          isOpen={quickExpenseOpen}
+          onClose={() => {
+            setQuickExpenseOpen(false);
+            setAddExpenseTarget(null);
+          }}
+          jobId={addExpenseJobId}
+          technicianId={addExpenseTarget.technicianId}
+          onExpenseLogged={() => {
+            setQuickExpenseOpen(false);
+            setAddExpenseTarget(null);
+            fetchExpenses();
+            fetchQueue();
+          }}
+        />
+      )}
+
       {/* BULK CLEARANCE CONFIRM MODAL (review + optional partial disbursement) */}
       {bulkConfirmOpen && (
         <div
@@ -1954,6 +2283,10 @@ export default function TechnicianExpensesPage() {
                 <strong>
                   {disbursingAccountCode} —{" "}
                   {cashBankAccounts.find((a) => a.code === disbursingAccountCode)?.name || "Selected account"}
+                  {(() => {
+                    const bal = cashBankAccounts.find((a) => a.code === disbursingAccountCode)?.balance;
+                    return typeof bal === "number" ? ` · Bal ${formatCurrency(bal)}` : "";
+                  })()}
                 </strong>
               </div>
               {queueNotes.trim() && (

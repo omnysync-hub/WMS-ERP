@@ -55,6 +55,94 @@ export async function GET(req: NextRequest) {
       console.error("Attendance sheet: auto food sync failed:", err);
     }
 
+    // ── Range report mode (item 14, 2026-12-08 batch): per-employee,
+    // per-day in/out rows over a date range, for the attendance report
+    // export. ?from=YYYY-MM-DD&to=YYYY-MM-DD (PKT), max 62 days.
+    const fromParam = searchParams.get("from");
+    const toParam = searchParams.get("to");
+    if (fromParam && toParam && /^\d{4}-\d{2}-\d{2}$/.test(fromParam) && /^\d{4}-\d{2}-\d{2}$/.test(toParam)) {
+      const [fy, fm, fd] = fromParam.split("-").map(Number);
+      const [ty, tm, td] = toParam.split("-").map(Number);
+      const rangeStart = pktStartOfDay(fy, fm - 1, fd);
+      const rangeEnd = pktEndOfDay(ty, tm - 1, td);
+      if (rangeEnd.getTime() - rangeStart.getTime() > 62 * 24 * 60 * 60 * 1000) {
+        return NextResponse.json({ error: "Range too large — at most 62 days per report." }, { status: 400 });
+      }
+      const rangeEmployeeWhere: any = { active: true };
+      if (department && department !== "all") {
+        rangeEmployeeWhere.department = { equals: department, mode: "insensitive" };
+      }
+      if (role && role !== "all") {
+        rangeEmployeeWhere.role = { equals: role, mode: "insensitive" };
+      }
+      if (search) {
+        rangeEmployeeWhere.OR = [
+          { name: { contains: search, mode: "insensitive" } },
+          { phone: { contains: search } },
+          { designation: { contains: search, mode: "insensitive" } },
+        ];
+      }
+      const [rangeEmployees, rangePunches] = await Promise.all([
+        prisma.employee.findMany({
+          where: rangeEmployeeWhere,
+          select: { id: true, name: true, phone: true, role: true, department: true, designation: true, status: true },
+          orderBy: [{ department: "asc" }, { name: "asc" }],
+        }),
+        UnifiedAttendanceService.getUnifiedPunches({ start: rangeStart, end: rangeEnd }),
+      ]);
+      const days = UnifiedAttendanceService.groupIntoDays(rangePunches);
+      const daysByEmployee = new Map<string, typeof days>();
+      for (const d of days) {
+        const list = daysByEmployee.get(d.employeeId) || [];
+        list.push(d);
+        daysByEmployee.set(d.employeeId, list);
+      }
+      const fmtTime = (dt: Date | null | undefined) =>
+        dt
+          ? dt.toLocaleTimeString("en-US", { timeZone: "Asia/Karachi", hour: "2-digit", minute: "2-digit", hour12: true })
+          : "";
+      const report = rangeEmployees.map((emp) => {
+        const empDays = (daysByEmployee.get(emp.id) || []).map((d) => {
+          const firstIn = d.firstCheckIn?.timestamp ?? null;
+          const lastOut = d.lastCheckOut?.timestamp ?? (d.punches.length ? d.punches[d.punches.length - 1].timestamp : null);
+          const minutes =
+            firstIn && lastOut ? Math.max(0, Math.floor((lastOut.getTime() - firstIn.getTime()) / 60000)) : 0;
+          return {
+            date: d.date,
+            present: d.present,
+            firstIn: firstIn ? firstIn.toISOString() : null,
+            firstInTime: fmtTime(firstIn),
+            lastOut: lastOut ? lastOut.toISOString() : null,
+            lastOutTime: fmtTime(lastOut),
+            hoursWorkedMinutes: minutes,
+            hoursWorkedFormatted: firstIn ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : "—",
+            punchesCount: d.punches.length,
+            sources: d.sources,
+          };
+        });
+        return {
+          employee: {
+            id: emp.id,
+            name: emp.name,
+            phone: emp.phone,
+            role: emp.role,
+            department: emp.department,
+            designation: emp.designation || emp.role,
+            status: emp.status,
+          },
+          daysPresent: empDays.filter((d) => d.present).length,
+          days: empDays,
+        };
+      });
+      return NextResponse.json({
+        success: true,
+        mode: "range",
+        from: fromParam,
+        to: toParam,
+        employees: report,
+      });
+    }
+
     // Query all active employees
     const employeeWhere: any = {
       active: true,
@@ -173,7 +261,11 @@ export async function GET(req: NextRequest) {
         };
       });
 
-      const firstCheckIn = punches.find((p) => p.type === "CHECK_IN");
+      // Machine punches carry no in/out type (ZLink single-mode terminal):
+      // when no typed CHECK_IN exists, the day's first punch IS the
+      // check-in for display and hours — otherwise machine-only staff
+      // showed no in-time and no hours at all (batch items 2/13).
+      const firstCheckIn = punches.find((p) => p.type === "CHECK_IN") || punches[0];
       const lastCheckOut = [...punches].reverse().find((p) => p.type === "CHECK_OUT");
       const latestPunch = punches[punches.length - 1];
 
@@ -181,10 +273,14 @@ export async function GET(req: NextRequest) {
       let minutesWorked = 0;
       if (firstCheckIn) {
         const inTime = new Date(firstCheckIn.timestamp).getTime();
+        // No typed check-out (machine-only day): the day's span runs to
+        // the last recorded punch — to "now" when viewing today.
         const outTime = lastCheckOut
           ? new Date(lastCheckOut.timestamp).getTime()
           : isToday
           ? Date.now()
+          : latestPunch
+          ? new Date(latestPunch.timestamp).getTime()
           : inTime;
         minutesWorked = Math.max(0, Math.floor((outTime - inTime) / (1000 * 60)));
       }
@@ -259,9 +355,30 @@ export async function GET(req: NextRequest) {
       flaggedCount: summaryFlagged,
     };
 
+    // Machine sync freshness (item 13, 2026-12-08 batch): when the
+    // biometric sync last delivered punches, and how many of the viewed
+    // day's machine punches are still unmapped to an employee (those
+    // people cannot show as present until HR maps their device code).
+    const [lastIngest, unmappedToday] = await Promise.all([
+      prisma.devicePunch.findFirst({
+        orderBy: { importedAt: "desc" },
+        select: { importedAt: true, punchTime: true },
+      }),
+      prisma.devicePunch.count({
+        where: { employeeId: null, punchTime: { gte: startDate, lte: endDate } },
+      }),
+    ]);
+    const machineSync = {
+      lastIngestAt: lastIngest?.importedAt?.toISOString() ?? null,
+      lastPunchAt: lastIngest?.punchTime?.toISOString() ?? null,
+      unmappedPunchesForDay: unmappedToday,
+      presentNow: summaryAvailable + summaryOnJob,
+    };
+
     return NextResponse.json({
       success: true,
       summary,
+      machineSync,
       records,
     });
   } catch (err: any) {

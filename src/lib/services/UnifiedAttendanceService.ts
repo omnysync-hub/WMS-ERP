@@ -269,7 +269,15 @@ export class UnifiedAttendanceService {
         employeeId,
         date,
         present: sorted.length > 0,
-        firstCheckIn: sorted.find((p) => p.type === "CHECK_IN") ?? null,
+        // ZLink machine punches carry no in/out distinction (every stored
+        // DevicePunch is punchType "OTHER" — the terminal is single-mode),
+        // so a machine-only day has no typed CHECK_IN at all. For presence
+        // purposes the day's FIRST recorded punch is the check-in: without
+        // this fallback, machine-only staff never counted as present and
+        // attendance-based auto food never generated for them (client
+        // batch 2026-12-08, items 2 + 13).
+        firstCheckIn:
+          sorted.find((p) => p.type === "CHECK_IN") ?? sorted[0] ?? null,
         lastCheckOut:
           [...sorted].reverse().find((p) => p.type === "CHECK_OUT") ?? null,
         punches: sorted,

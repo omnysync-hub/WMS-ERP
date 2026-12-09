@@ -22,6 +22,17 @@ export interface PostEntryParams {
   refId?: string | null;
   postedBy?: string;
   requiresApproval?: boolean;
+  /**
+   * How a requiresApproval entry behaves (client batch 2026-12-08, item 11):
+   * - "hold" (default, legacy): the entry is written as pending_approval and
+   *   has NO ledger effect until approved.
+   * - "confirm": the entry is POSTED immediately (full ledger effect — the
+   *   money has actually moved) but stays flagged requiresApproval with
+   *   approvedBy empty until an auditor confirms it. Used for expense
+   *   disbursement vouchers: the accountant pays, the voucher takes effect,
+   *   and the auditor's confirmation is the final control step.
+   */
+  approvalMode?: "hold" | "confirm";
   approvedBy?: string;
   bypassPeriodLock?: boolean;
   bypassBalanceCheck?: boolean;
@@ -58,6 +69,7 @@ export class AccountsPostingService {
       refId,
       postedBy = "System",
       requiresApproval = false,
+      approvalMode = "hold",
       approvedBy,
       bypassPeriodLock = false,
       bypassBalanceCheck = false,
@@ -202,7 +214,7 @@ export class AccountsPostingService {
 
     // 3. Determine Approval Status
     let status = "posted";
-    if (requiresApproval && !approvedBy) {
+    if (requiresApproval && !approvedBy && approvalMode !== "confirm") {
       status = "pending_approval";
     }
 

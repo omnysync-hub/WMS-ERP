@@ -3297,9 +3297,14 @@ export class JobsService {
       ? await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } })
       : null;
     if (jobId && !job) throw new Error("Job not found");
-    if (job && !isJobCompleted(job)) {
-      throw new Error(`Technician expenses cannot be cleared before work order ${job.jobNumber} is completed.`);
-    }
+    // Client instruction 2026-12-08 (batch item 3/5): expense claims on a
+    // job that is still in progress MUST be payable from the disbursement
+    // screen — technicians cannot wait for job completion to be reimbursed.
+    // The completion gate that used to throw here is removed. The gates
+    // that remain are the ones with a money/stock reason: unreturned stock
+    // (STOCK_NOT_RETURNED, below) and unapproved late adjustments
+    // (LATE_CLAIM_UNAPPROVED). Final hisaab settlement keeps its own
+    // completion gate in POST /api/hisaab — that flow is untouched.
     // Client rule 2026-12-02: a job's claims cannot be cleared while the
     // technician still holds unaccounted leftover stock from that job
     // (issued − used − acknowledged-returned − misplaced > 0 on any
@@ -3425,6 +3430,12 @@ export class JobsService {
           refType: "expense_reimbursement",
           refId: claim.id,
           postedBy: accountantName,
+          // Item 11 (client batch 2026-12-08): the disbursement voucher
+          // posts immediately (the cash has moved) but is flagged for
+          // auditor confirmation — the auditor's approval is the final
+          // posting control. See AccountsPostingService approvalMode.
+          requiresApproval: true,
+          approvalMode: "confirm",
           idempotencyKey: `expense_clear:${payment.id}`,
           lines: [
             {
@@ -3486,9 +3497,9 @@ export class JobsService {
   ) {
     const job = await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } });
     if (!job) throw new Error("Job not found");
-    if (!isJobCompleted(job)) {
-      throw new Error(`Technician expenses cannot be cleared before work order ${job.jobNumber} is completed.`);
-    }
+    // Completion gate removed 2026-12-09 — same client instruction as
+    // clearExpense above (batch items 3/5): claims on in-progress jobs
+    // are payable. The leftover-stock gate below still applies.
     // Client rule 2026-12-02: same leftover-stock gate as clearExpense.
     await this.assertJobStockReturnedForClearance(job);
 
@@ -3582,6 +3593,10 @@ export class JobsService {
           refType: "expense_reimbursement",
           refId: job.id,
           postedBy: accountantName,
+          // Item 11 (2026-12-08 batch): posted now, auditor confirmation
+          // pending — see clearExpense above.
+          requiresApproval: true,
+          approvalMode: "confirm",
           // Per-instalment-batch key: the same claims can be paid again
           // later (their remainder), so the key names THIS batch's
           // payment rows, not the claim set.

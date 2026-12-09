@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { requireJobsPermission, actorHasPermission } from "@/lib/auth/erpActor";
 import { JobsService } from "@/lib/services/JobsService";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
@@ -70,6 +70,74 @@ export async function GET(req: NextRequest) {
             ? [claim.receiptUrl]
             : [];
       return NextResponse.json({ claimId: claim.id, receiptUrl: claim.receiptUrl, receiptUrls });
+    }
+
+    // Auditor confirmation queue (item 11, 2026-12-08 batch): expense
+    // disbursement vouchers the accountant has PAID — journals already
+    // posted with full ledger effect — that still await the auditor's
+    // final confirmation (requiresApproval && !approvedBy).
+    if (searchParams.get("auditorQueue") === "1") {
+      const journals = await prisma.journalEntry.findMany({
+        where: {
+          refType: "expense_reimbursement",
+          requiresApproval: true,
+          approvedBy: null,
+          status: "posted",
+        },
+        orderBy: { postedAt: "asc" },
+        include: { lines: true },
+        take: 200,
+      });
+      const journalIds = journals.map((j) => j.id);
+      const payments = journalIds.length
+        ? await prisma.jobExpenseClaimPayment.findMany({
+            where: { journalEntryId: { in: journalIds } },
+            include: {
+              claim: {
+                select: {
+                  id: true,
+                  amount: true,
+                  category: true,
+                  note: true,
+                  technicianId: true,
+                  job: { select: { jobNumber: true } },
+                },
+              },
+            },
+          })
+        : [];
+      const techIds = [...new Set(payments.map((p) => p.claim.technicianId))];
+      const techs = techIds.length
+        ? await prisma.employee.findMany({
+            where: { id: { in: techIds } },
+            select: { id: true, name: true },
+          })
+        : [];
+      const techNameById = new Map(techs.map((t) => [t.id, t.name]));
+      const paymentsByJournal = new Map<string, typeof payments>();
+      for (const p of payments) {
+        if (!p.journalEntryId) continue;
+        const list = paymentsByJournal.get(p.journalEntryId) || [];
+        list.push(p);
+        paymentsByJournal.set(p.journalEntryId, list);
+      }
+      const vouchers = journals.map((j) => ({
+        journalEntryId: j.id,
+        memo: j.memo,
+        postedBy: j.postedBy,
+        postedAt: j.postedAt,
+        total: Math.round(j.lines.reduce((s, l) => s + (l.debit || 0), 0) * 100) / 100,
+        payments: (paymentsByJournal.get(j.id) || []).map((p) => ({
+          paymentId: p.id,
+          claimId: p.claim.id,
+          amount: p.amount,
+          category: p.claim.category || "General",
+          note: p.claim.note,
+          jobNumber: p.claim.job?.jobNumber || "—",
+          technicianName: techNameById.get(p.claim.technicianId) || "Technician",
+        })),
+      }));
+      return NextResponse.json({ vouchers });
     }
 
     // Slim clearance queue: one flat row per PENDING claim across all technicians,
@@ -390,6 +458,9 @@ export async function GET(req: NextRequest) {
             jobNumber: j.jobNumber,
             jobType: j.jobType,
             status: j.status,
+            // Item 4 (2026-12-08 batch): the disbursement detail shows each
+            // job's date alongside its number, type and customer.
+            createdAt: j.createdAt,
             customer: {
               name: j.customer?.name || "Customer",
               phone: j.customer?.phone || "",
@@ -524,12 +595,11 @@ export async function POST(req: NextRequest) {
         orderBy: { createdAt: "asc" },
       });
 
-      // Claims can only be cleared if the underlying job is completed —
-      // except unallocated claims (jobId NULL), which have no job and
-      // are attendance-based, so they are clearable directly.
-      const completedClaims = pendingClaims.filter(
-        (c) => c.jobId == null || isJobCompleted(c.job)
-      );
+      // Client instruction 2026-12-08 (items 3/5): claims on jobs that are
+      // still in progress are payable too — the completion filter that used
+      // to drop them here is removed. Unallocated claims (jobId NULL) were
+      // always clearable directly and still are.
+      const completedClaims = pendingClaims;
 
       // Client rule 2026-12-02: claims of a job whose leftover stock is
       // still unaccounted are excluded — ONLY that job's claims block;
@@ -567,9 +637,7 @@ export async function POST(req: NextRequest) {
       if (eligibleClaims.length === 0) {
         return NextResponse.json(
           {
-            error: pendingClaims.length > 0
-              ? "Cannot clear expenses: the associated work order(s) must be completed by the technician first."
-              : "No pending expense claims to clear for this technician",
+            error: "No pending expense claims to clear for this technician",
           },
           { status: 400 }
         );
@@ -740,6 +808,132 @@ export async function POST(req: NextRequest) {
         failedCount: results.length - cleared.length,
         totalPaid: Math.round(cleared.reduce((s, r) => s + (r.paidNow || 0), 0) * 100) / 100,
       });
+    }
+
+    // ── Item 11 (2026-12-08 batch): auditor confirmation of paid expense
+    // vouchers. The accountant's payment already posted the journal (full
+    // ledger effect); the auditor either CONFIRMS it (the final posting
+    // control) or SENDS IT BACK, which reverses the journal through the
+    // append-only reversal path and returns every linked claim to its
+    // pre-payment state so it can be corrected and paid again.
+    if (action === "approve_voucher" || action === "send_back_voucher") {
+      const journalEntryId = typeof body.journalEntryId === "string" ? body.journalEntryId : "";
+      if (!journalEntryId) {
+        return NextResponse.json({ error: "journalEntryId is required" }, { status: 400 });
+      }
+      if (!actorHasPermission(gate.actor, "accounts.approve_vouchers")) {
+        return NextResponse.json(
+          {
+            error: "Only an auditor (or admin) can confirm expense vouchers. The accountant who pays a voucher cannot confirm their own payment.",
+            code: "PERMISSION_DENIED",
+          },
+          { status: 403 }
+        );
+      }
+      const journal = await prisma.journalEntry.findUnique({ where: { id: journalEntryId } });
+      if (!journal || journal.refType !== "expense_reimbursement") {
+        return NextResponse.json({ error: "Expense voucher not found" }, { status: 404 });
+      }
+      if (journal.status !== "posted" || !journal.requiresApproval || journal.approvedBy) {
+        return NextResponse.json(
+          { error: "This voucher is not awaiting auditor confirmation." },
+          { status: 400 }
+        );
+      }
+      // Segregation of duties: never confirm your own posting.
+      if ((journal.postedBy || "").trim().toLowerCase() === actorName.trim().toLowerCase()) {
+        return NextResponse.json(
+          { error: "You cannot confirm a voucher you posted yourself — another auditor must check it." },
+          { status: 400 }
+        );
+      }
+
+      if (action === "approve_voucher") {
+        await prisma.$transaction(async (tx) => {
+          await tx.journalEntry.update({
+            where: { id: journalEntryId },
+            data: { approvedBy: actorName, approvedAt: new Date() },
+          });
+          await tx.financialAuditLog.create({
+            data: {
+              entity: "JournalEntry",
+              entityId: journalEntryId,
+              action: "APPROVE",
+              afterValue: JSON.stringify({ memo: journal.memo, approvedBy: actorName }),
+              userName: actorName,
+              userRole: gate.actor.role || "auditor",
+            },
+          });
+        });
+        return NextResponse.json({ success: true, journalEntryId, approvedBy: actorName });
+      }
+
+      // send_back_voucher
+      const reason =
+        typeof body.reason === "string" && body.reason.trim()
+          ? body.reason.trim()
+          : "Sent back by auditor for correction";
+      await prisma.$transaction(
+        async (tx) => {
+          await AccountsPostingService.reverseEntry({
+            journalEntryId,
+            reversedBy: actorName,
+            reason,
+            tx,
+          });
+          const payments = await tx.jobExpenseClaimPayment.findMany({
+            where: { journalEntryId },
+            include: { claim: { select: { id: true, amount: true, paidAmount: true, accruedAt: true, technicianId: true, jobId: true } } },
+          });
+          for (const payment of payments) {
+            const claim = payment.claim;
+            const newPaid = Math.max(
+              0,
+              Math.round(((claim.paidAmount || 0) - payment.amount) * 100) / 100
+            );
+            await tx.jobExpenseClaim.update({
+              where: { id: claim.id },
+              data: {
+                paidAmount: newPaid,
+                status: newPaid <= 0 ? "pending" : "partially_paid",
+                paidAt: newPaid <= 0 ? null : undefined,
+              },
+            });
+            // Accrued claims carry an expense_paid mirror row in the
+            // technician ledger (PayrollService nets owed − paid): offset
+            // it so the send-back leaves the mirror balanced.
+            if (claim.accruedAt) {
+              await tx.technicianLedgerEntry.create({
+                data: {
+                  technicianId: claim.technicianId,
+                  type: "expense_paid",
+                  amount: -payment.amount,
+                  refJobId: claim.jobId,
+                  notes: `Expense voucher sent back by auditor (${actorName}): ${reason}`,
+                },
+              });
+            }
+            await tx.jobExpenseClaimPayment.delete({ where: { id: payment.id } });
+          }
+          await tx.financialAuditLog.create({
+            data: {
+              entity: "JournalEntry",
+              entityId: journalEntryId,
+              action: "SEND_BACK",
+              afterValue: JSON.stringify({
+                memo: journal.memo,
+                sentBackBy: actorName,
+                reason,
+                claimsReverted: payments.length,
+              }),
+              userName: actorName,
+              userRole: gate.actor.role || "auditor",
+            },
+          });
+        },
+        { maxWait: 10000, timeout: 30000 }
+      );
+      return NextResponse.json({ success: true, journalEntryId, sentBack: true });
     }
 
     return NextResponse.json(

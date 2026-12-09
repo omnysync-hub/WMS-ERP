@@ -612,6 +612,12 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         description: "Allow viewing Trial Balance, Income Statement (P&L), and Balance Sheet",
         module: "accounts",
       },
+      {
+        key: "accounts.approve_vouchers",
+        label: "Confirm Expense Vouchers (Auditor)",
+        description: "Allow the final auditor confirmation of technician expense disbursement vouchers after the accountant has paid them, including sending a voucher back (reverses the payment)",
+        module: "accounts",
+      },
     ],
   },
   {
@@ -811,6 +817,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "accounts.pos": true,
     "accounts.cashier_register": true,
     "accounts.financial_reports": true,
+    // Item 11 segregation of duties: the accountant PAYS expense vouchers;
+    // confirming them is the auditor's step, never the payer's own.
+    "accounts.approve_vouchers": false,
     // HRM
     "hrm.view_employees": true,
     "hrm.manage_employees": false,
