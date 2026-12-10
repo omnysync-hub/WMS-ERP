@@ -125,9 +125,13 @@ const headCellCls = "border border-zinc-400 px-1 py-1 text-[10px] font-semibold 
 export default function RegisterSheet({
   data,
   groups,
+  onEmployeeClick,
 }: {
   data: RegisterData;
   groups: RegisterGroup[];
+  /** Screen-only: open the employee's day-by-day record. The print
+   *  route omits it, so print/PDF output is byte-identical. */
+  onEmployeeClick?: (employeeId: string) => void;
 }) {
   const sourceLabel =
     REGISTER_SOURCE_LABELS[(data.source as RegisterSourceView) || "combined"] ||
@@ -210,7 +214,20 @@ export default function RegisterSheet({
                     <tbody>
                       <tr>
                         <td className={cellCls}>{entry.employee.empCode ?? ""}</td>
-                        <td className="border border-zinc-400 px-1 py-0.5 text-left text-[10px] font-medium">{entry.employee.name}</td>
+                        <td className="border border-zinc-400 px-1 py-0.5 text-left text-[10px] font-medium">
+                          {onEmployeeClick ? (
+                            <button
+                              type="button"
+                              onClick={() => onEmployeeClick(entry.employee.id)}
+                              className="text-[#0D7A5F] font-semibold hover:underline text-left"
+                              title="View day-by-day attendance record"
+                            >
+                              {entry.employee.name}
+                            </button>
+                          ) : (
+                            entry.employee.name
+                          )}
+                        </td>
                         <td className={cellCls}>{entry.summary.present}</td>
                         <td className={cellCls}>{entry.summary.hl}</td>
                         <td className={cellCls}>{entry.summary.wo}</td>

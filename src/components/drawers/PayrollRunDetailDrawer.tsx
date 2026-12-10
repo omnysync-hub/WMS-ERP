@@ -2,6 +2,8 @@
 
 import React, { useState, useMemo, useEffect } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
+import EmployeeAttendanceRecordDrawer from "@/components/hrm/EmployeeAttendanceRecordDrawer";
+import { parsePeriodLabel } from "@/lib/payrollAttendance";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { notify } from "@/lib/notify";
@@ -57,8 +59,18 @@ export default function PayrollRunDetailDrawer({
   const [editingSlip, setEditingSlip] = useState<any>(null);
   const [editForm, setEditForm] = useState<Record<string, string>>({});
   const [isSavingEdit, setIsSavingEdit] = useState(false);
+  const [recordEmployeeId, setRecordEmployeeId] = useState<string | null>(null);
 
   const canEditLines = run?.status === "Draft" && hasPermission("hrm.payroll");
+  // Attendance-record month for this cycle: stored periodStart wins,
+  // legacy free-text label ("November 2026") parses as fallback.
+  const runMonth: string | null = (() => {
+    if (run?.periodStart) return String(run.periodStart).slice(0, 7);
+    const parsed = run?.period ? parsePeriodLabel(run.period) : null;
+    return parsed
+      ? `${parsed.year}-${String(parsed.month + 1).padStart(2, "0")}`
+      : null;
+  })();
 
   // Escape closes the edit-slip modal only (capture + stopPropagation so
   // the surrounding SideDrawer's Escape handler doesn't close both).
@@ -168,6 +180,7 @@ export default function PayrollRunDetailDrawer({
   if (!run) return null;
 
   return (
+    <>
     <SideDrawer
       isOpen={isOpen}
       onClose={onClose}
@@ -410,6 +423,14 @@ export default function PayrollRunDetailDrawer({
                             </button>
                           )}
                           <button
+                            onClick={() => setRecordEmployeeId(slip.employeeId)}
+                            className="px-2.5 py-1 bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#18181B] rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs hover:border-[#0D7A5F]"
+                            title="View day-by-day attendance record for this period"
+                          >
+                            <Calendar className="w-3 h-3 text-[#0D7A5F]" />
+                            Record
+                          </button>
+                          <button
                             onClick={() => onViewPayslip(slip, run)}
                             className="px-2.5 py-1 bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#18181B] rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs hover:border-[#0D7A5F]"
                           >
@@ -551,5 +572,12 @@ export default function PayrollRunDetailDrawer({
         </div>
       </div>
     </SideDrawer>
+    <EmployeeAttendanceRecordDrawer
+      isOpen={recordEmployeeId !== null}
+      onClose={() => setRecordEmployeeId(null)}
+      initialEmployeeId={recordEmployeeId}
+      initialMonth={runMonth}
+    />
+    </>
   );
 }

@@ -59,11 +59,20 @@ export interface UnifiedPunch {
   flagReason: string | null;
   withinGeofence: boolean | null;
   geofenceZoneName: string | null;
+  geofenceZoneAddress: string | null;
+  /** App-punch GPS as recorded (null for pure machine/manual punches). */
+  lat: number | null;
+  lng: number | null;
+  /** Who entered a manual punch (audit); null otherwise. */
+  createdBy: string | null;
   faceMatchScore: number | null;
   livenessScore: number | null;
   // Machine-punch detail (null for pure app punches)
   verifyType: string | null;
   terminalAlias: string | null;
+  terminalSn: string | null;
+  /** Device emp_code the punch arrived under (second codes included). */
+  empCode: string | null;
   punchStateText: string | null;
 }
 
@@ -107,7 +116,10 @@ export interface AppPunchInput {
   withinGeofence?: boolean | null;
   faceMatchScore?: number | null;
   livenessScore?: number | null;
-  geofenceZone?: { name: string } | null;
+  lat?: number | null;
+  lng?: number | null;
+  createdBy?: string | null;
+  geofenceZone?: { name: string; address?: string | null } | null;
   /** AttendanceLog.source: "app" | "manual" (HR-entered). */
   source?: string | null;
 }
@@ -120,6 +132,8 @@ export interface DevicePunchInput {
   punchType: string;
   verifyType?: string | null;
   terminalAlias?: string | null;
+  terminalSn?: string | null;
+  empCode?: string | null;
   punchStateText?: string | null;
 }
 
@@ -168,10 +182,16 @@ export class UnifiedAttendanceService {
         flagReason: null,
         withinGeofence: null,
         geofenceZoneName: null,
+        geofenceZoneAddress: null,
+        lat: null,
+        lng: null,
+        createdBy: null,
         faceMatchScore: null,
         livenessScore: null,
         verifyType: p.verifyType ?? null,
         terminalAlias: p.terminalAlias ?? null,
+        terminalSn: p.terminalSn ?? null,
+        empCode: p.empCode ?? null,
         punchStateText: p.punchStateText ?? null,
       });
     }
@@ -193,10 +213,18 @@ export class UnifiedAttendanceService {
       flagReason: l.flagReason ?? null,
       withinGeofence: l.withinGeofence ?? null,
       geofenceZoneName: l.geofenceZone?.name ?? null,
+      geofenceZoneAddress: l.geofenceZone?.address ?? null,
+      // Manual rows store lat/lng 0 (no GPS) — surface as null so no
+      // screen renders a fake pin in the Atlantic.
+      lat: l.source === "manual" ? null : l.lat ?? null,
+      lng: l.source === "manual" ? null : l.lng ?? null,
+      createdBy: l.createdBy ?? null,
       faceMatchScore: l.faceMatchScore ?? null,
       livenessScore: l.livenessScore ?? null,
       verifyType: null,
       terminalAlias: null,
+      terminalSn: null,
+      empCode: null,
       punchStateText: null,
     }));
 
@@ -223,6 +251,16 @@ export class UnifiedAttendanceService {
         m.attendanceLogId = best.attendanceLogId;
         m.sources = ["machine", "app"];
         m.notes = best.notes;
+        // Keep the app side's location evidence on the surviving
+        // machine record — the record view answers "kahaan lagi"
+        // (which site/city) from exactly these fields.
+        m.withinGeofence = best.withinGeofence;
+        m.geofenceZoneName = best.geofenceZoneName;
+        m.geofenceZoneAddress = best.geofenceZoneAddress;
+        m.lat = best.lat;
+        m.lng = best.lng;
+        m.faceMatchScore = best.faceMatchScore;
+        m.livenessScore = best.livenessScore;
         if (best.timestamp.getTime() < m.timestamp.getTime()) {
           m.timestamp = best.timestamp; // earlier of the pair wins
         }
@@ -251,7 +289,7 @@ export class UnifiedAttendanceService {
     const [appLogs, devicePunches] = await Promise.all([
       prisma.attendanceLog.findMany({
         where: { ...empFilter, timestamp: { gte: start, lte: end } },
-        include: { geofenceZone: { select: { name: true } } },
+        include: { geofenceZone: { select: { name: true, address: true } } },
         orderBy: { timestamp: "asc" },
       }),
       prisma.devicePunch.findMany({
@@ -414,11 +452,13 @@ export class UnifiedAttendanceService {
       result: "pass",
       faceMatchScore: p.faceMatchScore,
       livenessScore: p.livenessScore,
-      lat: null,
-      lng: null,
+      lat: p.lat,
+      lng: p.lng,
       deviceId: null,
       geofenceZoneId: null,
-      geofenceZone: null,
+      geofenceZone: p.geofenceZoneName
+        ? { name: p.geofenceZoneName, address: p.geofenceZoneAddress }
+        : null,
       withinGeofence: p.withinGeofence,
       flaggedForReview: false,
       flagReason: null,

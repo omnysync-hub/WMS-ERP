@@ -9,6 +9,7 @@ import RegisterSheet, {
   type RegisterData,
   type RegisterSourceView,
 } from "./RegisterSheet";
+import EmployeeAttendanceRecordDrawer from "./EmployeeAttendanceRecordDrawer";
 
 /**
  * Monthly Attendance Register (item 14 rebuild, 2026-12-09) — controls +
@@ -31,6 +32,7 @@ export default function MonthlyAttendanceRegister() {
   const [data, setData] = useState<RegisterData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [recordEmployeeId, setRecordEmployeeId] = useState<string | null>(null);
 
   const fetchRegister = useCallback(async () => {
     try {
@@ -165,7 +167,7 @@ export default function MonthlyAttendanceRegister() {
         </div>
       ) : data ? (
         <>
-          <RegisterSheet data={data} groups={groups} />
+          <RegisterSheet data={data} groups={groups} onEmployeeClick={setRecordEmployeeId} />
 
           {data.limitations.length > 0 && (
             <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 print:hidden">
@@ -179,6 +181,13 @@ export default function MonthlyAttendanceRegister() {
           )}
         </>
       ) : null}
+
+      <EmployeeAttendanceRecordDrawer
+        isOpen={recordEmployeeId !== null}
+        onClose={() => setRecordEmployeeId(null)}
+        initialEmployeeId={recordEmployeeId}
+        initialMonth={month}
+      />
     </div>
   );
 }

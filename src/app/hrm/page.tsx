@@ -25,6 +25,7 @@ import MonthlyAttendanceRegister from "@/components/hrm/MonthlyAttendanceRegiste
 import DevicePunchesPanel from "@/components/hrm/DevicePunchesPanel";
 import FinesPanel from "@/components/hrm/FinesPanel";
 import ManualAttendancePanel from "@/components/hrm/ManualAttendancePanel";
+import EmployeeAttendanceRecordDrawer from "@/components/hrm/EmployeeAttendanceRecordDrawer";
 import PayrollSetupPanel from "@/components/hrm/PayrollSetupPanel";
 import {
   Users,
@@ -292,6 +293,7 @@ function HrmPayrollContent() {
 
   // Existing Attendance States
   const [attendanceViewMode, setAttendanceViewMode] = useState<"sheet" | "register" | "manual" | "sites" | "logs">("sheet");
+  const [attendanceRecordOpen, setAttendanceRecordOpen] = useState(false);
   const [attendanceLogs, setAttendanceLogs] = useState<any[]>([]);
   const [attendanceSubTab, setAttendanceSubTab] = useState<"all" | "flagged">("all");
   const [flaggedCount, setFlaggedCount] = useState(0);
@@ -2360,6 +2362,15 @@ function HrmPayrollContent() {
 
             <button
               type="button"
+              onClick={() => setAttendanceRecordOpen(true)}
+              className="px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
+            >
+              <CalendarDays className="w-3.5 h-3.5" />
+              Employee Record
+            </button>
+
+            <button
+              type="button"
               onClick={() => setAttendanceViewMode("manual")}
               className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
                 attendanceViewMode === "manual"
@@ -2397,6 +2408,11 @@ function HrmPayrollContent() {
               Raw Audit Logs
             </button>
           </div>
+
+          <EmployeeAttendanceRecordDrawer
+            isOpen={attendanceRecordOpen}
+            onClose={() => setAttendanceRecordOpen(false)}
+          />
 
           {attendanceViewMode === "sheet" && <DetailedAttendanceSheet />}
 
