@@ -296,6 +296,19 @@ function HrmPayrollContent() {
   const [attendanceSubTab, setAttendanceSubTab] = useState<"all" | "flagged">("all");
   const [flaggedCount, setFlaggedCount] = useState(0);
   const [resolveTargetLog, setResolveTargetLog] = useState<any>(null);
+
+  // Escape closes the page-level modals (resolve-flag, disburse) — same
+  // close affordances as every other HRM modal: ×, backdrop, Escape.
+  useEffect(() => {
+    if (!resolveTargetLog && !disburseTarget) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (resolveTargetLog) setResolveTargetLog(null);
+      else if (disburseTarget) setDisburseTarget(null);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [resolveTargetLog, disburseTarget]);
   const [resolutionNotes, setResolutionNotes] = useState("");
   const [isResolving, setIsResolving] = useState(false);
   const [zones, setZones] = useState<any[]>([]);
@@ -2599,8 +2612,15 @@ function HrmPayrollContent() {
 
           {/* Resolve Flagged Attendance Modal */}
           {resolveTargetLog && (
-            <div className="fixed inset-0 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-              <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 border border-[#E4E4E7]">
+            <div
+              className="fixed inset-0 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 z-50"
+              role="dialog"
+              aria-modal="true"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setResolveTargetLog(null);
+              }}
+            >
+              <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 shadow-2xl space-y-4 border border-[#E4E4E7]">
                 <div className="flex items-center justify-between border-b border-[#E4E4E7] pb-3">
                   <div className="flex items-center gap-2">
                     <AlertCircle className="w-5 h-5 text-amber-600" />
@@ -3136,8 +3156,15 @@ function HrmPayrollContent() {
 
       {/* Payroll Disburse Dialog — pick the cash/bank account to pay from */}
       {disburseTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md p-5 space-y-4 text-xs text-[#18181B]">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDisburseTarget(null);
+          }}
+        >
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-md max-h-[90vh] overflow-y-auto p-5 space-y-4 text-xs text-[#18181B]">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-[#18181B]">Disburse Payroll via WPS</h3>

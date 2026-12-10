@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
@@ -26,6 +26,7 @@ import {
   Pencil,
   Lock,
   Loader2,
+  X,
 } from "lucide-react";
 
 interface PayrollRunDetailDrawerProps {
@@ -58,6 +59,20 @@ export default function PayrollRunDetailDrawer({
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   const canEditLines = run?.status === "Draft" && hasPermission("hrm.payroll");
+
+  // Escape closes the edit-slip modal only (capture + stopPropagation so
+  // the surrounding SideDrawer's Escape handler doesn't close both).
+  useEffect(() => {
+    if (!editingSlip) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setEditingSlip(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [editingSlip]);
 
   const openEdit = (slip: any) => {
     setEditingSlip(slip);
@@ -415,16 +430,35 @@ export default function PayrollRunDetailDrawer({
 
         {/* Draft slip edit modal */}
         {editingSlip && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto">
-            <div className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-[#EDEDED] space-y-4 my-8">
-              <div>
-                <h3 className="text-sm font-extrabold text-[#18181B]">
-                  Edit slip — {editingSlip.employee?.name}
-                </h3>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  Draft only. Net and run totals recalculate on save. Advance/fine
-                  recovery at payment never exceeds what exists.
-                </p>
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Edit salary slip"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setEditingSlip(null);
+            }}
+          >
+            <div className="bg-white rounded-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl border border-[#EDEDED] space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-extrabold text-[#18181B]">
+                    Edit slip — {editingSlip.employee?.name}
+                  </h3>
+                  <p className="text-[11px] text-[#71717A] mt-0.5">
+                    Draft only. Net and run totals recalculate on save. Advance/fine
+                    recovery at payment never exceeds what exists.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingSlip(null)}
+                  aria-label="Close edit slip"
+                  title="Close"
+                  className="w-8 h-8 shrink-0 rounded-lg bg-zinc-100 text-zinc-700 hover:text-zinc-900 hover:bg-zinc-200 flex items-center justify-center transition"
+                >
+                  <X className="w-5 h-5" />
+                </button>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 {(

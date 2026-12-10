@@ -63,6 +63,23 @@ export default function PayslipModal({
       .catch(() => setCompany(null));
   }, [isOpen]);
 
+  // Escape closes (client 2026-12-10: "Screen Close Nahi Hoo Rahi" — the
+  // slip was taller than the viewport and the flex-centred panel clipped
+  // its own header/close button off-screen with no way out).
+  useEffect(() => {
+    if (!isOpen) return;
+    // Capture + stopPropagation: the slip opens over the payroll detail
+    // drawer, whose own Escape handler must not also fire and close both.
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
+  }, [isOpen, onClose]);
+
   if (!isOpen || !payslip) return null;
 
   const emp = payslip.employee || {};
@@ -99,10 +116,21 @@ export default function PayslipModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in overflow-y-auto">
-      <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-[#EDEDED] text-xs text-[#18181B] my-8">
-        {/* Header Action Bar (not printed) */}
-        <div className="flex items-center justify-between border-b border-[#E4E4E7] px-6 py-3 no-print">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Salary slip"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      {/* max-h + internal scroll: the panel can never exceed the
+          viewport, so the header (print + close) is always on screen
+          and the slip body scrolls inside it on short screens. */}
+      <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col shadow-2xl border border-[#EDEDED] text-xs text-[#18181B]">
+        {/* Header Action Bar (not printed, always visible) */}
+        <div className="flex items-center justify-between border-b border-[#E4E4E7] px-6 py-3 no-print shrink-0">
           <span className="text-[11px] font-bold uppercase tracking-wider text-[#71717A]">
             Salary Slip — {payrollRun?.period || ""}
           </span>
@@ -118,13 +146,18 @@ export default function PayslipModal({
             </button>
             <button
               onClick={onClose}
-              className="w-7 h-7 rounded-lg text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 flex items-center justify-center transition"
+              aria-label="Close salary slip"
+              title="Close"
+              className="w-8 h-8 rounded-lg bg-zinc-100 text-zinc-700 hover:text-zinc-900 hover:bg-zinc-200 flex items-center justify-center transition"
             >
-              <X className="w-4 h-4" />
+              <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
+        {/* Scroll region wraps (never clips) the print area: printDocument
+            clones #payslip-print-area alone, so print stays the clean slip. */}
+        <div className="overflow-y-auto flex-1 min-h-0">
         <div id="payslip-print-area" className="p-6 space-y-5">
           {/* Company header */}
           <div className="flex items-start justify-between border-b-2 border-[#18181B] pb-4">
@@ -307,6 +340,7 @@ export default function PayslipModal({
             This is a computer-generated salary slip from {companyName} ERP and does not
             require a physical signature for validity.
           </p>
+        </div>
         </div>
       </div>
     </div>

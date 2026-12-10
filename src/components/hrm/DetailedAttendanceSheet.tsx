@@ -129,6 +129,16 @@ export default function DetailedAttendanceSheet() {
   const [error, setError] = useState<string | null>(null);
   const [inspectRecord, setInspectRecord] = useState<AttendanceRecord | null>(null);
 
+  // Escape closes the punch-inspection modal.
+  useEffect(() => {
+    if (!inspectRecord) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setInspectRecord(null);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [inspectRecord]);
+
   const fetchSheet = useCallback(async () => {
     try {
       setLoading(true);
@@ -886,8 +896,15 @@ export default function DetailedAttendanceSheet() {
 
       {/* Detailed Punches Inspection Modal */}
       {inspectRecord && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="bg-white rounded-xl max-w-xl w-full p-6 space-y-4 shadow-xl border border-zinc-200">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setInspectRecord(null);
+          }}
+        >
+          <div className="bg-white rounded-xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-4 shadow-xl border border-zinc-200">
             <div className="flex items-center justify-between pb-3 border-b border-zinc-200">
               <div>
                 <h4 className="font-bold text-zinc-900 text-sm">

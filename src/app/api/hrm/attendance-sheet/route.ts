@@ -86,10 +86,18 @@ export async function GET(req: NextRequest) {
     //     Early Going / LateHrs. blank, OvTim 00:00 — and are named in
     //     `limitations` rather than silently faked.
     //   - A day counts once, by priority: Present (any punch) → Leave →
-    //     HL → Absent. PaidDays = Present + Leave + HL + WO.
-    //   - Counted window per employee: month start (or their join date,
-    //     if later) through month end — capped at today for the running
-    //     month, so future days never count as absent.
+    //     HL → WO → Absent. PaidDays = Present + Leave + HL + WO.
+    //   - Counted window per employee: month start through month end,
+    //     capped at today for the running month so future days never
+    //     count as absent. The join date only narrows the window when
+    //     it is believable (inside the month, no punches before it —
+    //     a genuine mid-month joiner); punches predating the recorded
+    //     join date prove it is a record-creation artefact (most
+    //     records were created 18 Nov–10 Dec, punching since 2 Nov),
+    //     so present days are never windowed away. Same rule as
+    //     payroll (src/lib/payrollAttendance.ts) so register, preview
+    //     and slip agree. Join date after month end with no punches
+    //     in the month = not employed that month: all blank/zero.
     const monthParam = searchParams.get("month");
     if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
       const [my, mm] = monthParam.split("-").map(Number);
@@ -181,6 +189,14 @@ export async function GET(req: NextRequest) {
 
       const unifiedDays = UnifiedAttendanceService.groupIntoDays(regPunches);
       const dayByKey = new Map(unifiedDays.map((d) => [`${d.employeeId}|${d.date}`, d]));
+      // Present dates per employee, for the join-date believability rule.
+      const presentDatesByEmployee = new Map<string, Set<string>>();
+      for (const d of unifiedDays) {
+        if (!d.present) continue;
+        const set = presentDatesByEmployee.get(d.employeeId) || new Set<string>();
+        set.add(d.date);
+        presentDatesByEmployee.set(d.employeeId, set);
+      }
 
       const fmtHHMM = (dt: Date) =>
         dt.toLocaleTimeString("en-GB", {
@@ -191,7 +207,16 @@ export async function GET(req: NextRequest) {
 
       const registerEmployees = regEmployees.map((emp) => {
         const joinStr = pktDateString(emp.joinDate);
-        const windowStartStr = joinStr > monthStartStr ? joinStr : monthStartStr;
+        const presentDates = presentDatesByEmployee.get(emp.id) || new Set<string>();
+        const hasPunchBeforeJoin = [...presentDates].some((ds) => ds < joinStr);
+        const windowStartStr =
+          joinStr > monthEndStr && presentDates.size === 0
+            ? joinStr // not employed this month: no counted days
+            : joinStr > monthStartStr &&
+                joinStr <= monthEndStr &&
+                !hasPunchBeforeJoin
+              ? joinStr // genuine mid-month joiner
+              : monthStartStr;
         const leaveSet = leaveDaysByEmployee.get(emp.id) || new Set<string>();
         let present = 0, hl = 0, absent = 0, leave = 0, woCount = 0, workMinutes = 0;
         const days = [];

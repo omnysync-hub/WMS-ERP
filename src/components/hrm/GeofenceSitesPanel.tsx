@@ -617,8 +617,15 @@ export default function GeofenceSitesPanel({ employees, onZonesChanged }: Props)
       {/* MODAL: ADD / EDIT SITE WITH ACCESSIBILITY & AUTOFILL FEATURES              */}
       {/* ========================================================================= */}
       {showForm && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto animate-in fade-in">
-          <div className="bg-white rounded-2xl max-w-2xl w-full p-5 shadow-2xl border border-[#E4E4E7] space-y-4 my-8">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowForm(false);
+          }}
+        >
+          <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl border border-[#E4E4E7] space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
               <div>
                 <h3 className="font-bold text-sm text-[#18181B] flex items-center gap-2">
@@ -1154,8 +1161,15 @@ export default function GeofenceSitesPanel({ employees, onZonesChanged }: Props)
       {/* MODAL: ASSIGN STAFF PER SITE WITH BATCH FILTERS & SEARCH                   */}
       {/* ========================================================================= */}
       {assignZone && (
-        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-5 shadow-2xl border border-[#E4E4E7] space-y-4">
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 animate-in fade-in"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAssignZoneId(null);
+          }}
+        >
+          <div className="bg-white rounded-2xl max-w-xl w-full max-h-[90vh] overflow-y-auto p-5 shadow-2xl border border-[#E4E4E7] space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
               <div>
                 <h3 className="font-bold text-sm text-[#18181B] flex items-center gap-2">

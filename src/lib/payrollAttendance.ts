@@ -13,11 +13,22 @@ import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTi
  * Day classification mirrors the Monthly Register exactly
  * (src/app/api/hrm/attendance-sheet/route.ts): a day counts once, by
  * priority Present (any punch) → Approved Leave → Company Holiday →
- * Absent. The counted window is period start (or the employee's join
- * date, if later) through period end, capped at today so future days of
- * a running month never count as absent. There is still no weekly-off
- * rule in the ERP, so Sundays count Absent until the client names the
- * weekly off — same as the register.
+ * Weekly Off → Absent.
+ *
+ * Join-date rule (client screenshots 2026-12-10 evening: "0 present ·
+ * 0 absent / 16 punches in month"; Abdullah Iqbal slip Present 0 /
+ * Punches 78 with joining date Dec 9 for a November cycle): most
+ * employee records were created 18 Nov–10 Dec while punching began
+ * 2 Nov, so joinDate is usually a record-creation artefact, not a real
+ * start date. Present days therefore come from real punches and are
+ * NEVER windowed away by joinDate. The join date only limits
+ * absent/leave/weekly-off counting, and only when it is believable:
+ * it falls inside the period AND the employee has no punches in the
+ * period before it (a genuine mid-period joiner). Otherwise the
+ * counted window is the whole period. A join date after period end
+ * with zero punches in the period means the person was not there at
+ * all: every count is zero. The window end is capped at today so
+ * future days of a running month never count as absent.
  */
 
 export const MONTH_NAMES = [
@@ -108,15 +119,40 @@ export function computeAttendanceSnapshot(input: {
   const todayStr = pktDateString(input.today ?? new Date());
   const joinStr = input.joinDate ? pktDateString(input.joinDate) : null;
 
-  const windowStartStr =
-    joinStr && joinStr > periodStartStr ? joinStr : periodStartStr;
-  const windowEndStr = periodEndStr < todayStr ? periodEndStr : todayStr;
-
   const presentSet = new Set<string>();
   for (const ts of input.punchTimestamps) {
     const ds = pktDateString(ts);
     if (ds >= periodStartStr && ds <= periodEndStr) presentSet.add(ds);
   }
+
+  // Joined after the period ended and never punched in it: not employed
+  // during this period at all — every count stays zero (leave included;
+  // a leave range here would be a data error, not eligibility).
+  if (joinStr && joinStr > periodEndStr && presentSet.size === 0) {
+    return {
+      punchCount: input.punchTimestamps.length,
+      presentDays: 0,
+      absentDays: 0,
+      leaveDays: 0,
+      holidayDays: 0,
+      weeklyOffDays: 0,
+    };
+  }
+
+  // The join date bounds absent/leave/weekly-off counting only when it
+  // is believable: inside the period with no punches before it. Punches
+  // predating the recorded join date prove it is a record-creation
+  // artefact, so the whole period counts.
+  const hasPunchBeforeJoin =
+    joinStr !== null && [...presentSet].some((ds) => ds < joinStr);
+  const windowStartStr =
+    joinStr &&
+    joinStr > periodStartStr &&
+    joinStr <= periodEndStr &&
+    !hasPunchBeforeJoin
+      ? joinStr
+      : periodStartStr;
+  const windowEndStr = periodEndStr < todayStr ? periodEndStr : todayStr;
 
   const leaveSet = new Set<string>();
   for (const lr of input.leaveRanges) {
@@ -135,14 +171,18 @@ export function computeAttendanceSnapshot(input: {
 
   const holidaySet = new Set(input.holidayDates.map((d) => pktDateString(d)));
 
-  let presentDays = 0;
+  // Present days are real punched days in the period, full stop — never
+  // reduced by the join-date window. The loop below only classifies the
+  // remaining window days, so absent = windowDays − present-in-window
+  // − leave − holiday − weeklyOff.
+  const presentDays = presentSet.size;
   let leaveDays = 0;
   let holidayDays = 0;
   let weeklyOffDays = 0;
   let absentDays = 0;
   if (windowStartStr <= windowEndStr) {
     for (let ds = windowStartStr; ds <= windowEndStr; ds = dateStrPlusDays(ds, 1)) {
-      if (presentSet.has(ds)) presentDays++;
+      if (presentSet.has(ds)) continue;
       else if (leaveSet.has(ds)) leaveDays++;
       else if (holidaySet.has(ds)) holidayDays++;
       else if (
