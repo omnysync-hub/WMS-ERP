@@ -3,7 +3,10 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { requireOfficePermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
-import { UnifiedAttendanceService } from "@/lib/services/UnifiedAttendanceService";
+import {
+  UnifiedAttendanceService,
+  punchSiteLabel,
+} from "@/lib/services/UnifiedAttendanceService";
 
 export async function GET(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
@@ -199,14 +202,9 @@ export async function GET(req: NextRequest) {
         isCheckedIn,
         checkInTime: firstCheckIn?.timestamp || null,
         checkOutTime: lastCheckOut?.timestamp || null,
-        attendanceZone:
-          latestPunch?.geofenceZoneName ||
-          latestPunch?.terminalAlias ||
-          (latestPunch?.source === "machine"
-            ? "Biometric Device"
-            : latestPunch?.source === "manual"
-            ? "Manual (HR)"
-            : null),
+        // "Machine" for biometric punches — never the raw terminal
+        // serial (punchSiteLabel in the unified attendance layer).
+        attendanceZone: latestPunch ? punchSiteLabel(latestPunch) : null,
         // Assign-surface presence block (2026-12-09): today's presence
         // with the first check-in time and where it came from, so the
         // dispatcher sees who is actually present before assigning.

@@ -39,6 +39,29 @@ export type UnifiedPunchSource = "app" | "machine" | "manual";
 
 export const DEDUPE_WINDOW_MS = 5 * 60 * 1000;
 
+/**
+ * Site label shown for biometric-machine punches. The terminal reports its
+ * serial number as `terminalAlias` (e.g. "NYU7262300552"), which used to
+ * render raw in site/location columns — Muhammad, 2026-12-10: write it as
+ * "Machine", not the serial. Stored DevicePunch data is untouched; the
+ * serial remains available on device-diagnostic surfaces (HRM Device
+ * Punches tab). Every site-label derivation goes through punchSiteLabel so
+ * no consumer can leak the serial into a location column again.
+ */
+export const MACHINE_SITE_LABEL = "Machine";
+
+/** Display site for a unified punch: the geofence zone for app punches,
+ *  "Machine" for biometric-terminal punches, "Manual (HR)" for HR-entered
+ *  punches, null when an app punch has no zone. */
+export function punchSiteLabel(
+  p: Pick<UnifiedPunch, "source" | "geofenceZoneName">
+): string | null {
+  if (p.geofenceZoneName) return p.geofenceZoneName;
+  if (p.source === "machine") return MACHINE_SITE_LABEL;
+  if (p.source === "manual") return "Manual (HR)";
+  return null;
+}
+
 export interface UnifiedPunch {
   /** Id of the surviving source row (the machine punch when de-duplicated). */
   id: string;
@@ -431,7 +454,8 @@ export class UnifiedAttendanceService {
     const detail = [
       p.punchStateText || "Device punch",
       p.verifyType,
-      p.terminalAlias,
+      // Site label, not the raw terminal serial (see MACHINE_SITE_LABEL).
+      p.source === "machine" ? MACHINE_SITE_LABEL : null,
     ]
       .filter(Boolean)
       .join(" · ");

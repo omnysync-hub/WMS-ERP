@@ -1,4 +1,5 @@
 import { pktDateString } from "@/lib/pktTime";
+import { MACHINE_SITE_LABEL } from "@/lib/services/UnifiedAttendanceService";
 import {
   computeAttendanceSnapshot,
   weekdayOfDateStr,
@@ -113,15 +114,13 @@ export function punchLocation(p: RecordPunch): PunchLocation {
   }
 
   if (p.sources.includes("machine")) {
-    const terminal = p.terminalAlias || "Biometric machine";
+    // "Machine", never the raw terminal serial (terminalAlias/terminalSn
+    // both carry it) — Muhammad, 2026-12-10. Serial stays in stored data
+    // and on the Device Punches diagnostic tab.
     return {
-      label: terminal,
+      label: MACHINE_SITE_LABEL,
       detail:
-        [
-          p.terminalSn ? `terminal ${p.terminalSn}` : null,
-          p.empCode ? `code ${p.empCode}` : null,
-          p.verifyType,
-        ]
+        [p.empCode ? `code ${p.empCode}` : null, p.verifyType]
           .filter(Boolean)
           .join(" · ") || null,
       mapsUrl,

@@ -46,7 +46,9 @@ interface AttendanceRecord {
     type: "CHECK_IN";
     zoneName: string;
     withinGeofence: boolean;
-    faceMatchScore: number;
+    faceMatchScore: number | null;
+    verifyType?: string | null;
+    source?: string;
     livenessScore: number | null;
     flaggedForReview: boolean;
     flagReason: string | null;
@@ -59,7 +61,9 @@ interface AttendanceRecord {
     type: "CHECK_OUT";
     zoneName: string;
     withinGeofence: boolean;
-    faceMatchScore: number;
+    faceMatchScore: number | null;
+    verifyType?: string | null;
+    source?: string;
     livenessScore: number | null;
     flaggedForReview: boolean;
     flagReason: string | null;
@@ -75,7 +79,9 @@ interface AttendanceRecord {
     type: "CHECK_IN" | "CHECK_OUT";
     zoneName: string;
     withinGeofence: boolean;
-    faceMatchScore: number;
+    faceMatchScore: number | null;
+    verifyType?: string | null;
+    source?: string;
     flaggedForReview: boolean;
     flagReason: string | null;
     notes: string | null;
@@ -856,10 +862,19 @@ export default function DetailedAttendanceSheet() {
                     <td className="p-3">
                       {r.firstCheckIn ? (
                         <div className="flex items-center gap-1">
-                          {r.firstCheckIn.faceMatchScore >= 50 ? (
+                          {r.firstCheckIn.source === "machine" ? (
+                            // Machine punches carry a verify method, not an
+                            // app face score — show it verbatim ("Face",
+                            // "Fingerprint", "Code 1") instead of falling
+                            // through to "Backup PIN" on a null score.
                             <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700">
                               <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                              {Math.round(r.firstCheckIn.faceMatchScore)}% Match
+                              {r.firstCheckIn.verifyType || "Machine"}
+                            </span>
+                          ) : (r.firstCheckIn.faceMatchScore ?? 0) >= 50 ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700">
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                              {Math.round(r.firstCheckIn.faceMatchScore ?? 0)}% Match
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700">
@@ -964,7 +979,11 @@ export default function DetailedAttendanceSheet() {
 
                     <div className="text-right">
                       <div className="text-[11px] font-mono text-zinc-500">
-                        Face: {Math.round(p.faceMatchScore)}%
+                        {p.source === "machine"
+                          ? p.verifyType || "Machine"
+                          : p.faceMatchScore != null
+                            ? `Face: ${Math.round(p.faceMatchScore)}%`
+                            : "—"}
                       </div>
                       {p.flaggedForReview ? (
                         <span className="text-[10px] text-rose-700 font-bold">Flagged</span>

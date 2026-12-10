@@ -5,6 +5,7 @@ import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
 import {
   UnifiedAttendanceService,
+  punchSiteLabel,
   type UnifiedPunch,
   type UnifiedPunchSource,
 } from "@/lib/services/UnifiedAttendanceService";
@@ -543,16 +544,17 @@ export async function GET(req: NextRequest) {
             hour12: true,
           }),
           type: l.type,
+          // Machine punches label as "Machine" — never the raw terminal
+          // serial that ZLink sends as terminalAlias (punchSiteLabel).
           zoneName:
-            l.geofenceZoneName ||
-            (l.source === "machine"
-              ? l.terminalAlias || "Biometric Device"
-              : l.withinGeofence
-              ? "Authorized Site"
-              : "Outside Zone"),
+            punchSiteLabel(l) ||
+            (l.withinGeofence ? "Authorized Site" : "Outside Zone"),
           // Device punches happen on a fixed on-premise terminal.
           withinGeofence: l.withinGeofence ?? l.source === "machine",
           faceMatchScore: l.faceMatchScore,
+          // Machine verify method ("Face" / "Fingerprint" / "Code 1");
+          // null for app punches, which carry faceMatchScore instead.
+          verifyType: l.verifyType,
           livenessScore: l.livenessScore,
           flaggedForReview: l.flaggedForReview,
           flagReason: l.flagReason,
