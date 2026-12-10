@@ -12,6 +12,7 @@ import {
   payslipNet,
 } from "@/lib/payrollAttendance";
 import {
+  AbsentDeductionWorking,
   PayrollRunOptions,
   PayrollSettings,
   computeAbsentDeductions,
@@ -55,6 +56,10 @@ export interface PayrollDraftRow {
   netSalary: number;
   presentDays: number;
   absentDays: number;
+  /** Days of pay deducted for absence under the client-set formula. */
+  absentDeductedDays: number;
+  /** Formula working (grace/ratio/rounding) for preview + slip. */
+  absentWorking: AbsentDeductionWorking;
   leaveDays: number;
   weeklyOffDays: number;
   punchCount: number;
@@ -223,13 +228,14 @@ export class PayrollService {
         holidayDates,
         weeklyOffDay: settings.weeklyOffDay,
       });
-      const { absentDeduction, leaveDeduction } = computeAbsentDeductions({
-        gross,
-        absentDays: snapshot.absentDays,
-        leaveDays: snapshot.leaveDays,
-        daysInMonth: period.daysInMonth,
-        settings,
-      });
+      const { absentDeduction, leaveDeduction, working: absentWorking } =
+        computeAbsentDeductions({
+          gross,
+          absentDays: snapshot.absentDays,
+          leaveDays: snapshot.leaveDays,
+          daysInMonth: period.daysInMonth,
+          settings,
+        });
 
       // Statutory deductions (Accounts Linking #3): WHT on salary (Sec 149)
       // and EOBI / PESSI. Modes from Settings → Payroll: manual amounts
@@ -289,6 +295,8 @@ export class PayrollService {
         netSalary: net,
         presentDays: snapshot.presentDays,
         absentDays: snapshot.absentDays,
+        absentDeductedDays: absentWorking.deductedDays,
+        absentWorking,
         leaveDays: snapshot.leaveDays,
         weeklyOffDays: snapshot.weeklyOffDays,
         punchCount: snapshot.punchCount,
@@ -321,6 +329,7 @@ export class PayrollService {
       settings,
       effectiveOptions: {
         absentDeductionEnabled: settings.absentDeductionEnabled,
+        absentDeductionMode: settings.absentDeductionMode,
         taxMode: settings.taxMode,
         eobiMode: settings.eobiMode,
       },

@@ -5,6 +5,7 @@ import SideDrawer from "@/components/ui/SideDrawer";
 import { formatCurrency } from "@/lib/utils";
 import { MONTH_NAMES, currentPktMonth } from "@/lib/payrollAttendance";
 import type { EobiMode, PayrollRunOptions, TaxMode } from "@/lib/payrollSettings";
+import { describeAbsentWorking } from "@/lib/payrollSettings";
 import {
   Users,
   AlertCircle,
@@ -329,6 +330,11 @@ export default function CreatePayrollDrawer({
                         <td className="p-2.5 font-mono font-semibold">{formatCurrency(row.grossSalary)}</td>
                         <td className="p-2.5 font-mono">
                           {money((row.absentDeduction || 0) + (row.leaveDeduction || 0))}
+                          {row.absentWorking && row.absentWorking.mode !== "off" && (
+                            <p className="text-[10px] text-[#71717A] mt-0.5 font-sans leading-snug">
+                              {describeAbsentWorking(row.absentWorking)}
+                            </p>
+                          )}
                         </td>
                         <td className="p-2.5 font-mono">{money(row.advanceDeduction)}</td>
                         <td className="p-2.5 font-mono">{money(row.fineDeduction)}</td>

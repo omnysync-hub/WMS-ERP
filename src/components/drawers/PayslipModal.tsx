@@ -4,6 +4,11 @@ import React, { useEffect, useState } from "react";
 import { formatCurrency } from "@/lib/utils";
 import { formatPktDate } from "@/lib/pktTime";
 import { printDocument } from "@/lib/printUtils";
+import {
+  computeAbsentDeductions,
+  describeAbsentWorking,
+  normalizePayrollSettings,
+} from "@/lib/payrollSettings";
 import { X, Printer, CreditCard } from "lucide-react";
 
 interface PayslipModalProps {
@@ -96,6 +101,33 @@ export default function PayslipModal({
   const net = Number(payslip.netSalary || 0);
   const hasSnapshot =
     payslip.presentDays !== null && payslip.presentDays !== undefined;
+
+  // Absent-formula working, re-derived from the settings snapshot frozen
+  // on the run (options) + this slip's attendance snapshot — so the slip
+  // explains itself even after Settings change. Custom mode only; Full
+  // mode's "(X days)" label already says it all.
+  const absentWorkingLine = (() => {
+    if (!hasSnapshot || !payrollRun?.options) return null;
+    const runSettings = normalizePayrollSettings(payrollRun.options);
+    if (!runSettings.absentDeductionEnabled || runSettings.absentDeductionMode !== "custom") {
+      return null;
+    }
+    const start = payrollRun.periodStart ? new Date(payrollRun.periodStart).getTime() : NaN;
+    const end = payrollRun.periodEnd ? new Date(payrollRun.periodEnd).getTime() : NaN;
+    const daysInMonth =
+      Number.isFinite(start) && Number.isFinite(end) && end > start
+        ? Math.max(1, Math.round((end - start) / 86_400_000))
+        : 30;
+    const { absentDeduction: recomputed, working } = computeAbsentDeductions({
+      gross,
+      absentDays: payslip.absentDays || 0,
+      leaveDays: payslip.leaveDays || 0,
+      daysInMonth,
+      settings: runSettings,
+    });
+    const edited = Math.abs(recomputed - absentDeduction) > 0.01;
+    return `${describeAbsentWorking(working)}${edited ? " · amount edited on draft" : ""}`;
+  })();
 
   const companyName =
     company?.tradeName?.trim() || company?.legalName?.trim() || "Workman Services";
@@ -286,7 +318,12 @@ export default function PayslipModal({
                 {deductionRow(
                   `Absent Deduction${hasSnapshot ? ` (${payslip.absentDays} days)` : ""}`,
                   absentDeduction,
-                  absentDeduction > 0
+                  absentDeduction > 0 || !!absentWorkingLine
+                )}
+                {absentWorkingLine && (
+                  <p className="text-[10px] text-[#71717A] leading-snug -mt-1">
+                    {absentWorkingLine}
+                  </p>
                 )}
                 {deductionRow(
                   `Unpaid Leave Deduction${hasSnapshot ? ` (${payslip.leaveDays} days)` : ""}`,

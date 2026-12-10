@@ -134,7 +134,7 @@ export default function PayrollSettingsPage() {
         {/* Absent-day deduction */}
         <div className="space-y-3">
           <label className={labelCls}>Absent-day salary deduction</label>
-          <div className="grid sm:grid-cols-2 gap-2">
+          <div className="grid sm:grid-cols-3 gap-2">
             <label className={radioCls(!settings.absentDeductionEnabled)}>
               <input
                 type="radio"
@@ -152,24 +152,129 @@ export default function PayrollSettingsPage() {
                 </span>
               </span>
             </label>
-            <label className={radioCls(settings.absentDeductionEnabled)}>
+            <label
+              className={radioCls(
+                settings.absentDeductionEnabled && settings.absentDeductionMode === "full"
+              )}
+            >
               <input
                 type="radio"
                 name="absent-deduction"
                 className="mt-0.5 accent-[#0D7A5F]"
-                checked={settings.absentDeductionEnabled}
-                onChange={() => patch({ absentDeductionEnabled: true })}
+                checked={settings.absentDeductionEnabled && settings.absentDeductionMode === "full"}
+                onChange={() =>
+                  patch({ absentDeductionEnabled: true, absentDeductionMode: "full" })
+                }
                 disabled={loading}
               />
               <span>
-                <span className="block text-xs font-bold text-[#18181B]">On — deduct absent days</span>
+                <span className="block text-xs font-bold text-[#18181B]">Full — 1 absent = 1 day</span>
                 <span className="block text-[11px] text-[#71717A] mt-0.5 leading-relaxed">
                   Each absent day deducts one day&apos;s salary (basis below). Weekly-off
                   days and company holidays are never counted absent.
                 </span>
               </span>
             </label>
+            <label
+              className={radioCls(
+                settings.absentDeductionEnabled && settings.absentDeductionMode === "custom"
+              )}
+            >
+              <input
+                type="radio"
+                name="absent-deduction"
+                className="mt-0.5 accent-[#0D7A5F]"
+                checked={
+                  settings.absentDeductionEnabled && settings.absentDeductionMode === "custom"
+                }
+                onChange={() =>
+                  patch({ absentDeductionEnabled: true, absentDeductionMode: "custom" })
+                }
+                disabled={loading}
+              />
+              <span>
+                <span className="block text-xs font-bold text-[#18181B]">Custom formula</span>
+                <span className="block text-[11px] text-[#71717A] mt-0.5 leading-relaxed">
+                  Set your own rule below — for example every 2 absent days deduct
+                  only 1 day, with optional free grace days.
+                </span>
+              </span>
+            </label>
           </div>
+          {settings.absentDeductionEnabled && settings.absentDeductionMode === "custom" && (
+            <div className="rounded-lg border border-[#0D7A5F]/30 bg-emerald-50/50 p-3 space-y-3">
+              <div className="grid sm:grid-cols-4 gap-3">
+                <div className="space-y-1.5">
+                  <label className={labelCls}>Every … absent days</label>
+                  {numInput(
+                    settings.absentRatioAbsentDays,
+                    (n) => patch({ absentRatioAbsentDays: n }),
+                    { min: 0.01, max: 31, step: "any" }
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  <label className={labelCls}>Deduct … days</label>
+                  {numInput(
+                    settings.absentRatioDeductDays,
+                    (n) => patch({ absentRatioDeductDays: n }),
+                    { min: 0, max: 31, step: "any" }
+                  )}
+                </div>
+                <div className="space-y-1.5">
+                  <label className={labelCls}>Grace days free / month</label>
+                  {numInput(settings.absentGraceDays, (n) => patch({ absentGraceDays: n }), {
+                    min: 0,
+                    max: 31,
+                    step: "any",
+                  })}
+                </div>
+                <div className="space-y-1.5">
+                  <label className={labelCls}>Rounding</label>
+                  <select
+                    className={inputCls}
+                    value={settings.absentRounding}
+                    disabled={loading}
+                    onChange={(e) =>
+                      patch({ absentRounding: e.target.value as PayrollSettings["absentRounding"] })
+                    }
+                  >
+                    <option value="whole">Whole days only</option>
+                    <option value="exact">Exact proportion</option>
+                  </select>
+                </div>
+              </div>
+              <p className="text-[11px] text-[#3F6212] leading-relaxed">
+                {(() => {
+                  const x = settings.absentRatioAbsentDays || 0;
+                  const y = settings.absentRatioDeductDays || 0;
+                  const g = settings.absentGraceDays || 0;
+                  const exampleAbsent = g + x + (x > 1 ? 1 : 0);
+                  const chargeable = Math.max(0, exampleAbsent - g);
+                  const deducted =
+                    x > 0
+                      ? settings.absentRounding === "exact"
+                        ? Math.round(((chargeable / x) * y) * 100) / 100
+                        : Math.floor(chargeable / x) * y
+                      : 0;
+                  return (
+                    <>
+                      Rule: every <strong>{x}</strong> absent day{x === 1 ? "" : "s"} deduct{" "}
+                      <strong>{y}</strong> day{y === 1 ? "" : "s"}
+                      {g > 0 ? (
+                        <>
+                          , first <strong>{g}</strong> absent day{g === 1 ? "" : "s"} free
+                        </>
+                      ) : null}{" "}
+                      ({settings.absentRounding === "exact" ? "exact proportion" : "whole days only"}
+                      ). Example: {exampleAbsent} absent → {deducted} day
+                      {deducted === 1 ? "" : "s"} deducted. The working shows on the payroll
+                      preview and the salary slip.
+                    </>
+                  );
+                })()}
+              </p>
+            </div>
+          )}
           <div className="grid sm:grid-cols-3 gap-3">
             <div className="space-y-1.5">
               <label className={labelCls}>Per-day rate basis</label>

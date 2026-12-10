@@ -29,10 +29,31 @@ export interface TaxSlab {
 export type AbsentBasis = "calendar" | "26" | "30";
 export type TaxMode = "manual" | "slab";
 export type EobiMode = "manual" | "fixed" | "percent";
+/**
+ * Absent-deduction formula (Muhammad, 2026-12-10 evening: "there should
+ * be custom option for the client to set this — like 2 days absent so
+ * 1 day deduct"). "full" = 1 absent day deducts 1 day's pay (the
+ * behaviour since the toggle existed); "custom" = client-set ratio
+ * "every X absent days deduct Y day(s)", with optional grace days.
+ * Off is still absentDeductionEnabled=false.
+ */
+export type AbsentDeductionMode = "full" | "custom";
+/** Custom-ratio rounding: whole deducted days only, or exact proportion. */
+export type AbsentRounding = "whole" | "exact";
 
 export interface PayrollSettings {
   /** Deduct salary for absent days (default off = pre-setter behaviour). */
   absentDeductionEnabled: boolean;
+  /** full = 1 absent deducts 1 day; custom = ratio below. Default full. */
+  absentDeductionMode: AbsentDeductionMode;
+  /** Custom ratio: every this many absent days… (default 2). */
+  absentRatioAbsentDays: number;
+  /** …deduct this many days of pay (default 1). */
+  absentRatioDeductDays: number;
+  /** Custom mode: first N absent days each month are free (default 0). */
+  absentGraceDays: number;
+  /** Custom mode rounding: whole days (default) or exact proportion. */
+  absentRounding: AbsentRounding;
   /** Per-day rate basis: salary ÷ calendar days in month | ÷ 26 | ÷ 30. */
   absentBasis: AbsentBasis;
   /** Approved leave days are paid (default) or deducted like absences. */
@@ -72,6 +93,11 @@ export const DEFAULT_TAX_SLABS: TaxSlab[] = [
 
 export const DEFAULT_PAYROLL_SETTINGS: PayrollSettings = {
   absentDeductionEnabled: false,
+  absentDeductionMode: "full",
+  absentRatioAbsentDays: 2,
+  absentRatioDeductDays: 1,
+  absentGraceDays: 0,
+  absentRounding: "whole",
   absentBasis: "calendar",
   leavePaid: true,
   weeklyOffDay: null,
@@ -123,11 +149,26 @@ export function normalizePayrollSettings(raw: unknown): PayrollSettings {
   const d = DEFAULT_PAYROLL_SETTINGS;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...d };
   const r = raw as Record<string, unknown>;
+  // Absent mode: accept the explicit "off" | "full" | "custom" spelling
+  // as well as the original boolean toggle. Stored objects from before
+  // the formula existed carry only the boolean — off stays off, on
+  // becomes Full (today's behaviour), never silently Custom.
+  const absentModeRaw = r.absentDeductionMode;
+  const absentDeductionEnabled =
+    absentModeRaw === "off"
+      ? false
+      : absentModeRaw === "full" || absentModeRaw === "custom"
+        ? true
+        : typeof r.absentDeductionEnabled === "boolean"
+          ? r.absentDeductionEnabled
+          : d.absentDeductionEnabled;
   return {
-    absentDeductionEnabled:
-      typeof r.absentDeductionEnabled === "boolean"
-        ? r.absentDeductionEnabled
-        : d.absentDeductionEnabled,
+    absentDeductionEnabled,
+    absentDeductionMode: absentModeRaw === "custom" ? "custom" : "full",
+    absentRatioAbsentDays: num(r.absentRatioAbsentDays, d.absentRatioAbsentDays, 0.01, 31),
+    absentRatioDeductDays: num(r.absentRatioDeductDays, d.absentRatioDeductDays, 0, 31),
+    absentGraceDays: num(r.absentGraceDays, d.absentGraceDays, 0, 31),
+    absentRounding: r.absentRounding === "exact" ? "exact" : "whole",
     absentBasis:
       r.absentBasis === "26" || r.absentBasis === "30" || r.absentBasis === "calendar"
         ? r.absentBasis
@@ -234,11 +275,32 @@ export function computeEobi(
   };
 }
 
+/** How an absent deduction was worked out — shown on preview + slip. */
+export interface AbsentDeductionWorking {
+  mode: "off" | AbsentDeductionMode;
+  absentDays: number;
+  /** Grace days actually applied (custom mode; min(grace, absent)). */
+  graceApplied: number;
+  /** Absent days that entered the formula (absent − grace). */
+  chargeableAbsentDays: number;
+  /** Custom ratio "every X absent deduct Y" (1:1 in full mode). */
+  ratioAbsentDays: number;
+  ratioDeductDays: number;
+  rounding: AbsentRounding;
+  /** Days of pay deducted (after cap; fractional in exact mode). */
+  deductedDays: number;
+  perDayRate: number;
+}
+
 /**
  * Absent / unpaid-leave deduction amounts. Per-day rate = gross ÷ basis
- * days. Combined deduction is capped at gross (basis 26 in a 31-day
- * month could otherwise deduct more than the salary); the leave part is
- * trimmed first so the absent line stays exact.
+ * days. Absent days convert to deducted days by the client-set formula:
+ * Full = 1:1 (pre-formula behaviour); Custom = every X absent days
+ * deduct Y days after N grace days, rounded whole or exact per
+ * settings. Deducted days are capped at the month's counted days and
+ * the combined deduction at gross (basis 26 in a 31-day month could
+ * otherwise deduct more than the salary); the leave part is trimmed
+ * first so the absent line stays exact.
  */
 export function computeAbsentDeductions(input: {
   gross: number;
@@ -246,15 +308,52 @@ export function computeAbsentDeductions(input: {
   leaveDays: number;
   daysInMonth: number;
   settings: PayrollSettings;
-}): { absentDeduction: number; leaveDeduction: number; perDayRate: number } {
-  const { gross, absentDays, leaveDays, daysInMonth, settings } = input;
+}): {
+  absentDeduction: number;
+  leaveDeduction: number;
+  perDayRate: number;
+  working: AbsentDeductionWorking;
+} {
+  const { gross, leaveDays, daysInMonth, settings } = input;
+  const absentDays = Math.max(0, input.absentDays || 0);
+  const offWorking: AbsentDeductionWorking = {
+    mode: "off",
+    absentDays,
+    graceApplied: 0,
+    chargeableAbsentDays: 0,
+    ratioAbsentDays: 1,
+    ratioDeductDays: 1,
+    rounding: settings.absentRounding,
+    deductedDays: 0,
+    perDayRate: 0,
+  };
   if (!settings.absentDeductionEnabled || gross <= 0) {
-    return { absentDeduction: 0, leaveDeduction: 0, perDayRate: 0 };
+    return { absentDeduction: 0, leaveDeduction: 0, perDayRate: 0, working: offWorking };
   }
   const basisDays =
     settings.absentBasis === "26" ? 26 : settings.absentBasis === "30" ? 30 : daysInMonth;
   const perDayRate = gross / basisDays;
-  let absentDeduction = r2(Math.max(0, absentDays) * perDayRate);
+
+  let graceApplied = 0;
+  let chargeableAbsentDays = absentDays;
+  let ratioAbsentDays = 1;
+  let ratioDeductDays = 1;
+  let deductedDays = absentDays;
+  if (settings.absentDeductionMode === "custom") {
+    ratioAbsentDays = Math.max(0.01, settings.absentRatioAbsentDays || 0.01);
+    ratioDeductDays = Math.max(0, settings.absentRatioDeductDays || 0);
+    graceApplied = Math.min(Math.max(0, settings.absentGraceDays || 0), absentDays);
+    chargeableAbsentDays = Math.max(0, absentDays - graceApplied);
+    deductedDays =
+      settings.absentRounding === "exact"
+        ? (chargeableAbsentDays / ratioAbsentDays) * ratioDeductDays
+        : Math.floor(chargeableAbsentDays / ratioAbsentDays) * ratioDeductDays;
+  }
+  // Never deduct more days than the month contains (a Y > X ratio in a
+  // fully-absent month), and never more than the salary itself.
+  deductedDays = r2(Math.min(deductedDays, Math.max(0, daysInMonth)));
+
+  let absentDeduction = r2(deductedDays * perDayRate);
   let leaveDeduction = settings.leavePaid
     ? 0
     : r2(Math.max(0, leaveDays) * perDayRate);
@@ -262,5 +361,37 @@ export function computeAbsentDeductions(input: {
   if (absentDeduction + leaveDeduction > gross) {
     leaveDeduction = r2(Math.max(0, gross - absentDeduction));
   }
-  return { absentDeduction, leaveDeduction, perDayRate: r2(perDayRate) };
+  return {
+    absentDeduction,
+    leaveDeduction,
+    perDayRate: r2(perDayRate),
+    working: {
+      mode: settings.absentDeductionMode,
+      absentDays,
+      graceApplied: r2(graceApplied),
+      chargeableAbsentDays: r2(chargeableAbsentDays),
+      ratioAbsentDays,
+      ratioDeductDays,
+      rounding: settings.absentRounding,
+      deductedDays,
+      perDayRate: r2(perDayRate),
+    },
+  };
+}
+
+/** One-line explanation of the absent working, e.g. for preview + slip. */
+export function describeAbsentWorking(w: AbsentDeductionWorking): string {
+  const days = (n: number) => `${n} day${n === 1 ? "" : "s"}`;
+  if (w.mode === "off") return `${days(w.absentDays)} absent · deduction off`;
+  if (w.mode === "full") {
+    return `${days(w.absentDays)} absent → ${days(w.deductedDays)} deducted`;
+  }
+  const grace =
+    w.graceApplied > 0
+      ? `${days(w.absentDays)} absent − ${days(w.graceApplied)} grace = ${days(w.chargeableAbsentDays)} chargeable · `
+      : `${days(w.absentDays)} absent · `;
+  return (
+    `${grace}every ${days(w.ratioAbsentDays)} absent deduct ${days(w.ratioDeductDays)} ` +
+    `(${w.rounding === "exact" ? "exact proportion" : "whole days"}) → ${days(w.deductedDays)} deducted`
+  );
 }
