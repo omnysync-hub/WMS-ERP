@@ -79,6 +79,7 @@ export const BASELINE_MAPPINGS: Array<{ transactionType: string; accountCode: st
   { transactionType: "payroll_eobi_payable", accountCode: "21205" },
   { transactionType: "payroll_net_disbursing", accountCode: "11103" },
   { transactionType: "payroll_advance_deduction", accountCode: "11202" },
+  { transactionType: "payroll_fine_income", accountCode: "42103" },
   { transactionType: "advance_granted_receivable", accountCode: "11202" },
   { transactionType: "advance_granted_disbursing", accountCode: "11101" },
   { transactionType: "technician_commission_expense", accountCode: "52103" },

@@ -1,43 +1,192 @@
 import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { AccountMappingService } from "./AccountMappingService";
+import { UnifiedAttendanceService } from "./UnifiedAttendanceService";
+import {
+  PayrollPeriod,
+  capFineDeduction,
+  computeAttendanceSnapshot,
+  computeRunTotals,
+  parsePeriodLabel,
+  payrollPeriod,
+  payslipNet,
+} from "@/lib/payrollAttendance";
+import {
+  PayrollRunOptions,
+  PayrollSettings,
+  computeAbsentDeductions,
+  computeEobi,
+  computeMonthlyTax,
+  effectivePayrollSettings,
+} from "@/lib/payrollSettings";
+import { getPayrollSettings } from "@/lib/payrollSettingsServer";
+
+const r2 = (n: number) => Math.round(n * 100) / 100;
+
+/** Employee fields the payroll screens + printed slip need. */
+export const PAYROLL_EMPLOYEE_SELECT = {
+  id: true,
+  name: true,
+  role: true,
+  designation: true,
+  department: true,
+  cnic: true,
+  joinDate: true,
+  bankName: true,
+  bankAccountNumber: true,
+  bankIban: true,
+  salary: true,
+  monthlyIncomeTax: true,
+  eobiEmployeeShare: true,
+  eobiEmployerShare: true,
+} as const;
+
+export interface PayrollDraftRow {
+  employee: any;
+  grossSalary: number;
+  advanceDeduction: number;
+  fineDeduction: number;
+  absentDeduction: number;
+  leaveDeduction: number;
+  taxDeduction: number;
+  eobiDeduction: number;
+  employerEobi: number;
+  expenseAdjustment: number;
+  netSalary: number;
+  presentDays: number;
+  absentDays: number;
+  leaveDays: number;
+  weeklyOffDays: number;
+  punchCount: number;
+  settledClaimIds: string[];
+  /** Approved advances outstanding (for edit-screen warnings). */
+  outstandingAdvance: number;
+  /** Active fines due by period end (for edit-screen warnings). */
+  activeFinesTotal: number;
+  /** Set when this line cannot be generated as-is (e.g. tax/EOBI > salary). */
+  error: string | null;
+}
 
 export class PayrollService {
-  /**
-   * Calculate a draft payroll run for a given month/period
-   */
-  static async createDraftRun(period: string, overwrite = false) {
-    const existing = await prisma.payrollRun.findFirst({
-      where: { period },
-    });
-    if (existing) {
-      if (existing.status !== "Draft") {
-        throw new Error(`Payroll run for period '${period}' already exists with status '${existing.status}'.`);
-      }
-      if (!overwrite) {
-        throw new Error(`A draft payroll run for '${period}' already exists. You can review it or delete it to recalculate.`);
-      }
-      // Clean up previous draft run
-      await prisma.payrollRun.delete({ where: { id: existing.id } });
+  /** Resolve {year, month} or a legacy "November 2026" label to a period. */
+  static resolvePeriod(input: {
+    year?: number;
+    month?: number;
+    period?: string;
+  }): PayrollPeriod {
+    if (
+      typeof input.year === "number" &&
+      typeof input.month === "number" &&
+      input.month >= 0 &&
+      input.month <= 11
+    ) {
+      return payrollPeriod(input.year, input.month);
     }
+    const parsed = input.period ? parsePeriodLabel(input.period) : null;
+    if (parsed) return payrollPeriod(parsed.year, parsed.month);
+    throw new Error(
+      "Pick a payroll month and year (the period must be a calendar month, e.g. November 2026)."
+    );
+  }
 
-    const employees = await prisma.employee.findMany({
-      // Only salaried staff get a payslip (ERP-login employees created without a salary are skipped).
-      where: { active: true, salary: { gt: 0 } },
-      include: { advances: { where: { status: "approved" } } },
+  /**
+   * Compute every draft line for a period WITHOUT persisting anything.
+   * Preview and draft generation share this exact computation, so the
+   * numbers HR reviews are the numbers that get frozen on the payslips —
+   * including the period-bounded attendance snapshot (app + machine +
+   * manual punches) that fixes the "0 verified punches" defect.
+   */
+  static async computeDraft(
+    period: PayrollPeriod,
+    options?: PayrollRunOptions | null
+  ): Promise<{
+    period: PayrollPeriod;
+    settings: PayrollSettings;
+    rows: PayrollDraftRow[];
+    excluded: Array<{ id: string; name: string; role: string; department: string; reason: string }>;
+    totals: { totalGross: number; totalDeductions: number; totalNet: number };
+  }> {
+    // Settings → Payroll defaults, merged with generation-time overrides.
+    const settings = effectivePayrollSettings(await getPayrollSettings(), options);
+    const allActive = await prisma.employee.findMany({
+      where: { active: true },
+      select: PAYROLL_EMPLOYEE_SELECT,
+      orderBy: { name: "asc" },
     });
+    // Only salaried staff get a payslip; salary-less staff are listed as
+    // excluded with the reason instead of silently disappearing (the old
+    // preview said 95 eligible, the draft quietly contained 78).
+    const employees = allActive.filter((e) => e.salary > 0);
+    const excluded = allActive
+      .filter((e) => !(e.salary > 0))
+      .map((e) => ({
+        id: e.id,
+        name: e.name,
+        role: e.role,
+        department: e.department,
+        reason: "No salary set — set it in Payroll Setup to include this employee.",
+      }));
 
-    let totalGross = 0;
-    let totalDeductions = 0;
-    let totalNet = 0;
+    const ids = employees.map((e) => e.id);
+    const [advances, fines, punches, leaveRows, holidayRows] = await Promise.all([
+      prisma.employeeAdvance.findMany({
+        where: { employeeId: { in: ids }, status: "approved" },
+        select: { employeeId: true, amount: true },
+      }),
+      prisma.employeeFine.findMany({
+        where: { employeeId: { in: ids }, status: "active", fineDate: { lte: period.end } },
+        select: { employeeId: true, amount: true },
+      }),
+      UnifiedAttendanceService.getUnifiedPunches({
+        employeeIds: ids,
+        start: period.start,
+        end: period.end,
+      }),
+      prisma.leaveRequest.findMany({
+        where: {
+          employeeId: { in: ids },
+          status: "Approved",
+          startDate: { lte: period.end },
+          endDate: { gte: period.start },
+        },
+        select: { employeeId: true, startDate: true, endDate: true },
+      }),
+      prisma.companyHoliday.findMany({
+        where: { date: { gte: period.start, lte: period.end } },
+        select: { date: true },
+      }),
+    ]);
 
-    const payslipData = [];
+    const sumByEmployee = (rows: Array<{ employeeId: string; amount: number }>) => {
+      const map = new Map<string, number>();
+      for (const r of rows) map.set(r.employeeId, r2((map.get(r.employeeId) || 0) + r.amount));
+      return map;
+    };
+    const advanceByEmployee = sumByEmployee(advances);
+    const finesByEmployee = sumByEmployee(fines);
 
+    const punchesByEmployee = new Map<string, Date[]>();
+    for (const p of punches) {
+      const list = punchesByEmployee.get(p.employeeId);
+      if (list) list.push(p.timestamp);
+      else punchesByEmployee.set(p.employeeId, [p.timestamp]);
+    }
+    const leavesByEmployee = new Map<string, Array<{ startDate: Date; endDate: Date }>>();
+    for (const lr of leaveRows) {
+      const list = leavesByEmployee.get(lr.employeeId);
+      if (list) list.push(lr);
+      else leavesByEmployee.set(lr.employeeId, [lr]);
+    }
+    const holidayDates = holidayRows.map((h) => h.date);
+
+    const rows: PayrollDraftRow[] = [];
     for (const emp of employees) {
       const gross = emp.salary;
-      // Calculate pending advance deduction (up to 40% of salary or full advance)
-      const pendingAdvanceTotal = emp.advances.reduce((acc, curr) => acc + curr.amount, 0);
-      const advanceDeduction = Math.min(pendingAdvanceTotal, gross * 0.4);
+      const outstandingAdvance = advanceByEmployee.get(emp.id) || 0;
+      // Pending advance deduction (cap % of salary from Settings, default 40)
+      const advanceDeduction = r2(
+        Math.min(outstandingAdvance, (gross * settings.advanceCapPercent) / 100)
+      );
 
       // Net outstanding expense_owed after expense_paid clearances (LOGICS sections 4/6)
       let expenseAdj = 0;
@@ -62,51 +211,345 @@ export class PayrollService {
           if (entry.type === "expense_owed") owed += entry.amount;
           else paid += entry.amount;
         }
-        expenseAdj = Math.max(0, Math.round((owed - paid) * 100) / 100);
+        expenseAdj = Math.max(0, r2(owed - paid));
       }
 
-      // Statutory deductions (Accounts Linking #3): WHT on salary (Sec 149) and EOBI / PESSI.
-      const taxDeduction = Math.max(0, Math.round((emp.monthlyIncomeTax || 0) * 100) / 100);
-      const eobiDeduction = Math.max(0, Math.round((emp.eobiEmployeeShare || 0) * 100) / 100);
-      const employerEobi = Math.max(0, Math.round((emp.eobiEmployerShare || 0) * 100) / 100);
-      const net = Math.round((gross - advanceDeduction - taxDeduction - eobiDeduction + expenseAdj) * 100) / 100;
-      if (net < 0) {
-        throw new Error(`${emp.name}: deductions exceed the salary (net would be PKR ${net}). Fix the tax / EOBI settings of this employee.`);
-      }
+      // Attendance snapshot first: absent/leave deductions derive from it.
+      const snapshot = computeAttendanceSnapshot({
+        period,
+        joinDate: emp.joinDate,
+        punchTimestamps: punchesByEmployee.get(emp.id) || [],
+        leaveRanges: leavesByEmployee.get(emp.id) || [],
+        holidayDates,
+        weeklyOffDay: settings.weeklyOffDay,
+      });
+      const { absentDeduction, leaveDeduction } = computeAbsentDeductions({
+        gross,
+        absentDays: snapshot.absentDays,
+        leaveDays: snapshot.leaveDays,
+        daysInMonth: period.daysInMonth,
+        settings,
+      });
 
-      totalGross += gross;
-      totalDeductions += advanceDeduction + taxDeduction + eobiDeduction;
-      totalNet += net;
+      // Statutory deductions (Accounts Linking #3): WHT on salary (Sec 149)
+      // and EOBI / PESSI. Modes from Settings → Payroll: manual amounts
+      // (Payroll Setup), auto tax slabs, fixed/% EOBI.
+      const taxDeduction =
+        settings.taxMode === "slab"
+          ? computeMonthlyTax(gross, settings.taxSlabs)
+          : Math.max(0, r2(emp.monthlyIncomeTax || 0));
+      const eobi = computeEobi(gross, settings, {
+        employee: emp.eobiEmployeeShare || 0,
+        employer: emp.eobiEmployerShare || 0,
+      });
+      const eobiDeduction = eobi.employee;
+      const employerEobi = eobi.employer;
 
-      payslipData.push({
-        employeeId: emp.id,
+      // Staff fines due by period end, capped so net never goes below 0;
+      // the remainder stays active for the next cycle.
+      const activeFinesTotal = finesByEmployee.get(emp.id) || 0;
+      const fineDeduction = capFineDeduction({
+        gross,
+        advanceDeduction,
+        taxDeduction,
+        eobiDeduction,
+        expenseAdjustment: expenseAdj,
+        finesTotal: activeFinesTotal,
+        absentDeduction,
+        leaveDeduction,
+        fineCapPercent: settings.fineCapPercent,
+      });
+
+      const net = payslipNet({
         grossSalary: gross,
         advanceDeduction,
+        fineDeduction,
+        absentDeduction,
+        leaveDeduction,
+        taxDeduction,
+        eobiDeduction,
+        expenseAdjustment: expenseAdj,
+      });
+      const error =
+        net < 0
+          ? `${emp.name}: deductions exceed the salary (net would be PKR ${net}). Fix the tax / EOBI figures in Payroll Setup.`
+          : null;
+
+      rows.push({
+        employee: emp,
+        grossSalary: gross,
+        advanceDeduction,
+        fineDeduction,
+        absentDeduction,
+        leaveDeduction,
         taxDeduction,
         eobiDeduction,
         employerEobi,
         expenseAdjustment: expenseAdj,
         netSalary: net,
+        presentDays: snapshot.presentDays,
+        absentDays: snapshot.absentDays,
+        leaveDays: snapshot.leaveDays,
+        weeklyOffDays: snapshot.weeklyOffDays,
+        punchCount: snapshot.punchCount,
         settledClaimIds: expenseAdj > 0 ? settledClaimIds : [],
-        status: "generated",
+        outstandingAdvance,
+        activeFinesTotal,
+        error,
       });
+    }
+
+    return { period, settings, rows, excluded, totals: computeRunTotals(rows) };
+  }
+
+  /** Preview payload for the create-draft drawer (nothing persisted). */
+  static async previewDraft(
+    input: { year?: number; month?: number; period?: string },
+    options?: PayrollRunOptions | null
+  ) {
+    const period = this.resolvePeriod(input);
+    const { rows, excluded, totals, settings } = await this.computeDraft(period, options);
+    const existing = await prisma.payrollRun.findFirst({
+      where: { period: period.label },
+      select: { id: true, status: true },
+    });
+    return {
+      period: period.label,
+      periodStart: period.start,
+      periodEnd: period.end,
+      existingRun: existing,
+      settings,
+      effectiveOptions: {
+        absentDeductionEnabled: settings.absentDeductionEnabled,
+        taxMode: settings.taxMode,
+        eobiMode: settings.eobiMode,
+      },
+      rows: rows.map(({ settledClaimIds, ...row }) => row),
+      excluded,
+      totals,
+    };
+  }
+
+  /**
+   * Calculate a draft payroll run for a calendar month, freezing the
+   * attendance snapshot + fine deduction on every payslip.
+   */
+  static async createDraftRun(
+    input: { year?: number; month?: number; period?: string } | string,
+    overwrite = false,
+    options?: PayrollRunOptions | null
+  ) {
+    const period = this.resolvePeriod(
+      typeof input === "string" ? { period: input } : input
+    );
+    const existing = await prisma.payrollRun.findFirst({
+      where: { period: period.label },
+    });
+    if (existing) {
+      if (existing.status !== "Draft") {
+        throw new Error(`Payroll run for period '${period.label}' already exists with status '${existing.status}'.`);
+      }
+      if (!overwrite) {
+        throw new Error(`A draft payroll run for '${period.label}' already exists. You can review it or delete it to recalculate.`);
+      }
+      // Clean up previous draft run (fines/advances are untouched: they
+      // only flip at disbursement, so recalculating is always safe).
+      await prisma.payrollRun.delete({ where: { id: existing.id } });
+    }
+
+    const { rows, totals, settings } = await this.computeDraft(period, options);
+    const errored = rows.filter((r) => r.error);
+    if (errored.length > 0) {
+      throw new Error(errored.map((r) => r.error).join(" "));
     }
 
     const run = await prisma.payrollRun.create({
       data: {
-        period,
+        period: period.label,
+        periodStart: period.start,
+        periodEnd: period.end,
+        // Effective options snapshot: this run stays explainable even if
+        // Settings change later.
+        options: settings as any,
         status: "Draft",
-        totalGross: Math.round(totalGross * 100) / 100,
-        totalDeductions: Math.round(totalDeductions * 100) / 100,
-        totalNet: Math.round(totalNet * 100) / 100,
+        totalGross: totals.totalGross,
+        totalDeductions: totals.totalDeductions,
+        totalNet: totals.totalNet,
         payslips: {
-          create: payslipData,
+          create: rows.map((row) => ({
+            employeeId: row.employee.id,
+            grossSalary: row.grossSalary,
+            advanceDeduction: row.advanceDeduction,
+            fineDeduction: row.fineDeduction,
+            absentDeduction: row.absentDeduction,
+            leaveDeduction: row.leaveDeduction,
+            taxDeduction: row.taxDeduction,
+            eobiDeduction: row.eobiDeduction,
+            employerEobi: row.employerEobi,
+            expenseAdjustment: row.expenseAdjustment,
+            netSalary: row.netSalary,
+            presentDays: row.presentDays,
+            absentDays: row.absentDays,
+            leaveDays: row.leaveDays,
+            weeklyOffDays: row.weeklyOffDays,
+            punchCount: row.punchCount,
+            settledClaimIds: row.settledClaimIds,
+            status: "generated",
+          })),
         },
       },
-      include: { payslips: { include: { employee: true } } },
+      include: {
+        payslips: { include: { employee: { select: PAYROLL_EMPLOYEE_SELECT } } },
+      },
     });
 
     return run;
+  }
+
+  /**
+   * Edit one payslip line of a DRAFT run (client ask 2026-12-10: "how can
+   * I edit slips"). Approved/Paid runs are locked — their accrual is
+   * already posted. Net + run totals are recomputed server-side from the
+   * lines. Advance/fine amounts edited here are honoured at disbursement
+   * by the same remainder logic (never recover more than was deducted,
+   * never mark more than exists).
+   */
+  static async updatePayslip(
+    payslipId: string,
+    fields: {
+      grossSalary?: number;
+      advanceDeduction?: number;
+      fineDeduction?: number;
+      absentDeduction?: number;
+      leaveDeduction?: number;
+      taxDeduction?: number;
+      eobiDeduction?: number;
+      expenseAdjustment?: number;
+      note?: string | null;
+    }
+  ) {
+    const slip = await prisma.payslip.findUnique({
+      where: { id: payslipId },
+      include: { payrollRun: { select: { id: true, status: true } } },
+    });
+    if (!slip) throw new Error("Payslip not found");
+    if (slip.payrollRun.status !== "Draft") {
+      throw new Error(
+        `This payroll is ${slip.payrollRun.status} and locked. Only Draft slips can be edited — discard and regenerate, or adjust in the next cycle.`
+      );
+    }
+
+    const amount = (value: number | undefined, current: number, label: string) => {
+      if (value === undefined) return current;
+      const n = r2(Number(value));
+      if (!Number.isFinite(n) || n < 0) {
+        throw new Error(`${label} must be a number of 0 or more.`);
+      }
+      return n;
+    };
+    const next = {
+      grossSalary: amount(fields.grossSalary, slip.grossSalary, "Gross salary"),
+      advanceDeduction: amount(fields.advanceDeduction, slip.advanceDeduction, "Advance deduction"),
+      fineDeduction: amount(fields.fineDeduction, slip.fineDeduction, "Fine deduction"),
+      absentDeduction: amount(fields.absentDeduction, slip.absentDeduction, "Absent deduction"),
+      leaveDeduction: amount(fields.leaveDeduction, slip.leaveDeduction, "Unpaid leave deduction"),
+      taxDeduction: amount(fields.taxDeduction, slip.taxDeduction, "Income tax"),
+      eobiDeduction: amount(fields.eobiDeduction, slip.eobiDeduction, "EOBI deduction"),
+      expenseAdjustment: amount(fields.expenseAdjustment, slip.expenseAdjustment, "Expense offset"),
+    };
+    const net = payslipNet(next);
+    if (net < 0) {
+      throw new Error(`Deductions exceed the salary (net would be PKR ${net}). Reduce a deduction first.`);
+    }
+
+    return prisma.$transaction(async (tx) => {
+      // Re-check Draft inside the transaction so an approval racing the
+      // edit cannot leave edited lines under a posted accrual.
+      const claimed = await tx.payrollRun.updateMany({
+        where: { id: slip.payrollRunId, status: "Draft" },
+        data: {},
+      });
+      if (claimed.count === 0) {
+        throw new Error("This payroll is no longer a Draft. Refresh and retry.");
+      }
+      await tx.payslip.update({
+        where: { id: payslipId },
+        data: {
+          ...next,
+          netSalary: net,
+          ...(fields.note !== undefined
+            ? { note: fields.note?.trim() ? fields.note.trim() : null }
+            : {}),
+        },
+      });
+      const slips = await tx.payslip.findMany({ where: { payrollRunId: slip.payrollRunId } });
+      const totals = computeRunTotals(slips);
+      return tx.payrollRun.update({
+        where: { id: slip.payrollRunId },
+        data: totals,
+        include: {
+          payslips: { include: { employee: { select: PAYROLL_EMPLOYEE_SELECT } } },
+        },
+      });
+    });
+  }
+
+  /**
+   * Payroll Setup bulk save: salary + monthly tax/EOBI figures for many
+   * employees in one screen (they were previously buried one-by-one in
+   * Edit Employee, so every slip showed PKR 0 tax/EOBI).
+   */
+  static async updatePayrollSetup(
+    rows: Array<{
+      employeeId: string;
+      salary?: number;
+      monthlyIncomeTax?: number;
+      eobiEmployeeShare?: number;
+      eobiEmployerShare?: number;
+    }>
+  ) {
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error("No payroll setup rows to save.");
+    }
+    const clean = rows.map((row) => {
+      const num = (v: number | undefined, label: string) => {
+        if (v === undefined) return undefined;
+        const n = r2(Number(v));
+        if (!Number.isFinite(n) || n < 0) throw new Error(`${label} must be 0 or more.`);
+        return n;
+      };
+      return {
+        employeeId: String(row.employeeId || ""),
+        salary: num(row.salary, "Salary"),
+        monthlyIncomeTax: num(row.monthlyIncomeTax, "Monthly income tax"),
+        eobiEmployeeShare: num(row.eobiEmployeeShare, "EOBI employee share"),
+        eobiEmployerShare: num(row.eobiEmployerShare, "EOBI employer share"),
+      };
+    });
+    await prisma.$transaction(
+      clean.map((row) =>
+        prisma.employee.update({
+          where: { id: row.employeeId },
+          data: {
+            ...(row.salary !== undefined ? { salary: row.salary } : {}),
+            ...(row.monthlyIncomeTax !== undefined
+              ? { monthlyIncomeTax: row.monthlyIncomeTax }
+              : {}),
+            ...(row.eobiEmployeeShare !== undefined
+              ? { eobiEmployeeShare: row.eobiEmployeeShare }
+              : {}),
+            ...(row.eobiEmployerShare !== undefined
+              ? { eobiEmployerShare: row.eobiEmployerShare }
+              : {}),
+          },
+        })
+      )
+    );
+    return prisma.employee.findMany({
+      where: { active: true },
+      select: PAYROLL_EMPLOYEE_SELECT,
+      orderBy: { name: "asc" },
+    });
   }
 
   /**
@@ -154,12 +597,16 @@ export class PayrollService {
    *     Cr 21204 WHT - Salaries     income tax deducted
    *     Cr 21205 EOBI / PESSI       employee + employer EOBI
    *     Cr 11202 Advances           advance recovered
+   *     Cr 42103 Staff Fine Income  fines deducted (2026-12-10)
    */
   private static async buildAccrualLines(
     payslips: Array<{
       employeeId: string;
       grossSalary: number;
       advanceDeduction: number;
+      fineDeduction?: number;
+      absentDeduction?: number;
+      leaveDeduction?: number;
       taxDeduction: number;
       eobiDeduction: number;
       employerEobi: number;
@@ -168,14 +615,18 @@ export class PayrollService {
       employee?: { role?: string | null } | null;
     }>
   ) {
-    const r2 = (n: number) => Math.round(n * 100) / 100;
     type Slip = (typeof payslips)[number];
     const sum = (f: (s: Slip) => number, only?: (s: Slip) => boolean) =>
       r2(payslips.filter((s) => (only ? only(s) : true)).reduce((a, s) => a + (f(s) || 0), 0));
     const isTech = (s: Slip) => (s.employee?.role || "").toLowerCase() === "technician";
 
-    const techGross = sum((s) => s.grossSalary, isTech);
-    const officeGross = sum((s) => s.grossSalary, (s) => !isTech(s));
+    // Salary expense is debited NET of absent/unpaid-leave deductions:
+    // salary for days not worked was never earned, so it is not an
+    // expense (the slip still shows full gross, then the deduction line).
+    const earnedGross = (s: Slip) =>
+      r2(s.grossSalary - (s.absentDeduction || 0) - (s.leaveDeduction || 0));
+    const techGross = sum(earnedGross, isTech);
+    const officeGross = sum(earnedGross, (s) => !isTech(s));
     const employerEobi = sum((s) => s.employerEobi);
     const net = sum((s) => s.netSalary);
     const wht = sum((s) => s.taxDeduction);
@@ -205,11 +656,20 @@ export class PayrollService {
         }
       }
     }
+    if (payslips.some((s) => (s.fineDeduction || 0) > 0)) {
+      const fineAcc = await role("payroll_fine_income");
+      for (const s of payslips) {
+        if ((s.fineDeduction || 0) > 0) {
+          lines.push({ accountId: fineAcc.id, debit: 0, credit: r2(s.fineDeduction || 0), partyType: "employee", partyId: s.employeeId });
+        }
+      }
+    }
     return lines;
   }
 
   /**
-   * Delete / discard a Draft payroll run
+   * Delete / discard a Draft payroll run. Advances and fines are untouched
+   * (they only flip at disbursement), so discarding is always safe.
    */
   static async deleteDraftRun(payrollRunId: string) {
     const run = await prisma.payrollRun.findUnique({
@@ -352,10 +812,10 @@ export class PayrollService {
                   notes: `[Fully recovered in ${run.period}] ${adv.notes || ""}`.trim(),
                 },
               });
-              remainingToRecover = Math.round((remainingToRecover - adv.amount) * 100) / 100;
+              remainingToRecover = r2(remainingToRecover - adv.amount);
             } else {
               const recoveredAmount = remainingToRecover;
-              const remainderAmount = Math.round((adv.amount - recoveredAmount) * 100) / 100;
+              const remainderAmount = r2(adv.amount - recoveredAmount);
 
               await tx.employeeAdvance.update({
                 where: { id: adv.id },
@@ -389,12 +849,70 @@ export class PayrollService {
             });
           }
         }
+
+        // Mark fines applied — only now, at disbursement, and only up to
+        // the amount actually deducted on this slip (an edited-down fine
+        // deduction leaves the rest active; an edited-up one can never
+        // mark more than the active fines that exist). Remainder splits
+        // mirror advance recovery.
+        if ((slip.fineDeduction || 0) > 0) {
+          let remainingToApply = slip.fineDeduction;
+          const fines = await tx.employeeFine.findMany({
+            where: {
+              employeeId: slip.employeeId,
+              status: "active",
+              ...(run.periodEnd ? { fineDate: { lte: run.periodEnd } } : {}),
+            },
+            orderBy: [{ fineDate: "asc" }, { createdAt: "asc" }],
+          });
+
+          for (const fine of fines) {
+            if (remainingToApply <= 0) break;
+
+            if (remainingToApply >= fine.amount) {
+              await tx.employeeFine.update({
+                where: { id: fine.id },
+                data: {
+                  status: "applied",
+                  appliedRunId: run.id,
+                  notes: `[Deducted in ${run.period} payroll] ${fine.notes || ""}`.trim(),
+                },
+              });
+              remainingToApply = r2(remainingToApply - fine.amount);
+            } else {
+              const appliedAmount = remainingToApply;
+              const remainderAmount = r2(fine.amount - appliedAmount);
+
+              await tx.employeeFine.update({
+                where: { id: fine.id },
+                data: {
+                  amount: appliedAmount,
+                  status: "applied",
+                  appliedRunId: run.id,
+                  notes: `[Partially deducted PKR ${appliedAmount} in ${run.period} payroll] ${fine.notes || ""}`.trim(),
+                },
+              });
+              await tx.employeeFine.create({
+                data: {
+                  employeeId: fine.employeeId,
+                  amount: remainderAmount,
+                  reason: fine.reason,
+                  fineDate: fine.fineDate,
+                  status: "active",
+                  createdBy: fine.createdBy,
+                  notes: `Remaining balance of fine (original: PKR ${fine.amount}, deducted: PKR ${appliedAmount} in ${run.period})`,
+                },
+              });
+              remainingToApply = 0;
+            }
+          }
+        }
       }
 
       return tx.payrollRun.update({
         where: { id: payrollRunId },
         data: { status: "Paid", paidAt: new Date(), paidFromAccountCode: bankAccount.code },
-        include: { payslips: { include: { employee: true } } },
+        include: { payslips: { include: { employee: { select: PAYROLL_EMPLOYEE_SELECT } } } },
       });
     }, { maxWait: 10000, timeout: 30000 });
   }

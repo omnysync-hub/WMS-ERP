@@ -202,6 +202,25 @@ export async function POST(req: NextRequest) {
         reason: body.reason,
       });
       return NextResponse.json({ leaveRequest: result }, { status: 201 });
+    } else if (action === "hr_add") {
+      // HR records leave for an employee directly (default: already
+      // Approved, balance deducted). Self-service "request" is unchanged.
+      if (!canManage) {
+        return NextResponse.json(
+          { error: "Only HR managers can add leave for an employee." },
+          { status: 403 }
+        );
+      }
+      const result = await HrmService.hrAddLeave({
+        employeeId: String(body.employeeId || ""),
+        leaveTypeId: String(body.leaveTypeId || ""),
+        startDate: body.startDate,
+        endDate: body.endDate,
+        reason: String(body.reason || ""),
+        approved: body.approved !== false,
+        actorName: resolved.actor.name,
+      });
+      return NextResponse.json({ leaveRequest: result }, { status: 201 });
     } else if (action === "approve") {
       const reqRecord = await prisma.leaveRequest.findUnique({
         where: { id: body.requestId },

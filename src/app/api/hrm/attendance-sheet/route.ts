@@ -30,6 +30,8 @@ function filterPunchesBySource(
 }
 import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
+import { getPayrollSettings } from "@/lib/payrollSettingsServer";
+import { weekdayOfDateStr } from "@/lib/payrollAttendance";
 
 /**
  * GET /api/hrm/attendance-sheet
@@ -114,7 +116,7 @@ export async function GET(req: NextRequest) {
         ];
       }
 
-      const [regEmployees, regPunches, codeMaps, leaveRows, holidayRows, company] =
+      const [regEmployees, regPunches, codeMaps, leaveRows, holidayRows, company, payrollSettings] =
         await Promise.all([
           prisma.employee.findMany({
             where: regEmployeeWhere,
@@ -142,7 +144,11 @@ export async function GET(req: NextRequest) {
           prisma.companySettings.findFirst({
             select: { legalName: true, tradeName: true, addressText: true },
           }),
+          // Weekly-off rule lives in Settings → Payroll (2026-12-10);
+          // null = no rule, WO stays 0 exactly as before.
+          getPayrollSettings(),
         ]);
+      const weeklyOffDay = payrollSettings.weeklyOffDay;
 
       const empCodeByEmployee = new Map(codeMaps.map((m) => [m.employeeId, m.empCode]));
       const holidaySet = new Set(holidayRows.map((h) => pktDateString(h.date)));
@@ -174,7 +180,7 @@ export async function GET(req: NextRequest) {
         const joinStr = pktDateString(emp.joinDate);
         const windowStartStr = joinStr > monthStartStr ? joinStr : monthStartStr;
         const leaveSet = leaveDaysByEmployee.get(emp.id) || new Set<string>();
-        let present = 0, hl = 0, absent = 0, leave = 0, workMinutes = 0;
+        let present = 0, hl = 0, absent = 0, leave = 0, woCount = 0, workMinutes = 0;
         const days = [];
         for (let d = 1; d <= 31; d++) {
           if (d > daysInMonth) {
@@ -210,11 +216,15 @@ export async function GET(req: NextRequest) {
             let status = "A";
             if (leaveSet.has(ds)) { status = "L"; leave++; }
             else if (holidaySet.has(ds)) { status = "H"; hl++; }
+            else if (weeklyOffDay !== null && weekdayOfDateStr(ds) === weeklyOffDay) {
+              status = "WO";
+              woCount++;
+            }
             else absent++;
             days.push({ day: d, date: ds, inWindow: true, arrived: "00:00", dept: "00:00", workingHrs: "00:00", otHrs: "00:00", status, shift: "" });
           }
         }
-        const wo = 0; // no weekly-off rule exists in the ERP — see limitations
+        const wo = woCount; // weekly-off rule from Settings → Payroll (null = none)
         return {
           employee: {
             id: emp.id,
@@ -267,7 +277,9 @@ export async function GET(req: NextRequest) {
                   : "Source view: Machine — only biometric-device punches are counted in this register. Leave / HL classification is unchanged (it does not come from punches).",
               ]
             : []),
-          "WO (weekly off): the ERP holds no weekly-off rule, so WO is 0 and no day is classified as a weekly off.",
+          weeklyOffDay === null
+            ? "WO (weekly off): no weekly-off day is set in Settings → Payroll, so WO is 0 and no day is classified as a weekly off."
+            : "WO (weekly off): the weekly-off day set in Settings → Payroll; a day with punches still counts as Present, not WO.",
           "LateHrs / Early Going / OvTim: the ERP holds no shift schedule to compare punches against, so these render blank / 00:00 exactly as the sample renders missing data.",
           "HL counts CompanyHoliday calendar days (currently the calendar is maintained in HRM); a day with punches counts as Present, not HL.",
           "Leave counts Approved leave requests only.",

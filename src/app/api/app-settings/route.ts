@@ -10,6 +10,7 @@ import {
   SCALAR_SETTING_KEYS,
   SCALAR_SETTING_PERMISSIONS,
 } from "@/lib/sharedSettings";
+import { normalizePayrollSettings } from "@/lib/payrollSettings";
 
 const MAX_ITEMS = 1000;
 const MAX_BYTES = 100_000;
@@ -96,6 +97,19 @@ function validateScalar(key: string, value: unknown): string | null {
       return "Enter a valid chart-of-accounts code.";
     }
   }
+  if (key === "payroll_settings") {
+    if (!trimmed) return null; // empty clears back to the seeded defaults
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return "Payroll settings must be a valid settings object.";
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return "Payroll settings must be a valid settings object.";
+    }
+    return null;
+  }
   if (key === "tech_commission_rates") {
     if (!trimmed) return null; // empty clears back to the seeded defaults
     let parsed: unknown;
@@ -132,7 +146,11 @@ export async function PUT(req: NextRequest) {
   if (isScalar) {
     const problem = validateScalar(key, body.value);
     if (problem) return NextResponse.json({ error: problem }, { status: 400 });
-    const value = String(body.value).trim();
+    let value = String(body.value).trim();
+    if (key === "payroll_settings" && value) {
+      // Store the normalized shape so readers never see junk fields.
+      value = JSON.stringify(normalizePayrollSettings(JSON.parse(value)));
+    }
     await prisma.appSetting.upsert({
       where: { key },
       create: { key, value, updatedBy: actor.name },

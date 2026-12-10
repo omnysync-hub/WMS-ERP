@@ -2,10 +2,20 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
-import { PayrollService } from "@/lib/services/PayrollService";
-import { UnifiedAttendanceService } from "@/lib/services/UnifiedAttendanceService";
+import { PAYROLL_EMPLOYEE_SELECT, PayrollService } from "@/lib/services/PayrollService";
 import { requirePermission } from "@/lib/auth/erpActor";
 
+/**
+ * Payroll payload (2026-12-10 rebuild).
+ *
+ * Attendance reaches the screens ONLY through the snapshot frozen on
+ * each Payslip at draft generation (presentDays / absentDays /
+ * leaveDays / punchCount). The old payload merged "latest 60 punches
+ * ever" into employee.attendanceLogs and the UI counted that array —
+ * which is exactly how generated drafts showed "0 verified punches"
+ * for everyone (the create-draft response never carried the merge).
+ * No attendanceLogs / leaveRequests are shipped here any more.
+ */
 export async function GET(req: NextRequest) {
   try {
     // Read access: payroll staff (hrm.payroll) or salary-disbursement staff
@@ -14,84 +24,63 @@ export async function GET(req: NextRequest) {
     if (gate.error && requirePermission(req, "hrm.payroll_disburse").error) {
       return gate.error;
     }
-    const runs = await prisma.payrollRun.findMany({
-      include: {
-        payslips: {
-          include: {
-            employee: {
-              include: {
-                attendanceLogs: {
-                  orderBy: { timestamp: "desc" },
-                  take: 60,
-                },
-                leaveRequests: {
-                  where: { status: "Approved" },
-                },
-                advances: true,
-              },
-            },
+    const [runs, employees] = await Promise.all([
+      prisma.payrollRun.findMany({
+        include: {
+          payslips: {
+            include: { employee: { select: PAYROLL_EMPLOYEE_SELECT } },
+            orderBy: { createdAt: "asc" },
           },
         },
-      },
-      orderBy: { createdAt: "desc" },
-    });
+        orderBy: { createdAt: "desc" },
+      }),
+      prisma.employee.findMany({
+        where: { active: true },
+        select: PAYROLL_EMPLOYEE_SELECT,
+        orderBy: { name: "asc" },
+      }),
+    ]);
 
-    const employees = await prisma.employee.findMany({
-      where: { active: true },
-      include: {
-        advances: { where: { status: "approved" } },
-        attendanceLogs: {
-          orderBy: { timestamp: "desc" },
-          take: 60,
-        },
-        leaveRequests: {
-          where: { status: "Approved" },
-        },
-      },
-      orderBy: { name: "asc" },
-    });
-
-    // PayrollService's salary math does not read attendance; attendance
-    // reaches payroll through THIS payload (the UI's punch counts per
-    // employee). Merge mapped biometric device punches into each
-    // employee's attendanceLogs so machine punches count alongside app
-    // punches instead of the employee looking punch-less.
-    const employeeIds = new Set<string>();
-    for (const emp of employees) employeeIds.add(emp.id);
+    // For Draft runs, attach each slip's outstanding advance / active fine
+    // totals so the edit screen can warn when an edited deduction exceeds
+    // what actually exists to recover.
+    const draftEmployeeIds = new Set<string>();
     for (const run of runs) {
-      for (const slip of run.payslips) {
-        if (slip.employee?.id) employeeIds.add(slip.employee.id);
-      }
+      if (run.status !== "Draft") continue;
+      for (const slip of run.payslips) draftEmployeeIds.add(slip.employeeId);
     }
-    if (employeeIds.size > 0) {
-      const ids = Array.from(employeeIds);
-      const devicePunches = await prisma.devicePunch.findMany({
-        where: { employeeId: { in: ids } },
-        orderBy: { punchTime: "desc" },
-        take: ids.length * 60,
-      });
-      const punchesByEmployee = new Map<string, typeof devicePunches>();
-      for (const p of devicePunches) {
-        if (!p.employeeId) continue;
-        const list = punchesByEmployee.get(p.employeeId);
-        if (list) list.push(p);
-        else punchesByEmployee.set(p.employeeId, [p]);
+    if (draftEmployeeIds.size > 0) {
+      const ids = Array.from(draftEmployeeIds);
+      const [advances, fines] = await Promise.all([
+        prisma.employeeAdvance.findMany({
+          where: { employeeId: { in: ids }, status: "approved" },
+          select: { employeeId: true, amount: true },
+        }),
+        prisma.employeeFine.findMany({
+          where: { employeeId: { in: ids }, status: "active" },
+          select: { employeeId: true, amount: true, fineDate: true },
+        }),
+      ]);
+      const advanceBy = new Map<string, number>();
+      for (const a of advances) {
+        advanceBy.set(a.employeeId, (advanceBy.get(a.employeeId) || 0) + a.amount);
       }
-      const alreadyMerged = new WeakSet<object>();
-      const mergeEmployee = (emp: any) => {
-        if (!emp?.id || !Array.isArray(emp.attendanceLogs)) return;
-        if (alreadyMerged.has(emp)) return;
-        alreadyMerged.add(emp);
-        const own = punchesByEmployee.get(emp.id);
-        if (!own || own.length === 0) return; // no machine punches → unchanged
-        emp.attendanceLogs = UnifiedAttendanceService.mergeIntoHistoryLogs(
-          emp.attendanceLogs,
-          own
-        ).slice(0, 60);
-      };
-      employees.forEach(mergeEmployee);
       for (const run of runs) {
-        for (const slip of run.payslips) mergeEmployee(slip.employee);
+        if (run.status !== "Draft") continue;
+        for (const slip of run.payslips as any[]) {
+          slip.outstandingAdvance =
+            Math.round((advanceBy.get(slip.employeeId) || 0) * 100) / 100;
+          slip.activeFinesTotal =
+            Math.round(
+              fines
+                .filter(
+                  (f) =>
+                    f.employeeId === slip.employeeId &&
+                    (!run.periodEnd || f.fineDate <= run.periodEnd)
+                )
+                .reduce((sum, f) => sum + f.amount, 0) * 100
+            ) / 100;
+        }
       }
     }
 
@@ -114,10 +103,47 @@ export async function POST(req: NextRequest) {
     );
     if (gate.error) return gate.error;
 
+    const periodInput = {
+      year: typeof body.year === "number" ? body.year : undefined,
+      month: typeof body.month === "number" ? body.month : undefined,
+      period: typeof period === "string" ? period : undefined,
+    };
+    const options =
+      body.options && typeof body.options === "object" ? body.options : null;
+
     switch (action) {
+      case "preview": {
+        const preview = await PayrollService.previewDraft(periodInput, options);
+        return NextResponse.json(preview);
+      }
+
       case "calculate_draft": {
-        const run = await PayrollService.createDraftRun(period || "Current Month", Boolean(overwrite));
+        const run = await PayrollService.createDraftRun(
+          periodInput,
+          Boolean(overwrite),
+          options
+        );
         return NextResponse.json(run, { status: 201 });
+      }
+
+      case "update_payslip": {
+        const run = await PayrollService.updatePayslip(String(body.payslipId || ""), {
+          grossSalary: body.grossSalary,
+          advanceDeduction: body.advanceDeduction,
+          fineDeduction: body.fineDeduction,
+          absentDeduction: body.absentDeduction,
+          leaveDeduction: body.leaveDeduction,
+          taxDeduction: body.taxDeduction,
+          eobiDeduction: body.eobiDeduction,
+          expenseAdjustment: body.expenseAdjustment,
+          note: body.note,
+        });
+        return NextResponse.json(run);
+      }
+
+      case "update_payroll_setup": {
+        const employees = await PayrollService.updatePayrollSetup(body.rows);
+        return NextResponse.json({ employees });
       }
 
       case "delete_draft": {

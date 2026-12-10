@@ -516,6 +516,13 @@ export default function Sidebar({
       perm: "settings.accounting|jobs.manage",
     },
     {
+      label: "Payroll Settings",
+      href: "/settings/payroll",
+      icon: Wallet,
+      roles: ["admin", "manager", "accountant", "hr"],
+      perm: "settings.accounting|hrm.payroll",
+    },
+    {
       label: "Users & Role Settings",
       href: "/settings/users-roles",
       icon: ShieldCheck,

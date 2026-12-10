@@ -178,6 +178,8 @@ export async function GET(req: NextRequest) {
           ? "both"
           : checkInSources.includes("machine")
           ? "machine"
+          : checkInSources.includes("manual") && !checkInSources.includes("app")
+          ? "manual"
           : "app";
 
       return {
@@ -200,7 +202,11 @@ export async function GET(req: NextRequest) {
         attendanceZone:
           latestPunch?.geofenceZoneName ||
           latestPunch?.terminalAlias ||
-          (latestPunch?.source === "machine" ? "Biometric Device" : null),
+          (latestPunch?.source === "machine"
+            ? "Biometric Device"
+            : latestPunch?.source === "manual"
+            ? "Manual (HR)"
+            : null),
         // Assign-surface presence block (2026-12-09): today's presence
         // with the first check-in time and where it came from, so the
         // dispatcher sees who is actually present before assigning.

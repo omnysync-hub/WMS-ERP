@@ -86,6 +86,18 @@ export default function SettingsHubPage() {
       statText: "Posting Behaviour",
     },
     {
+      title: "Payroll Settings",
+      subtitle: "Absent Deduction, Tax Slabs, EOBI & Caps",
+      description:
+        "Payroll policy setters: absent-day salary deduction (basis, paid/unpaid leave, weekly-off day), income-tax mode with editable FBR slab table, EOBI mode (manual / fixed / % of salary), and advance/fine deduction caps. Defaults keep today's behaviour; the create-payroll screen can override per run.",
+      href: "/settings/payroll",
+      icon: Wallet,
+      badge: "HRM & Payroll",
+      badgeColor: "bg-emerald-50 text-emerald-800 border-emerald-200",
+      enabled: hasPermission("settings.accounting") || hasPermission("hrm.payroll"),
+      statText: "Payroll Policy",
+    },
+    {
       title: "Taxes (GST, PST/PRA, WHT)",
       subtitle: "Tax Rates & Tax Rules",
       description:

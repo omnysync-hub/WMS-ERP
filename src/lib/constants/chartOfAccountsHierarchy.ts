@@ -126,6 +126,7 @@ export const STANDARD_COA_DEFINITIONS: CoaDefinition[] = [
   { code: "41202", name: "Discounts Allowed", type: "contra_revenue", level: 4, parentCode: "4120", isGroup: false, legacyCode: "4100", description: "Contra-revenue: discounts given to customers" },
   { code: "42101", name: "Other Income", type: "revenue", level: 4, parentCode: "4210", isGroup: false, legacyCode: "4900", description: "Any other income not related to jobs or sales" },
   { code: "42102", name: "Discount Received from Suppliers", type: "revenue", level: 4, parentCode: "4210", isGroup: false, description: "Discounts given to us by suppliers on their bills" },
+  { code: "42103", name: "Staff Fine Income", type: "revenue", level: 4, parentCode: "4210", isGroup: false, description: "Staff fines deducted from salaries in payroll" },
   // Cost of sales — materials
   { code: "51101", name: "COGS – Materials Used on Jobs", type: "expense", level: 4, parentCode: "5110", isGroup: false, legacyCode: "5000", description: "Cost of store materials issued to jobs" },
   { code: "51102", name: "COGS – Market Purchase for Customer", type: "expense", level: 4, parentCode: "5110", isGroup: false, legacyCode: "5010", description: "Cost of goods bought from the market for a customer's job" },

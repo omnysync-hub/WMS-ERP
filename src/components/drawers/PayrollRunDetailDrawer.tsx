@@ -4,6 +4,7 @@ import React, { useState, useMemo } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
+import { notify } from "@/lib/notify";
 import { useRole } from "@/contexts/RoleContext";
 import {
   DollarSign,
@@ -22,6 +23,9 @@ import {
   TrendingDown,
   Building2,
   AlertCircle,
+  Pencil,
+  Lock,
+  Loader2,
 } from "lucide-react";
 
 interface PayrollRunDetailDrawerProps {
@@ -32,6 +36,8 @@ interface PayrollRunDetailDrawerProps {
   onDisburse: (runId: string) => void;
   onDeleteDraft: (runId: string) => void;
   onViewPayslip: (payslip: any, run: any) => void;
+  /** Called with the refreshed run after a Draft line edit. */
+  onRunUpdated?: (run: any) => void;
 }
 
 export default function PayrollRunDetailDrawer({
@@ -42,10 +48,79 @@ export default function PayrollRunDetailDrawer({
   onDisburse,
   onDeleteDraft,
   onViewPayslip,
+  onRunUpdated,
 }: PayrollRunDetailDrawerProps) {
   const { hasPermission } = useRole();
   const [searchTerm, setSearchTerm] = useState("");
   const [selectedDeptFilter, setSelectedDeptFilter] = useState("all");
+  const [editingSlip, setEditingSlip] = useState<any>(null);
+  const [editForm, setEditForm] = useState<Record<string, string>>({});
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  const canEditLines = run?.status === "Draft" && hasPermission("hrm.payroll");
+
+  const openEdit = (slip: any) => {
+    setEditingSlip(slip);
+    setEditForm({
+      grossSalary: String(slip.grossSalary ?? 0),
+      absentDeduction: String(slip.absentDeduction ?? 0),
+      leaveDeduction: String(slip.leaveDeduction ?? 0),
+      advanceDeduction: String(slip.advanceDeduction ?? 0),
+      fineDeduction: String(slip.fineDeduction ?? 0),
+      taxDeduction: String(slip.taxDeduction ?? 0),
+      eobiDeduction: String(slip.eobiDeduction ?? 0),
+      expenseAdjustment: String(slip.expenseAdjustment ?? 0),
+      note: slip.note || "",
+    });
+  };
+
+  const editNet = (() => {
+    const n = (k: string) => Number(editForm[k]) || 0;
+    return (
+      n("grossSalary") -
+      n("absentDeduction") -
+      n("leaveDeduction") -
+      n("advanceDeduction") -
+      n("fineDeduction") -
+      n("taxDeduction") -
+      n("eobiDeduction") +
+      n("expenseAdjustment")
+    );
+  })();
+
+  const saveEdit = async () => {
+    if (!editingSlip) return;
+    setIsSavingEdit(true);
+    try {
+      const num = (k: string) => Number(editForm[k]) || 0;
+      const res = await fetch("/api/hrm/payroll", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update_payslip",
+          payslipId: editingSlip.id,
+          grossSalary: num("grossSalary"),
+          absentDeduction: num("absentDeduction"),
+          leaveDeduction: num("leaveDeduction"),
+          advanceDeduction: num("advanceDeduction"),
+          fineDeduction: num("fineDeduction"),
+          taxDeduction: num("taxDeduction"),
+          eobiDeduction: num("eobiDeduction"),
+          expenseAdjustment: num("expenseAdjustment"),
+          note: editForm.note || "",
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not save the slip edit.");
+      notify.success("Payslip updated — run totals recalculated.");
+      setEditingSlip(null);
+      onRunUpdated?.(data);
+    } catch (err: any) {
+      notify.error(err.message || "Could not save the slip edit.");
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
 
   const payslips: any[] = run?.payslips || [];
 
@@ -141,6 +216,14 @@ export default function PayrollRunDetailDrawer({
           </div>
         </div>
 
+        {run.status !== "Draft" && (
+          <div className="flex items-center gap-2 text-[11px] text-[#71717A] bg-zinc-50 border border-[#EDEDED] rounded-xl px-3 py-2">
+            <Lock className="w-3.5 h-3.5" />
+            This payroll is {run.status} — slips are locked because the ledger accrual
+            is already posted. Corrections go in the next cycle.
+          </div>
+        )}
+
         {/* Financial Summary Cards */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
@@ -150,9 +233,9 @@ export default function PayrollRunDetailDrawer({
           </div>
 
           <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
-            <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">Advances Deducted</span>
+            <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">Total Deductions</span>
             <p className="text-base font-bold text-rose-600 font-mono">-{formatCurrency(run.totalDeductions)}</p>
-            <span className="text-[10px] text-[#71717A]">Recovered to ledger</span>
+            <span className="text-[10px] text-[#71717A]">Absent, advance, fine, tax &amp; EOBI</span>
           </div>
 
           <div className="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200 shadow-2xs space-y-1">
@@ -210,10 +293,9 @@ export default function PayrollRunDetailDrawer({
               <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7]">
                 <tr>
                   <th className="p-3 font-semibold">Employee</th>
-                  <th className="p-3 font-semibold">Department</th>
                   <th className="p-3 font-semibold">Attendance & Duty</th>
                   <th className="p-3 font-semibold">Gross Salary</th>
-                  <th className="p-3 font-semibold">Advance Deductions</th>
+                  <th className="p-3 font-semibold">Deductions</th>
                   <th className="p-3 font-semibold">Expense Offsets</th>
                   <th className="p-3 font-semibold">Net Payout</th>
                   <th className="p-3 font-semibold text-right">Payslip</th>
@@ -222,49 +304,61 @@ export default function PayrollRunDetailDrawer({
               <tbody className="divide-y divide-[#E4E4E7]">
                 {filteredPayslips.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="p-8 text-center text-[#71717A]">
+                    <td colSpan={7} className="p-8 text-center text-[#71717A]">
                       No employee payslip records found matching the filter.
                     </td>
                   </tr>
                 ) : (
                   filteredPayslips.map((slip) => {
                     const emp = slip.employee || {};
-                    const punchCount = (emp.attendanceLogs || []).length;
-                    const leavesCount = (emp.leaveRequests || []).length;
+                    // Attendance snapshot frozen at draft generation. Null on
+                    // pre-snapshot runs — render "—", never a fake 0.
+                    const hasSnapshot = slip.presentDays !== null && slip.presentDays !== undefined;
 
                     return (
                       <tr key={slip.id} className="hover:bg-[#F9FAFB] transition">
                         <td className="p-3">
                           <p className="font-bold text-[#18181B]">{emp.name}</p>
-                          <p className="text-[10px] text-[#71717A]">{emp.designation || emp.role || "Staff"}</p>
+                          <p className="text-[10px] text-[#71717A]">
+                            {emp.designation || emp.role || "Staff"} · {emp.department || "Operations"}
+                          </p>
                         </td>
 
-                        <td className="p-3 text-[#71717A]">{emp.department || "Operations"}</td>
-
                         <td className="p-3">
-                          <div className="space-y-0.5">
-                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-[#18181B] bg-zinc-100 px-2 py-0.5 rounded text-[11px]">
-                              <Clock className="w-3 h-3 text-[#71717A]" />
-                              {punchCount} verified punch{punchCount === 1 ? "" : "es"}
-                            </span>
-                            {leavesCount > 0 && (
-                              <p className="text-[10px] text-amber-700 font-medium">
-                                {leavesCount} approved leave{leavesCount === 1 ? "" : "s"}
-                              </p>
-                            )}
-                          </div>
+                          {hasSnapshot ? (
+                            <div className="space-y-0.5">
+                              <span className="inline-flex items-center gap-1 font-mono font-semibold text-[#18181B] bg-zinc-100 px-2 py-0.5 rounded text-[11px]">
+                                <Clock className="w-3 h-3 text-[#71717A]" />
+                                {slip.presentDays} present · {slip.absentDays} absent
+                                {slip.leaveDays > 0 ? ` · ${slip.leaveDays} leave` : ""}
+                              </span>
+                              <p className="text-[10px] text-[#71717A]">{slip.punchCount} punches in period</p>
+                            </div>
+                          ) : (
+                            <span className="text-[#71717A]" title="Generated before attendance snapshots existed">—</span>
+                          )}
                         </td>
 
                         <td className="p-3 font-mono font-semibold">{formatCurrency(slip.grossSalary)}</td>
 
                         <td className="p-3 font-mono">
                           {(() => {
-                            const ded =
-                              Number(slip.advanceDeduction || 0) + Number(slip.taxDeduction || 0) + Number(slip.eobiDeduction || 0);
+                            const parts: Array<[string, number]> = [
+                              ["Absent", Number(slip.absentDeduction || 0)],
+                              ["Unpaid leave", Number(slip.leaveDeduction || 0)],
+                              ["Advance", Number(slip.advanceDeduction || 0)],
+                              ["Fine", Number(slip.fineDeduction || 0)],
+                              ["Tax", Number(slip.taxDeduction || 0)],
+                              ["EOBI", Number(slip.eobiDeduction || 0)],
+                            ];
+                            const ded = parts.reduce((a, [, v]) => a + v, 0);
                             return ded > 0 ? (
                               <span
                                 className="text-rose-600 font-semibold"
-                                title={`Advance ${formatCurrency(slip.advanceDeduction || 0)} | WHT ${formatCurrency(slip.taxDeduction || 0)} | EOBI ${formatCurrency(slip.eobiDeduction || 0)}`}
+                                title={parts
+                                  .filter(([, v]) => v > 0)
+                                  .map(([k, v]) => `${k} ${formatCurrency(v)}`)
+                                  .join(" | ")}
                               >
                                 -{formatCurrency(ded)}
                               </span>
@@ -289,6 +383,17 @@ export default function PayrollRunDetailDrawer({
                         </td>
 
                         <td className="p-3 text-right">
+                          <div className="flex items-center justify-end gap-1.5">
+                          {canEditLines && (
+                            <button
+                              onClick={() => openEdit(slip)}
+                              className="px-2.5 py-1 bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#18181B] rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs hover:border-[#0D7A5F]"
+                              title="Edit this Draft slip"
+                            >
+                              <Pencil className="w-3 h-3 text-[#0D7A5F]" />
+                              Edit
+                            </button>
+                          )}
                           <button
                             onClick={() => onViewPayslip(slip, run)}
                             className="px-2.5 py-1 bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#18181B] rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs hover:border-[#0D7A5F]"
@@ -296,6 +401,7 @@ export default function PayrollRunDetailDrawer({
                             <FileText className="w-3 h-3 text-[#0D7A5F]" />
                             View Slip
                           </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -305,6 +411,97 @@ export default function PayrollRunDetailDrawer({
             </table>
           </div>
         </div>
+
+
+        {/* Draft slip edit modal */}
+        {editingSlip && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 overflow-y-auto">
+            <div className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-[#EDEDED] space-y-4 my-8">
+              <div>
+                <h3 className="text-sm font-extrabold text-[#18181B]">
+                  Edit slip — {editingSlip.employee?.name}
+                </h3>
+                <p className="text-[11px] text-[#71717A] mt-0.5">
+                  Draft only. Net and run totals recalculate on save. Advance/fine
+                  recovery at payment never exceeds what exists.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                {(
+                  [
+                    ["grossSalary", "Gross salary"],
+                    ["absentDeduction", `Absent deduction (${editingSlip.absentDays ?? "—"} days)`],
+                    ["leaveDeduction", `Unpaid leave deduction (${editingSlip.leaveDays ?? "—"} days)`],
+                    ["advanceDeduction", "Advance recovery"],
+                    ["fineDeduction", "Fine deduction"],
+                    ["taxDeduction", "Income tax (Sec 149)"],
+                    ["eobiDeduction", "EOBI (employee)"],
+                    ["expenseAdjustment", "Expense offset (+)"],
+                  ] as Array<[string, string]>
+                ).map(([key, label]) => (
+                  <div key={key} className="space-y-1">
+                    <label className="text-[10px] font-bold uppercase tracking-wide text-[#71717A] block">
+                      {label}
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      step="any"
+                      value={editForm[key] ?? "0"}
+                      onChange={(e) => setEditForm((f) => ({ ...f, [key]: e.target.value }))}
+                      className="w-full h-9 px-3 bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-xs font-mono focus:bg-white focus:border-[#0D7A5F] focus:outline-none"
+                    />
+                  </div>
+                ))}
+              </div>
+              {(Number(editForm.advanceDeduction) > Number(editingSlip.outstandingAdvance ?? Infinity) ||
+                Number(editForm.fineDeduction) > Number(editingSlip.activeFinesTotal ?? Infinity)) && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-[11px]">
+                  {Number(editForm.advanceDeduction) > Number(editingSlip.outstandingAdvance ?? Infinity) &&
+                    `Advance recovery exceeds outstanding advances (${formatCurrency(editingSlip.outstandingAdvance || 0)}). `}
+                  {Number(editForm.fineDeduction) > Number(editingSlip.activeFinesTotal ?? Infinity) &&
+                    `Fine deduction exceeds active fines (${formatCurrency(editingSlip.activeFinesTotal || 0)}). `}
+                  Only what exists will be marked recovered/applied at payment.
+                </div>
+              )}
+              <div className="space-y-1">
+                <label className="text-[10px] font-bold uppercase tracking-wide text-[#71717A] block">
+                  Note on slip (optional)
+                </label>
+                <input
+                  type="text"
+                  value={editForm.note || ""}
+                  onChange={(e) => setEditForm((f) => ({ ...f, note: e.target.value }))}
+                  placeholder="e.g. Salary adjusted for overtime"
+                  className="w-full h-9 px-3 bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-xs focus:bg-white focus:border-[#0D7A5F] focus:outline-none"
+                />
+              </div>
+              <div className="flex items-center justify-between border-t border-[#EDEDED] pt-3">
+                <span className={`font-mono font-bold ${editNet < 0 ? "text-rose-600" : "text-[#0D7A5F]"}`}>
+                  Net: {formatCurrency(editNet)}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingSlip(null)}
+                    className="px-4 py-2 text-xs font-semibold text-[#71717A] hover:text-[#18181B] transition"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={saveEdit}
+                    disabled={isSavingEdit || editNet < 0}
+                    className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-zinc-300 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition"
+                  >
+                    {isSavingEdit ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                    Save slip
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Footer info & close */}
         <div className="flex items-center justify-between pt-3 border-t border-[#EDEDED]">

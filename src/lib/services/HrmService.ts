@@ -489,6 +489,97 @@ export class HrmService {
     });
   }
 
+  /**
+   * HR adds leave directly for an employee (client ask 2026-12-10: "if any
+   * person on leave how I can add manually"). With approved=true the leave
+   * is created already Approved and the balance is deducted exactly like
+   * the approve path; with approved=false it lands as a Pending request.
+   * Unlike the self-service request path, the balance cap does not block
+   * HR entry (HR may be recording leave already taken, incl. unpaid) —
+   * the balance still deducts and clamps at 0, same as approveLeave.
+   */
+  static async hrAddLeave(data: {
+    employeeId: string;
+    leaveTypeId: string;
+    startDate: string;
+    endDate: string;
+    reason: string;
+    approved: boolean;
+    actorName: string;
+  }) {
+    const start = new Date(data.startDate);
+    const end = new Date(data.endDate);
+    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+      throw new Error("Invalid start or end date.");
+    }
+    if (end < start) {
+      throw new Error("Leave end date cannot be before start date.");
+    }
+    if (!data.reason?.trim()) {
+      throw new Error("A reason is required.");
+    }
+    const employee = await prisma.employee.findUnique({
+      where: { id: data.employeeId },
+      select: { id: true },
+    });
+    if (!employee) throw new Error("Employee not found.");
+    const leaveType = await prisma.leaveType.findUnique({
+      where: { id: data.leaveTypeId },
+      select: { id: true },
+    });
+    if (!leaveType) throw new Error("Leave type not found.");
+
+    const diffTime = end.getTime() - start.getTime();
+    const daysCount = Math.max(1, Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1);
+
+    return prisma.$transaction(async (tx) => {
+      const created = await tx.leaveRequest.create({
+        data: {
+          employeeId: data.employeeId,
+          leaveTypeId: data.leaveTypeId,
+          startDate: start,
+          endDate: end,
+          daysCount,
+          reason: data.reason.trim(),
+          status: data.approved ? "Approved" : "Pending",
+          approvedBy: data.approved ? `${data.actorName} (HR Admin)` : null,
+          approvedAt: data.approved ? new Date() : null,
+        },
+        include: { leaveType: true, employee: true },
+      });
+
+      if (data.approved) {
+        let balance = await tx.leaveBalance.findFirst({
+          where: { employeeId: data.employeeId, leaveTypeId: data.leaveTypeId },
+        });
+        if (!balance) {
+          await this.initEmployeeLeaveBalances(data.employeeId);
+          balance = await tx.leaveBalance.findFirst({
+            where: { employeeId: data.employeeId, leaveTypeId: data.leaveTypeId },
+          });
+        }
+        if (balance) {
+          await tx.leaveBalance.update({
+            where: { id: balance.id },
+            data: {
+              taken: { increment: daysCount },
+              balance: Math.max(0, balance.balance - daysCount),
+            },
+          });
+        }
+        const now = new Date();
+        if (now >= start && now <= end) {
+          await tx.employee.update({
+            where: { id: data.employeeId },
+            data: { status: "On Leave" },
+          });
+        }
+      }
+
+      return created;
+    });
+  }
+
   static async rejectLeave(requestId: string, approverName: string, reason?: string) {
     const claimed = await prisma.leaveRequest.updateMany({
       where: { id: requestId, status: "Pending" },

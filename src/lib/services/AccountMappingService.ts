@@ -648,6 +648,14 @@ export const TRANSACTION_TYPE_DEFINITIONS: TransactionTypeDefinition[] = [
     defaultDebitOrCredit: "credit",
     allowedAccountTypes: ["liability"],
   },
+  {
+    transactionType: "payroll_fine_income",
+    name: "Payroll Run — Staff Fine Income",
+    domain: "Payroll & HRM",
+    description: "Credited with staff fines deducted from salaries (42103 Staff Fine Income)",
+    defaultDebitOrCredit: "credit",
+    allowedAccountTypes: ["revenue"],
+  },
 ];
 
 export class AccountMappingService {

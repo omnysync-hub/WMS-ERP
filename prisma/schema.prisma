@@ -1293,6 +1293,7 @@ model Employee {
   devicePunches          DevicePunch[]
   zkbioEmployeeMap       ZkbioEmployeeMap?
   advances               EmployeeAdvance[]
+  fines                  EmployeeFine[]
   payslips               Payslip[]
   projectTasks           ProjectTask[]
   projectTeamMemberships ProjectTeamMember[]
@@ -1363,6 +1364,13 @@ model AttendanceLog {
   flagResolvedBy      String?
   flagResolutionNotes String?
   result              String // pass, fail
+  /// Punch origin: "app" (mobile face/GPS), "manual" (HR-entered via
+  /// HRM → Attendance → Manual Attendance). Manual rows carry
+  /// faceMatchScore 0 / lat-lng 0 and result "pass" so presence, the
+  /// register and payroll count them exactly like app punches.
+  source              String        @default("app")
+  /// Who entered a manual punch (audit). Null for app punches.
+  createdBy           String?
   notes               String?
   correctionRequests  AttendanceCorrectionRequest[] @relation("CorrectionOriginalLog")
   correctionOfRequest AttendanceCorrectionRequest?  @relation("CorrectionCreatedLog", fields: [correctionOfRequestId], references: [id])
@@ -1451,9 +1459,41 @@ model EmployeeAdvance {
   createdAt  DateTime @default(now())
 }
 
+/// Staff fine (client ask 2026-12-10): a fixed PKR amount HR records
+/// against an employee; it is deducted in the first payroll draft whose
+/// period ends on/after fineDate, capped so net pay never goes below 0
+/// (any un-deducted remainder stays "active" for the next cycle, mirroring
+/// the advance-recovery remainder split). Status flips active -> applied
+/// only at disbursement, never at draft/approve, so discarding a draft
+/// leaves fines untouched. Accrual credits 42103 Staff Fine Income.
+model EmployeeFine {
+  id           String    @id @default(uuid())
+  employeeId   String
+  employee     Employee  @relation(fields: [employeeId], references: [id])
+  amount       Float
+  reason       String
+  fineDate     DateTime
+  status       String    @default("active") // active, applied
+  appliedRunId String?
+  createdBy    String
+  notes        String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([employeeId, status])
+  @@index([status, fineDate])
+}
+
 model PayrollRun {
   id              String    @id @default(uuid())
   period          String // e.g. "September 2026"
+  /// Exact PKT period bounds the draft was computed for (2026-12-10).
+  /// Null on runs created before period bounds existed.
+  periodStart     DateTime?
+  periodEnd       DateTime?
+  /// Effective payroll options snapshot (Settings defaults merged with
+  /// generation-time overrides) so every slip stays explainable.
+  options         Json?
   status          String    @default("Draft") // Draft, Approved (accrued: Dr salary exp / Cr 21106 Salaries Payable), Paid
   approvedBy      String?
   approvedAt      DateTime?
@@ -1475,6 +1515,24 @@ model Payslip {
   employee          Employee   @relation(fields: [employeeId], references: [id])
   grossSalary       Float
   advanceDeduction  Float      @default(0)
+  /// Staff fines deducted this cycle -> 42103 Staff Fine Income
+  fineDeduction     Float      @default(0)
+  /// Absent-day salary deduction (only when enabled in Settings →
+  /// Payroll / at generation). Reduces the salary expense debited in
+  /// the accrual; the slip still shows full gross then this line.
+  absentDeduction   Float      @default(0)
+  /// Unpaid-leave deduction (only when leave is set unpaid).
+  leaveDeduction    Float      @default(0)
+  /// Attendance snapshot frozen at draft generation (2026-12-10) so the
+  /// drawer and slip never recompute from live punch relations. Null on
+  /// payslips generated before snapshots existed (render as "—").
+  presentDays       Int?
+  absentDays        Int?
+  leaveDays         Int?
+  weeklyOffDays     Int?
+  punchCount        Int?
+  /// Optional HR note printed on the slip (set while editing a Draft line)
+  note              String?
   /// Income tax withheld (Sec 149) -> 21204
   taxDeduction      Float      @default(0)
   /// Employee EOBI / PESSI share -> 21205

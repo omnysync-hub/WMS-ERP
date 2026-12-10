@@ -35,6 +35,11 @@ export const SCALAR_SETTING_PERMISSIONS: Record<string, string[]> = {
   deposit_into_posting: ["settings.accounting", "jobs.manage"],
   misplaced_on_finalized: ["settings.accounting", "jobs.manage"],
   misplaced_recovery_account: ["settings.accounting", "jobs.manage"],
+  // Payroll policy (2026-12-10): one JSON object — absent-day deduction,
+  // weekly off, tax mode + editable slabs, EOBI mode, advance/fine caps.
+  // Read server-side by PayrollService; edited in Settings → Payroll.
+  // Payroll staff (hrm.payroll) can edit it too — it is their tax settings.
+  payroll_settings: ["settings.accounting", "hrm.payroll"],
 };
 
 export const SCALAR_SETTING_KEYS = Object.keys(SCALAR_SETTING_PERMISSIONS);

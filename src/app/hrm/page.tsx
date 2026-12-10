@@ -23,6 +23,9 @@ import CompanyOnboardingTab from "@/components/hrm/CompanyOnboardingTab";
 import DetailedAttendanceSheet from "@/components/hrm/DetailedAttendanceSheet";
 import MonthlyAttendanceRegister from "@/components/hrm/MonthlyAttendanceRegister";
 import DevicePunchesPanel from "@/components/hrm/DevicePunchesPanel";
+import FinesPanel from "@/components/hrm/FinesPanel";
+import ManualAttendancePanel from "@/components/hrm/ManualAttendancePanel";
+import PayrollSetupPanel from "@/components/hrm/PayrollSetupPanel";
 import {
   Users,
   Clock,
@@ -74,6 +77,7 @@ function HrmPayrollContent() {
     | "device-punches"
     | "payroll"
     | "advances"
+    | "fines"
   >(() => {
     if (
       tabParam &&
@@ -88,6 +92,7 @@ function HrmPayrollContent() {
         "device-punches",
         "payroll",
         "advances",
+        "fines",
       ].includes(tabParam)
     ) {
       return tabParam as any;
@@ -109,6 +114,7 @@ function HrmPayrollContent() {
         "device-punches",
         "payroll",
         "advances",
+        "fines",
       ].includes(tabParam)
     ) {
       setActiveTab(tabParam as any);
@@ -153,7 +159,8 @@ function HrmPayrollContent() {
     | "attendance"
     | "device-punches"
     | "payroll"
-    | "advances";
+    | "advances"
+    | "fines";
 
   const tabAccess: Record<HrmTabKey, boolean> = {
     analytics: canViewEmployees,
@@ -166,6 +173,7 @@ function HrmPayrollContent() {
     "device-punches": canDevicePunches,
     payroll: canPayroll || canDisbursePayroll,
     advances: canAdvances,
+    fines: canAdvances || canPayroll,
   };
   const visibleTabs = (Object.keys(tabAccess) as HrmTabKey[]).filter((t) => tabAccess[t]);
 
@@ -263,6 +271,7 @@ function HrmPayrollContent() {
   const [leaveTypes, setLeaveTypes] = useState<any[]>([]);
   const [holidays, setHolidays] = useState<any[]>([]);
   const [showLeaveDrawer, setShowLeaveDrawer] = useState(false);
+  const [showHrLeaveDrawer, setShowHrLeaveDrawer] = useState(false);
 
   // Tab: Asset Management
   const [assetSubTab, setAssetSubTab] = useState<"All" | "Assigned" | "In Storage" | "Under Repair">("All");
@@ -282,7 +291,7 @@ function HrmPayrollContent() {
   const [onboardCandidate, setOnboardCandidate] = useState<any>(null);
 
   // Existing Attendance States
-  const [attendanceViewMode, setAttendanceViewMode] = useState<"sheet" | "register" | "sites" | "logs">("sheet");
+  const [attendanceViewMode, setAttendanceViewMode] = useState<"sheet" | "register" | "manual" | "sites" | "logs">("sheet");
   const [attendanceLogs, setAttendanceLogs] = useState<any[]>([]);
   const [attendanceSubTab, setAttendanceSubTab] = useState<"all" | "flagged">("all");
   const [flaggedCount, setFlaggedCount] = useState(0);
@@ -293,6 +302,7 @@ function HrmPayrollContent() {
 
   // Existing Payroll States
   const [payrollRuns, setPayrollRuns] = useState<any[]>([]);
+  const [payrollSubTab, setPayrollSubTab] = useState<"cycles" | "setup">("cycles");
   const [showCreatePayrollDrawer, setShowCreatePayrollDrawer] = useState(false);
   const [selectedPayrollRunForDetail, setSelectedPayrollRunForDetail] = useState<any>(null);
   const [selectedPayslipForModal, setSelectedPayslipForModal] = useState<any>(null);
@@ -741,6 +751,11 @@ function HrmPayrollContent() {
       title: "Staff Salary Advance Ledger",
       subtitle: "Record and manage employee advance disbursements and automated payroll recovery",
     },
+    fines: {
+      label: "Fines",
+      title: "Staff Fines",
+      subtitle: "Record fines — deducted automatically in the next payroll covering the fine date",
+    },
   };
 
   const filteredEmployees = employees.filter((emp) => {
@@ -805,13 +820,24 @@ function HrmPayrollContent() {
               Add Employee
             </button>
           ) : activeTab === "leave" ? (
-            <button
-              onClick={() => setShowLeaveDrawer(true)}
-              className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Calendar className="w-3.5 h-3.5" />
-              Apply for Leave
-            </button>
+            <div className="flex items-center gap-2">
+              {canManageEmployees && (
+                <button
+                  onClick={() => setShowHrLeaveDrawer(true)}
+                  className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Leave for Employee
+                </button>
+              )}
+              <button
+                onClick={() => setShowLeaveDrawer(true)}
+                className="h-8 px-3.5 rounded-lg bg-white border border-[#E4E4E7] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
+              >
+                <Calendar className="w-3.5 h-3.5" />
+                Apply for Leave
+              </button>
+            </div>
           ) : activeTab === "assets" && canManageEmployees ? (
             <button
               onClick={() => setShowAddAssetDrawer(true)}
@@ -2321,6 +2347,19 @@ function HrmPayrollContent() {
 
             <button
               type="button"
+              onClick={() => setAttendanceViewMode("manual")}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                attendanceViewMode === "manual"
+                  ? "bg-[#0D7A5F] text-white shadow-xs"
+                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Manual Attendance
+            </button>
+
+            <button
+              type="button"
               onClick={() => setAttendanceViewMode("sites")}
               className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
                 attendanceViewMode === "sites"
@@ -2349,6 +2388,8 @@ function HrmPayrollContent() {
           {attendanceViewMode === "sheet" && <DetailedAttendanceSheet />}
 
           {attendanceViewMode === "register" && <MonthlyAttendanceRegister />}
+
+          {attendanceViewMode === "manual" && <ManualAttendancePanel />}
 
           {attendanceViewMode === "sites" && (
             <GeofenceSitesPanel
@@ -2450,12 +2491,28 @@ function HrmPayrollContent() {
                           <td className="p-3">
                             <div className="font-semibold text-[#18181B]">{lg.employee?.name}</div>
                             <div className="text-[10px] text-[#71717A]">{lg.employee?.role || lg.employee?.designation}</div>
+                            {lg.source === "manual" && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 mt-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[9px] font-bold">
+                                MANUAL{lg.createdBy ? ` · ${lg.createdBy}` : ""}
+                              </span>
+                            )}
+                            {lg.source === "machine" && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 mt-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[9px] font-bold">
+                                MACHINE
+                              </span>
+                            )}
                           </td>
                           <td className="p-3">
-                            <div className="font-semibold text-[#18181B]">{lg.geofenceZone?.name || "Nearest Zone"}</div>
-                            <div className="text-[10px] text-[#71717A] font-mono">
-                              {lg.lat?.toFixed(4)}, {lg.lng?.toFixed(4)}
-                            </div>
+                            {lg.source === "manual" ? (
+                              <div className="text-[11px] text-[#71717A]">HR-entered — no GPS</div>
+                            ) : (
+                              <>
+                                <div className="font-semibold text-[#18181B]">{lg.geofenceZone?.name || "Nearest Zone"}</div>
+                                <div className="text-[10px] text-[#71717A] font-mono">
+                                  {lg.lat != null ? `${Number(lg.lat).toFixed(4)}, ${Number(lg.lng).toFixed(4)}` : "—"}
+                                </div>
+                              </>
+                            )}
                           </td>
                           {attendanceSubTab === "flagged" ? (
                             <>
@@ -2476,9 +2533,11 @@ function HrmPayrollContent() {
                           ) : (
                             <>
                               <td className="p-3 font-mono font-bold">
-                                {lg.faceMatchScore > 1
-                                  ? `${Number(lg.faceMatchScore).toFixed(1)}%`
-                                  : `${(Number(lg.faceMatchScore) * 100).toFixed(1)}%`}
+                                {lg.source === "manual" || lg.faceMatchScore == null
+                                  ? "—"
+                                  : lg.faceMatchScore > 1
+                                    ? `${Number(lg.faceMatchScore).toFixed(1)}%`
+                                    : `${(Number(lg.faceMatchScore) * 100).toFixed(1)}%`}
                               </td>
                               <td className="p-3 font-mono">
                                 {lg.livenessScore != null
@@ -2486,15 +2545,21 @@ function HrmPayrollContent() {
                                   : "—"}
                               </td>
                               <td className="p-3">
-                                <span
-                                  className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                                    lg.withinGeofence
-                                      ? "bg-emerald-100 text-emerald-800"
-                                      : "bg-rose-100 text-rose-800"
-                                  }`}
-                                >
-                                  {lg.withinGeofence ? "INSIDE" : "OUTSIDE"}
-                                </span>
+                                {lg.source === "manual" ? (
+                                  <span className="px-2 py-0.5 rounded-full font-bold text-[10px] bg-amber-100 text-amber-800">
+                                    MANUAL
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
+                                      lg.withinGeofence
+                                        ? "bg-emerald-100 text-emerald-800"
+                                        : "bg-rose-100 text-rose-800"
+                                    }`}
+                                  >
+                                    {lg.withinGeofence ? "INSIDE" : "OUTSIDE"}
+                                  </span>
+                                )}
                               </td>
                               <td className="p-3">
                                 <span
@@ -2618,6 +2683,40 @@ function HrmPayrollContent() {
       {/* ========================================================================= */}
       {activeTab === "payroll" && (
         <div className="space-y-4">
+          <div className="flex items-center gap-2 border-b border-zinc-200 pb-3 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setPayrollSubTab("cycles")}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                payrollSubTab === "cycles"
+                  ? "bg-[#0D7A5F] text-white shadow-xs"
+                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
+              }`}
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              Payroll Cycles
+            </button>
+            <button
+              type="button"
+              onClick={() => setPayrollSubTab("setup")}
+              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
+                payrollSubTab === "setup"
+                  ? "bg-[#0D7A5F] text-white shadow-xs"
+                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
+              }`}
+            >
+              <DollarSign className="w-3.5 h-3.5" />
+              Payroll Setup (Salary, Tax &amp; EOBI)
+            </button>
+          </div>
+
+          {payrollSubTab === "setup" ? (
+            <PayrollSetupPanel
+              employees={employees}
+              onSaved={(updated) => setEmployees(updated)}
+            />
+          ) : (
+          <>
           {/* Quick Metrics Header */}
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
@@ -2776,8 +2875,12 @@ function HrmPayrollContent() {
               </table>
             </div>
           </div>
+          </>
+          )}
         </div>
       )}
+
+      {activeTab === "fines" && <FinesPanel />}
 
       {/* ========================================================================= */}
       {/* TAB 9: STAFF ADVANCES LEDGER & DISBURSEMENTS                              */}
@@ -2929,6 +3032,20 @@ function HrmPayrollContent() {
         }}
       />
 
+      <LeaveRequestDrawer
+        isOpen={showHrLeaveDrawer}
+        onClose={() => setShowHrLeaveDrawer(false)}
+        employees={employees}
+        leaveTypes={leaveTypes}
+        defaultEmployeeId={undefined}
+        hrMode
+        onLeaveRequested={() => {
+          setNotification("Leave recorded for employee.");
+          notify.success("Leave recorded for employee.");
+          loadData();
+        }}
+      />
+
       <AddAssetDrawer
         isOpen={showAddAssetDrawer}
         onClose={() => setShowAddAssetDrawer(false)}
@@ -2979,7 +3096,6 @@ function HrmPayrollContent() {
       <CreatePayrollDrawer
         isOpen={showCreatePayrollDrawer}
         onClose={() => setShowCreatePayrollDrawer(false)}
-        employees={employees}
         existingRuns={payrollRuns}
         onRunCreated={(newRun) => {
           setNotification(`Draft payroll cycle for ${newRun.period} generated!`);
@@ -2999,6 +3115,10 @@ function HrmPayrollContent() {
           onDeleteDraft={handleDeleteDraftPayroll}
           onViewPayslip={(payslip, run) => {
             setSelectedPayslipForModal({ payslip, run });
+          }}
+          onRunUpdated={(updatedRun) => {
+            setSelectedPayrollRunForDetail(updatedRun);
+            loadData();
           }}
         />
       )}

@@ -35,7 +35,7 @@ import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTi
  */
 
 export type UnifiedPunchType = "CHECK_IN" | "CHECK_OUT" | "OTHER";
-export type UnifiedPunchSource = "app" | "machine";
+export type UnifiedPunchSource = "app" | "machine" | "manual";
 
 export const DEDUPE_WINDOW_MS = 5 * 60 * 1000;
 
@@ -108,6 +108,8 @@ export interface AppPunchInput {
   faceMatchScore?: number | null;
   livenessScore?: number | null;
   geofenceZone?: { name: string } | null;
+  /** AttendanceLog.source: "app" | "manual" (HR-entered). */
+  source?: string | null;
 }
 
 /** Minimal structural shape of a DevicePunch row this service needs. */
@@ -179,8 +181,10 @@ export class UnifiedAttendanceService {
       employeeId: l.employeeId,
       timestamp: l.timestamp,
       type: appPunchType(l.notes),
-      source: "app" as const,
-      sources: ["app" as const],
+      // HR-entered manual punches keep their own provenance so screens can
+      // badge them; they count for presence/register/payroll like app ones.
+      source: (l.source === "manual" ? "manual" : "app") as UnifiedPunchSource,
+      sources: [(l.source === "manual" ? "manual" : "app") as UnifiedPunchSource],
       deduped: false,
       attendanceLogId: l.id,
       devicePunchId: null,
@@ -439,7 +443,10 @@ export class UnifiedAttendanceService {
     devicePunches: DevicePunchInput[]
   ): any[] {
     if (devicePunches.length === 0) {
-      return appLogs.map((l) => ({ ...l, source: "app" as const }));
+      return appLogs.map((l) => ({
+        ...l,
+        source: (l.source === "manual" ? "manual" : "app") as UnifiedPunchSource,
+      }));
     }
     const unified = UnifiedAttendanceService.mergePunches(appLogs, devicePunches);
     const dedupedAppIds = new Set(
@@ -449,7 +456,12 @@ export class UnifiedAttendanceService {
     );
     const out: any[] = [];
     for (const l of appLogs) {
-      if (!dedupedAppIds.has(l.id)) out.push({ ...l, source: "app" as const });
+      if (!dedupedAppIds.has(l.id)) {
+        out.push({
+          ...l,
+          source: (l.source === "manual" ? "manual" : "app") as UnifiedPunchSource,
+        });
+      }
     }
     for (const p of unified) {
       if (p.devicePunchId) out.push(UnifiedAttendanceService.toHistoryEntry(p));

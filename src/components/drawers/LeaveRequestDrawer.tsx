@@ -13,6 +13,12 @@ interface LeaveRequestDrawerProps {
   leaveTypes?: any[];
   defaultEmployeeId?: string;
   onLeaveRequested?: () => void;
+  /**
+   * HR mode (2026-12-10): "Add Leave for Employee" — HR records leave
+   * directly, Approved by default (balance deducted), instead of the
+   * employee applying and waiting for approval.
+   */
+  hrMode?: boolean;
 }
 
 export default function LeaveRequestDrawer({
@@ -22,12 +28,14 @@ export default function LeaveRequestDrawer({
   leaveTypes = [],
   defaultEmployeeId,
   onLeaveRequested,
+  hrMode = false,
 }: LeaveRequestDrawerProps) {
   const [employeeId, setEmployeeId] = useState(defaultEmployeeId || (employees[0]?.id || ""));
   const [leaveTypeId, setLeaveTypeId] = useState(leaveTypes[0]?.id || "");
   const [startDate, setStartDate] = useState(pktDateString());
   const [endDate, setEndDate] = useState(pktDateString(new Date(Date.now() + 86400000 * 2)));
   const [reason, setReason] = useState("");
+  const [approved, setApproved] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -48,14 +56,26 @@ export default function LeaveRequestDrawer({
       const res = await fetch("/api/hrm/leave", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "request",
-          employeeId: emp,
-          leaveTypeId: lType,
-          startDate,
-          endDate,
-          reason,
-        }),
+        body: JSON.stringify(
+          hrMode
+            ? {
+                action: "hr_add",
+                employeeId: emp,
+                leaveTypeId: lType,
+                startDate,
+                endDate,
+                reason,
+                approved,
+              }
+            : {
+                action: "request",
+                employeeId: emp,
+                leaveTypeId: lType,
+                startDate,
+                endDate,
+                reason,
+              }
+        ),
       });
 
       if (!res.ok) {
@@ -77,8 +97,12 @@ export default function LeaveRequestDrawer({
     <SideDrawer
       isOpen={isOpen}
       onClose={onClose}
-      title="Request Leave"
-      subtitle="Submit formal leave application for manager approval"
+      title={hrMode ? "Add Leave for Employee" : "Request Leave"}
+      subtitle={
+        hrMode
+          ? "Record leave directly — approved immediately unless you switch it off"
+          : "Submit formal leave application for manager approval"
+      }
       footer={
         <div className="flex items-center justify-end gap-2 w-full">
           <button
@@ -95,7 +119,13 @@ export default function LeaveRequestDrawer({
             className="h-9 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50"
           >
             <Calendar className="w-3.5 h-3.5" />
-            {isSubmitting ? "Submitting..." : "Submit Leave Application"}
+            {isSubmitting
+              ? "Saving..."
+              : hrMode
+                ? approved
+                  ? "Add Approved Leave"
+                  : "Add Pending Leave"
+                : "Submit Leave Application"}
           </button>
         </div>
       }
@@ -111,7 +141,7 @@ export default function LeaveRequestDrawer({
         {!defaultEmployeeId && employees.length > 0 && (
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
-              Applying Employee *
+              {hrMode ? "Employee *" : "Applying Employee *"}
             </label>
             <SearchableSelect
               value={employeeId || employees[0]?.id || ""}
@@ -170,6 +200,25 @@ export default function LeaveRequestDrawer({
             />
           </div>
         </div>
+
+        {hrMode && (
+          <label className="flex items-start gap-2.5 p-3 rounded-lg border border-[#E4E4E7] bg-[#F9FAFB] cursor-pointer">
+            <input
+              type="checkbox"
+              className="mt-0.5 accent-[#0D7A5F]"
+              checked={approved}
+              onChange={(e) => setApproved(e.target.checked)}
+            />
+            <span>
+              <span className="block text-xs font-bold text-[#18181B]">Approved</span>
+              <span className="block text-[11px] text-[#71717A] mt-0.5 leading-relaxed">
+                Leave is recorded as approved right away and the balance is deducted —
+                it counts in the register and payroll. Switch off to create a pending
+                request instead.
+              </span>
+            </span>
+          </label>
+        )}
 
         <div>
           <label className="block text-xs font-semibold text-[#18181B] mb-1">
