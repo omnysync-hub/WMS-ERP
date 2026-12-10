@@ -11,8 +11,11 @@ import { resolveCaller } from "@/lib/auth/mobileAuth";
  * GET  — every emp_code ↔ employee mapping, plus the list of emp_codes
  *        seen on imported punches that HR has not mapped yet.
  * POST — create or fix one mapping { empCode, employeeId, zkbioName? }.
- *        Saving a mapping backfills employeeId onto that code's
- *        previously imported, unmapped punches.
+ *        One employee may hold several codes (second enrolment at
+ *        another site); a code still belongs to exactly one employee,
+ *        so re-posting a code reassigns it. Saving a mapping backfills
+ *        employeeId onto that code's previously imported, unmapped
+ *        punches.
  */
 
 async function requireAdminHr(req: NextRequest) {
@@ -95,36 +98,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const [byCode, byEmp] = await Promise.all([
-      prisma.zkbioEmployeeMap.findUnique({ where: { empCode } }),
-      prisma.zkbioEmployeeMap.findUnique({ where: { employeeId } }),
-    ]);
-    if (byCode && byEmp && byCode.id !== byEmp.id) {
-      return NextResponse.json(
-        {
-          error:
-            "Conflict: this emp_code is mapped to another employee, and this employee is mapped to another emp_code. Fix one mapping first.",
-        },
-        { status: 409 }
-      );
-    }
+    // empCode is the unique side. An employee may already hold other
+    // codes — that is a second enrolment, not a conflict, so a new
+    // code for an already-mapped employee simply creates another row.
+    const byCode = await prisma.zkbioEmployeeMap.findUnique({
+      where: { empCode },
+    });
 
-    let mapping;
-    if (byCode) {
-      mapping = await prisma.zkbioEmployeeMap.update({
-        where: { id: byCode.id },
-        data: { employeeId, zkbioName },
-      });
-    } else if (byEmp) {
-      mapping = await prisma.zkbioEmployeeMap.update({
-        where: { id: byEmp.id },
-        data: { empCode, zkbioName },
-      });
-    } else {
-      mapping = await prisma.zkbioEmployeeMap.create({
-        data: { empCode, employeeId, zkbioName },
-      });
-    }
+    const mapping = byCode
+      ? await prisma.zkbioEmployeeMap.update({
+          where: { id: byCode.id },
+          data: { employeeId, zkbioName },
+        })
+      : await prisma.zkbioEmployeeMap.create({
+          data: { empCode, employeeId, zkbioName },
+        });
 
     // Backfill punches that arrived before this mapping existed.
     const backfill = await prisma.devicePunch.updateMany({

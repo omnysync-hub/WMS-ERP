@@ -1291,7 +1291,7 @@ model Employee {
   attendanceLogs         AttendanceLog[]
   attendanceCorrectionRequests AttendanceCorrectionRequest[]
   devicePunches          DevicePunch[]
-  zkbioEmployeeMap       ZkbioEmployeeMap?
+  zkbioEmployeeMaps      ZkbioEmployeeMap[]
   advances               EmployeeAdvance[]
   fines                  EmployeeFine[]
   payslips               Payslip[]
@@ -1438,14 +1438,22 @@ model DevicePunch {
 // One-time HR mapping between a ZKBio emp_code and an ERP employee.
 // Seeded after the client install; unmapped punches still import with
 // employeeId = null so nothing is lost before the mapping exists.
+// One employee may hold MULTIPLE machine codes (e.g. enrolled at two
+// sites — Hamza Ishfaq 52 + 87 Haroonabad, client-confirmed 2026-12-10),
+// so employeeId is indexed but NOT unique. empCode stays unique: one
+// code still belongs to exactly one employee. Attendance counting keys
+// on DevicePunch.employeeId + day, so days punched on both codes merge
+// (union) and never double-count.
 model ZkbioEmployeeMap {
   id         String   @id @default(uuid())
   empCode    String   @unique
-  employeeId String   @unique
+  employeeId String
   employee   Employee @relation(fields: [employeeId], references: [id])
   zkbioName  String?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
+
+  @@index([employeeId])
 }
 
 model EmployeeAdvance {

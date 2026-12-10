@@ -128,7 +128,13 @@ export async function GET(req: NextRequest) {
           }),
           UnifiedAttendanceService.getUnifiedPunches({ start: monthStart, end: monthEnd })
             .then((p) => filterPunchesBySource(p, punchSource)),
-          prisma.zkbioEmployeeMap.findMany({ select: { employeeId: true, empCode: true } }),
+          // An employee may hold several machine codes; the register's
+          // single EmpCode column shows the earliest-mapped (primary)
+          // code — see empCodeByEmployee below.
+          prisma.zkbioEmployeeMap.findMany({
+            select: { employeeId: true, empCode: true },
+            orderBy: { createdAt: "asc" },
+          }),
           prisma.leaveRequest.findMany({
             where: {
               status: "Approved",
@@ -150,7 +156,14 @@ export async function GET(req: NextRequest) {
         ]);
       const weeklyOffDay = payrollSettings.weeklyOffDay;
 
-      const empCodeByEmployee = new Map(codeMaps.map((m) => [m.employeeId, m.empCode]));
+      // First (earliest-mapped) code per employee wins; later second
+      // codes must not overwrite the register's EmpCode.
+      const empCodeByEmployee = new Map<string, string>();
+      for (const m of codeMaps) {
+        if (!empCodeByEmployee.has(m.employeeId)) {
+          empCodeByEmployee.set(m.employeeId, m.empCode);
+        }
+      }
       const holidaySet = new Set(holidayRows.map((h) => pktDateString(h.date)));
 
       // Approved-leave day sets per employee (PKT dates, clamped to month).
