@@ -8,11 +8,19 @@ export interface TechnicianPin {
   id: string;
   name: string;
   phone: string;
-  lat: number;
-  lng: number;
+  /** Null when no position was ever recorded — never a fabricated city. */
+  lat: number | null;
+  lng: number | null;
   /** Accuracy radius (m) of the fix behind lat/lng; null = not tracked yet. */
   lastPingAccuracy?: number | null;
   lastPingAt?: string | null;
+  /**
+   * "live" = pings fresh; "offline" = last-known position (checked in
+   * but silent — pin stays visible, greyed, with its time); "none" =
+   * no position ever recorded.
+   */
+  locationState?: "live" | "offline" | "none";
+  lastPingAgeMinutes?: number | null;
   currentStatus: string;
   activeJob?: {
     id: string;
@@ -76,6 +84,10 @@ export default function LiveMap({
   const onJobCount = presentTechs.filter(
     (t) => t.currentStatus === "On Job"
   ).length;
+  // Checked in but silent: still on the map at last known position.
+  const offlineCount = presentTechs.filter(
+    (t) => t.locationState === "offline"
+  ).length;
 
   return (
     <div className="space-y-3">
@@ -119,6 +131,13 @@ export default function LiveMap({
             On Job ({onJobCount})
           </button>
         </div>
+
+        {offlineCount > 0 && (
+          <span className="flex items-center gap-1.5 text-xs font-bold text-zinc-600 bg-zinc-100 border border-zinc-200 px-3 py-1.5 rounded-lg">
+            <span className="w-2 h-2 rounded-full bg-zinc-400" />
+            Offline — last known position ({offlineCount})
+          </span>
+        )}
 
         {/* Right: Unassigned Jobs Toggle */}
         <div className="flex items-center gap-3 text-xs">

@@ -280,6 +280,25 @@ export default function DispatchMapPage() {
                     >
                       {presenceLine(tech)}
                     </p>
+                    {tech.locationState === "offline" && tech.lastPingAt && (
+                      <p className="text-[11px] font-semibold mt-0.5 text-zinc-500">
+                        Offline — last known{" "}
+                        {new Date(tech.lastPingAt).toLocaleTimeString("en-PK", {
+                          timeZone: "Asia/Karachi",
+                          hour: "numeric",
+                          minute: "2-digit",
+                        })}{" "}
+                        PKT
+                        {tech.lastPingAgeMinutes != null
+                          ? ` (${tech.lastPingAgeMinutes} min ago)`
+                          : ""}
+                      </p>
+                    )}
+                    {tech.locationState === "none" && techPresence(tech).present && (
+                      <p className="text-[11px] font-semibold mt-0.5 text-zinc-500">
+                        No GPS position recorded yet
+                      </p>
+                    )}
                   </div>
                 </div>
                 <StatusBadge status={tech.currentStatus} />

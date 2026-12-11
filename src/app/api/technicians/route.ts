@@ -7,6 +7,7 @@ import {
   UnifiedAttendanceService,
   punchSiteLabel,
 } from "@/lib/services/UnifiedAttendanceService";
+import { locationStateFor } from "@/lib/telemetryIngest";
 
 export async function GET(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
@@ -190,9 +191,28 @@ export async function GET(req: NextRequest) {
         name: tech.name,
         phone: tech.phone,
         email: tech.email,
-        lat: tech.lat || 25.2048,
-        lng: tech.lng || 55.2708,
+        // Honest coordinates: null when no position was ever recorded —
+        // never a fabricated fallback city. Consumers that plot pins
+        // already skip null coordinates; the roster shows locationState.
+        lat: tech.lat ?? null,
+        lng: tech.lng ?? null,
         lastPingAt: tech.lastPingAt,
+        // Live vs last-known (client complaint 2026-12-11: an offline
+        // technician must stay visible at his last known position with
+        // its time, not disappear or look live). "offline" = checked in
+        // but silent beyond the freshness window; pin renders greyed.
+        locationState: locationStateFor(
+          tech.lat,
+          tech.lng,
+          tech.lastPingAt ? new Date(tech.lastPingAt).getTime() : null,
+          Date.now()
+        ),
+        lastPingAgeMinutes: tech.lastPingAt
+          ? Math.max(
+              0,
+              Math.round((Date.now() - new Date(tech.lastPingAt).getTime()) / 60000)
+            )
+          : null,
         // Accuracy radius (m) of the fix behind lat/lng — the live map
         // draws it as the pin's accuracy circle and "±N m" label. Null when
         // the stored position predates accuracy tracking.

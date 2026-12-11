@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { TechnicianPin } from "./LiveMap";
+import { formatPktTime } from "@/lib/pktTime";
 import { Maximize2, ZoomIn, ZoomOut } from "lucide-react";
 
 interface RealLeafletMapProps {
@@ -115,12 +116,26 @@ export default function RealLeafletMap({
         tech.currentStatus === "Available & Ready";
       bounds.push([tech.lat, tech.lng]);
 
-      const pinColor = isAvailable
+      // Offline (checked in, silent): the pin stays at the last known
+      // position, greyed, with its time — never hidden, never live-looking.
+      const isOffline = tech.locationState === "offline";
+      const lastSeenLabel = tech.lastPingAt
+        ? `${formatPktTime(tech.lastPingAt)} PKT${
+            tech.lastPingAgeMinutes != null
+              ? ` (${tech.lastPingAgeMinutes} min ago)`
+              : ""
+          }`
+        : null;
+      const pinColor = isOffline
+        ? "#71717A"
+        : isAvailable
         ? "#0F9D58"
         : tech.currentStatus === "On Job"
         ? "#D97706"
         : "#2563EB";
-      const statusBadgeClass = isAvailable
+      const statusBadgeClass = isOffline
+        ? "bg-zinc-100 text-zinc-600 border-zinc-300"
+        : isAvailable
         ? "bg-emerald-50 text-emerald-700 border-emerald-200"
         : tech.currentStatus === "On Job"
         ? "bg-amber-50 text-amber-700 border-amber-200"
@@ -139,9 +154,13 @@ export default function RealLeafletMap({
           <div class="absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap pointer-events-none z-10 transition-transform duration-150 group-hover:scale-105">
             <div class="px-2 py-0.5 rounded-full bg-white/95 backdrop-blur-xs border border-zinc-200 shadow-md flex items-center gap-1.5 text-zinc-900">
               <span class="w-1.5 h-1.5 rounded-full shrink-0 ${
-                isAvailable ? "bg-emerald-500" : "bg-amber-500"
+                isOffline ? "bg-zinc-400" : isAvailable ? "bg-emerald-500" : "bg-amber-500"
               }"></span>
-              <span class="font-sans text-[11px] font-bold tracking-tight text-[#18181B] max-w-[150px] truncate leading-none">${tech.name}</span>
+              <span class="font-sans text-[11px] font-bold tracking-tight text-[#18181B] max-w-[150px] truncate leading-none">${tech.name}${
+                isOffline && tech.lastPingAt
+                  ? ` · Offline ${formatPktTime(tech.lastPingAt)}`
+                  : ""
+              }</span>
             </div>
           </div>
 
@@ -174,7 +193,7 @@ export default function RealLeafletMap({
             <div class="flex items-center justify-between pb-1.5 border-b border-zinc-100 mb-2">
               <span class="font-bold text-xs text-zinc-900 truncate max-w-[120px]">${tech.name}</span>
               <span class="px-1.5 py-0.5 rounded-full text-[9px] font-bold border ${statusBadgeClass}">
-                ${tech.currentStatus}
+                ${isOffline ? "Offline" : tech.currentStatus}
               </span>
             </div>
             <div class="text-[11px] text-zinc-600 flex items-center gap-1.5 mb-1 font-mono">
@@ -187,6 +206,20 @@ export default function RealLeafletMap({
             <div class="text-[11px] text-zinc-600 flex items-center gap-1.5 mb-1 font-mono">
               <span class="text-zinc-400">📍</span>
               <span>GPS accuracy ±${Math.round(tech.lastPingAccuracy)} m</span>
+            </div>
+            `
+                : ""
+            }
+            <div class="text-[11px] text-zinc-600 flex items-center gap-1.5 mb-1 font-mono">
+              <span class="text-zinc-400">🧭</span>
+              <span>${tech.lat.toFixed(6)}, ${tech.lng.toFixed(6)}</span>
+            </div>
+            ${
+              lastSeenLabel
+                ? `
+            <div class="text-[11px] ${isOffline ? "text-zinc-700 font-bold" : "text-zinc-600"} flex items-center gap-1.5 mb-1 font-mono">
+              <span class="text-zinc-400">🕐</span>
+              <span>${isOffline ? "Last known" : "Last ping"} ${lastSeenLabel}</span>
             </div>
             `
                 : ""

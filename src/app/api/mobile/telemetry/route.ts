@@ -5,6 +5,65 @@ import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
 import { pktParts, pktStartOfDay, pktEndOfDay } from "@/lib/pktTime";
 import { assessIncomingFix } from "@/lib/locationIntegrity";
+import {
+  classifyCapture,
+  pingDedupeKey,
+  shiftPunchesFromLogs,
+  wasOnShiftAt,
+  MAX_TELEMETRY_BATCH,
+  type ParsedPing,
+} from "@/lib/telemetryIngest";
+
+/**
+ * Telemetry ingest — single ping (legacy/foreground) or batch
+ * ({ employeeId, pings: [...] }, background batches + offline backlog).
+ *
+ * Offline-mapping fix (client complaint 2026-12-11): pings are judged
+ * and stored at their CAPTURE time (device timestamp), not receipt
+ * time. A backlog recorded offline and synced on reconnect fills the
+ * route at its real times; pings captured on shift are accepted even
+ * when they arrive after clock-out. The on-shift-only rule is applied
+ * at capture: off-shift captures are still discarded and store
+ * nothing. The live pin never moves backwards in time and mocked
+ * fixes never move it (locationIntegrity).
+ */
+
+function parsePing(raw: any, fallbackSource: unknown): ParsedPing | null {
+  if (!raw || typeof raw !== "object") return null;
+  const lat = Number(raw.lat);
+  const lng = Number(raw.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  const rawAccuracy = raw.accuracy;
+  const parsedAccuracy =
+    rawAccuracy === undefined || rawAccuracy === null ? null : Number(rawAccuracy);
+  const accuracyM =
+    parsedAccuracy != null && Number.isFinite(parsedAccuracy) ? parsedAccuracy : null;
+  const rawDeviceTs = raw.timestamp;
+  const deviceTsMs =
+    typeof rawDeviceTs === "string" || typeof rawDeviceTs === "number"
+      ? new Date(rawDeviceTs).getTime()
+      : NaN;
+  return {
+    lat,
+    lng,
+    accuracyM,
+    mocked: raw.mocked === true,
+    speed: raw.speed !== undefined && Number.isFinite(Number(raw.speed)) ? Number(raw.speed) : null,
+    batteryLevel:
+      raw.batteryLevel !== undefined && Number.isFinite(Number(raw.batteryLevel))
+        ? Number(raw.batteryLevel)
+        : null,
+    isMoving: Boolean(raw.isMoving),
+    source:
+      typeof raw.source === "string" && raw.source
+        ? raw.source
+        : typeof fallbackSource === "string" && fallbackSource
+          ? fallbackSource
+          : "mobile_gps",
+    deviceTimestampMs: Number.isFinite(deviceTsMs) ? deviceTsMs : null,
+  };
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -17,26 +76,31 @@ export async function POST(req: NextRequest) {
     }
 
     const body = await req.json();
-    const { employeeId, lat, lng, batteryLevel, isMoving, speed } = body;
+    const employeeId = body?.employeeId;
+    const isBatch = Array.isArray(body?.pings);
+    const rawPings: any[] = isBatch ? body.pings : [body];
 
-    // Accuracy radius (m) of this fix: null when the client reported none.
-    // (Legacy builds sent `accuracy ?? 0`; 0 is treated as "unknown" by the
-    // integrity rules, never as a perfect fix.) The mocked flag and the
-    // device-side fix timestamp feed the position-integrity assessment.
-    const rawAccuracy = (body as any).accuracy;
-    const parsedAccuracy =
-      rawAccuracy === undefined || rawAccuracy === null ? null : Number(rawAccuracy);
-    const accuracyM =
-      parsedAccuracy != null && Number.isFinite(parsedAccuracy) ? parsedAccuracy : null;
-    const mocked = (body as any).mocked === true;
-    const rawDeviceTs = (body as any).timestamp;
-    const deviceTsMs =
-      typeof rawDeviceTs === "string" || typeof rawDeviceTs === "number"
-        ? new Date(rawDeviceTs).getTime()
-        : NaN;
-    const deviceTimestampMs = Number.isFinite(deviceTsMs) ? deviceTsMs : null;
+    if (!employeeId || rawPings.length === 0) {
+      return NextResponse.json(
+        { error: "employeeId, lat, and lng are required." },
+        { status: 400 }
+      );
+    }
+    if (rawPings.length > MAX_TELEMETRY_BATCH) {
+      return NextResponse.json(
+        { error: `Too many pings in one batch (max ${MAX_TELEMETRY_BATCH}).` },
+        { status: 400 }
+      );
+    }
 
-    if (!employeeId || lat === undefined || lng === undefined) {
+    const pings: ParsedPing[] = [];
+    let invalidCount = 0;
+    for (const raw of rawPings) {
+      const parsed = parsePing(raw, body?.source);
+      if (parsed) pings.push(parsed);
+      else invalidCount++;
+    }
+    if (pings.length === 0) {
       return NextResponse.json(
         { error: "employeeId, lat, and lng are required." },
         { status: 400 }
@@ -51,8 +115,8 @@ export async function POST(req: NextRequest) {
     }
 
     const now = new Date();
+    const nowMs = now.getTime();
 
-    // 1. Fetch current employee state to detect offline gaps & shift context
     const currentEmployee = await prisma.employee.findUnique({
       where: { id: employeeId },
       select: {
@@ -71,23 +135,27 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Employee not found." }, { status: 404 });
     }
 
-    // 2. Check active shift and active job context
-    // "On shift" reuses the attendance system's own definition of an open
-    // session (AttendanceService.validateAndRecordAttendance classifies
-    // today's punches exactly this way): a PKT-day AttendanceLog whose notes
-    // carry the [CHECK_IN] prefix, with no [CHECK_OUT] log yet today.
+    // Classify every ping by capture time first; process chronologically
+    // so position evolution replays the route in the order it happened.
+    const classified = pings
+      .map((ping) => ({ ping, verdict: classifyCapture(ping.deviceTimestampMs, nowMs) }))
+      .sort((a, b) => a.verdict.captureMs - b.verdict.captureMs);
+    const minCaptureMs = classified[0].verdict.captureMs;
+    const maxCaptureMs = classified[classified.length - 1].verdict.captureMs;
+
+    // Attendance punches covering every capture (backfill reaches 7 days
+    // back, and its authorising check-in can precede capture by 24 h)
+    // plus today's punches for the current-shift verdict in the response.
     const { year, month, day } = pktParts(now);
     const dayStart = pktStartOfDay(year, month, day);
     const dayEnd = pktEndOfDay(year, month, day);
+    const logsFrom = new Date(Math.min(dayStart.getTime(), minCaptureMs - 25 * 60 * 60 * 1000));
 
-    const [todaysLogs, activeJob] = await Promise.all([
+    const [attendanceLogs, activeJob, existingPings] = await Promise.all([
       prisma.attendanceLog.findMany({
-        where: {
-          employeeId,
-          timestamp: { gte: dayStart, lte: dayEnd },
-        },
+        where: { employeeId, timestamp: { gte: logsFrom, lte: dayEnd } },
         orderBy: { timestamp: "asc" },
-        select: { notes: true },
+        select: { timestamp: true, notes: true },
       }),
       prisma.job.findFirst({
         where: {
@@ -96,165 +164,303 @@ export async function POST(req: NextRequest) {
         },
         select: { id: true, jobNumber: true, status: true },
       }),
+      // Dedupe window: a drain retry replays identical payloads, so any
+      // already-stored ping at the same capture instant + coordinates is
+      // the same fix arriving twice.
+      prisma.technicianLocationPing.findMany({
+        where: {
+          employeeId,
+          timestamp: { gte: new Date(minCaptureMs), lte: new Date(maxCaptureMs) },
+        },
+        select: { timestamp: true, lat: true, lng: true },
+      }),
     ]);
 
-    // Shift state = the day's LAST attendance punch: active only when the
-    // most recent [CHECK_IN]/[CHECK_OUT] punch is a check-in. The previous
-    // rule (any check-in AND no check-out anywhere today) permanently
-    // closed the shift after the first check-out, so a technician who
-    // checked out and back in for a second shift was never tracked again
-    // that PKT day (surveillance showed no movement — batch 2026-12-01 B9).
-    let lastPunch: "in" | "out" | null = null;
-    for (const l of todaysLogs) {
-      if (l.notes?.startsWith("[CHECK_IN]")) lastPunch = "in";
-      else if (l.notes?.startsWith("[CHECK_OUT]")) lastPunch = "out";
-    }
-    const isShiftActive = lastPunch === "in";
+    const shiftPunches = shiftPunchesFromLogs(attendanceLogs);
+    // Current shift = today's last punch is a check-in (unchanged rule;
+    // this drives the app's stop-tracking response, not storage).
+    const todaysPunches = shiftPunches.filter(
+      (p) => p.atMs >= dayStart.getTime() && p.atMs <= dayEnd.getTime()
+    );
+    const isShiftActive =
+      todaysPunches.length > 0 && todaysPunches[todaysPunches.length - 1].kind === "in";
     const activeJobId = activeJob?.id || null;
 
-    // 2b. On-shift-only tracking gate (owner rule, 2026-11-28): off shift,
-    // the ping is acknowledged with the normal 200 response shape — so old
-    // app builds neither break nor retry-storm — but NOTHING is stored: no
-    // TechnicianLocationPing row, no Employee lat/lng/lastPingAt update, no
-    // offline-gap log. The position freezes at its clock-out state, which is
-    // what dispatch/surveillance and /api/technicians are meant to show.
-    if (!isShiftActive) {
-      const urgentRequests = await prisma.mobileAppRequest.findMany({
-        where: {
-          recipientId: employeeId,
-          actionStatus: "pending",
-          priority: { in: ["urgent", "high"] },
-        },
-        take: 5,
-      });
-
-      return NextResponse.json({
-        success: true,
-        technician: {
-          id: currentEmployee.id,
-          name: currentEmployee.name,
-          lat: currentEmployee.lat,
-          lng: currentEmployee.lng,
-          lastPingAt: currentEmployee.lastPingAt,
-        },
-        pingId: null,
-        isShiftActive: false,
-        activeJobId,
-        pendingUrgentCount: urgentRequests.length,
-        urgentRequests,
-        serverTime: now.toISOString(),
-      });
-    }
-
-    // 2c. Position integrity: decide whether THIS fix may move the stored
-    // position (see src/lib/locationIntegrity.ts for the rules + thresholds).
-    // Mocked fixes never move the pin; stale fixes never move it backwards
-    // in time; a sloppy fix (>100 m radius) never overwrites a recent,
-    // better pinpoint. The ping row is still recorded either way — history
-    // keeps the evidence, flagged by its accuracy / mocked flag.
-    const decision = assessIncomingFix(
-      { accuracyM, mocked, deviceTimestampMs, receivedAtMs: now.getTime() },
-      {
-        lat: currentEmployee.lat,
-        lng: currentEmployee.lng,
-        goodFixAtMs: currentEmployee.lastGoodFixAt
-          ? new Date(currentEmployee.lastGoodFixAt).getTime()
-          : null,
-        accuracyM: currentEmployee.lastPingAccuracy ?? null,
-      }
+    const seen = new Set(
+      existingPings.map((p) =>
+        pingDedupeKey(employeeId, new Date(p.timestamp).getTime(), p.lat, p.lng)
+      )
     );
 
-    // 3. Offline Gap Detection (>= 10 minutes silence while active).
-    // Skipped for mocked fixes: a fake "resume" point must not close a gap.
-    if (!mocked && currentEmployee.lastPingAt) {
-      const elapsedMinutes =
-        (now.getTime() - new Date(currentEmployee.lastPingAt).getTime()) / (1000 * 60);
-      if (elapsedMinutes >= 10 && currentEmployee.lat != null && currentEmployee.lng != null) {
+    // Evolving stored-position state, replayed chronologically.
+    const stored = {
+      lat: currentEmployee.lat,
+      lng: currentEmployee.lng,
+      goodFixAtMs: currentEmployee.lastGoodFixAt
+        ? new Date(currentEmployee.lastGoodFixAt).getTime()
+        : null,
+      accuracyM: currentEmployee.lastPingAccuracy ?? null,
+    };
+    let lastPingAtMs = currentEmployee.lastPingAt
+      ? new Date(currentEmployee.lastPingAt).getTime()
+      : null;
+    const prevLastPingAtMs = lastPingAtMs;
+    const prevLat = currentEmployee.lat;
+    const prevLng = currentEmployee.lng;
+
+    const rowsToCreate: Array<{
+      employeeId: string;
+      lat: number;
+      lng: number;
+      accuracy: number | null;
+      mocked: boolean;
+      speed: number | null;
+      batteryLevel: number | null;
+      isMoving: boolean;
+      isShiftActive: boolean;
+      activeJobId: string | null;
+      source: string;
+      timestamp: Date;
+    }> = [];
+    let storedCount = 0;
+    let dedupedCount = 0;
+    let discardedOffShift = 0;
+    let discardedTooOld = 0;
+    let throttledCount = 0;
+    let positionUpdated = false;
+    let positionReason: string | null = null;
+    let firstLiveAccepted: { ping: ParsedPing; captureMs: number } | null = null;
+    const backfillCaptureMs: number[] = [];
+
+    for (const { ping, verdict } of classified) {
+      const { captureMs } = verdict;
+      if (verdict.kind === "too_old") {
+        discardedTooOld++;
+        continue;
+      }
+      // On-shift-only, judged at capture: a fix taken on shift is kept
+      // even when it syncs after clock-out; a fix taken off shift is
+      // discarded and stores nothing (privacy rule unchanged).
+      if (!wasOnShiftAt(shiftPunches, captureMs)) {
+        discardedOffShift++;
+        continue;
+      }
+      const key = pingDedupeKey(employeeId, captureMs, ping.lat, ping.lng);
+      if (seen.has(key)) {
+        dedupedCount++;
+        continue;
+      }
+      seen.add(key);
+
+      // Stationary throttle applies to LIVE pings only (DB conservation);
+      // backfill points are the offline route itself and are all kept.
+      if (verdict.kind === "live") {
+        const latDiff = Math.abs((stored.lat ?? 0) - ping.lat);
+        const lngDiff = Math.abs((stored.lng ?? 0) - ping.lng);
+        const isStationary = latDiff < 0.0001 && lngDiff < 0.0001;
+        const isRecent = lastPingAtMs != null && nowMs - lastPingAtMs < 60000;
+        if (isStationary && isRecent && stored.lat != null) {
+          throttledCount++;
+          // Still contact: refresh lastPingAt below via accepted path.
+        } else {
+          rowsToCreate.push({
+            employeeId,
+            lat: ping.lat,
+            lng: ping.lng,
+            accuracy: ping.accuracyM,
+            mocked: ping.mocked,
+            speed: ping.speed,
+            batteryLevel: ping.batteryLevel,
+            isMoving: ping.isMoving,
+            isShiftActive: true,
+            activeJobId,
+            source: ping.source,
+            timestamp: new Date(captureMs),
+          });
+          storedCount++;
+        }
+      } else {
+        rowsToCreate.push({
+          employeeId,
+          lat: ping.lat,
+          lng: ping.lng,
+          accuracy: ping.accuracyM,
+          mocked: ping.mocked,
+          speed: ping.speed,
+          batteryLevel: ping.batteryLevel,
+          isMoving: ping.isMoving,
+          isShiftActive: true,
+          // Backfill only reaches here; the job active at receipt is
+          // not evidence for a past capture.
+          activeJobId: null,
+          source: ping.source,
+          timestamp: new Date(captureMs),
+        });
+        storedCount++;
+      }
+      if (verdict.kind === "backfill") backfillCaptureMs.push(captureMs);
+      if (verdict.kind === "live" && !ping.mocked && !firstLiveAccepted) {
+        firstLiveAccepted = { ping, captureMs };
+      }
+
+      if (ping.mocked) {
+        // Mocked fixes are audit trail only: no Employee field moves.
+        positionReason = "mocked";
+        continue;
+      }
+      // Contact time tracks the newest honest capture, so "last seen"
+      // age reflects position freshness even after a backlog sync.
+      if (lastPingAtMs == null || captureMs > lastPingAtMs) {
+        lastPingAtMs = captureMs;
+      }
+      // Position: never backwards in time; integrity rules assessed in
+      // capture order (backfill receivedAt = capture, so a rough fix
+      // only loses to a recent better pinpoint, exactly as live).
+      if (stored.goodFixAtMs != null && captureMs < stored.goodFixAtMs) {
+        positionReason = "stale";
+        continue;
+      }
+      const decision = assessIncomingFix(
+        {
+          accuracyM: ping.accuracyM,
+          mocked: ping.mocked,
+          deviceTimestampMs: captureMs,
+          receivedAtMs: verdict.kind === "live" ? nowMs : captureMs,
+        },
+        stored
+      );
+      positionReason = decision.reason;
+      if (decision.updatePosition) {
+        stored.lat = ping.lat;
+        stored.lng = ping.lng;
+        stored.accuracyM = ping.accuracyM;
+        stored.goodFixAtMs = captureMs;
+        positionUpdated = true;
+      }
+    }
+
+    let singlePingId: string | null = null;
+    if (rowsToCreate.length === 1 && !isBatch) {
+      const created = await prisma.technicianLocationPing.create({
+        data: rowsToCreate[0],
+        select: { id: true },
+      });
+      singlePingId = created.id;
+    } else if (rowsToCreate.length > 0) {
+      await prisma.technicianLocationPing.createMany({ data: rowsToCreate });
+    }
+
+    // Offline-gap log: a live resume after >=10 min silence. Skipped
+    // when this same request's backfill already filled the silence —
+    // the route points are the evidence, not a gap.
+    if (
+      firstLiveAccepted &&
+      prevLastPingAtMs != null &&
+      prevLat != null &&
+      prevLng != null &&
+      backfillCaptureMs.length === 0
+    ) {
+      const elapsedMinutes = (nowMs - prevLastPingAtMs) / (1000 * 60);
+      if (elapsedMinutes >= 10) {
         await prisma.offlineGapLog.create({
           data: {
             employeeId,
-            gapStartAt: currentEmployee.lastPingAt,
+            gapStartAt: new Date(prevLastPingAtMs),
             gapEndAt: now,
             durationMinutes: Math.round(elapsedMinutes * 10) / 10,
-            lastKnownLat: currentEmployee.lat,
-            lastKnownLng: currentEmployee.lng,
-            resumeLat: Number(lat),
-            resumeLng: Number(lng),
-            lastBatteryLevel: batteryLevel !== undefined ? Number(batteryLevel) : null,
+            lastKnownLat: prevLat,
+            lastKnownLng: prevLng,
+            resumeLat: firstLiveAccepted.ping.lat,
+            resumeLng: firstLiveAccepted.ping.lng,
+            lastBatteryLevel: firstLiveAccepted.ping.batteryLevel,
             reason: "HEARTBEAT_TIMEOUT",
           },
         });
       }
     }
 
-    // 4. Record append-only historical location ping (throttled when stationary to conserve DB connections)
-    const latDiff = Math.abs((currentEmployee.lat ?? 0) - Number(lat));
-    const lngDiff = Math.abs((currentEmployee.lng ?? 0) - Number(lng));
-    const isStationary = latDiff < 0.0001 && lngDiff < 0.0001;
-    const isRecent = currentEmployee.lastPingAt && (now.getTime() - new Date(currentEmployee.lastPingAt).getTime()) < 60000;
-
-    let locationPing: any = null;
-    if (!isStationary || !isRecent) {
-      locationPing = await prisma.technicianLocationPing.create({
-        data: {
+    // A gap logged at an earlier live resume stops being a gap once
+    // backfill proves the phone was recording through it: delete gap
+    // logs whose edges are covered by stored points (within 10 min of
+    // both gap start and gap end).
+    if (backfillCaptureMs.length > 0) {
+      const minBackfill = Math.min(...backfillCaptureMs);
+      const maxBackfill = Math.max(...backfillCaptureMs);
+      const overlappingGaps = await prisma.offlineGapLog.findMany({
+        where: {
           employeeId,
-          lat: Number(lat),
-          lng: Number(lng),
-          accuracy: accuracyM,
-          mocked,
-          speed: speed !== undefined ? Number(speed) : null,
-          batteryLevel: batteryLevel !== undefined ? Number(batteryLevel) : null,
-          isMoving: Boolean(isMoving),
-          isShiftActive,
-          activeJobId,
-          source: body.source || "mobile_gps",
-          timestamp: now,
+          gapStartAt: { lte: new Date(maxBackfill) },
+          gapEndAt: { gte: new Date(minBackfill) },
         },
+        select: { id: true, gapStartAt: true, gapEndAt: true },
       });
+      if (overlappingGaps.length > 0) {
+        const coverPings = await prisma.technicianLocationPing.findMany({
+          where: {
+            employeeId,
+            mocked: false,
+            timestamp: {
+              gte: new Date(minBackfill - 10 * 60 * 1000),
+              lte: new Date(maxBackfill + 10 * 60 * 1000),
+            },
+          },
+          select: { timestamp: true },
+        });
+        const coverMs = coverPings.map((p) => new Date(p.timestamp).getTime());
+        const coveredGapIds = overlappingGaps
+          .filter((gap) => {
+            const startMs = new Date(gap.gapStartAt).getTime();
+            const endMs = gap.gapEndAt ? new Date(gap.gapEndAt).getTime() : null;
+            if (endMs == null) return false;
+            const nearStart = coverMs.some(
+              (t) => t > startMs && t <= startMs + 10 * 60 * 1000
+            );
+            const nearEnd = coverMs.some(
+              (t) => t < endMs && t >= endMs - 10 * 60 * 1000
+            );
+            return nearStart && nearEnd;
+          })
+          .map((gap) => gap.id);
+        if (coveredGapIds.length > 0) {
+          await prisma.offlineGapLog.deleteMany({
+            where: { id: { in: coveredGapIds } },
+          });
+        }
+      }
     }
 
-    // 5. Update employee contact/position state.
-    // - Mocked fix: NO Employee field changes at all — the stored position,
-    //   its accuracy and the last-contact time all stay at the last honest
-    //   fix. Only the ping row (mocked=true) records the attempt.
-    // - Any other fix refreshes lastPingAt (the device is in contact), but
-    //   lat/lng + lastPingAccuracy + lastGoodFixAt move ONLY when the
-    //   integrity decision allows this fix to become the position.
-    let employee: {
-      id: string;
-      name: string;
-      lat: number | null;
-      lng: number | null;
-      lastPingAt: Date | null;
-    } = {
+    // Persist evolved position/contact state once.
+    let employee = {
       id: currentEmployee.id,
       name: currentEmployee.name,
       lat: currentEmployee.lat,
       lng: currentEmployee.lng,
       lastPingAt: currentEmployee.lastPingAt,
     };
-    if (!mocked) {
-      const updateData: Record<string, unknown> = { lastPingAt: now };
-      if (decision.updatePosition) {
-        updateData.lat = Number(lat);
-        updateData.lng = Number(lng);
-        updateData.lastPingAccuracy = accuracyM;
-        updateData.lastGoodFixAt = now;
-      }
+    const positionChanged =
+      stored.lat !== currentEmployee.lat || stored.lng !== currentEmployee.lng;
+    const contactChanged =
+      lastPingAtMs != null &&
+      (prevLastPingAtMs == null || lastPingAtMs > prevLastPingAtMs);
+    if (positionChanged || contactChanged) {
       employee = await prisma.employee.update({
         where: { id: employeeId },
-        data: updateData,
-        select: {
-          id: true,
-          name: true,
-          lat: true,
-          lng: true,
-          lastPingAt: true,
+        data: {
+          ...(contactChanged ? { lastPingAt: new Date(lastPingAtMs as number) } : {}),
+          ...(positionChanged
+            ? {
+                lat: stored.lat,
+                lng: stored.lng,
+                lastPingAccuracy: stored.accuracyM,
+                lastGoodFixAt:
+                  stored.goodFixAtMs != null ? new Date(stored.goodFixAtMs) : null,
+              }
+            : {}),
         },
+        select: { id: true, name: true, lat: true, lng: true, lastPingAt: true },
       });
     }
 
-    // 6. Check for any urgent pending requests for this technician
     const urgentRequests = await prisma.mobileAppRequest.findMany({
       where: {
         recipientId: employeeId,
@@ -267,17 +473,19 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({
       success: true,
       technician: employee,
-      // locationPing is null when the ping was throttled (stationary +
-      // recent) — reading .id off it used to 500 the whole ingest even
-      // though the employee position had already been updated.
-      pingId: locationPing?.id ?? null,
+      pingId: singlePingId,
       isShiftActive,
       activeJobId,
-      // Position-integrity outcome for this ping (additive; older app
-      // builds ignore these fields).
-      positionUpdated: decision.updatePosition,
-      positionReason: decision.reason,
-      mockedRejected: mocked,
+      positionUpdated,
+      positionReason,
+      mockedRejected: pings.some((p) => p.mocked),
+      // Backfill accounting (additive; older builds ignore these).
+      storedCount,
+      dedupedCount,
+      discardedOffShift,
+      discardedTooOld,
+      throttledCount,
+      invalidCount,
       pendingUrgentCount: urgentRequests.length,
       urgentRequests,
       serverTime: now.toISOString(),
