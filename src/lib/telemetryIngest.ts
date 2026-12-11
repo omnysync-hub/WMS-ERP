@@ -148,7 +148,10 @@ export function pingDedupeKey(
   lat: number,
   lng: number
 ): string {
-  return `${employeeId}|${captureMs}|${lat}|${lng}`;
+  // Coordinates rounded to 6 dp (~0.1 m): float repr differs between the
+  // payload double (31.560000000000002) and the DB round-trip (31.56),
+  // which let one replayed ping duplicate in live verification.
+  return `${employeeId}|${captureMs}|${lat.toFixed(6)}|${lng.toFixed(6)}`;
 }
 
 export type LocationState = "live" | "offline" | "none";

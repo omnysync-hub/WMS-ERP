@@ -116,6 +116,11 @@ check(
   "same second, moved -> different key",
   pingDedupeKey("e1", now, 31.55, 74.316) !== pingDedupeKey("e1", now, 31.551, 74.316)
 );
+check(
+  "float repr drift (payload vs DB round-trip) -> same key",
+  pingDedupeKey("e1", now, 31.560000000000002, 74.32600000000001) ===
+    pingDedupeKey("e1", now, 31.56, 74.326)
+);
 
 // --- locationStateFor ---
 check("fresh ping -> live", locationStateFor(31.5, 74.3, now - M, now) === "live");
