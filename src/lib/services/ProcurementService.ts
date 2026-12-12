@@ -18,7 +18,80 @@ import {
   generateSupplierPaymentNumber,
 } from "@/lib/sequenceUtils";
 import { formatPktDate } from "@/lib/pktTime";
+import {
+  canDuplicatePr,
+  canEditPr,
+  canTransitionPr,
+  isValidPrPriority,
+  parsePrAttachments,
+  prTransitionError,
+  serializePrAttachments,
+  validatePrAttachments,
+  type PrAttachment,
+} from "@/lib/procurement/prRules";
 
+/**
+ * Best-effort activity trail for procurement documents (Activity Logs tab).
+ * Writes to the shared ActivityLog with target "<Entity>:<id>"; a logging
+ * failure never fails the business action.
+ */
+export async function logProcurementActivity(params: {
+  entityType: string;
+  entityId: string;
+  entityNumber?: string;
+  action: string;
+  actorName: string;
+  actorRole?: string;
+  actorId?: string;
+}) {
+  try {
+    await prisma.activityLog.create({
+      data: {
+        actorName: params.actorName || "System",
+        actorRole: params.actorRole || "user",
+        actorId: params.actorId || null,
+        category: "DATA_MUTATION",
+        action: params.action,
+        target: `${params.entityType}:${params.entityId}`,
+        metadata: JSON.stringify({
+          entityType: params.entityType,
+          entityNumber: params.entityNumber,
+        }),
+      },
+    });
+  } catch (err) {
+    console.error("Failed writing procurement activity log", err);
+  }
+}
+
+
+async function logPrUpdateActivity(
+  pr: { id: string; prNumber: string },
+  data: Partial<CreatePrInput>
+) {
+  await logProcurementActivity({
+    entityType: "PurchaseRequisition",
+    entityId: pr.id,
+    entityNumber: pr.prNumber,
+    action: data.submit
+      ? `Purchase requisition ${pr.prNumber} updated and submitted for approval by ${data.actorName || "requester"}`
+      : `Purchase requisition ${pr.prNumber} updated by ${data.actorName || "requester"}`,
+    actorName: data.actorName || "requester",
+    actorRole: data.actorRole,
+    actorId: data.actorId,
+  });
+}
+
+/** Accepts the JSON attachment array from the UI (or a legacy string) and validates it. */
+function normalizePrAttachmentsInput(
+  input: PrAttachment[] | string | undefined
+): PrAttachment[] {
+  if (!input) return [];
+  const attachments = Array.isArray(input) ? input : parsePrAttachments(input);
+  const error = validatePrAttachments(attachments);
+  if (error) throw new Error(error);
+  return attachments;
+}
 
 export interface CreateVendorInput {
   name: string;
@@ -60,15 +133,20 @@ export interface CreatePrInput {
   costCenter?: string;
   projectCode?: string;
   budgetCode?: string;
-  priority?: "Normal" | "Urgent";
+  priority?: string; // Low | Normal | High | Urgent (legacy)
   notes?: string;
-  attachments?: string;
+  attachments?: PrAttachment[] | string;
   items: CreatePrItemInput[];
   technicianName?: string;
   supervisorName?: string;
   targetType?: "store" | "site" | "job";
   targetName?: string;
   projectId?: string;
+  /** Save & Submit: create straight into the manager's approval queue. */
+  submit?: boolean;
+  actorName?: string;
+  actorRole?: string;
+  actorId?: string;
 }
 
 export interface CreateRfqInput {
@@ -330,7 +408,18 @@ export class ProcurementService {
           include: { product: true },
         },
         purchaseOrders: {
-          select: { id: true, poNumber: true, status: true, totalAmount: true },
+          select: {
+            id: true,
+            poNumber: true,
+            status: true,
+            totalAmount: true,
+            goodsReceipts: {
+              select: { id: true, grnNumber: true, status: true, receivedDate: true },
+            },
+            supplierInvoices: {
+              select: { id: true, invoiceNumber: true, matchStatus: true },
+            },
+          },
         },
         rfqLinks: {
           include: {
@@ -343,6 +432,10 @@ export class ProcurementService {
   }
 
   static async createPurchaseRequisition(data: CreatePrInput) {
+    if (data.priority && !isValidPrPriority(data.priority)) {
+      throw new Error(`Invalid priority '${data.priority}'. Use Low, Normal, High, or Urgent.`);
+    }
+    const attachments = normalizePrAttachmentsInput(data.attachments);
     const prNumber = await generatePrNumber();
 
     const itemsData = [];
@@ -392,9 +485,9 @@ export class ProcurementService {
         budgetCode: data.budgetCode || null,
         projectId: data.projectId || null,
         priority: data.priority || "Normal",
-        status: "draft",
+        status: data.submit ? "submitted" : "draft",
         notes: finalNotes,
-        attachments: data.attachments || null,
+        attachments: serializePrAttachments(attachments),
         items: {
           create: itemsData,
         },
@@ -402,6 +495,19 @@ export class ProcurementService {
       include: {
         items: { include: { product: true } },
       },
+    }).then(async (pr) => {
+      await logProcurementActivity({
+        entityType: "PurchaseRequisition",
+        entityId: pr.id,
+        entityNumber: pr.prNumber,
+        action: data.submit
+          ? `Purchase requisition ${pr.prNumber} created and submitted for approval by ${data.actorName || data.requestedBy}`
+          : `Purchase requisition ${pr.prNumber} saved as draft by ${data.actorName || data.requestedBy}`,
+        actorName: data.actorName || data.requestedBy,
+        actorRole: data.actorRole,
+        actorId: data.actorId,
+      });
+      return pr;
     });
   }
 
@@ -415,10 +521,13 @@ export class ProcurementService {
     });
     if (!existingPr) throw new Error("Purchase requisition not found");
 
-    if (existingPr.status !== "draft" && existingPr.status !== "rejected") {
+    if (!canEditPr(existingPr.status)) {
       throw new Error(
         `PR in '${existingPr.status}' status cannot be edited. Only Draft or Rejected PRs can be edited.`
       );
+    }
+    if (data.priority && !isValidPrPriority(data.priority)) {
+      throw new Error(`Invalid priority '${data.priority}'. Use Low, Normal, High, or Urgent.`);
     }
 
     const updateData: any = {};
@@ -431,6 +540,22 @@ export class ProcurementService {
     if (data.projectCode !== undefined) updateData.projectCode = data.projectCode;
     if (data.budgetCode !== undefined) updateData.budgetCode = data.budgetCode;
     if (data.priority !== undefined) updateData.priority = data.priority;
+    if (data.projectId !== undefined) updateData.projectId = data.projectId || null;
+    if (data.attachments !== undefined) {
+      updateData.attachments = serializePrAttachments(
+        normalizePrAttachmentsInput(data.attachments)
+      );
+    }
+    // Save & Submit from the edit form: draft/rejected -> submitted.
+    if (data.submit) {
+      if (!canTransitionPr(existingPr.status, "submitted")) {
+        throw new Error(prTransitionError(existingPr.status, "submitted"));
+      }
+      updateData.status = "submitted";
+      updateData.rejectedBy = null;
+      updateData.rejectedAt = null;
+      updateData.rejectionReason = null;
+    }
 
     let finalNotes = data.notes;
     if (finalNotes !== undefined) {
@@ -477,7 +602,7 @@ export class ProcurementService {
         });
       }
 
-      return await prisma.$transaction(async (tx) => {
+      const updated = await prisma.$transaction(async (tx) => {
         await tx.purchaseRequisitionItem.deleteMany({ where: { prId: id } });
         return await tx.purchaseRequisition.update({
           where: { id },
@@ -492,25 +617,36 @@ export class ProcurementService {
           },
         });
       });
+      await logPrUpdateActivity(updated, data);
+      return updated;
     }
 
-    return await prisma.purchaseRequisition.update({
+    const updated = await prisma.purchaseRequisition.update({
       where: { id },
       data: updateData,
       include: {
         items: { include: { product: true } },
       },
     });
+    await logPrUpdateActivity(updated, data);
+    return updated;
   }
 
   static async updateRequisitionStatus(
     id: string,
-    status: "submitted" | "approved" | "rejected",
+    status: "submitted" | "approved" | "rejected" | "void",
     actorName: string,
-    reason?: string
+    reason?: string,
+    actor?: { role?: string; id?: string }
   ) {
     const pr = await prisma.purchaseRequisition.findUnique({ where: { id } });
     if (!pr) throw new Error("Purchase requisition not found");
+
+    // Root guard: no bare status jumps (e.g. draft -> approved skipping the
+    // manager queue, or resurrecting a converted requisition).
+    if (!canTransitionPr(pr.status, status)) {
+      throw new Error(prTransitionError(pr.status, status));
+    }
 
     const now = new Date();
     const updateData: any = { status };
@@ -525,12 +661,148 @@ export class ProcurementService {
       updateData.rejectedBy = actorName;
       updateData.rejectedAt = now;
       updateData.rejectionReason = reason || "Requisition was not approved.";
+    } else if (status === "submitted") {
+      // Resubmission after rejection clears the old decision.
+      updateData.rejectedBy = null;
+      updateData.rejectedAt = null;
+      updateData.rejectionReason = null;
     }
 
-    return await prisma.purchaseRequisition.update({
+    const updated = await prisma.purchaseRequisition.update({
       where: { id },
       data: updateData,
       include: { items: { include: { product: true } } },
+    });
+
+    const verb =
+      status === "submitted"
+        ? "submitted for approval"
+        : status === "approved"
+          ? "approved"
+          : status === "rejected"
+            ? `rejected${reason ? ` — ${reason}` : ""}`
+            : `made void${reason ? ` — ${reason}` : ""}`;
+    await logProcurementActivity({
+      entityType: "PurchaseRequisition",
+      entityId: updated.id,
+      entityNumber: updated.prNumber,
+      action: `Purchase requisition ${updated.prNumber} ${verb} by ${actorName}`,
+      actorName,
+      actorRole: actor?.role,
+      actorId: actor?.id,
+    });
+    return updated;
+  }
+
+  /** Duplicate any non-void requisition into a fresh draft (new PR number). */
+  static async duplicatePurchaseRequisition(
+    id: string,
+    actor: { name: string; role?: string; id?: string }
+  ) {
+    const source = await prisma.purchaseRequisition.findUnique({
+      where: { id },
+      include: { items: true },
+    });
+    if (!source) throw new Error("Purchase requisition not found");
+    if (!canDuplicatePr(source.status)) {
+      throw new Error("A void purchase requisition cannot be duplicated.");
+    }
+
+    const prNumber = await generatePrNumber();
+    const copy = await prisma.purchaseRequisition.create({
+      data: {
+        prNumber,
+        requestedBy: actor.name,
+        department: source.department,
+        site: source.site,
+        dateRequired: source.dateRequired,
+        costCenter: source.costCenter,
+        projectCode: source.projectCode,
+        projectId: source.projectId,
+        budgetCode: source.budgetCode,
+        priority: source.priority,
+        status: "draft",
+        notes: `[Duplicated from ${source.prNumber}]${source.notes ? ` ${source.notes}` : ""}`,
+        attachments: source.attachments,
+        items: {
+          create: source.items.map((it) => ({
+            productId: it.productId,
+            itemCode: it.itemCode,
+            description: it.description,
+            quantity: it.quantity,
+            unit: it.unit,
+            estimatedPrice: it.estimatedPrice,
+            convertedQuantity: 0,
+            boqItemId: it.boqItemId,
+          })),
+        },
+      },
+      include: { items: { include: { product: true } } },
+    });
+
+    await logProcurementActivity({
+      entityType: "PurchaseRequisition",
+      entityId: copy.id,
+      entityNumber: copy.prNumber,
+      action: `Purchase requisition ${copy.prNumber} duplicated from ${source.prNumber} by ${actor.name}`,
+      actorName: actor.name,
+      actorRole: actor.role,
+      actorId: actor.id,
+    });
+    await logProcurementActivity({
+      entityType: "PurchaseRequisition",
+      entityId: source.id,
+      entityNumber: source.prNumber,
+      action: `Purchase requisition ${source.prNumber} duplicated as ${copy.prNumber} by ${actor.name}`,
+      actorName: actor.name,
+      actorRole: actor.role,
+      actorId: actor.id,
+    });
+    return copy;
+  }
+
+  /** Replace the attachment set (Attachments tab upload/remove). */
+  static async updatePrAttachments(
+    id: string,
+    attachmentsInput: PrAttachment[],
+    actor: { name: string; role?: string; id?: string }
+  ) {
+    const pr = await prisma.purchaseRequisition.findUnique({ where: { id } });
+    if (!pr) throw new Error("Purchase requisition not found");
+    if (pr.status === "void") {
+      throw new Error("Attachments cannot change on a void purchase requisition.");
+    }
+    const attachments = normalizePrAttachmentsInput(attachmentsInput);
+    const updated = await prisma.purchaseRequisition.update({
+      where: { id },
+      data: { attachments: serializePrAttachments(attachments) },
+      include: { items: { include: { product: true } } },
+    });
+    await logProcurementActivity({
+      entityType: "PurchaseRequisition",
+      entityId: updated.id,
+      entityNumber: updated.prNumber,
+      action: `Attachments updated on purchase requisition ${updated.prNumber} (${attachments.length} file(s)) by ${actor.name}`,
+      actorName: actor.name,
+      actorRole: actor.role,
+      actorId: actor.id,
+    });
+    return updated;
+  }
+
+  /** Activity trail for one procurement document (Activity Logs tab). */
+  static async getDocumentActivity(entityType: string, entityId: string) {
+    return await prisma.activityLog.findMany({
+      where: { target: `${entityType}:${entityId}` },
+      orderBy: { createdAt: "desc" },
+      take: 200,
+      select: {
+        id: true,
+        actorName: true,
+        actorRole: true,
+        action: true,
+        createdAt: true,
+      },
     });
   }
 
@@ -695,6 +967,25 @@ export class ProcurementService {
       },
     });
     if (!rfq) throw new Error("RFQ not found");
+    if (["awarded", "closed", "cancelled"].includes(rfq.status)) {
+      throw new Error(`RFQ in '${rfq.status}' status cannot be awarded again.`);
+    }
+    // Awarding generates a PO: linked requisitions must be manager-approved,
+    // same rule as direct PR -> PO conversion.
+    if (rfq.prLinks.length > 0) {
+      const linkedPrs = await prisma.purchaseRequisition.findMany({
+        where: { id: { in: rfq.prLinks.map((l) => l.prId) } },
+        select: { prNumber: true, status: true },
+      });
+      const ineligible = linkedPrs.filter(
+        (pr) => pr.status !== "approved" && pr.status !== "partially_converted"
+      );
+      if (ineligible.length > 0) {
+        throw new Error(
+          `Linked purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} are not approved, so this RFQ cannot be awarded into a PO.`
+        );
+      }
+    }
 
     const winnerRfqVendor = rfq.vendors.find((v) => v.vendorId === winnerVendorId || v.id === winnerVendorId);
     if (!winnerRfqVendor) throw new Error("Winner vendor quote not found for this RFQ");
@@ -783,6 +1074,23 @@ export class ProcurementService {
         items: true,
         vendor: true,
       },
+    });
+
+    await logProcurementActivity({
+      entityType: "RequestForQuotation",
+      entityId: rfq.id,
+      entityNumber: rfq.rfqNumber,
+      action: `RFQ ${rfq.rfqNumber} awarded to ${winnerRfqVendor.vendor.name}, generating purchase order ${po.poNumber}, by ${actorName}`,
+      actorName,
+      actorId,
+    });
+    await logProcurementActivity({
+      entityType: "PurchaseOrder",
+      entityId: po.id,
+      entityNumber: po.poNumber,
+      action: `Purchase order ${po.poNumber} created from RFQ ${rfq.rfqNumber} award by ${actorName}`,
+      actorName,
+      actorId,
     });
 
     return { rfq, winner: winnerRfqVendor, po };
@@ -949,7 +1257,13 @@ export class ProcurementService {
       );
     }
 
-    return await prisma.purchaseOrder.update({
+    if (po.status !== "draft") {
+      throw new Error(
+        `Purchase order in '${po.status}' status cannot be approved. Only Draft POs await approval.`
+      );
+    }
+
+    const updated = await prisma.purchaseOrder.update({
       where: { id },
       data: {
         status: "approved",
@@ -958,6 +1272,15 @@ export class ProcurementService {
       },
       include: { items: true, vendor: true },
     });
+    await logProcurementActivity({
+      entityType: "PurchaseOrder",
+      entityId: updated.id,
+      entityNumber: updated.poNumber,
+      action: `Purchase order ${updated.poNumber} approved by ${actorName}`,
+      actorName,
+      actorId,
+    });
+    return updated;
   }
 
   static async rejectPurchaseOrder(id: string, actorName = "Admin", reason?: string) {
@@ -969,7 +1292,13 @@ export class ProcurementService {
       ? `${rejectionNote}\n\n${po.termsAndConditions}`
       : rejectionNote;
 
-    return await prisma.purchaseOrder.update({
+    if (po.status !== "draft") {
+      throw new Error(
+        `Purchase order in '${po.status}' status cannot be rejected. Only Draft POs await approval.`
+      );
+    }
+
+    const updated = await prisma.purchaseOrder.update({
       where: { id },
       data: {
         status: "rejected",
@@ -977,10 +1306,25 @@ export class ProcurementService {
       },
       include: { items: true, vendor: true },
     });
+    await logProcurementActivity({
+      entityType: "PurchaseOrder",
+      entityId: updated.id,
+      entityNumber: updated.poNumber,
+      action: `Purchase order ${updated.poNumber} rejected by ${actorName}${reason ? ` — ${reason}` : ""}`,
+      actorName,
+    });
+    return updated;
   }
 
-  static async sendPoToVendor(id: string) {
-    return await prisma.purchaseOrder.update({
+  static async sendPoToVendor(id: string, actorName = "Procurement") {
+    const po = await prisma.purchaseOrder.findUnique({ where: { id } });
+    if (!po) throw new Error("Purchase order not found");
+    if (po.status !== "approved") {
+      throw new Error(
+        `Purchase order in '${po.status}' status cannot be sent to the vendor. Only Approved POs can be sent.`
+      );
+    }
+    const updated = await prisma.purchaseOrder.update({
       where: { id },
       data: {
         status: "sent_to_vendor",
@@ -988,6 +1332,14 @@ export class ProcurementService {
       },
       include: { items: true, vendor: true },
     });
+    await logProcurementActivity({
+      entityType: "PurchaseOrder",
+      entityId: updated.id,
+      entityNumber: updated.poNumber,
+      action: `Purchase order ${updated.poNumber} sent to vendor by ${actorName}`,
+      actorName,
+    });
+    return updated;
   }
 
   // Convert multiple PRs or single PR into a single PO
@@ -1005,6 +1357,17 @@ export class ProcurementService {
       include: { items: { include: { product: true } } },
     });
     if (prs.length === 0) throw new Error("No purchase requisitions found");
+
+    // Only manager-approved requisitions may become purchase orders —
+    // converting a draft/submitted PR would bypass approval entirely.
+    const ineligible = prs.filter(
+      (pr) => pr.status !== "approved" && pr.status !== "partially_converted"
+    );
+    if (ineligible.length > 0) {
+      throw new Error(
+        `Purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} cannot be converted to a PO. Only Approved requisitions can be converted.`
+      );
+    }
 
     const vendor = await prisma.vendor.findUnique({ where: { id: params.vendorId } });
     if (!vendor) throw new Error("Vendor not found");
@@ -1081,6 +1444,25 @@ export class ProcurementService {
         });
       }
     }, { maxWait: 10000, timeout: 30000 });
+
+    for (const pr of prs) {
+      await logProcurementActivity({
+        entityType: "PurchaseRequisition",
+        entityId: pr.id,
+        entityNumber: pr.prNumber,
+        action: `Purchase requisition ${pr.prNumber} converted to purchase order ${createdPo.poNumber} by ${params.actorName || "purchasing"}`,
+        actorName: params.actorName || "purchasing",
+        actorId: params.actorId,
+      });
+    }
+    await logProcurementActivity({
+      entityType: "PurchaseOrder",
+      entityId: createdPo.id,
+      entityNumber: createdPo.poNumber,
+      action: `Purchase order ${createdPo.poNumber} created from requisition(s) ${prs.map((pr) => pr.prNumber).join(", ")} by ${params.actorName || "purchasing"}`,
+      actorName: params.actorName || "purchasing",
+      actorId: params.actorId,
+    });
 
     return createdPo;
   }
@@ -1230,7 +1612,7 @@ export class ProcurementService {
     const grirAccount = debitTotal > 0 ? await AccountMappingService.resolveAccount({ transactionType: "grn_receipt_clearing" }) : null;
 
     // GRN + PO lines + PO status + stock movements + GL: all-or-nothing
-    return prisma.$transaction(
+    const createdGrn = await prisma.$transaction(
       async (tx) => {
         // Re-check PO status inside the transaction (concurrent GRN / cancel)
         const livePo = await tx.purchaseOrder.findUnique({
@@ -1336,6 +1718,21 @@ export class ProcurementService {
       },
       { maxWait: 10000, timeout: 30000 }
     );
+    await logProcurementActivity({
+      entityType: "GoodsReceipt",
+      entityId: createdGrn.id,
+      entityNumber: createdGrn.grnNumber,
+      action: `Goods receipt ${createdGrn.grnNumber} recorded against purchase order ${po.poNumber} by ${data.receivedBy}`,
+      actorName: data.receivedBy,
+    });
+    await logProcurementActivity({
+      entityType: "PurchaseOrder",
+      entityId: po.id,
+      entityNumber: po.poNumber,
+      action: `Goods received under purchase order ${po.poNumber} (GRN ${createdGrn.grnNumber}) by ${data.receivedBy}`,
+      actorName: data.receivedBy,
+    });
+    return createdGrn;
   }
 
   static processGrn = this.createGoodsReceipt;
@@ -1621,7 +2018,7 @@ export class ProcurementService {
     // GL journal, vendor sub-ledger and invoice status are written in ONE transaction, and the
     // journal carries an idempotency key, so a double click / retry can never post the bill twice.
     try {
-      return await prisma.$transaction(
+      const approved = await prisma.$transaction(
         async (tx) => {
           const fresh = await tx.supplierInvoice.findUnique({ where: { id: invoiceId }, select: { matchStatus: true } });
           if (fresh && (fresh.matchStatus === "approved_for_payment" || fresh.matchStatus === "paid")) {
@@ -1725,6 +2122,14 @@ export class ProcurementService {
         },
         { maxWait: 10000, timeout: 30000 }
       );
+      await logProcurementActivity({
+        entityType: "SupplierInvoice",
+        entityId: invoice.id,
+        entityNumber: invoice.invoiceNumber,
+        action: `Supplier bill ${invoice.invoiceNumber} approved for payment (3-way match) by ${actorName}`,
+        actorName,
+      });
+      return approved;
     } catch (err: any) {
       throw new Error(`Invoice approval aborted: ${err.message || err}. Nothing was posted.`);
     }
@@ -1791,7 +2196,7 @@ export class ProcurementService {
       transactionType: "vendor_payment_disbursing",
     });
 
-    return prisma.$transaction(async (tx) => {
+    const recordedPayment = await prisma.$transaction(async (tx) => {
       const invoice = await tx.supplierInvoice.findUnique({
         where: { id: data.supplierInvoiceId },
         include: { vendor: true },
@@ -1896,6 +2301,13 @@ export class ProcurementService {
 
       return payment;
     }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "SupplierInvoice",
+      entityId: data.supplierInvoiceId,
+      action: `Vendor payment ${recordedPayment.paymentNumber} of PKR ${amountPaid.toLocaleString()} recorded by ${actorName}`,
+      actorName,
+    });
+    return recordedPayment;
   }
 
   static payVendorBill = this.recordSupplierPayment;

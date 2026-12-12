@@ -19,6 +19,7 @@ import {
   requireAnyProcurementPermission,
   actorHasPermission,
 } from "@/lib/auth/erpActor";
+import { canViewPrs, PR_VIEW_PERMISSIONS } from "@/lib/procurement/prRules";
 
 // Per-view gates mirror TAB_PERMS in src/app/procurement/page.tsx exactly: a role
 // that cannot see a tab in the UI must not be able to read its data via the API
@@ -33,6 +34,8 @@ const VIEW_PERMISSION: Record<string, string | string[]> = {
   grns: ["procurement.grn.create", "procurement.grn.quality"],
   invoices: ["procurement.invoice.create", "procurement.invoice.match", "procurement.invoice.approve"],
   reports: ["procurement.reports.view"],
+  // Broad shell gate; the per-entity check inside the handler decides.
+  activity: ["procurement.view_pr", "procurement.pr.create", "procurement.pr.approve", "procurement.po.create", "procurement.po.approve", "procurement.rfq.manage", "procurement.grn.create", "procurement.invoice.create", "procurement.invoice.approve", "procurement.payment.record"],
   counts: ["procurement.view_pr", "procurement.pr.create", "procurement.rfq.manage", "procurement.po.create", "procurement.grn.create", "procurement.invoice.create", "procurement.payment.record", "procurement.reports.view", "procurement.costs.view", "procurement.vendor.manage", "procurement.pr.approve"],
   all: ["procurement.view_pr", "procurement.pr.create", "procurement.rfq.manage", "procurement.po.create", "procurement.grn.create", "procurement.invoice.create", "procurement.payment.record", "procurement.reports.view", "procurement.costs.view", "procurement.vendor.manage"],
 };
@@ -48,6 +51,9 @@ const ACTION_PERMISSION: Record<string, string> = {
   approved_pr: "procurement.pr.approve",
   reject_pr: "procurement.pr.approve",
   rejected_pr: "procurement.pr.approve",
+  void_pr: "procurement.pr.create",
+  duplicate_pr: "procurement.pr.create",
+  // update_pr_attachments is gated any-of (pr.create | pr.approve) below.
   convert_pr_to_po: "procurement.po.create",
   create_rfq: "procurement.rfq.manage",
   submit_vendor_quote: "procurement.rfq.manage",
@@ -99,14 +105,53 @@ export async function GET(req: NextRequest) {
         prisma.purchaseOrder.count({ where: { status: "draft" } }),
         prisma.supplierInvoice.count({ where: { matchStatus: { in: ["pending_match", "matched", "discrepancy"] } } }),
       ]);
+      // Rights model: roles that cannot view PRs (purchasing) must not learn
+      // requisition counts either; approval counts split by approve rights.
+      const actorCanViewPrs = canViewPrs((k) => actorHasPermission(actor, k));
+      const approvals =
+        (actorHasPermission(actor, "procurement.pr.approve") ? submittedPrs : 0) +
+        (actorHasPermission(actor, "procurement.po.approve") ? draftPos : 0) +
+        (actorHasPermission(actor, "procurement.invoice.approve") ? pendingInvoices : 0);
       return NextResponse.json({
-        approvals: submittedPrs + draftPos + pendingInvoices,
-        prs: pendingPrs,
+        approvals,
+        prs: actorCanViewPrs ? pendingPrs : 0,
         rfqs: openRfqs,
         pos: openPos,
         grns: pendingGrns,
         vendors: activeVendors,
       });
+    }
+
+    if (view === "activity") {
+      // Activity Logs tab for one document; gated by that document's own
+      // view rights so e.g. purchasing can never read a requisition's trail.
+      const entityType = searchParams.get("entityType") || "";
+      const entityId = searchParams.get("entityId") || "";
+      if (!entityType || !entityId) {
+        return NextResponse.json(
+          { error: "Missing required field: 'entityType'/'entityId'." },
+          { status: 400 }
+        );
+      }
+      const entityPerms: Record<string, readonly string[]> = {
+        PurchaseRequisition: PR_VIEW_PERMISSIONS,
+        PurchaseOrder: ["procurement.po.create", "procurement.po.approve", "procurement.po.send", "procurement.costs.view"],
+        RequestForQuotation: ["procurement.rfq.manage", "procurement.rfq.award"],
+        GoodsReceipt: ["procurement.grn.create", "procurement.grn.quality"],
+        SupplierInvoice: ["procurement.invoice.create", "procurement.invoice.match", "procurement.invoice.approve", "procurement.payment.record"],
+      };
+      const keys = entityPerms[entityType];
+      if (!keys) {
+        return NextResponse.json({ error: `Unknown entityType '${entityType}'` }, { status: 400 });
+      }
+      if (!keys.some((k) => actorHasPermission(actor, k))) {
+        return NextResponse.json(
+          { error: `Forbidden: role '${actor.role}' cannot view ${entityType} activity`, code: "PERMISSION_DENIED" },
+          { status: 403 }
+        );
+      }
+      const activity = await ProcurementService.getDocumentActivity(entityType, entityId);
+      return NextResponse.json(activity);
     }
 
     if (view === "vendors") {
@@ -151,17 +196,25 @@ export async function GET(req: NextRequest) {
 
     if (view === "reports") {
       const reports = await ProcurementService.getProcurementReports();
+      const actorCanViewPrs = canViewPrs((k) => actorHasPermission(actor, k));
+      const prSafe = actorCanViewPrs
+        ? reports
+        : {
+            ...reports,
+            kpi: { ...reports.kpi, pendingPrsCount: 0 },
+            reports: { ...reports.reports, pendingRequisitions: [] },
+          };
       if (!canViewCosts) {
         return NextResponse.json({
-          ...reports,
-          kpi: { ...reports.kpi, totalSpend: null, masked: true },
-          reports: { ...reports.reports, vendorWiseSpend: [], priceVarianceAnalysis: [] },
+          ...prSafe,
+          kpi: { ...prSafe.kpi, totalSpend: null, masked: true },
+          reports: { ...prSafe.reports, vendorWiseSpend: [], priceVarianceAnalysis: [] },
         });
       }
-      return NextResponse.json(reports);
+      return NextResponse.json(prSafe);
     }
 
-    const [vendors, prs, rfqs, pos, grns, invoices, reportsData, products, employees, jobs] = await Promise.all([
+    const [vendors, prs, rfqs, pos, grns, invoices, reportsData, products, employees, jobs, projects] = await Promise.all([
       ProcurementService.getVendors(),
       ProcurementService.getPurchaseRequisitions(),
       ProcurementService.getRfqs(),
@@ -186,6 +239,18 @@ export async function GET(req: NextRequest) {
         orderBy: { createdAt: "desc" },
         take: 100,
       }),
+      prisma.project.findMany({
+        where: { status: { notIn: ["completed"] } },
+        select: {
+          id: true,
+          projectNumber: true,
+          name: true,
+          status: true,
+          customer: { select: { name: true } },
+        },
+        orderBy: { createdAt: "desc" },
+        take: 200,
+      }),
     ]);
 
     // Product stock shown for ordering decisions is LEDGER-DERIVED
@@ -201,9 +266,20 @@ export async function GET(req: NextRequest) {
       ? productsWithLedgerStock
       : productsWithLedgerStock.map((p: any) => ({ ...p, costPrice: null }));
 
+    // Rights model (2026-11-28): purchasing/procurement cannot view PRs.
+    // The bootstrap payload must not carry requisitions (or their report
+    // rows / KPI count) to roles without PR-view rights.
+    const actorCanViewPrs = canViewPrs((k) => actorHasPermission(actor, k));
+    const safeReports = actorCanViewPrs
+      ? reportsData.reports
+      : { ...reportsData.reports, pendingRequisitions: [] };
+    const safeKpi = actorCanViewPrs
+      ? reportsData.kpi
+      : { ...reportsData.kpi, pendingPrsCount: 0 };
+
     return NextResponse.json({
       vendors,
-      prs,
+      prs: actorCanViewPrs ? prs : [],
       rfqs: canViewCosts ? rfqs : maskRfqCosts(rfqs),
       pos: canViewCosts ? pos : maskPoCosts(pos),
       grns,
@@ -211,12 +287,13 @@ export async function GET(req: NextRequest) {
       products: safeProducts,
       employees,
       jobs,
+      projects,
       kpi: canViewCosts
-        ? reportsData.kpi
-        : { ...reportsData.kpi, totalSpend: null, masked: true },
+        ? safeKpi
+        : { ...safeKpi, totalSpend: null, masked: true },
       reports: canViewCosts
-        ? reportsData.reports
-        : { ...reportsData.reports, vendorWiseSpend: [], priceVarianceAnalysis: [] },
+        ? safeReports
+        : { ...safeReports, vendorWiseSpend: [], priceVarianceAnalysis: [] },
       actor: { role: actor.role, name: actor.name },
     });
   } catch (err: any) {
@@ -277,6 +354,24 @@ async function postProcurement(req: NextRequest) {
     const body = await req.json();
     const { action, ...payload } = body;
 
+    // Attachments may be managed by the requester side (pr.create) or the
+    // approving manager (pr.approve) — any-of gate.
+    if (action === "update_pr_attachments") {
+      const gatedAny = requireAnyProcurementPermission(req, [
+        "procurement.pr.create",
+        "procurement.pr.approve",
+      ]);
+      if (gatedAny.error) return gatedAny.error;
+      if (!payload.id) return missingField("id");
+      if (!Array.isArray(payload.attachments)) return missingField("attachments");
+      const pr = await ProcurementService.updatePrAttachments(
+        payload.id,
+        payload.attachments,
+        { name: gatedAny.actor.name, role: gatedAny.actor.role, id: gatedAny.actor.id }
+      );
+      return NextResponse.json(pr);
+    }
+
     const permKey = ACTION_PERMISSION[action];
     if (!permKey) {
       return NextResponse.json({ error: `Unknown action '${action}'` }, { status: 400 });
@@ -335,27 +430,83 @@ async function postProcurement(req: NextRequest) {
             { status: 400 }
           );
         }
-        const pr = await ProcurementService.createPurchaseRequisition(payload);
+        // Save & Submit also needs submit rights — creating straight into
+        // the approval queue must not bypass them.
+        if (payload.submit && !actorHasPermission(actor, "procurement.pr.submit")) {
+          return NextResponse.json(
+            {
+              error: `Forbidden: role '${actor.role}' lacks permission 'procurement.pr.submit'`,
+              permission: "procurement.pr.submit",
+              role: actor.role,
+              code: "PERMISSION_DENIED",
+            },
+            { status: 403 }
+          );
+        }
+        const pr = await ProcurementService.createPurchaseRequisition({
+          ...payload,
+          actorName: actor.name,
+          actorRole: actor.role,
+          actorId: actor.id,
+        });
         return NextResponse.json(pr, { status: 201 });
       }
 
       case "update_pr": {
         if (!payload.id) return missingField("id");
-        const pr = await ProcurementService.updatePurchaseRequisition(payload.id, payload);
+        if (payload.submit && !actorHasPermission(actor, "procurement.pr.submit")) {
+          return NextResponse.json(
+            {
+              error: `Forbidden: role '${actor.role}' lacks permission 'procurement.pr.submit'`,
+              permission: "procurement.pr.submit",
+              role: actor.role,
+              code: "PERMISSION_DENIED",
+            },
+            { status: 403 }
+          );
+        }
+        const pr = await ProcurementService.updatePurchaseRequisition(payload.id, {
+          ...payload,
+          actorName: actor.name,
+          actorRole: actor.role,
+          actorId: actor.id,
+        });
         return NextResponse.json(pr);
+      }
+
+      case "void_pr": {
+        if (!payload.id) return missingField("id");
+        const pr = await ProcurementService.updateRequisitionStatus(
+          payload.id,
+          "void",
+          actor.name,
+          payload.reason,
+          { role: actor.role, id: actor.id }
+        );
+        return NextResponse.json(pr);
+      }
+
+      case "duplicate_pr": {
+        if (!payload.id) return missingField("id");
+        const pr = await ProcurementService.duplicatePurchaseRequisition(payload.id, {
+          name: actor.name,
+          role: actor.role,
+          id: actor.id,
+        });
+        return NextResponse.json(pr, { status: 201 });
       }
 
       case "submit_pr":
       case "submitted_pr": {
         if (!payload.id) return missingField("id");
-        const pr = await ProcurementService.updateRequisitionStatus(payload.id, "submitted", actorName);
+        const pr = await ProcurementService.updateRequisitionStatus(payload.id, "submitted", actor.name, undefined, { role: actor.role, id: actor.id });
         return NextResponse.json(pr);
       }
 
       case "approve_pr":
       case "approved_pr": {
         if (!payload.id) return missingField("id");
-        const pr = await ProcurementService.updateRequisitionStatus(payload.id, "approved", actorName);
+        const pr = await ProcurementService.updateRequisitionStatus(payload.id, "approved", actor.name, undefined, { role: actor.role, id: actor.id });
         return NextResponse.json(pr);
       }
 
@@ -365,8 +516,9 @@ async function postProcurement(req: NextRequest) {
         const pr = await ProcurementService.updateRequisitionStatus(
           payload.id,
           "rejected",
-          actorName,
-          payload.reason
+          actor.name,
+          payload.reason,
+          { role: actor.role, id: actor.id }
         );
         return NextResponse.json(pr);
       }
@@ -467,7 +619,7 @@ async function postProcurement(req: NextRequest) {
 
       case "send_po": {
         if (!payload.id) return missingField("id");
-        const po = await ProcurementService.sendPoToVendor(payload.id);
+        const po = await ProcurementService.sendPoToVendor(payload.id, actor.name);
         return NextResponse.json(po);
       }
 

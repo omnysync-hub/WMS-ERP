@@ -71,11 +71,13 @@ export default function ProcurementApprovalsTab({
   const approverActorName = activeUser?.name || currentPersona?.name || currentRole;
 
   // Pending filter sets
-  const pendingPrs = prs.filter((p) => p.status === "submitted");
-  const pendingPos = pos.filter((p) => p.status === "draft");
-  const pendingBills = invoices.filter(
-    (i) => i.matchStatus === "matched" || i.matchStatus === "discrepancy" || i.matchStatus === "pending_match"
-  );
+  const pendingPrs = canApprovePr ? prs.filter((p) => p.status === "submitted") : [];
+  const pendingPos = canApprovePo ? pos.filter((p) => p.status === "draft") : [];
+  const pendingBills = canApproveInvoice
+    ? invoices.filter(
+        (i) => i.matchStatus === "matched" || i.matchStatus === "discrepancy" || i.matchStatus === "pending_match"
+      )
+    : [];
 
   const totalPendingCount = pendingPrs.length + pendingPos.length + pendingBills.length;
 
@@ -239,6 +241,7 @@ export default function ProcurementApprovalsTab({
           >
             All Pending ({totalPendingCount})
           </button>
+          {canApprovePr && (
           <button
             onClick={() => setActiveCategory("prs")}
             className={cn(
@@ -250,6 +253,8 @@ export default function ProcurementApprovalsTab({
           >
             <FileText className="w-3 h-3" /> PR Approvals ({pendingPrs.length})
           </button>
+          )}
+          {canApprovePo && (
           <button
             onClick={() => setActiveCategory("pos")}
             className={cn(
@@ -261,6 +266,8 @@ export default function ProcurementApprovalsTab({
           >
             <ShoppingCart className="w-3 h-3" /> PO Approvals ({pendingPos.length})
           </button>
+          )}
+          {canApproveInvoice && (
           <button
             onClick={() => setActiveCategory("bills")}
             className={cn(
@@ -272,6 +279,7 @@ export default function ProcurementApprovalsTab({
           >
             <Receipt className="w-3 h-3" /> Bill Approvals ({pendingBills.length})
           </button>
+          )}
         </div>
 
         <div className="relative w-full sm:w-64">
@@ -289,7 +297,7 @@ export default function ProcurementApprovalsTab({
       {/* Main Approvals Queue Content */}
       <div className="space-y-4">
         {/* 1. PR APPROVALS SECTION */}
-        {(activeCategory === "all" || activeCategory === "prs") && (
+        {canApprovePr && (activeCategory === "all" || activeCategory === "prs") && (
           <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
             <div className="px-4 py-3 bg-[#F8FAFC] border-b border-[#EDEDED] flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -390,7 +398,7 @@ export default function ProcurementApprovalsTab({
         )}
 
         {/* 2. PO APPROVALS SECTION */}
-        {(activeCategory === "all" || activeCategory === "pos") && (
+        {canApprovePo && (activeCategory === "all" || activeCategory === "pos") && (
           <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
             <div className="px-4 py-3 bg-[#F8FAFC] border-b border-[#EDEDED] flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -490,7 +498,7 @@ export default function ProcurementApprovalsTab({
         )}
 
         {/* 3. SUPPLIER BILL (INVOICE) APPROVALS SECTION */}
-        {(activeCategory === "all" || activeCategory === "bills") && (
+        {canApproveInvoice && (activeCategory === "all" || activeCategory === "bills") && (
           <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
             <div className="px-4 py-3 bg-[#F8FAFC] border-b border-[#EDEDED] flex items-center justify-between">
               <div className="flex items-center gap-2">

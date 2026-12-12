@@ -8,7 +8,7 @@ import { Inbox } from "lucide-react";
 export function procurementStatusClass(status: string | null | undefined): string {
   const s = (status || "").toLowerCase().replace(/\s+/g, "_");
   if (
-    ["rejected", "overdue", "discrepancy", "cancelled", "canceled", "blocked", "failed"].includes(s)
+    ["rejected", "overdue", "discrepancy", "cancelled", "canceled", "blocked", "failed", "void"].includes(s)
   ) {
     return "bg-red-50 text-red-700 border-red-200";
   }

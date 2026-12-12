@@ -9,6 +9,7 @@ import { SubLedgerService } from "@/lib/services/SubLedgerService";
 import { DocumentSequenceService } from "@/lib/services/DocumentSequenceService";
 import { generateProjectCode, generateProjectPrNumber } from "@/lib/sequenceUtils";
 import { actorHasPermission, requireJobsPermission, resolveJobsActor, type ErpActor } from "@/lib/auth/erpActor";
+import { logProcurementActivity } from "@/lib/services/ProcurementService";
 
 function permissionDenied(actor: ErpActor, what: string) {
   return NextResponse.json(
@@ -416,6 +417,16 @@ export async function POST(req: NextRequest) {
           },
         },
         include: { items: true },
+      });
+
+      await logProcurementActivity({
+        entityType: "PurchaseRequisition",
+        entityId: requisition.id,
+        entityNumber: requisition.prNumber,
+        action: `Purchase requisition ${requisition.prNumber} saved as draft from project BOQ by ${actor.name}`,
+        actorName: actor.name,
+        actorRole: actor.role,
+        actorId: actor.id,
       });
 
       // Update BOQ item status to procuring

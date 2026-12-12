@@ -83,6 +83,7 @@ function ProcurementPageContent() {
   const [products, setProducts] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
+  const [projects, setProjects] = useState<any[]>([]);
 
   const [kpi, setKpi] = useState({
     totalSpend: 0 as number | null,
@@ -158,6 +159,7 @@ function ProcurementPageContent() {
       setProducts(data.products || []);
       setEmployees(data.employees || []);
       setJobs(data.jobs || []);
+      setProjects(data.projects || []);
       if (data.kpi) setKpi(data.kpi);
       if (data.reports) setReportsData(data.reports);
     } catch (err) {
@@ -182,7 +184,7 @@ function ProcurementPageContent() {
     if (visibleTabs.length > 0 && !visibleTabs.includes(activeTab)) {
       const roleDefault: Record<string, ProcurementStage> = {
         storekeeper: "prs",
-        purchasing: "prs",
+        purchasing: "pos",
         accountant: "invoices",
         manager: "approvals",
         auditor: "reports",
@@ -280,7 +282,6 @@ function ProcurementPageContent() {
   const posAwaitingGrn = pos.filter((p) =>
     ["approved", "sent", "partially_received", "sent_to_vendor"].includes(p.status)
   );
-  const approvedPrs = prs.filter((p) => p.status === "approved");
   const openRfqs = rfqs.filter((r) => !["awarded", "cancelled", "closed"].includes(r.status));
   const draftSentPos = pos.filter((p) => ["draft", "sent", "approved", "sent_to_vendor"].includes(p.status));
   const unmatchedBills = invoices.filter((i) =>
@@ -301,7 +302,7 @@ function ProcurementPageContent() {
     }
     if (activeRole === "purchasing") {
       return [
-        { key: "apr", label: "Approved PRs", value: approvedPrs.length, tone: approvedPrs.length ? "amber" : "slate", tab: "prs", filter: "approved", hint: "Ready to source into PO", icon: CheckCircle2 },
+        { key: "overdue", label: "Overdue Deliveries", value: kpi.overdueDeliveriesCount, tone: kpi.overdueDeliveriesCount ? "red" : "slate", tab: "pos", hint: "Supplier delays", icon: Clock },
         { key: "rfq", label: "Open RFQs", value: openRfqs.length, tab: "rfqs", hint: "Vendor quotations active", icon: Scale },
         { key: "pos", label: "Active Orders", value: draftSentPos.length, tab: "pos", hint: "Draft & issued POs", icon: ShoppingCart },
         ...(canViewCosts
@@ -347,7 +348,6 @@ function ProcurementPageContent() {
     myPrs.length,
     posAwaitingGrn.length,
     grns.length,
-    approvedPrs.length,
     openRfqs.length,
     draftSentPos.length,
     canViewCosts,
@@ -575,6 +575,7 @@ function ProcurementPageContent() {
                 products={products}
                 employees={employees}
                 jobs={jobs}
+                projects={projects}
                 onRefresh={loadAllData}
                 onNavigateToRfq={handleNavigateToRfq}
                 onNavigateToPo={() => setActiveTab("pos")}

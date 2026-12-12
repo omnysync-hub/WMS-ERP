@@ -85,8 +85,17 @@ export default function PurchaseRequisitionDocument({
               Date: {formatDate(pr.createdAt || new Date())}
             </div>
             <div className="text-[10px] font-mono text-zinc-600">
+              Required By:{" "}
+              <strong>{pr.dateRequired ? formatDate(pr.dateRequired) : "—"}</strong>
+            </div>
+            <div className="text-[10px] font-mono text-zinc-600">
               Priority: <strong className="uppercase">{pr.priority || "Normal"}</strong>
             </div>
+            {pr.projectCode && (
+              <div className="text-[10px] font-mono text-zinc-600">
+                Reference: <strong>{pr.projectCode}</strong>
+              </div>
+            )}
             <div className="mt-1">
               <span className="inline-block px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-zinc-100 text-zinc-800 border border-zinc-300 uppercase">
                 Status: {pr.status}
@@ -105,10 +114,10 @@ export default function PurchaseRequisitionDocument({
               {pr.requestedBy}
             </div>
             <div className="text-zinc-600 mt-0.5">
-              Department: <strong className="text-zinc-800">{pr.department || "Operations & Field Services"}</strong>
+              Department / Issue From: <strong className="text-zinc-800">{pr.department || "—"}</strong>
             </div>
             <div className="text-zinc-600">
-              Site / Project: <strong className="text-zinc-800">{pr.site || "Central Engineering Hub, Lahore"}</strong>
+              Target (Site / Store / Job): <strong className="text-zinc-800">{pr.site || "—"}</strong>
             </div>
             {pr.job && (
               <div className="text-zinc-600 mt-0.5">
@@ -123,11 +132,15 @@ export default function PurchaseRequisitionDocument({
             </span>
             <div>
               <span className="font-semibold text-zinc-800">Required By Date:</span>{" "}
-              <span className="font-mono">{pr.requiredDate ? formatDate(pr.requiredDate) : "Immediate / Next Batch"}</span>
+              <span className="font-mono">{pr.dateRequired ? formatDate(pr.dateRequired) : "—"}</span>
             </div>
             <div className="text-zinc-600 mt-1">
-              <span className="font-semibold text-zinc-800">Justification:</span>{" "}
-              <span>{pr.justification || pr.notes || "Replenishment for HVAC service execution and technical repairs."}</span>
+              <span className="font-semibold text-zinc-800">Delivery Place:</span>{" "}
+              <span>{pr.site || "—"}</span>
+            </div>
+            <div className="text-zinc-600 mt-1">
+              <span className="font-semibold text-zinc-800">Justification / Notes:</span>{" "}
+              <span>{pr.notes || "—"}</span>
             </div>
             {pr.suggestedVendor && (
               <div className="text-zinc-600 mt-1">
@@ -186,6 +199,25 @@ export default function PurchaseRequisitionDocument({
                 );
               })}
             </tbody>
+            <tfoot>
+              <tr className="bg-zinc-50 border-t border-zinc-300 font-bold text-zinc-900">
+                <td className="py-2.5 px-3" colSpan={3}>
+                  Total Quantity
+                </td>
+                <td className="py-2.5 px-3 text-right font-mono">
+                  {(pr.items || []).reduce(
+                    (sum: number, it: any) => sum + (Number(it.quantity) || 0),
+                    0
+                  )}
+                </td>
+                {!hideCosts && <td className="py-2.5 px-3" />}
+                {!hideCosts && (
+                  <td className="py-2.5 px-3 text-right font-mono">
+                    {totalEstimatedCost > 0 ? formatCurrency(totalEstimatedCost) : "—"}
+                  </td>
+                )}
+              </tr>
+            </tfoot>
           </table>
         </div>
 
@@ -225,25 +257,29 @@ export default function PurchaseRequisitionDocument({
               {pr.requestedBy}
             </div>
             <span className="text-[10px] font-bold text-zinc-700 uppercase">
-              Requisitioner
-            </span>
-          </div>
-
-          <div>
-            <div className="border-b border-zinc-400 pb-1 mb-1 font-mono text-zinc-500">
-              {pr.status === "approved" ? (pr.verifiedBy || "Finance & Accounts") : "Pending Review"}
-            </div>
-            <span className="text-[10px] font-bold text-zinc-700 uppercase">
-              Budget Verified
+              Requested By
             </span>
           </div>
 
           <div>
             <div className="border-b border-zinc-400 pb-1 mb-1 font-mono text-zinc-900 font-bold">
-              {pr.status === "approved" ? pr.approvedBy || "Approved" : "Pending Approval"}
+              {["approved", "partially_converted", "converted_to_po"].includes(pr.status)
+                ? pr.approvedBy || "Approved"
+                : pr.status === "rejected"
+                  ? pr.rejectedBy || "Rejected"
+                  : "Pending Approval"}
             </div>
             <span className="text-[10px] font-bold text-zinc-700 uppercase">
-              Authorized Signatory
+              Approved By
+            </span>
+          </div>
+
+          <div>
+            <div className="border-b border-zinc-400 pb-1 mb-1 font-mono text-zinc-500">
+              &nbsp;
+            </div>
+            <span className="text-[10px] font-bold text-zinc-700 uppercase">
+              Procurement
             </span>
           </div>
         </div>

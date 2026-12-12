@@ -26,9 +26,28 @@ import {
   Briefcase,
   Printer,
   Edit3,
+  Mail,
+  Download,
+  Copy,
+  Ban,
+  ChevronDown,
+  History,
+  Link2,
+  X,
 } from "lucide-react";
 import { formatCurrency, formatDateTime, formatJobType, cn } from "@/lib/utils";
-import { pktDateString } from "@/lib/pktTime";
+import { pktDateString, pktParts } from "@/lib/pktTime";
+import {
+  canDuplicatePr,
+  canEditPr,
+  canVoidPr,
+  nextPrNumberPreview,
+  parsePrAttachments,
+  PR_ATTACHMENT_MAX_DATA_URL_LENGTH,
+  PR_ATTACHMENT_MAX_FILES,
+  PR_ATTACHMENT_TYPES,
+  type PrAttachment,
+} from "@/lib/procurement/prRules";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -50,6 +69,7 @@ interface RequisitionsTabProps {
   products: any[];
   employees?: any[];
   jobs?: any[];
+  projects?: any[];
   onRefresh: () => void;
   onNavigateToRfq?: (pr: any) => void;
   onNavigateToPo?: () => void;
@@ -63,6 +83,7 @@ export default function RequisitionsTab({
   products,
   employees = [],
   jobs = [],
+  projects = [],
   onRefresh,
   onNavigateToRfq,
   onNavigateToPo,
@@ -107,12 +128,15 @@ export default function RequisitionsTab({
   const [customSite, setCustomSite] = useState("");
 
   const [department, setDepartment] = useState("Central Warehouse");
+  const [customDepartment, setCustomDepartment] = useState("");
   const [dateRequired, setDateRequired] = useState(() =>
     pktDateString(new Date(Date.now() + 7 * 86400000))
   );
-  const [priority, setPriority] = useState<"Normal" | "Urgent">("Normal");
-  const [costCenter, setCostCenter] = useState("CC-STORE-01");
-  const [budgetCode, setBudgetCode] = useState("OPEX-2026-STORE");
+  const [priority, setPriority] = useState<string>("Normal");
+  const [reference, setReference] = useState("");
+  const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [formAttachments, setFormAttachments] = useState<PrAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState("");
   const [notes, setNotes] = useState("");
 
   // Line items without pricing (strictly items, description, quantity, unit)
@@ -136,6 +160,43 @@ export default function RequisitionsTab({
 
   // Selected PR Details Drawer
   const [selectedPr, setSelectedPr] = useState<any | null>(null);
+  const [detailTab, setDetailTab] = useState<"details" | "activity" | "references" | "attachments">("details");
+  const [activityLogs, setActivityLogs] = useState<any[]>([]);
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [saveMenuOpen, setSaveMenuOpen] = useState<"draft" | "submit" | null>(null);
+  const [showVoidConfirm, setShowVoidConfirm] = useState(false);
+
+  // Load the activity trail when the Activity Logs tab opens.
+  useEffect(() => {
+    if (!selectedPr || detailTab !== "activity") return;
+    let cancelled = false;
+    setActivityLoading(true);
+    fetch(
+      `/api/procurement?view=activity&entityType=PurchaseRequisition&entityId=${selectedPr.id}`,
+      {
+        headers: procurementActorHeaders(
+          activeRole || currentRole,
+          currentPersona?.name || activeUser?.name,
+          activeUser?.id
+        ),
+      }
+    )
+      .then(async (res) => {
+        const data = await res.json().catch(() => []);
+        if (!cancelled) setActivityLogs(Array.isArray(data) ? data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setActivityLogs([]);
+      })
+      .finally(() => {
+        if (!cancelled) setActivityLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPr?.id, detailTab]);
 
   // Selected PR for Printable Document View
   const [printablePr, setPrintablePr] = useState<any | null>(null);
@@ -233,28 +294,39 @@ export default function RequisitionsTab({
         ? new Date(pr.dateRequired).toISOString().split("T")[0]
         : pktDateString(new Date(Date.now() + 7 * 86400000))
     );
-    setPriority((pr.priority as any) || "Normal");
-    setCostCenter(pr.costCenter || "CC-STORE-01");
-    setBudgetCode(pr.budgetCode || "OPEX-2026-STORE");
+    setPriority(pr.priority || "Normal");
+    setFormAttachments(parsePrAttachments(pr.attachments));
+    setAttachmentError("");
+    setSelectedProjectId(pr.projectId || "");
 
-    // Clean notes and restore targetType
+    // Clean notes and restore targetType. The [Target: ...] prefix decides;
+    // projectCode alone only implies a job for legacy rows without a prefix
+    // (it now also carries the optional Reference for store/site targets).
     let rawNotes = pr.notes || "";
     if (rawNotes.includes("[Target: STORE")) {
       setTargetType("store");
       const match = rawNotes.match(/\[Target: STORE - ([^\]]+)\]/);
       if (match) setSelectedStore(match[1]);
       rawNotes = rawNotes.replace(/\[Target: STORE - [^\]]+\]\s*/, "");
-    } else if (rawNotes.includes("[Target: JOB") || pr.projectCode) {
+      setReference(pr.projectCode || "");
+    } else if (rawNotes.includes("[Target: JOB")) {
       setTargetType("job");
       setSelectedJobNumber(pr.projectCode || "");
       rawNotes = rawNotes.replace(/\[Target: JOB - [^\]]+\]\s*/, "");
+      setReference("");
     } else if (rawNotes.includes("[Target: SITE")) {
       setTargetType("site");
-      setSelectedSite(pr.site || "");
+      setSelectedSite(pr.projectId ? "" : pr.site || "");
       rawNotes = rawNotes.replace(/\[Target: SITE - [^\]]+\]\s*/, "");
+      setReference(pr.projectId ? "" : pr.projectCode || "");
+    } else if (pr.projectCode && /^JOB-/.test(pr.projectCode)) {
+      setTargetType("job");
+      setSelectedJobNumber(pr.projectCode);
+      setReference("");
     } else {
       setTargetType("store");
       setSelectedStore(pr.site || "Central Warehouse");
+      setReference(pr.projectCode || "");
     }
     setNotes(rawNotes);
 
@@ -276,11 +348,26 @@ export default function RequisitionsTab({
     setShowCreateModal(true);
   };
 
-  const handleCreatePr = async (e: React.FormEvent) => {
+  type SaveAfter = "close" | "new" | "print" | "view";
+
+  const resetPrForm = () => {
+    setItems([{ productId: "", itemCode: "", description: "", quantity: 10, unit: "pcs" }]);
+    setNotes("");
+    setReference("");
+    setSelectedProjectId("");
+    setFormAttachments([]);
+    setAttachmentError("");
+    setPriority("Normal");
+  };
+
+  const savePr = async (submit: boolean, after: SaveAfter) => {
     if (!canCreatePr) { notify.warning("Missing permission: procurement.pr.create", { title: "Permission Denied" }); return; }
-    e.preventDefault();
+    if (submit && !canSubmitPr) { notify.warning("Missing permission: procurement.pr.submit", { title: "Permission Denied" }); return; }
     setPrSubmitAttempted(true);
-    if (items.some(itemNeedsDetail)) {
+    // Blank spare lines (e.g. from "Add 5 lines") are dropped, not errors.
+    const filledItems = items.filter((i) => i.description.trim() || i.productId);
+    if (filledItems.length === 0) {
+      setFormError("Add at least one item line with a description or catalog product.");
       return;
     }
 
@@ -289,96 +376,143 @@ export default function RequisitionsTab({
 
     try {
       // Determine target destination name
+      const selectedProject = projects.find((p) => p.id === selectedProjectId);
       let resolvedTargetName = "";
       if (targetType === "store") {
         resolvedTargetName = selectedStore === "CUSTOM" ? customStore : selectedStore;
       } else if (targetType === "job") {
         resolvedTargetName = selectedJobNumber === "CUSTOM" ? customJobNumber : selectedJobNumber;
+      } else if (selectedProject) {
+        resolvedTargetName = `${selectedProject.projectNumber} — ${selectedProject.name}`;
       } else {
         resolvedTargetName = selectedSite === "CUSTOM" ? customSite : selectedSite;
       }
 
-      if (editingPr) {
-        const res = await fetch("/api/procurement", {
-          method: "POST",
-          headers: procurementActorHeaders(activeRole || currentRole, currentPersona?.name || activeUser?.name, activeUser?.id),
-          body: JSON.stringify({
-            action: "update_pr",
-            id: editingPr.id,
-            targetType,
-            targetName: resolvedTargetName || undefined,
-            department: department || "Central Warehouse",
-            site: resolvedTargetName || "General Store",
-            dateRequired,
-            priority,
-            costCenter,
-            projectCode: targetType === "job" ? resolvedTargetName : undefined,
-            budgetCode,
-            notes,
-            items,
-          }),
-        });
+      const resolvedDepartment =
+        department === "CUSTOM" ? customDepartment : department || "Central Warehouse";
+      // Reference rides in projectCode for store targets; a project target
+      // carries its project number, a job target its job number.
+      const resolvedProjectCode =
+        targetType === "job"
+          ? resolvedTargetName || undefined
+          : targetType === "site" && selectedProject
+            ? selectedProject.projectNumber
+            : reference.trim() || undefined;
 
-        if (!res.ok) {
-          const err = await res.json();
-          throw new Error(err.error || "Failed to update PR");
-        }
-
-        setShowCreateModal(false);
-        setEditingPr(null);
-        setItems([{ productId: "", itemCode: "", description: "", quantity: 10, unit: "pcs" }]);
-        setNotes("");
-        toast.success(`Draft Requisition ${editingPr.prNumber} updated successfully!`);
-        onRefresh();
-        return;
-      }
+      const payload = {
+        targetType,
+        targetName: resolvedTargetName || undefined,
+        department: resolvedDepartment,
+        site: resolvedTargetName || "General Store",
+        dateRequired,
+        priority,
+        projectCode: resolvedProjectCode,
+        projectId: targetType === "site" && selectedProject ? selectedProject.id : null,
+        notes,
+        attachments: formAttachments,
+        submit,
+        items: filledItems, // Note: no pricing included
+      };
 
       const res = await fetch("/api/procurement", {
         method: "POST",
         headers: procurementActorHeaders(activeRole || currentRole, currentPersona?.name || activeUser?.name, activeUser?.id),
-
-        body: JSON.stringify({
-          action: "create_pr",
-          requestedBy: autoRequisitionerName,
-          targetType,
-          targetName: resolvedTargetName || undefined,
-          department: department || "Central Warehouse",
-          site: resolvedTargetName || "General Store",
-          dateRequired,
-          priority,
-          costCenter,
-          projectCode: targetType === "job" ? resolvedTargetName : undefined,
-          budgetCode,
-          notes,
-          items, // Note: no pricing included
-        }),
+        body: JSON.stringify(
+          editingPr
+            ? { action: "update_pr", id: editingPr.id, ...payload }
+            : { action: "create_pr", requestedBy: autoRequisitionerName, ...payload }
+        ),
       });
 
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.error || "Failed to create PR");
+        throw new Error(err.error || "Failed to save PR");
       }
+      const savedPr = await res.json();
 
-      setShowCreateModal(false);
-      // Reset form
-      setItems([{ productId: "", itemCode: "", description: "", quantity: 10, unit: "pcs" }]);
-      setNotes("");
-      toast.success("Purchase Requisition created successfully!");
+      toast.success(
+        submit
+          ? `Purchase Requisition ${savedPr.prNumber} submitted for approval.`
+          : `Purchase Requisition ${savedPr.prNumber} saved as draft.`,
+        { title: submit ? "PR Submitted" : "PR Saved" }
+      );
       onRefresh();
+
+      if (after === "new") {
+        setEditingPr(null);
+        resetPrForm();
+        setPrSubmitAttempted(false);
+      } else {
+        setShowCreateModal(false);
+        setEditingPr(null);
+        resetPrForm();
+        if (after === "print") setPrintablePr(savedPr);
+        if (after === "view") setSelectedPr(savedPr);
+      }
     } catch (err: any) {
-      setFormError(err.message || "Failed to submit PR");
+      setFormError(err.message || "Failed to save PR");
     } finally {
       setIsSubmitting(false);
     }
   };
 
+  const handleCreatePr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await savePr(false, "close");
+  };
+
+  const handleAttachmentFiles = (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setAttachmentError("");
+    const incoming = Array.from(files);
+    if (formAttachments.length + incoming.length > PR_ATTACHMENT_MAX_FILES) {
+      setAttachmentError(`At most ${PR_ATTACHMENT_MAX_FILES} attachments per requisition.`);
+      return;
+    }
+    for (const file of incoming) {
+      if (!(PR_ATTACHMENT_TYPES as readonly string[]).includes(file.type)) {
+        setAttachmentError(`'${file.name}' must be a JPG, PNG, WebP, or PDF file.`);
+        return;
+      }
+      if (file.size > 1_500_000) {
+        setAttachmentError(`'${file.name}' is too large (max about 1.5 MB per file).`);
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        if (dataUrl.length > PR_ATTACHMENT_MAX_DATA_URL_LENGTH) {
+          setAttachmentError(`'${file.name}' is too large (max about 1.5 MB per file).`);
+          return;
+        }
+        setFormAttachments((prev) => [
+          ...prev,
+          {
+            name: file.name,
+            type: file.type,
+            size: file.size,
+            dataUrl,
+            uploadedBy: autoRequisitionerName,
+            uploadedAt: new Date().toISOString(),
+          },
+        ]);
+      };
+      reader.onerror = () => setAttachmentError(`Could not read '${file.name}'.`);
+      reader.readAsDataURL(file);
+    }
+  };
+
   const handleUpdateStatus = async (
-    status: "submitted" | "approved" | "rejected", // P0-BTN-CREATE-PR
+    status: "submitted" | "approved" | "rejected" | "void",
     reason?: string,
     prOverride?: any
   ) => {
     if (status === "submitted" && !canSubmitPr) {
       toast.warning("Missing permission: procurement.pr.submit", { title: "Permission Denied" });
+      return;
+    }
+    if (status === "void" && !canCreatePr) {
+      toast.warning("Missing permission: procurement.pr.create", { title: "Permission Denied" });
       return;
     }
     if ((status === "approved" || status === "rejected") && !canApprovePr) {
@@ -394,6 +528,7 @@ export default function RequisitionsTab({
         submitted: "submit_pr",
         approved: "approve_pr",
         rejected: "reject_pr",
+        void: "void_pr",
       };
       const action = actionMap[status] || `${status}_pr`;
 
@@ -415,7 +550,9 @@ export default function RequisitionsTab({
       }
 
       toast.success(
-        `Purchase Requisition ${targetPr.prNumber || ""} has been ${status} successfully.`,
+        status === "void"
+          ? `Purchase Requisition ${targetPr.prNumber || ""} has been made void.`
+          : `Purchase Requisition ${targetPr.prNumber || ""} has been ${status} successfully.`,
         { title: `PR ${status.toUpperCase()}` }
       );
 
@@ -424,6 +561,63 @@ export default function RequisitionsTab({
       onRefresh();
     } catch (err: any) {
       toast.error(err.message || "Error updating status", { title: "Update Failed" });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const openPrDetail = (pr: any) => {
+    setDetailTab("details");
+    setMoreMenuOpen(false);
+    setActivityLogs([]);
+    setSelectedPr(pr);
+  };
+
+  const handleDuplicatePr = async (pr: any) => {
+    if (!canCreatePr) {
+      toast.warning("Missing permission: procurement.pr.create", { title: "Permission Denied" });
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const res = await fetch("/api/procurement", {
+        method: "POST",
+        headers: procurementActorHeaders(activeRole || currentRole, currentPersona?.name || activeUser?.name, activeUser?.id),
+        body: JSON.stringify({ action: "duplicate_pr", id: pr.id }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Failed to duplicate PR");
+      }
+      const copy = await res.json();
+      toast.success(`Duplicated as draft ${copy.prNumber}.`, { title: "PR Duplicated" });
+      setSelectedPr(copy);
+      onRefresh();
+    } catch (err: any) {
+      toast.error(err.message || "Error duplicating PR", { title: "Duplicate Failed" });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleSaveAttachments = async (pr: any, attachments: PrAttachment[]) => {
+    setIsSubmitting(true);
+    try {
+      const res = await fetch("/api/procurement", {
+        method: "POST",
+        headers: procurementActorHeaders(activeRole || currentRole, currentPersona?.name || activeUser?.name, activeUser?.id),
+        body: JSON.stringify({ action: "update_pr_attachments", id: pr.id, attachments }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Failed to update attachments");
+      }
+      const updated = await res.json();
+      setSelectedPr((prev: any) => (prev ? { ...prev, attachments: updated.attachments } : prev));
+      toast.success("Attachments updated.", { title: "Attachments" });
+      onRefresh();
+    } catch (err: any) {
+      toast.error(err.message || "Error updating attachments", { title: "Attachments Failed" });
     } finally {
       setIsSubmitting(false);
     }
@@ -587,7 +781,9 @@ export default function RequisitionsTab({
                 { value: "submitted", label: "Submitted (Pending Approval)" },
                 { value: "approved", label: "Approved" },
                 { value: "rejected", label: "Rejected" },
+                { value: "partially_converted", label: "Partially Converted" },
                 { value: "converted_to_po", label: "Converted to PO" },
+                { value: "void", label: "Void" },
               ]}
               placeholder="Status..."
             />
@@ -599,7 +795,9 @@ export default function RequisitionsTab({
               onChange={(val) => setPriorityFilter(val)}
               options={[
                 { value: "all", label: "All Priorities" },
+                { value: "Low", label: "Low" },
                 { value: "Normal", label: "Normal" },
+                { value: "High", label: "High" },
                 { value: "Urgent", label: "Urgent" },
               ]}
               placeholder="Priority..."
@@ -704,7 +902,7 @@ export default function RequisitionsTab({
                         "hover:bg-[#F8FAFC] transition-colors group cursor-pointer",
                         isSelected && "bg-purple-50/50"
                       )}
-                      onClick={() => setSelectedPr(pr)}
+                      onClick={() => openPrDetail(pr)}
                     >
                       <td
                         className="py-3 px-3 text-center"
@@ -772,9 +970,11 @@ export default function RequisitionsTab({
                         <span
                           className={cn(
                             "inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold border uppercase tracking-wider font-mono",
-                            pr.priority === "Urgent"
+                            pr.priority === "Urgent" || pr.priority === "High"
                               ? "bg-amber-50 text-amber-800 border-amber-200"
-                              : "bg-slate-100 text-slate-600 border-slate-200"
+                              : pr.priority === "Low"
+                                ? "bg-slate-50 text-slate-400 border-slate-200"
+                                : "bg-slate-100 text-slate-600 border-slate-200"
                           )}
                         >
                           {pr.priority || "Normal"}
@@ -856,7 +1056,7 @@ export default function RequisitionsTab({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setSelectedPr(pr)}
+                            onClick={() => openPrDetail(pr)}
                             className={CTA_GHOST}
                             title="View details"
                           >
@@ -903,9 +1103,19 @@ export default function RequisitionsTab({
         }
         width="max-w-3xl"
         footer={
-          <div className="flex items-center justify-between w-full">
+          <div className="flex flex-wrap items-center justify-between gap-3 w-full">
             <span className="text-[11px] text-[#71717A]">
-              Items specified: <strong className="text-[#18181B]">{items.length}</strong>
+              Lines: <strong className="text-[#18181B]">{items.length}</strong>
+              {" · "}Items specified:{" "}
+              <strong className="text-[#18181B]">
+                {items.filter((i) => i.description.trim() || i.productId).length}
+              </strong>
+              {" · "}Catalog {items.filter((i) => i.productId).length} / Custom{" "}
+              {items.filter((i) => !i.productId).length}
+              {" · "}Total quantity:{" "}
+              <strong className="text-[#18181B]">
+                {items.reduce((sum, i) => sum + (Number(i.quantity) || 0), 0)}
+              </strong>
             </span>
             <div className="flex items-center gap-2.5">
               <button
@@ -913,25 +1123,68 @@ export default function RequisitionsTab({
                 onClick={() => {
                   setShowCreateModal(false);
                   setEditingPr(null);
+                  setSaveMenuOpen(null);
                 }}
                 className="px-4 py-2 rounded-lg border border-[#D4D4D8] text-xs text-[#71717A] hover:bg-[#F4F4F5] transition"
               >
                 Cancel
               </button>
-              <button
-                type="submit"
-                form="create-pr-form"
-                disabled={isSubmitting}
-                className="px-5 py-2 rounded-lg bg-[#0D7A5F] hover:bg-[#0B6851] text-xs font-bold text-white shadow-2xs transition disabled:opacity-50"
-              >
-                {isSubmitting
-                  ? editingPr
-                    ? "Updating PR..."
-                    : "Submitting PR..."
-                  : editingPr
-                  ? "Update Draft PR"
-                  : "Save Purchase Requisition"}
-              </button>
+              {([
+                { key: "draft" as const, submit: false, label: "Save as Draft", primary: false },
+                { key: "submit" as const, submit: true, label: "Save & Submit", primary: true },
+              ])
+                .filter((b) => !b.submit || canSubmitPr)
+                .map((b) => (
+                  <div key={b.key} className="relative flex">
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => savePr(b.submit, "close")}
+                      className={
+                        b.primary
+                          ? "px-4 py-2 rounded-l-lg bg-[#0D7A5F] hover:bg-[#0B6851] text-xs font-bold text-white shadow-2xs transition disabled:opacity-50"
+                          : "px-4 py-2 rounded-l-lg border border-r-0 border-[#D4D4D8] text-xs font-semibold text-[#3F3F46] hover:bg-[#F4F4F5] transition disabled:opacity-50"
+                      }
+                    >
+                      {isSubmitting ? "Saving..." : b.label}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      aria-label={`${b.label} options`}
+                      onClick={() => setSaveMenuOpen(saveMenuOpen === b.key ? null : b.key)}
+                      className={
+                        b.primary
+                          ? "px-1.5 py-2 rounded-r-lg bg-[#0B6851] hover:bg-[#09573F] text-white transition disabled:opacity-50"
+                          : "px-1.5 py-2 rounded-r-lg border border-[#D4D4D8] text-[#71717A] hover:bg-[#F4F4F5] transition disabled:opacity-50"
+                      }
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </button>
+                    {saveMenuOpen === b.key && (
+                      <div className="absolute bottom-full right-0 mb-1.5 w-44 bg-white border border-[#E4E4E7] rounded-lg shadow-lg py-1 z-20">
+                        {([
+                          ["close", "Save & Close"],
+                          ["new", "Save & New"],
+                          ["print", "Save & Print"],
+                          ["view", "Save & View"],
+                        ] as [SaveAfter, string][]).map(([after, label]) => (
+                          <button
+                            key={after}
+                            type="button"
+                            className="w-full text-left px-3 py-1.5 text-xs text-[#3F3F46] hover:bg-[#F4F4F5]"
+                            onClick={() => {
+                              setSaveMenuOpen(null);
+                              savePr(b.submit, after);
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
             </div>
           </div>
         }
@@ -942,6 +1195,52 @@ export default function RequisitionsTab({
               {formError}
             </div>
           )}
+
+          {/* 0. Document header: number preview, date, reference, requester */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 bg-white border border-[#EDEDED] rounded-xl">
+            <div>
+              <label className="block text-[10px] font-mono text-[#71717A] mb-1">PR Number</label>
+              <div className="font-mono font-bold text-xs text-[#18181B] py-1.5">
+                {editingPr
+                  ? editingPr.prNumber
+                  : nextPrNumberPreview(prs.map((p) => p.prNumber), pktParts().year)}
+              </div>
+              {!editingPr && (
+                <div className="text-[10px] text-[#A1A1AA]">Auto-generated on save</div>
+              )}
+            </div>
+            <div>
+              <label className="block text-[10px] font-mono text-[#71717A] mb-1">Date</label>
+              <div className="font-mono text-xs text-[#18181B] py-1.5">
+                {editingPr
+                  ? new Date(editingPr.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })
+                  : new Date().toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+              </div>
+            </div>
+            <div>
+              <label className="block text-[10px] font-mono text-[#71717A] mb-1">
+                Reference (optional)
+              </label>
+              <input
+                type="text"
+                value={reference}
+                onChange={(e) => setReference(e.target.value)}
+                disabled={targetType === "job" || (targetType === "site" && Boolean(selectedProjectId))}
+                placeholder={
+                  targetType === "job"
+                    ? "Job number is the reference"
+                    : "e.g. site request / BOQ ref"
+                }
+                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-2.5 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none disabled:bg-slate-50 disabled:text-[#A1A1AA]"
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] font-mono text-[#71717A] mb-1">Requested By</label>
+              <div className="text-xs font-semibold text-[#18181B] py-1.5 truncate">
+                {editingPr ? editingPr.requestedBy : autoRequisitionerName}
+              </div>
+            </div>
+          </div>
 
           {/* 1. Requisition Target Selection (Site / Store / Job) */}
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
@@ -1078,18 +1377,28 @@ export default function RequisitionsTab({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-200">
                 <div>
                   <label className="block text-[10px] font-mono text-[#71717A] mb-1">
-                    Select Site Location
+                    Select Project / Client Site
                   </label>
                   <SearchableSelect
-                    value={selectedSite}
-                    onChange={(val) => setSelectedSite(val)}
+                    value={selectedProjectId || selectedSite}
+                    onChange={(val) => {
+                      if (val === "CUSTOM") {
+                        setSelectedProjectId("");
+                        setSelectedSite("CUSTOM");
+                      } else {
+                        setSelectedProjectId(val);
+                        setSelectedSite("");
+                      }
+                    }}
                     options={[
-                      { value: "Packages Mall Site - Lahore", label: "Packages Mall Site - Lahore" },
-                      { value: "Dolmen Mall Site - Karachi", label: "Dolmen Mall Site - Karachi" },
-                      { value: "Emporium Commercial Plant", label: "Emporium Commercial Plant" },
+                      ...projects.map((proj) => ({
+                        value: proj.id,
+                        label: `${proj.projectNumber} — ${proj.name}`,
+                        subLabel: proj.customer?.name || proj.status,
+                      })),
                       { value: "CUSTOM", label: "+ Enter Custom Site..." },
                     ]}
-                    placeholder="Select Site Location"
+                    placeholder="-- Choose Project --"
                   />
                 </div>
                 {selectedSite === "CUSTOM" && (
@@ -1102,7 +1411,7 @@ export default function RequisitionsTab({
                       required
                       value={customSite}
                       onChange={(e) => setCustomSite(e.target.value)}
-                      placeholder="e.g. Centaurus Mall HVAC Chiller Room"
+                      placeholder="Site name / address"
                       className="w-full bg-white border border-[#0D7A5F] rounded-lg px-2.5 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
                     />
                   </div>
@@ -1111,8 +1420,8 @@ export default function RequisitionsTab({
             )}
           </div>
 
-          {/* 2. Dates & Priority */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {/* 2. Dates, Priority & Issue-From Warehouse */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                 Date Required *
@@ -1132,12 +1441,42 @@ export default function RequisitionsTab({
               </label>
               <SearchableSelect
                 value={priority}
-                onChange={(val) => setPriority(val as any)}
+                onChange={(val) => setPriority(val)}
                 options={[
+                  { value: "Low", label: "Low" },
                   { value: "Normal", label: "Normal" },
+                  { value: "High", label: "High" },
                   { value: "Urgent", label: "🚨 Urgent (Field Blocker)", badge: "High Priority" },
                 ]}
               />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-mono text-[#71717A] mb-1">
+                Issue From Warehouse / Store
+              </label>
+              <SearchableSelect
+                value={department}
+                onChange={(val) => setDepartment(val)}
+                options={[
+                  { value: "Central Warehouse", label: "Central Warehouse" },
+                  { value: "Workshop Spares Store", label: "Workshop Spares Store" },
+                  { value: "Regional Spares Depot", label: "Regional Spares Depot" },
+                  { value: "Mobile Van Inventory", label: "Mobile Van Inventory" },
+                  { value: "CUSTOM", label: "+ Enter Custom Store..." },
+                ]}
+                placeholder="Select warehouse / store"
+              />
+              {department === "CUSTOM" && (
+                <input
+                  type="text"
+                  required
+                  value={customDepartment}
+                  onChange={(e) => setCustomDepartment(e.target.value)}
+                  placeholder="Custom store name"
+                  className="mt-1.5 w-full bg-white border border-[#0D7A5F] rounded-lg px-2.5 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
+                />
+              )}
             </div>
           </div>
 
@@ -1152,13 +1491,33 @@ export default function RequisitionsTab({
                   Specification only — pricing will be assigned during PO issuance
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={handleAddItem}
-                className="inline-flex items-center gap-1 text-[11px] text-[#0D7A5F] hover:text-[#0A624C] font-semibold"
-              >
-                <Plus className="w-3.5 h-3.5" /> Add Another Item
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={handleAddItem}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#0D7A5F] hover:text-[#0A624C] font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add line
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setItems([
+                      ...items,
+                      ...Array.from({ length: 5 }, () => ({
+                        productId: "",
+                        itemCode: "",
+                        description: "",
+                        quantity: 1,
+                        unit: "unit",
+                      })),
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 text-[11px] text-[#0D7A5F] hover:text-[#0A624C] font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add 5 lines
+                </button>
+              </div>
             </div>
 
             <div className="space-y-2.5">
@@ -1280,8 +1639,59 @@ export default function RequisitionsTab({
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               className="w-full bg-white border border-[#D4D4D8] rounded-lg p-2.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
-              placeholder="Enter notes..."
+              placeholder="Justification, site contact, delivery instructions..."
             />
+          </div>
+
+          {/* 5. Attachments */}
+          <div className="pt-1">
+            <label className="block text-[11px] font-mono text-[#71717A] mb-1">
+              Attachments (JPG / PNG / WebP / PDF, max about 1.5 MB each)
+            </label>
+            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed border-[#D4D4D8] text-xs font-semibold text-[#3F3F46] hover:bg-[#F4F4F5] cursor-pointer transition">
+              <Paperclip className="w-3.5 h-3.5 text-[#0D7A5F]" />
+              Upload files
+              <input
+                type="file"
+                multiple
+                accept="image/jpeg,image/png,image/webp,application/pdf"
+                className="hidden"
+                onChange={(e) => {
+                  handleAttachmentFiles(e.target.files);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+            {attachmentError && (
+              <div className="mt-1.5 text-[11px] text-rose-700">{attachmentError}</div>
+            )}
+            {formAttachments.length > 0 && (
+              <ul className="mt-2 space-y-1">
+                {formAttachments.map((a, idx) => (
+                  <li
+                    key={`${a.name}-${idx}`}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#F8FAFC] border border-[#EDEDED] rounded-lg text-xs"
+                  >
+                    <span className="truncate text-[#18181B]">
+                      {a.name}
+                      <span className="text-[#A1A1AA] font-mono text-[10px] ml-2">
+                        {Math.max(1, Math.round(a.size / 1024))} KB
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${a.name}`}
+                      onClick={() =>
+                        setFormAttachments(formAttachments.filter((_, i) => i !== idx))
+                      }
+                      className="text-rose-600 hover:text-rose-700 shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </form>
       </SideDrawer>
@@ -1514,12 +1924,15 @@ export default function RequisitionsTab({
                 {selectedPr.prNumber}
               </span>
               <ProcurementStatusBadge status={selectedPr.status} />
+              <span className="text-[10px] font-mono font-bold uppercase text-[#71717A]">
+                {selectedPr.priority || "Normal"} priority
+              </span>
             </div>
           }
-          subtitle={`Raised by ${selectedPr.requestedBy} · ${formatDateTime(selectedPr.createdAt)}`}
-          width="max-w-xl"
+          subtitle={`Raised by ${selectedPr.requestedBy} · ${formatDateTime(selectedPr.createdAt)}${selectedPr.dateRequired ? ` · Required by ${new Date(selectedPr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}` : ""}`}
+          width="max-w-3xl"
           footer={
-            <>
+            <div className="flex flex-wrap items-center gap-2 w-full">
               <button
                 type="button"
                 onClick={() => setSelectedPr(null)}
@@ -1527,23 +1940,16 @@ export default function RequisitionsTab({
               >
                 Close
               </button>
-              <button
-                type="button"
-                onClick={() => setPrintablePr(selectedPr)}
-                className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
-              >
-                <Printer className="w-3.5 h-3.5" /> Print / PDF
-              </button>
-              {selectedPr.status === "draft" && canCreatePr && (
+              {canEditPr(selectedPr.status) && canCreatePr && (
                 <button
                   type="button"
                   onClick={() => handleOpenEditModal(selectedPr)}
                   className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1.5 transition shadow-2xs"
                 >
-                  <Edit3 className="w-3.5 h-3.5 text-slate-600" /> Edit Draft
+                  <Edit3 className="w-3.5 h-3.5 text-slate-600" /> Edit
                 </button>
               )}
-              {selectedPr.status === "draft" && canSubmitPr && (
+              {(selectedPr.status === "draft" || selectedPr.status === "rejected") && canSubmitPr && (
                 <button
                   type="button"
                   onClick={() => handleUpdateStatus("submitted")}
@@ -1573,9 +1979,9 @@ export default function RequisitionsTab({
                   </button>
                 </>
               )}
-              {selectedPr.status === "approved" && (
+              {(selectedPr.status === "approved" || selectedPr.status === "partially_converted") && (
                 <>
-                  {onNavigateToRfq && (
+                  {onNavigateToRfq && canManageRfq && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1600,98 +2006,542 @@ export default function RequisitionsTab({
                   )}
                 </>
               )}
-            </>
+              <a
+                href={`mailto:?subject=${encodeURIComponent(`Purchase Requisition ${selectedPr.prNumber}`)}&body=${encodeURIComponent(
+                  `Purchase Requisition ${selectedPr.prNumber}\nStatus: ${selectedPr.status}\nRequested by: ${selectedPr.requestedBy}\nTarget: ${selectedPr.site || "—"}\nRequired by: ${selectedPr.dateRequired ? new Date(selectedPr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" }) : "—"}\nItems:\n${(selectedPr.items || []).map((it: any) => `- ${it.description} × ${it.quantity} ${it.unit || ""}`).join("\n")}`
+                )}`}
+                className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+              >
+                <Mail className="w-3.5 h-3.5" /> Send Email
+              </a>
+              <button
+                type="button"
+                onClick={() => setPrintablePr(selectedPr)}
+                className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" /> Download
+              </button>
+              <button
+                type="button"
+                onClick={() => setPrintablePr(selectedPr)}
+                className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+              >
+                <Printer className="w-3.5 h-3.5" /> Print
+              </button>
+              <div className="relative ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setMoreMenuOpen(!moreMenuOpen)}
+                  className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
+                >
+                  More <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+                {moreMenuOpen && (
+                  <div className="absolute bottom-full right-0 mb-1.5 w-48 bg-white border border-[#E4E4E7] rounded-lg shadow-lg py-1 z-20">
+                    {canDuplicatePr(selectedPr.status) && canCreatePr && (
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        className="w-full text-left px-3 py-1.5 text-xs text-[#3F3F46] hover:bg-[#F4F4F5] inline-flex items-center gap-2"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          handleDuplicatePr(selectedPr);
+                        }}
+                      >
+                        <Copy className="w-3.5 h-3.5" /> Duplicate
+                      </button>
+                    )}
+                    {canVoidPr(selectedPr.status) && canCreatePr && (
+                      <button
+                        type="button"
+                        disabled={isSubmitting}
+                        className="w-full text-left px-3 py-1.5 text-xs text-rose-700 hover:bg-rose-50 inline-flex items-center gap-2"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          setShowVoidConfirm(true);
+                        }}
+                      >
+                        <Ban className="w-3.5 h-3.5" /> Make Void
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-xs text-[#3F3F46] hover:bg-[#F4F4F5] inline-flex items-center gap-2"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setPrintablePr(selectedPr);
+                      }}
+                    >
+                      <Download className="w-3.5 h-3.5" /> Download
+                    </button>
+                    <button
+                      type="button"
+                      className="w-full text-left px-3 py-1.5 text-xs text-[#3F3F46] hover:bg-[#F4F4F5] inline-flex items-center gap-2"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setPrintablePr(selectedPr);
+                      }}
+                    >
+                      <Printer className="w-3.5 h-3.5" /> Print
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
           }
         >
-              {/* Metadata Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3 bg-[#F8FAFC] rounded-xl border border-[#EDEDED] text-xs">
-                <div>
-                  <span className="block text-[10px] font-mono text-[#71717A]">Department</span>
-                  <span className="font-semibold text-[#18181B]">{selectedPr.department}</span>
-                </div>
-                <div>
-                  <span className="block text-[10px] font-mono text-[#71717A]">Site / Target</span>
-                  <span className="font-semibold text-[#18181B]">{selectedPr.site || "Central Store"}</span>
-                </div>
-                <div>
-                  <span className="block text-[10px] font-mono text-[#71717A]">Date Required</span>
-                  <span className="font-semibold text-[#18181B] font-mono">
-                    {selectedPr.dateRequired ? new Date(selectedPr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" }) : "Flexible"}
-                  </span>
-                </div>
-                <div>
-                  <span className="block text-[10px] font-mono text-[#71717A]">Cost Center</span>
-                  <span className="font-semibold text-[#18181B] font-mono">{selectedPr.costCenter || "—"}</span>
-                </div>
-              </div>
+          <div className="space-y-4">
+            {/* Detail tabs */}
+            <div className="flex items-center gap-1 border-b border-[#EDEDED]">
+              {([
+                ["details", "Details"],
+                ["activity", "Activity Logs"],
+                ["references", "References"],
+                ["attachments", `Attachments (${parsePrAttachments(selectedPr.attachments).length})`],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setDetailTab(key)}
+                  className={cn(
+                    "px-3 py-2 text-xs whitespace-nowrap border-b-2 -mb-px transition-all font-medium",
+                    detailTab === key
+                      ? "border-[#0D7A5F] text-[#0D7A5F] font-bold"
+                      : "border-transparent text-slate-600 hover:text-slate-900"
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
 
-              {/* Items List (NO PRICING) */}
-              <div className="space-y-2">
-                <span className="text-xs font-bold text-[#18181B]">
-                  Itemized Material Specifications ({selectedPr.items?.length || 0})
-                </span>
-                <div className="border border-[#EDEDED] rounded-xl overflow-hidden">
-                  <table className="w-full text-left text-xs">
-                    <thead className="bg-[#F8FAFC] text-[#71717A] font-mono text-[10px] uppercase border-b border-[#EDEDED]">
-                      <tr>
-                        <th className="py-2 px-3">Item Description</th>
-                        <th className="py-2 px-3 text-right">Quantity Required</th>
-                        <th className="py-2 px-3 text-center">Unit</th>
-                        <th className="py-2 px-3 text-right">PO Conversion Status</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#EDEDED] text-[#18181B]">
-                      {selectedPr.items?.map((it: any) => (
-                        <tr key={it.id}>
-                          <td className="py-2.5 px-3">
-                            <div className="font-semibold text-[#18181B]">{it.description}</div>
-                            {it.itemCode && (
-                              <span className="text-[10px] font-mono text-[#A1A1AA]">
-                                SKU: {it.itemCode}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono font-bold">
-                            {it.quantity}
-                          </td>
-                          <td className="py-2.5 px-3 text-center font-mono text-[#71717A]">
-                            {it.unit}
-                          </td>
-                          <td className="py-2.5 px-3 text-right font-mono text-[11px]">
-                            {it.convertedQuantity > 0 ? (
-                              <span className="text-emerald-700 font-bold">
-                                {it.convertedQuantity} ordered
-                              </span>
-                            ) : (
-                              <span className="text-[#A1A1AA]">Pending PO</span>
-                            )}
-                          </td>
+            {detailTab === "details" && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="p-3 bg-[#F8FAFC] rounded-xl border border-[#EDEDED] text-xs space-y-1">
+                    <span className="block text-[10px] font-mono uppercase font-bold text-[#71717A]">
+                      Requisition Origin & Department
+                    </span>
+                    <div className="font-bold text-[#18181B]">{selectedPr.requestedBy}</div>
+                    <div className="text-[#71717A]">
+                      Target: <strong className="text-[#18181B]">{selectedPr.site || "—"}</strong>
+                    </div>
+                    <div className="text-[#71717A]">
+                      Issue From: <strong className="text-[#18181B]">{selectedPr.department || "—"}</strong>
+                    </div>
+                    {selectedPr.projectCode && (
+                      <div className="text-[#71717A]">
+                        Reference: <strong className="text-[#18181B] font-mono">{selectedPr.projectCode}</strong>
+                      </div>
+                    )}
+                  </div>
+                  <div className="p-3 bg-[#F8FAFC] rounded-xl border border-[#EDEDED] text-xs space-y-1">
+                    <span className="block text-[10px] font-mono uppercase font-bold text-[#71717A]">
+                      Operational Justification & Schedule
+                    </span>
+                    <div className="text-[#71717A]">
+                      Required By:{" "}
+                      <strong className="text-[#18181B] font-mono">
+                        {selectedPr.dateRequired
+                          ? new Date(selectedPr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })
+                          : "—"}
+                      </strong>
+                    </div>
+                    <div className="text-[#71717A]">
+                      Delivery Place: <strong className="text-[#18181B]">{selectedPr.site || "—"}</strong>
+                    </div>
+                    <div className="text-[#71717A]">
+                      Notes: <span className="text-[#18181B]">{selectedPr.notes || "—"}</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <span className="text-xs font-bold text-[#18181B]">
+                    Itemized Material Specifications ({selectedPr.items?.length || 0})
+                  </span>
+                  <div className="border border-[#EDEDED] rounded-xl overflow-hidden">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#F8FAFC] text-[#71717A] font-mono text-[10px] uppercase border-b border-[#EDEDED]">
+                        <tr>
+                          <th className="py-2 px-3">#</th>
+                          <th className="py-2 px-3">Item Specification / Description</th>
+                          <th className="py-2 px-3">Delivery Site</th>
+                          <th className="py-2 px-3 text-right">Requested Qty</th>
+                          <th className="py-2 px-3 text-right">Est. Unit Rate</th>
+                          <th className="py-2 px-3 text-right">Est. Total</th>
+                          <th className="py-2 px-3 text-right">PO Conversion</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                      </thead>
+                      <tbody className="divide-y divide-[#EDEDED] text-[#18181B]">
+                        {selectedPr.items?.map((it: any, idx: number) => (
+                          <tr key={it.id}>
+                            <td className="py-2.5 px-3 font-mono text-[#A1A1AA]">{idx + 1}</td>
+                            <td className="py-2.5 px-3">
+                              <div className="font-semibold text-[#18181B]">{it.description}</div>
+                              {it.itemCode && (
+                                <span className="text-[10px] font-mono text-[#A1A1AA]">
+                                  Part #: {it.itemCode}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-[#71717A]">{selectedPr.site || "—"}</td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold">
+                              {it.quantity} {it.unit}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-[#71717A]">
+                              {it.estimatedPrice > 0 ? formatCurrency(it.estimatedPrice) : "—"}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono font-bold">
+                              {it.estimatedPrice > 0
+                                ? formatCurrency(it.estimatedPrice * it.quantity)
+                                : "—"}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-[11px]">
+                              {it.convertedQuantity > 0 ? (
+                                <span className="text-emerald-700 font-bold">
+                                  {it.convertedQuantity} ordered
+                                </span>
+                              ) : (
+                                <span className="text-[#A1A1AA]">Pending PO</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="bg-[#F8FAFC] border-t border-[#EDEDED] font-bold text-[#18181B]">
+                          <td className="py-2.5 px-3" colSpan={3}>
+                            Total Quantity
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono">
+                            {(selectedPr.items || []).reduce(
+                              (sum: number, it: any) => sum + (Number(it.quantity) || 0),
+                              0
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3" colSpan={3} />
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                  <p className="text-[10px] text-[#A1A1AA]">
+                    Specification only — pricing is assigned at PO stage.
+                  </p>
                 </div>
+
+                <div className="p-3 bg-[#F8FAFC] rounded-xl border border-[#EDEDED] text-[11px] text-[#71717A] space-y-1">
+                  <span className="font-bold text-[#18181B] uppercase tracking-wide block text-[10px]">
+                    Procurement & Audit Guidelines
+                  </span>
+                  <p>• Purchase Requisitions require verification against current inventory balances prior to RFQ or PO issuance.</p>
+                  <p>• Once approved, this requisition authorizes the procurement team to initiate commercial vendor negotiations.</p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-6 pt-4 border-t border-[#EDEDED] text-center text-xs">
+                  <div>
+                    <div className="border-b border-[#D4D4D8] pb-1 mb-1 font-mono font-semibold text-[#18181B]">
+                      {selectedPr.requestedBy}
+                    </div>
+                    <span className="text-[10px] font-bold text-[#71717A] uppercase">Requested By</span>
+                  </div>
+                  <div>
+                    <div className="border-b border-[#D4D4D8] pb-1 mb-1 font-mono font-semibold text-[#18181B]">
+                      {["approved", "partially_converted", "converted_to_po"].includes(selectedPr.status)
+                        ? selectedPr.approvedBy || "Approved"
+                        : selectedPr.status === "rejected"
+                          ? selectedPr.rejectedBy || "Rejected"
+                          : "Pending Approval"}
+                    </div>
+                    <span className="text-[10px] font-bold text-[#71717A] uppercase">Approved By</span>
+                  </div>
+                  <div>
+                    <div className="border-b border-[#D4D4D8] pb-1 mb-1 font-mono text-[#A1A1AA]">&nbsp;</div>
+                    <span className="text-[10px] font-bold text-[#71717A] uppercase">Procurement</span>
+                  </div>
+                </div>
+
+                {selectedPr.rejectionReason && (
+                  <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800">
+                    <span className="block text-[10px] font-mono text-rose-600 mb-1">
+                      Rejection Reason:
+                    </span>
+                    <p>{selectedPr.rejectionReason}</p>
+                  </div>
+                )}
               </div>
+            )}
 
-              {selectedPr.notes && (
-                <div className="p-3 bg-[#F8FAFC] border border-[#EDEDED] rounded-xl text-xs">
-                  <span className="block text-[10px] font-mono text-[#71717A] mb-1">
-                    Requester Notes & Routing:
-                  </span>
-                  <p className="text-[#18181B]">{selectedPr.notes}</p>
-                </div>
-              )}
+            {detailTab === "activity" && (
+              <div className="space-y-2">
+                {activityLoading ? (
+                  <p className="text-xs text-[#71717A] py-6 text-center">Loading activity…</p>
+                ) : activityLogs.length === 0 ? (
+                  <ProcurementEmptyState
+                    title="No activity recorded yet"
+                    description="Actions on this requisition (saved, submitted, approved, voided, duplicated) will appear here."
+                  />
+                ) : (
+                  <ul className="space-y-0">
+                    {activityLogs.map((log) => (
+                      <li key={log.id} className="flex gap-3 py-2.5 border-b border-[#F4F4F5] last:border-0">
+                        <History className="w-3.5 h-3.5 text-[#0D7A5F] mt-0.5 shrink-0" />
+                        <div className="text-xs">
+                          <div className="text-[#18181B]">{log.action}</div>
+                          <div className="text-[10px] text-[#A1A1AA] font-mono mt-0.5">
+                            {formatDateTime(log.createdAt)} · {log.actorName}
+                            {log.actorRole ? ` (${log.actorRole})` : ""}
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
 
-              {selectedPr.rejectionReason && (
-                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800">
-                  <span className="block text-[10px] font-mono text-rose-600 mb-1">
-                    Rejection Reason:
-                  </span>
-                  <p>{selectedPr.rejectionReason}</p>
-                </div>
-              )}
+            {detailTab === "references" && (
+              <div className="space-y-3">
+                {(() => {
+                  const pos = selectedPr.purchaseOrders || [];
+                  const rfqs = (selectedPr.rfqLinks || []).map((l: any) => l.rfq).filter(Boolean);
+                  const grns = pos.flatMap((po: any) => po.goodsReceipts || []);
+                  const bills = pos.flatMap((po: any) => po.supplierInvoices || []);
+                  if (pos.length === 0 && rfqs.length === 0) {
+                    return (
+                      <ProcurementEmptyState
+                        title="No linked documents yet"
+                        description="Purchase orders, RFQs, goods receipts, and supplier bills created from this requisition will appear here."
+                      />
+                    );
+                  }
+                  return (
+                    <>
+                      {rfqs.length > 0 && (
+                        <div>
+                          <span className="text-[10px] font-mono uppercase font-bold text-[#71717A]">RFQs</span>
+                          <ul className="mt-1.5 space-y-1">
+                            {rfqs.map((rfq: any) => (
+                              <li key={rfq.id} className="flex items-center justify-between px-3 py-2 bg-[#F8FAFC] border border-[#EDEDED] rounded-lg text-xs">
+                                <span className="inline-flex items-center gap-2">
+                                  <Link2 className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                                  <span className="font-mono font-bold">{rfq.rfqNumber}</span>
+                                  <span className="text-[#71717A] truncate">{rfq.title}</span>
+                                </span>
+                                <ProcurementStatusBadge status={rfq.status} />
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {pos.length > 0 && (
+                        <div>
+                          <span className="text-[10px] font-mono uppercase font-bold text-[#71717A]">Purchase Orders</span>
+                          <ul className="mt-1.5 space-y-1">
+                            {pos.map((po: any) => (
+                              <li key={po.id} className="flex items-center justify-between px-3 py-2 bg-[#F8FAFC] border border-[#EDEDED] rounded-lg text-xs">
+                                <span className="inline-flex items-center gap-2">
+                                  <Link2 className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                                  <span className="font-mono font-bold">{po.poNumber}</span>
+                                  {po.totalAmount != null && (
+                                    <span className="text-[#71717A] font-mono">{formatCurrency(po.totalAmount)}</span>
+                                  )}
+                                </span>
+                                <ProcurementStatusBadge status={po.status} />
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {grns.length > 0 && (
+                        <div>
+                          <span className="text-[10px] font-mono uppercase font-bold text-[#71717A]">Goods Receipts</span>
+                          <ul className="mt-1.5 space-y-1">
+                            {grns.map((grn: any) => (
+                              <li key={grn.id} className="flex items-center justify-between px-3 py-2 bg-[#F8FAFC] border border-[#EDEDED] rounded-lg text-xs">
+                                <span className="inline-flex items-center gap-2">
+                                  <Link2 className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                                  <span className="font-mono font-bold">{grn.grnNumber}</span>
+                                  <span className="text-[#71717A] font-mono text-[10px]">
+                                    {grn.receivedDate ? formatDateTime(grn.receivedDate) : ""}
+                                  </span>
+                                </span>
+                                <ProcurementStatusBadge status={grn.status} />
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {bills.length > 0 && (
+                        <div>
+                          <span className="text-[10px] font-mono uppercase font-bold text-[#71717A]">Supplier Bills</span>
+                          <ul className="mt-1.5 space-y-1">
+                            {bills.map((bill: any) => (
+                              <li key={bill.id} className="flex items-center justify-between px-3 py-2 bg-[#F8FAFC] border border-[#EDEDED] rounded-lg text-xs">
+                                <span className="inline-flex items-center gap-2">
+                                  <Link2 className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                                  <span className="font-mono font-bold">{bill.invoiceNumber}</span>
+                                </span>
+                                <ProcurementStatusBadge status={bill.matchStatus} />
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
+            {detailTab === "attachments" && (
+              <div className="space-y-3">
+                {parsePrAttachments(selectedPr.attachments).length === 0 ? (
+                  <ProcurementEmptyState
+                    title="No attachments"
+                    description="Specifications, drawings, or site photos attached to this requisition will appear here."
+                  />
+                ) : (
+                  <ul className="space-y-1.5">
+                    {parsePrAttachments(selectedPr.attachments).map((a, idx) => (
+                      <li
+                        key={`${a.name}-${idx}`}
+                        className="flex items-center justify-between gap-2 px-3 py-2 bg-[#F8FAFC] border border-[#EDEDED] rounded-lg text-xs"
+                      >
+                        <span className="truncate text-[#18181B]">
+                          {a.name}
+                          <span className="text-[#A1A1AA] font-mono text-[10px] ml-2">
+                            {Math.max(1, Math.round((a.size || 0) / 1024))} KB
+                            {a.uploadedBy ? ` · ${a.uploadedBy}` : ""}
+                          </span>
+                        </span>
+                        <span className="flex items-center gap-2 shrink-0">
+                          <a
+                            href={a.dataUrl}
+                            download={a.name}
+                            className="inline-flex items-center gap-1 text-[#0D7A5F] font-semibold hover:underline"
+                          >
+                            <Download className="w-3.5 h-3.5" /> Download
+                          </a>
+                          {(canCreatePr || canApprovePr) && selectedPr.status !== "void" && (
+                            <button
+                              type="button"
+                              aria-label={`Remove ${a.name}`}
+                              disabled={isSubmitting}
+                              onClick={() =>
+                                handleSaveAttachments(
+                                  selectedPr,
+                                  parsePrAttachments(selectedPr.attachments).filter((_, i) => i !== idx)
+                                )
+                              }
+                              className="text-rose-600 hover:text-rose-700"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {(canCreatePr || canApprovePr) && selectedPr.status !== "void" && (
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed border-[#D4D4D8] text-xs font-semibold text-[#3F3F46] hover:bg-[#F4F4F5] cursor-pointer transition">
+                    <Paperclip className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                    Upload files
+                    <input
+                      type="file"
+                      multiple
+                      accept="image/jpeg,image/png,image/webp,application/pdf"
+                      className="hidden"
+                      onChange={(e) => {
+                        const files = e.target.files;
+                        e.target.value = "";
+                        if (!files || files.length === 0) return;
+                        const existing = parsePrAttachments(selectedPr.attachments);
+                        const incoming = Array.from(files);
+                        if (existing.length + incoming.length > PR_ATTACHMENT_MAX_FILES) {
+                          toast.error(`At most ${PR_ATTACHMENT_MAX_FILES} attachments per requisition.`);
+                          return;
+                        }
+                        const collected: PrAttachment[] = [];
+                        let pending = incoming.length;
+                        for (const file of incoming) {
+                          if (!(PR_ATTACHMENT_TYPES as readonly string[]).includes(file.type)) {
+                            toast.error(`'${file.name}' must be a JPG, PNG, WebP, or PDF file.`);
+                            return;
+                          }
+                          if (file.size > 1_500_000) {
+                            toast.error(`'${file.name}' is too large (max about 1.5 MB per file).`);
+                            return;
+                          }
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            collected.push({
+                              name: file.name,
+                              type: file.type,
+                              size: file.size,
+                              dataUrl: String(reader.result || ""),
+                              uploadedBy: autoRequisitionerName,
+                              uploadedAt: new Date().toISOString(),
+                            });
+                            pending -= 1;
+                            if (pending === 0) {
+                              handleSaveAttachments(selectedPr, [...existing, ...collected]);
+                            }
+                          };
+                          reader.onerror = () => toast.error(`Could not read '${file.name}'.`);
+                          reader.readAsDataURL(file);
+                        }
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
+            )}
+          </div>
         </SideDrawer>
       )}
+
+      {/* Void confirmation */}
+      <SideDrawer
+        isOpen={showVoidConfirm && !!selectedPr}
+        onClose={() => setShowVoidConfirm(false)}
+        title={
+          <div className="flex items-center gap-2 text-rose-600">
+            <Ban className="w-4 h-4" />
+            <span className="font-bold text-sm">Make Requisition Void</span>
+          </div>
+        }
+        subtitle={selectedPr ? `${selectedPr.prNumber} will be withdrawn and can no longer be submitted or approved.` : ""}
+        width="max-w-md"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <button
+              type="button"
+              onClick={() => setShowVoidConfirm(false)}
+              className="px-3 py-1.5 rounded-lg border border-[#D4D4D8] text-xs text-[#71717A] hover:bg-[#F4F4F5]"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isSubmitting}
+              onClick={async () => {
+                setShowVoidConfirm(false);
+                await handleUpdateStatus("void");
+              }}
+              className="px-4 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white shadow disabled:opacity-50"
+            >
+              Make Void
+            </button>
+          </div>
+        }
+      >
+        <p className="text-xs text-[#71717A] pt-2">
+          The requisition stays on record as void with its full activity trail. Use Duplicate
+          first if you need a fresh draft with the same items.
+        </p>
+      </SideDrawer>
 
       <SideDrawer
         isOpen={showRejectModal}
