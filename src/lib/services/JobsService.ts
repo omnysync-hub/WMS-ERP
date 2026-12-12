@@ -27,7 +27,9 @@ import {
   canChangeTechnician,
   isPreStartStatus,
   isJobCompleted,
+  isJobClearanceEligible,
   isReassignableStatus,
+  jobStageLabel,
 } from "../jobStatus";
 
 /** Interactive transaction options: remote Postgres (Vercel) needs more than Prisma's 5s default. */
@@ -3252,6 +3254,37 @@ export class JobsService {
    * hisaab). Throws a coded STOCK_NOT_RETURNED error — apiErrorResponse maps
    * the code to HTTP 400 (same pattern as LATE_CLAIM_UNAPPROVED).
    */
+  /** Shared wording for the stage block (service throw + route responses). */
+  static jobNotCompletedForClearanceMessage(job: { jobNumber: string; status?: string | null }): string {
+    return (
+      `Expense clearance is not open for Job ${job.jobNumber}: the job is ${jobStageLabel(job.status)}. ` +
+      `Only completed/closed jobs come for clearance (client rule 2026-12-12) — this job's claims ` +
+      `can be cleared once the job is completed. Daily food/petrol claims without a job are unaffected.`
+    );
+  }
+
+  /**
+   * Stage gate used by every claim-clearance path (clearExpense,
+   * clearJobExpenses; POST /api/hisaab enforces the same completion rule
+   * itself). Client rule 2026-12-12: only Closed / partially-complete
+   * (post-completion stage) jobs come for clearance; in-progress and
+   * other-stage jobs do not. Throws coded JOB_NOT_COMPLETED_FOR_CLEARANCE
+   * — apiErrorResponse maps the code to HTTP 400, mirroring
+   * STOCK_NOT_RETURNED. Unallocated claims (jobId NULL) never reach here.
+   */
+  static assertJobEligibleForClearance(job: {
+    jobNumber: string;
+    status?: string | null;
+    finalizedAt?: unknown;
+    verifiedAt?: unknown;
+  }) {
+    if (!isJobClearanceEligible(job)) {
+      const err: any = new Error(this.jobNotCompletedForClearanceMessage(job));
+      err.code = "JOB_NOT_COMPLETED_FOR_CLEARANCE";
+      throw err;
+    }
+  }
+
   static async assertJobStockReturnedForClearance(job: { id: string; jobNumber: string }) {
     const clearance = await this.getJobStockClearance(job.id);
     if (clearance.blocked) {
@@ -3285,14 +3318,15 @@ export class JobsService {
       ? await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } })
       : null;
     if (jobId && !job) throw new Error("Job not found");
-    // Client instruction 2026-12-08 (batch item 3/5): expense claims on a
-    // job that is still in progress MUST be payable from the disbursement
-    // screen — technicians cannot wait for job completion to be reimbursed.
-    // The completion gate that used to throw here is removed. The gates
-    // that remain are the ones with a money/stock reason: unreturned stock
-    // (STOCK_NOT_RETURNED, below) and unapproved late adjustments
-    // (LATE_CLAIM_UNAPPROVED). Final hisaab settlement keeps its own
-    // completion gate in POST /api/hisaab — that flow is untouched.
+    // Client rule 2026-12-12 (reversing the 2026-12-08 instruction that
+    // made in-progress-job claims payable): only Closed / partially-
+    // complete jobs come for clearance — claims on a job still in
+    // progress or any other pre-completion stage wait until the job
+    // completes. Coded JOB_NOT_COMPLETED_FOR_CLEARANCE → HTTP 400.
+    // Daily unallocated claims (jobId NULL, auto food/petrol) have no
+    // job and stay clearable. Final hisaab settlement enforces the same
+    // completion rule in POST /api/hisaab.
+    if (job) this.assertJobEligibleForClearance(job);
     // Client rule 2026-12-02: a job's claims cannot be cleared while the
     // technician still holds unaccounted leftover stock from that job
     // (issued − used − acknowledged-returned − misplaced > 0 on any
@@ -3485,9 +3519,9 @@ export class JobsService {
   ) {
     const job = await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } });
     if (!job) throw new Error("Job not found");
-    // Completion gate removed 2026-12-09 — same client instruction as
-    // clearExpense above (batch items 3/5): claims on in-progress jobs
-    // are payable. The leftover-stock gate below still applies.
+    // Client rule 2026-12-12 — same stage gate as clearExpense above:
+    // only completed/closed jobs come for clearance.
+    this.assertJobEligibleForClearance(job);
     // Client rule 2026-12-02: same leftover-stock gate as clearExpense.
     await this.assertJobStockReturnedForClearance(job);
 

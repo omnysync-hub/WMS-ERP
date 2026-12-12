@@ -18,7 +18,7 @@ import {
   parseCommissionRates,
   type CommissionRates,
 } from "@/lib/services/CommissionCalculator";
-import { isJobCompleted } from "@/lib/jobStatus";
+import { isJobClearanceEligible, isJobCompleted } from "@/lib/jobStatus";
 
 /**
  * AutoExpenseService — client batch 2026-11-30, items 2 & 3.
@@ -99,6 +99,18 @@ function parseAmount(value: unknown): number {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
+/**
+ * Auto fuel amount for one bike+day: distance × per-km rate, rounded to
+ * paisa. Returns 0 when the rate is unset (auto fuel OFF by design until
+ * the client sets petrol_rate_per_km in Settings → Auto Expenses) or the
+ * distance is missing/non-positive. Exported for the logic tests.
+ */
+export function computePetrolAmount(km: number | null | undefined, petrolPerKm: number): number {
+  if (km == null || !Number.isFinite(km) || km <= 0) return 0;
+  if (!Number.isFinite(petrolPerKm) || petrolPerKm <= 0) return 0;
+  return Math.round(km * petrolPerKm * 100) / 100;
+}
+
 export async function getAutoExpenseSettings(): Promise<AutoExpenseSettings> {
   try {
     const rows = await prisma.appSetting.findMany({
@@ -163,9 +175,32 @@ async function eligibleJobsForDay(technicianId: string, dateStr: string) {
         },
       ],
     },
-    select: { id: true, jobNumber: true },
+    select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true },
     orderBy: { createdAt: "asc" },
   });
+}
+
+/**
+ * Pure allocation plan for one auto food/petrol amount: split evenly
+ * across the given job ids (extra cents to the earliest jobs), or one
+ * unallocated entry (jobId null, full amount) when there are no jobs.
+ * Returns [] when the amount cannot give every job at least one cent —
+ * the caller then removes the pending rows rather than posting a
+ * zero-value claim. Exported for the logic tests.
+ */
+export function planAutoAllocation(
+  amountCents: number,
+  jobIds: string[]
+): Array<{ jobId: string | null; amount: number }> {
+  if (amountCents <= 0) return [];
+  if (jobIds.length === 0) return [{ jobId: null, amount: amountCents / 100 }];
+  if (amountCents < jobIds.length) return [];
+  const baseCents = Math.floor(amountCents / jobIds.length);
+  const extraCents = amountCents % jobIds.length;
+  return jobIds.map((jobId, index) => ({
+    jobId,
+    amount: (baseCents + (index < extraCents ? 1 : 0)) / 100,
+  }));
 }
 
 /**
@@ -192,10 +227,23 @@ async function reconcileAutoClaims(opts: {
   if (locked) return { created: 0, updated: 0, removed: 0, locked: true };
 
   const amountCents = Math.round(opts.amount * 100);
+  // Client rule 2026-12-12: only completed/closed jobs come for
+  // clearance, so a DAILY auto expense (food/petrol) must never be
+  // allocated onto a job still in progress — it would be stuck until
+  // that job completes, defeating the daily-expense purpose. Allocate
+  // across the day's completed jobs only; with none, the claim stays
+  // unallocated (jobId NULL) and clearable the same day. (Manual claims
+  // keep the mobile allocation rule — a manual job claim waiting for
+  // job completion is exactly what the client asked for.)
   const jobs =
-    amountCents > 0 ? await eligibleJobsForDay(opts.technicianId, opts.dateStr) : [];
+    amountCents > 0
+      ? (await eligibleJobsForDay(opts.technicianId, opts.dateStr)).filter((j) =>
+          isJobClearanceEligible(j)
+        )
+      : [];
 
-  if (amountCents <= 0 || (jobs.length > 0 && amountCents < jobs.length)) {
+  const plan = planAutoAllocation(amountCents, jobs.map((j) => j.id));
+  if (plan.length === 0) {
     if (existing.length > 0) {
       await prisma.jobExpenseClaim.deleteMany({
         where: { sourceKey: opts.sourceKey, status: "pending", accruedAt: null },
@@ -205,17 +253,8 @@ async function reconcileAutoClaims(opts: {
   }
 
   // The wanted allocation: jobId → amount. The NULL key is the
-  // unallocated claim used when the day has no eligible job.
-  const wanted = new Map<string | null, number>();
-  if (jobs.length === 0) {
-    wanted.set(null, amountCents / 100);
-  } else {
-    const baseCents = Math.floor(amountCents / jobs.length);
-    const extraCents = amountCents % jobs.length;
-    jobs.forEach((job, index) => {
-      wanted.set(job.id, (baseCents + (index < extraCents ? 1 : 0)) / 100);
-    });
-  }
+  // unallocated claim used when the day has no clearance-eligible job.
+  const wanted = new Map<string | null, number>(plan.map((p) => [p.jobId, p.amount]));
   const allocationGroupId = existing[0]?.allocationGroupId || crypto.randomUUID();
 
   let created = 0;
@@ -667,7 +706,7 @@ export const AutoExpenseService = {
       }
       return;
     }
-    const amount = Math.round(day.km * petrolPerKm * 100) / 100;
+    const amount = computePetrolAmount(day.km, petrolPerKm);
     await reconcileAutoClaims({
       technicianId: day.riderId,
       dateStr,

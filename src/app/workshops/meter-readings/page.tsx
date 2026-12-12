@@ -2,17 +2,19 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import PageHeader from "@/components/layout/PageHeader";
-import { Gauge, RefreshCw, AlertTriangle, CheckCircle2, X } from "lucide-react";
+import Link from "next/link";
+import { Gauge, RefreshCw, AlertTriangle, CheckCircle2, X, UserCheck } from "lucide-react";
 
 /**
  * Bike Meter Readings — manager review surface for the fleet-bike daily
  * fuel-meter readings submitted from the Bikes workshop app.
  *
  * Data: GET /api/workshops/meter-readings?date=YYYY-MM-DD (reviewer gate:
- * admin / manager / jobs.reports). The API derives the day's bike list
- * from the readings themselves (there is no fleet registry), so a bike
- * with no readings at all on the selected day does not appear here — a
- * bike with only one of the two readings is flagged as incomplete.
+ * admin / manager / jobs.reports). Registered bikes (vehicle assets in
+ * HRM → Assets) all appear with their assigned rider — a bike with no
+ * readings on the selected day is flagged missing morning + afternoon.
+ * The rider can be assigned/changed here through the existing asset
+ * assignment API; the bike number always comes from registration.
  */
 
 interface Reading {
@@ -35,6 +37,18 @@ interface BikeDay {
   petrolRatePerKm: number | null;
   petrolAmount: number | null;
   missing: string[];
+  registered?: boolean;
+  registrationMissing?: boolean;
+  assetId?: string | null;
+  assetName?: string | null;
+  assetTag?: string | null;
+  assignedRider?: { id: string; name: string } | null;
+}
+
+interface Rider {
+  id: string;
+  name: string;
+  role: string;
 }
 
 function todayKey(): string {
@@ -177,8 +191,14 @@ export default function BikeMeterReadingsPage() {
   const [date, setDate] = useState<string>(todayKey());
   const [bikeFilter, setBikeFilter] = useState("");
   const [bikes, setBikes] = useState<BikeDay[]>([]);
+  const [riders, setRiders] = useState<Rider[]>([]);
+  const [petrolRatePerKm, setPetrolRatePerKm] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [assigningAssetId, setAssigningAssetId] = useState<string | null>(null);
+  const [assignRiderId, setAssignRiderId] = useState("");
+  const [assignBusy, setAssignBusy] = useState(false);
+  const [assignError, setAssignError] = useState("");
 
   const loadData = useCallback(async () => {
     try {
@@ -190,6 +210,12 @@ export default function BikeMeterReadingsPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data?.error || "Failed to load meter readings");
       setBikes(Array.isArray(data.bikes) ? data.bikes : []);
+      setRiders(Array.isArray(data.riders) ? data.riders : []);
+      setPetrolRatePerKm(
+        typeof data.petrolRatePerKm === "number" && data.petrolRatePerKm > 0
+          ? data.petrolRatePerKm
+          : null
+      );
     } catch (e: any) {
       setError(e?.message || "Failed to load meter readings");
       setBikes([]);
@@ -203,6 +229,36 @@ export default function BikeMeterReadingsPage() {
   }, [loadData]);
 
   const incomplete = bikes.filter((b) => b.missing.length > 0).length;
+  const registeredCount = bikes.filter((b) => b.registered).length;
+  const withReadings = bikes.filter((b) => b.morning || b.afternoon).length;
+
+  async function assignRider(bike: BikeDay) {
+    if (!bike.assetId || !assignRiderId) return;
+    try {
+      setAssignBusy(true);
+      setAssignError("");
+      const res = await fetch("/api/hrm/assets", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "assign",
+          assetId: bike.assetId,
+          employeeId: assignRiderId,
+          conditionNotes: "Assigned from Bike Meter Readings",
+          assignedBy: "Bike Meter Readings",
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Could not assign the rider.");
+      setAssigningAssetId(null);
+      setAssignRiderId("");
+      await loadData();
+    } catch (e: any) {
+      setAssignError(e?.message || "Could not assign the rider.");
+    } finally {
+      setAssignBusy(false);
+    }
+  }
 
   return (
     <div className="p-6 space-y-6">
@@ -241,7 +297,7 @@ export default function BikeMeterReadingsPage() {
         </button>
         {!loading && !error && (
           <span className="text-sm text-zinc-500 pb-2">
-            {bikes.length} bike(s) with readings · {incomplete} incomplete
+            {registeredCount} registered bike(s) · {withReadings} with readings · {incomplete} incomplete
           </span>
         )}
       </div>
@@ -252,11 +308,34 @@ export default function BikeMeterReadingsPage() {
         </div>
       )}
 
+      {!loading && !error && petrolRatePerKm == null && (
+        <div className="rounded border border-amber-200 bg-amber-50 text-amber-900 px-4 py-3 text-sm flex items-center gap-2 flex-wrap">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>
+            <strong>Per-km rate not set — auto fuel expense is off.</strong> Meter readings are
+            recorded, but no fuel expense is created until the rate is set.
+          </span>
+          <Link href="/settings/auto-expenses" className="font-bold text-[#0D7A5F] underline">
+            Set it in Settings → Auto Expenses
+          </Link>
+        </div>
+      )}
+      {!loading && !error && petrolRatePerKm != null && (
+        <div className="rounded border border-emerald-200 bg-emerald-50 text-emerald-900 px-4 py-3 text-sm">
+          Auto fuel expense is <strong>on</strong>: distance × Rs {petrolRatePerKm}/km posts to the
+          rider&apos;s expenses automatically.{" "}
+          <Link href="/settings/auto-expenses" className="font-bold text-[#0D7A5F] underline">
+            Change rate
+          </Link>
+        </div>
+      )}
+
       {loading ? (
         <div className="text-sm text-zinc-500">Loading readings…</div>
       ) : bikes.length === 0 && !error ? (
         <div className="rounded border border-zinc-200 bg-white px-4 py-8 text-center text-sm text-zinc-500">
-          No meter readings submitted for this day.
+          No registered bikes and no meter readings for this day. Register bikes in HRM → Assets
+          (Company Vehicles, with registration number) and they will appear here every day.
         </div>
       ) : (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -265,7 +344,27 @@ export default function BikeMeterReadingsPage() {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 font-semibold text-zinc-800">
                   <Gauge className="w-5 h-5 text-amber-500" />
-                  {bike.bikeRegNo}
+                  {bike.registrationMissing ? (
+                    <span>
+                      {bike.assetName || bike.bikeRegNo}
+                      <span className="block text-xs font-medium text-amber-600">
+                        Registration number not recorded — add it in HRM → Assets so readings match
+                        this bike.
+                      </span>
+                    </span>
+                  ) : (
+                    <span>
+                      {bike.bikeRegNo}
+                      {bike.registered && bike.assetName && (
+                        <span className="block text-xs font-medium text-zinc-400">{bike.assetName}</span>
+                      )}
+                      {!bike.registered && (
+                        <span className="block text-xs font-medium text-amber-600">
+                          Not in the bike register — register it in HRM → Assets.
+                        </span>
+                      )}
+                    </span>
+                  )}
                 </div>
                 {bike.missing.length === 0 ? (
                   <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-600">
@@ -277,6 +376,65 @@ export default function BikeMeterReadingsPage() {
                   </span>
                 )}
               </div>
+
+              {bike.registered && bike.assetId && (
+                <div className="text-sm text-zinc-600 space-y-1.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <UserCheck className="w-4 h-4 text-[#0D7A5F]" />
+                    <span>
+                      Assigned rider:{" "}
+                      <strong className="text-zinc-800">
+                        {bike.assignedRider?.name || "Not assigned"}
+                      </strong>
+                    </span>
+                    {assigningAssetId !== bike.assetId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAssigningAssetId(bike.assetId || null);
+                          setAssignRiderId(bike.assignedRider?.id || "");
+                          setAssignError("");
+                        }}
+                        className="text-xs font-semibold text-[#0D7A5F] hover:underline"
+                      >
+                        {bike.assignedRider ? "Change rider" : "Assign rider"}
+                      </button>
+                    )}
+                  </div>
+                  {assigningAssetId === bike.assetId && (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <select
+                        value={assignRiderId}
+                        onChange={(e) => setAssignRiderId(e.target.value)}
+                        className="border border-zinc-300 rounded px-2 py-1 text-sm bg-white max-w-[220px]"
+                      >
+                        <option value="">Select rider…</option>
+                        {riders.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={assignBusy || !assignRiderId}
+                        onClick={() => assignRider(bike)}
+                        className="px-2.5 py-1 rounded bg-[#0D7A5F] text-white text-xs font-semibold disabled:opacity-50"
+                      >
+                        {assignBusy ? "Assigning…" : "Assign"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAssigningAssetId(null)}
+                        className="px-2.5 py-1 rounded bg-zinc-100 text-zinc-600 text-xs font-semibold"
+                      >
+                        Cancel
+                      </button>
+                      {assignError && <span className="text-xs text-red-600 w-full">{assignError}</span>}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="space-y-3">
                 <div>
@@ -309,6 +467,11 @@ export default function BikeMeterReadingsPage() {
                 ) : (
                   <div className="text-zinc-400">Distance available once the day&apos;s readings are in.</div>
                 )}
+                {bike.distanceKm != null && bike.petrolAmount == null && petrolRatePerKm == null && (
+                  <div className="text-amber-700">
+                    Fuel expense not created — per-km rate not set (Settings → Auto Expenses).
+                  </div>
+                )}
                 {bike.petrolAmount != null && (
                   <div className="text-zinc-700">
                     Auto petrol expense:{" "}
@@ -325,8 +488,9 @@ export default function BikeMeterReadingsPage() {
       )}
 
       <p className="text-xs text-zinc-400">
-        Note: this list is built from the day&apos;s submitted readings — a bike with no readings at all
-        on the selected day cannot be shown as missing until a fleet register exists.
+        Registered bikes come from HRM → Assets (Company Vehicles with a registration number). A
+        registered bike with no readings today is shown as missing both readings; the assigned
+        rider&apos;s app stamps this registration automatically.
       </p>
     </div>
   );

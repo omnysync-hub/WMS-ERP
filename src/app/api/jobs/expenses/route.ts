@@ -8,8 +8,8 @@ import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { apiErrorResponse } from "@/lib/apiError";
-import { isJobCompleted } from "@/lib/jobStatus";
-import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
+import { claimClearanceBlock, isJobClearanceEligible, isJobCompleted } from "@/lib/jobStatus";
+import { AutoExpenseService, getAutoExpenseSettings } from "@/lib/services/AutoExpenseService";
 
 // realtimeSync is a CLIENT module ("use client": BroadcastChannel /
 // localStorage cross-tab bus). In a server route bundle its export is a
@@ -215,7 +215,7 @@ export async function GET(req: NextRequest) {
         clearanceByJob.set(jid, await JobsService.getJobStockClearance(jid));
       }
 
-      const claims = pageRows.map((c) => {
+      const allClaims = pageRows.map((c) => {
         const receiptCount =
           c.receiptUrls && c.receiptUrls.length > 0
             ? c.receiptUrls.length
@@ -245,6 +245,10 @@ export async function GET(req: NextRequest) {
           // A jobless (unallocated) auto claim has no job to complete —
           // it is attendance-based, so it is clearable as-is.
           isJobCompleted: c.job ? isJobCompleted(c.job) : true,
+          // Client rule 2026-12-12: only completed/closed jobs come for
+          // clearance. Ineligible claims are excluded from the queue
+          // below and reported in the summary so the money stays visible.
+          clearanceEligible: !c.jobId || isJobClearanceEligible(c.job),
           // Leftover-stock block (client rule 2026-12-02): claims of a job
           // whose technician still holds unaccounted stock cannot clear.
           stockBlocked: c.jobId ? (clearanceByJob.get(c.jobId)?.blocked ?? false) : false,
@@ -264,11 +268,22 @@ export async function GET(req: NextRequest) {
         };
       });
 
+      // Client rule 2026-12-12: claims on jobs that are not yet
+      // completed/closed do not come for clearance — they leave the
+      // queue, but their total is reported so it never silently vanishes
+      // (it clears when those jobs complete). Stock-blocked claims stay
+      // in the queue, masked, exactly as before.
+      const claims = allClaims.filter((c) => c.clearanceEligible);
+      const excludedClaims = allClaims.filter((c) => !c.clearanceEligible);
+
       return NextResponse.json({
         queue: claims,
         summary: {
           pendingCount: claims.length,
           pendingTotal: Math.round(claims.reduce((s, c) => s + c.remainingAmount, 0) * 100) / 100,
+          excludedJobIncompleteCount: excludedClaims.length,
+          excludedJobIncompleteTotal:
+            Math.round(excludedClaims.reduce((s, c) => s + c.remainingAmount, 0) * 100) / 100,
           truncated,
         },
       });
@@ -378,9 +393,23 @@ export async function GET(req: NextRequest) {
         // predate the paidAmount column and read 0 there).
         const effectivePaid = (c: { status: string; amount: number; paidAmount?: number | null }) =>
           c.status === "paid" ? c.amount : c.paidAmount || 0;
+        // Client rule 2026-12-12: pending splits into clearable (job
+        // completed/closed, or daily unallocated claim) and waiting on
+        // job completion. totalPending is the clearable figure every
+        // payout surface uses; the waiting figure is reported alongside
+        // so the money stays visible. Stock-blocked claims remain inside
+        // totalPending exactly as before (masked, excluded at pay time).
+        const isClearanceEligibleClaim = (c: (typeof techClaims)[number]) =>
+          !c.jobId || isJobClearanceEligible(c.job);
+        const pendingClaims = techClaims.filter(
+          (c) => c.status === "pending" || c.status === "partially_paid"
+        );
         const totalClaimed = techClaims.reduce((s, c) => s + c.amount, 0);
-        const totalPending = techClaims
-          .filter((c) => c.status === "pending" || c.status === "partially_paid")
+        const totalPending = pendingClaims
+          .filter(isClearanceEligibleClaim)
+          .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        const totalPendingJobIncomplete = pendingClaims
+          .filter((c) => !isClearanceEligibleClaim(c))
           .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
         const totalPaid = techClaims.reduce((s, c) => s + effectivePaid(c), 0);
 
@@ -400,7 +429,11 @@ export async function GET(req: NextRequest) {
         );
         const commissionTotalClaimed = commissionClaims.reduce((s, c) => s + c.amount, 0);
         const commissionTotalPending = commissionClaims
-          .filter((c) => c.status === "pending" || c.status === "partially_paid")
+          .filter(
+            (c) =>
+              (c.status === "pending" || c.status === "partially_paid") &&
+              isClearanceEligibleClaim(c)
+          )
           .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
         const commissionTotalPaid = commissionClaims.reduce((s, c) => s + effectivePaid(c), 0);
 
@@ -412,10 +445,13 @@ export async function GET(req: NextRequest) {
           role: tech.role,
           totalClaimed,
           totalPending,
+          totalPendingJobIncomplete,
           totalPaid,
           hasPending: totalPending > 0,
+          hasPendingJobIncomplete: totalPendingJobIncomplete > 0,
           hasPartial,
-          isAllCleared: totalPending === 0 && totalClaimed > 0,
+          isAllCleared:
+            totalPending === 0 && totalPendingJobIncomplete === 0 && totalClaimed > 0,
           claimsCount: techClaims.length,
           commissionClaimsCount: commissionClaims.length,
           commissionTotalClaimed,
@@ -443,6 +479,18 @@ export async function GET(req: NextRequest) {
               c.note?.includes("[Partially Cleared") ||
               c.note?.includes("[Remaining Balance"),
             isJobCompleted: c.jobId == null ? true : isJobCompleted(c.job),
+            // Client rule 2026-12-12 stage eligibility + the shared
+            // display block (stage first, then stock) — mirrors the
+            // JobsService enforcement so the screen never offers a
+            // clearance the server would refuse.
+            clearanceEligible: !c.jobId || isJobClearanceEligible(c.job),
+            clearanceBlock: claimClearanceBlock({
+              jobId: c.jobId,
+              jobStatus: c.job?.status,
+              jobFinalizedAt: c.job?.finalizedAt,
+              jobVerifiedAt: c.job?.verifiedAt,
+              stockBlocked: c.jobId ? (clearanceByJob.get(c.jobId)?.blocked ?? false) : false,
+            }),
             stockBlocked: c.jobId ? (clearanceByJob.get(c.jobId)?.blocked ?? false) : false,
             stockOutstanding: c.jobId ? (clearanceByJob.get(c.jobId)?.outstanding ?? []) : [],
             jobStatus: c.job?.status,
@@ -500,15 +548,25 @@ export async function GET(req: NextRequest) {
 
     const grandClaimed = activeTechnicians.reduce((s, t) => s + t.totalClaimed, 0);
     const grandPending = activeTechnicians.reduce((s, t) => s + t.totalPending, 0);
+    const grandPendingJobIncomplete = activeTechnicians.reduce(
+      (s, t) => s + (t.totalPendingJobIncomplete || 0),
+      0
+    );
     const grandPaid = activeTechnicians.reduce((s, t) => s + t.totalPaid, 0);
     const techniciansWithPending = activeTechnicians.filter((t) => t.totalPending > 0).length;
+    // Auto food/petrol rates, so the screen can say plainly when the
+    // per-km rate is unset and auto fuel is therefore off (client
+    // batch 2026-12-12) instead of the expense silently never appearing.
+    const autoExpenseSettings = await getAutoExpenseSettings();
 
     return NextResponse.json({
       date: day ? day.value : "all",
       isAllDates,
+      autoExpenseSettings,
       summary: {
         totalClaimed: grandClaimed,
         totalPending: grandPending,
+        totalPendingJobIncomplete: grandPendingJobIncomplete,
         totalPaid: grandPaid,
         commissionTotalClaimed: activeTechnicians.reduce((s, t) => s + (t.commissionTotalClaimed || 0), 0),
         commissionTotalPending: activeTechnicians.reduce((s, t) => s + (t.commissionTotalPending || 0), 0),
@@ -622,11 +680,16 @@ export async function POST(req: NextRequest) {
         orderBy: { createdAt: "asc" },
       });
 
-      // Client instruction 2026-12-08 (items 3/5): claims on jobs that are
-      // still in progress are payable too — the completion filter that used
-      // to drop them here is removed. Unallocated claims (jobId NULL) were
-      // always clearable directly and still are.
-      const completedClaims = pendingClaims;
+      // Client rule 2026-12-12: only completed/closed jobs come for
+      // clearance. Claims on jobs still in progress (or any other
+      // pre-completion stage) are excluded from this sweep and reported
+      // back; unallocated daily claims (jobId NULL) stay clearable.
+      const jobIncompleteClaims = pendingClaims.filter(
+        (c) => c.jobId && !isJobClearanceEligible(c.job)
+      );
+      const completedClaims = pendingClaims.filter(
+        (c) => !c.jobId || isJobClearanceEligible(c.job)
+      );
 
       // Client rule 2026-12-02: claims of a job whose leftover stock is
       // still unaccounted are excluded — ONLY that job's claims block;
@@ -656,6 +719,19 @@ export async function POST(req: NextRequest) {
           {
             error: JobsService.stockClearanceBlockMessage(first.jobNumber, first.outstanding),
             code: "STOCK_NOT_RETURNED",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (eligibleClaims.length === 0 && jobIncompleteClaims.length > 0) {
+        const firstJob = jobIncompleteClaims[0].job;
+        return NextResponse.json(
+          {
+            error: firstJob
+              ? JobsService.jobNotCompletedForClearanceMessage(firstJob)
+              : "No pending expense claims to clear for this technician",
+            code: "JOB_NOT_COMPLETED_FOR_CLEARANCE",
           },
           { status: 400 }
         );
@@ -714,6 +790,15 @@ export async function POST(req: NextRequest) {
           ? {
               stockBlockedClaims: stockBlockedClaims.length,
               stockBlockedJobs: [...stockBlockedByJob.values()].map((b) => b.jobNumber),
+            }
+          : {}),
+        ...(jobIncompleteClaims.length > 0
+          ? {
+              jobIncompleteClaims: jobIncompleteClaims.length,
+              jobIncompleteTotal:
+                Math.round(
+                  jobIncompleteClaims.reduce((s, c) => s + JobsService.claimRemaining(c), 0) * 100
+                ) / 100,
             }
           : {}),
       });

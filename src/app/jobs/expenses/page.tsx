@@ -7,6 +7,7 @@ import PageHeader from "@/components/layout/PageHeader";
 import { useRole } from "@/contexts/RoleContext";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { formatCurrency, formatDateTime, formatJobType, cn } from "@/lib/utils";
+import { jobStageLabel } from "@/lib/jobStatus";
 import {
   Receipt,
   User,
@@ -56,6 +57,10 @@ interface ClaimItem {
   paidAmount?: number;
   remainingAmount?: number;
   isJobCompleted?: boolean;
+  // Stage eligibility (client rule 2026-12-12): only completed/closed
+  // jobs come for clearance; daily unallocated claims stay clearable.
+  clearanceEligible?: boolean;
+  clearanceBlock?: { code: string; reason: string } | null;
   // Leftover-stock block (client rule 2026-12-02), attached by the API.
   stockBlocked?: boolean;
   stockOutstanding?: Array<{ description: string; qty: number }>;
@@ -89,8 +94,11 @@ interface TechnicianSummary {
   role: string;
   totalClaimed: number;
   totalPending: number;
+  // Pending on jobs not yet completed — visible, clears on completion.
+  totalPendingJobIncomplete?: number;
   totalPaid: number;
   hasPending: boolean;
+  hasPendingJobIncomplete?: boolean;
   hasPartial: boolean;
   isAllCleared: boolean;
   claimsCount: number;
@@ -136,9 +144,11 @@ export default function TechnicianExpensesPage() {
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<{
     date: string;
+    autoExpenseSettings?: { foodPerDay: number; petrolPerKm: number };
     summary: {
       totalClaimed: number;
       totalPending: number;
+      totalPendingJobIncomplete?: number;
       totalPaid: number;
       activeTechniciansCount: number;
       pendingTechniciansCount: number;
@@ -209,6 +219,10 @@ export default function TechnicianExpensesPage() {
   }
   const canCollectPayment = hasPermission("jobs.collect_payment");
   const [queueClaims, setQueueClaims] = useState<QueueClaim[]>([]);
+  const [queueExcluded, setQueueExcluded] = useState<{ count: number; total: number }>({
+    count: 0,
+    total: 0,
+  });
   const [queueTruncated, setQueueTruncated] = useState(false);
   const [queueLoading, setQueueLoading] = useState(true);
   const [queueFilter, setQueueFilter] = useState("");
@@ -229,6 +243,25 @@ export default function TechnicianExpensesPage() {
   } | null>(null);
   const [addExpenseJobId, setAddExpenseJobId] = useState<string>("");
   const [quickExpenseOpen, setQuickExpenseOpen] = useState(false);
+
+  // Client-approved layout (2026-12-12 mockup): 1 Find technician →
+  // technician card (tabs Pending & partial / Cleared / All, claims
+  // grouped under job headers, tick to select) → 2 Payment panel →
+  // 3 Payment vouchers. Selection belongs to one technician at a time;
+  // switching technician clears it, exactly like the mockup.
+  const [claimTabByTech, setClaimTabByTech] = useState<
+    Record<string, "pending" | "cleared" | "all">
+  >({});
+  const [panelSelection, setPanelSelection] = useState<{ techId: string; claimIds: string[] }>({
+    techId: "",
+    claimIds: [],
+  });
+  const [payMode, setPayMode] = useState<"full" | "partial">("full");
+  const [payPartialAmount, setPayPartialAmount] = useState("");
+  const [payMethod, setPayMethod] = useState("Cash");
+  const [payReference, setPayReference] = useState("");
+  const [payConfirmOpen, setPayConfirmOpen] = useState(false);
+  const [panelProcessing, setPanelProcessing] = useState(false);
 
   // Item 11: auditor confirmation queue (paid vouchers awaiting the
   // auditor's final confirmation).
@@ -310,6 +343,10 @@ export default function TechnicianExpensesPage() {
       const json = await res.json();
       const rows: QueueClaim[] = json.queue || [];
       setQueueClaims(rows);
+      setQueueExcluded({
+        count: Number(json.summary?.excludedJobIncompleteCount) || 0,
+        total: Number(json.summary?.excludedJobIncompleteTotal) || 0,
+      });
       setQueueTruncated(Boolean(json.summary?.truncated));
       setSelectedQueueIds((prev) =>
         prev.filter((id) => rows.some((c) => c.id === id && !c.stockBlocked))
@@ -529,9 +566,12 @@ export default function TechnicianExpensesPage() {
       technicianName: tech.name,
       maxAmount: clearablePending,
       noteLabel:
-        `All pending claims for ${tech.name} on ${isAllDates ? "all dates" : dateParam}` +
+        `All clearable pending claims for ${tech.name} on ${isAllDates ? "all dates" : dateParam}` +
         (blockedPending > 0
           ? ` — excluding ${formatCurrency(blockedPending)} blocked by unreturned stock`
+          : "") +
+        ((tech.totalPendingJobIncomplete || 0) > 0
+          ? ` — ${formatCurrency(tech.totalPendingJobIncomplete || 0)} on jobs not yet completed clears when those jobs complete`
           : ""),
     });
     setClearanceMode("full");
@@ -708,8 +748,9 @@ export default function TechnicianExpensesPage() {
       c.note.toLowerCase().includes(q)
     );
   });
-  // Item 3/5 (2026-12-08 batch): incomplete-job claims are selectable and
-  // payable; only the leftover-stock block disables a row now.
+  // Client rule 2026-12-12: the queue only contains clearance-eligible
+  // claims (completed/closed jobs + daily unallocated); the
+  // leftover-stock block disables a row within it.
   const selectableVisible = visibleQueue.filter((c) => !c.stockBlocked);
   const visibleQueueTotal = visibleQueue.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
   const selectedQueueClaims = queueClaims.filter((c) => selectedQueueIds.includes(c.id));
@@ -738,16 +779,120 @@ export default function TechnicianExpensesPage() {
   // column, so its subtotal stays Σ claim amount — it agrees with the
   // header's "Total Claimed" pill; the "Due Payout" pill carries the
   // remaining-based figure.
+  // Claims grouped expense/commission (client feedback 2026-12-02), then
+  // under job headers (client layout 2026-12-12), filtered by the
+  // technician card's tab: Pending & partial / Cleared / All.
   const techClaimGroups = (tech: TechnicianSummary) => {
-    const expenses = tech.claims.filter((c) => !isCommissionClaim(c));
-    const commissions = tech.claims.filter((c) => isCommissionClaim(c));
+    const tab = claimTabByTech[tech.id] || "pending";
+    const inTab = (c: ClaimItem) =>
+      tab === "all"
+        ? true
+        : tab === "cleared"
+          ? c.status === "paid"
+          : c.status === "pending" || c.status === "partially_paid";
+    const visible = tech.claims.filter(inTab);
+    const jobGroupsOf = (rows: ClaimItem[]) => {
+      const byJob = new Map<string, ClaimItem[]>();
+      for (const c of rows) {
+        const key = c.jobId || "__daily__";
+        byJob.set(key, [...(byJob.get(key) || []), c]);
+      }
+      return [...byJob.entries()].map(([key, jobRows]) => {
+        const first = jobRows[0];
+        return {
+          key,
+          jobId: first.jobId || null,
+          jobNumber: first.jobId ? first.jobNumber : "Daily claims (no job)",
+          customerName: first.jobId ? first.customerName : "Food / petrol for the day",
+          jobStatus: first.jobStatus,
+          clearanceEligible: first.clearanceEligible !== false,
+          stockBlocked: Boolean(first.stockBlocked),
+          stockOutstanding: first.stockOutstanding || [],
+          rows: jobRows,
+          pendingTotal: jobRows
+            .filter((c) => c.status === "pending" || c.status === "partially_paid")
+            .reduce((sum, c) => sum + (c.remainingAmount ?? c.amount), 0),
+        };
+      });
+    };
     return [
-      { key: "expenses", title: "Expense Claims", rows: expenses },
-      { key: "commission", title: "Commission", rows: commissions },
+      { key: "expenses", title: "Expense Claims", rows: visible.filter((c) => !isCommissionClaim(c)) },
+      { key: "commission", title: "Commission", rows: visible.filter((c) => isCommissionClaim(c)) },
     ]
       .filter((g) => g.rows.length > 0)
-      .map((g) => ({ ...g, subtotal: g.rows.reduce((s, c) => s + c.amount, 0) }));
+      .map((g) => ({
+        ...g,
+        subtotal: g.rows.reduce((sum, c) => sum + c.amount, 0),
+        jobGroups: jobGroupsOf(g.rows),
+      }));
   };
+
+  // A claim can be ticked for the Payment panel only when clearance is
+  // actually open for it: pending, stage-eligible, stock returned.
+  const isPanelSelectable = (c: ClaimItem) =>
+    (c.status === "pending" || c.status === "partially_paid") &&
+    c.clearanceEligible !== false &&
+    !c.stockBlocked &&
+    !(c.lateAdjustment && !c.approvedAt);
+
+  const togglePanelClaim = (techId: string, claimId: string, checked: boolean) => {
+    setPanelSelection((prev) => {
+      const base = prev.techId === techId ? prev.claimIds : [];
+      return {
+        techId,
+        claimIds: checked ? [...new Set([...base, claimId])] : base.filter((id) => id !== claimId),
+      };
+    });
+  };
+
+  const panelTech = (data?.technicians || []).find((t) => t.id === panelSelection.techId) || null;
+  const panelClaims = panelTech
+    ? panelTech.claims.filter(
+        (c) => panelSelection.claimIds.includes(c.id) && isPanelSelectable(c)
+      )
+    : [];
+  const panelTotal = panelClaims.reduce((sum, c) => sum + (c.remainingAmount ?? c.amount), 0);
+  const panelPayNow =
+    payMode === "partial"
+      ? Math.min(Math.max(0, Number(payPartialAmount) || 0), panelTotal)
+      : panelTotal;
+
+  async function executePanelPayment() {
+    if (panelClaims.length === 0 || panelProcessing || panelPayNow <= 0) return;
+    try {
+      setPanelProcessing(true);
+      const notes = [payMethod, payReference.trim()].filter(Boolean).join(" · ");
+      const res = await fetch("/api/jobs/expenses", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "clear_claims_bulk",
+          claimIds: panelClaims.map((c) => c.id),
+          disbursingAccountCode,
+          paymentNotes: notes,
+          ...(payMode === "partial" ? { amountToPay: panelPayNow } : {}),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Payment failed");
+      setPayConfirmOpen(false);
+      setPanelSelection({ techId: panelSelection.techId, claimIds: [] });
+      setPayPartialAmount("");
+      setPayReference("");
+      setSuccessMsg(
+        `Paid ${formatCurrency(json.totalPaid || 0)} to ${panelTech?.name || "technician"} across ${json.clearedCount} claim(s) — voucher posted to the General Ledger and awaiting auditor confirmation below.` +
+          (json.failedCount ? ` ${json.failedCount} claim(s) could not be paid and stay pending.` : "")
+      );
+      setTimeout(() => setSuccessMsg(""), 8000);
+      fetchExpenses();
+      fetchQueue();
+      fetchAuditorQueue();
+    } catch (err: any) {
+      alert(err.message);
+    } finally {
+      setPanelProcessing(false);
+    }
+  }
 
   const toggleQueueClaim = (claimId: string, checked: boolean) => {
     setSelectedQueueIds((prev) =>
@@ -800,7 +945,7 @@ export default function TechnicianExpensesPage() {
           { label: "Technician Field Expenses" },
         ]}
         title="Technician Field Expenses & Clearance"
-        subtitle="Daily on-site expense claims logged by technicians across their assigned & in-progress jobs. Reconcile, approve, and clear in full or partial payouts."
+        subtitle="Daily on-site expense claims logged by technicians. Only completed / closed jobs come for clearance — claims on jobs still in progress wait until the job completes; daily food/petrol claims clear any day. Reconcile, approve, and clear in full or partial payouts."
         actions={
           <div className="flex items-center gap-2 flex-wrap">
             <Link
@@ -840,6 +985,21 @@ export default function TechnicianExpensesPage() {
         </div>
       )}
 
+      {/* Auto fuel state (client batch 2026-12-12): when the per-km rate
+          is unset, auto petrol silently never appears — say so plainly. */}
+      {data?.autoExpenseSettings && data.autoExpenseSettings.petrolPerKm <= 0 && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center gap-2 flex-wrap">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>
+            <strong>Per-km rate not set — auto fuel expense is off.</strong> Bike meter readings
+            are recorded, but no fuel claim is created until the rate is set.
+          </span>
+          <Link href="/settings/auto-expenses" className="font-bold text-[#0D7A5F] underline">
+            Set it in Settings → Auto Expenses
+          </Link>
+        </div>
+      )}
+
       {/* KPI Financial Overview Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Card 1: Pending Disbursal — click to open the pending
@@ -875,6 +1035,12 @@ export default function TechnicianExpensesPage() {
           <p className="text-[11px] text-amber-800">
             {data?.summary.pendingTechniciansCount || 0} technicians with pending payouts — click to view details
           </p>
+          {(data?.summary.totalPendingJobIncomplete || 0) > 0 && (
+            <p className="text-[11px] font-semibold text-zinc-600">
+              + {formatCurrency(data?.summary.totalPendingJobIncomplete || 0)} on jobs not yet
+              completed — clears when those jobs complete
+            </p>
+          )}
         </button>
 
         {/* Card 2: Disbursed / Cleared */}
@@ -944,7 +1110,14 @@ export default function TechnicianExpensesPage() {
               </span>
             </h3>
             <p className="text-[11px] text-[#71717A] mt-0.5">
-              Every outstanding technician claim across all dates, oldest first. Tick, then pay — no per-claim windows.
+              Every clearable technician claim across all dates, oldest first — only completed/closed
+              jobs (plus daily food/petrol) come for clearance. Tick, then pay — no per-claim windows.
+              {queueExcluded.total > 0 && (
+                <span className="block font-semibold text-zinc-600 mt-0.5">
+                  {formatCurrency(queueExcluded.total)} across {queueExcluded.count} claim(s) is on
+                  jobs not yet completed — it will appear here when those jobs complete.
+                </span>
+              )}
               {queueTruncated && (
                 <span className="text-amber-800 font-semibold"> Showing the oldest 500 — clear some to reveal the rest.</span>
               )}
@@ -1131,9 +1304,9 @@ export default function TechnicianExpensesPage() {
                           {claim.jobNumber}
                         </Link>
                         <span className="block text-[10px] text-zinc-500 truncate max-w-[150px]">{claim.customerName}</span>
-                        {!claim.isJobCompleted && (
-                          <span className="inline-flex items-center gap-1 mt-0.5 text-[9px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded-full">
-                            <Clock className="w-2.5 h-2.5" /> Job incomplete
+                        {claim.jobId && (
+                          <span className="inline-flex items-center gap-1 mt-0.5 text-[9px] font-bold text-zinc-700 bg-zinc-50 border border-zinc-200 px-1.5 py-0.5 rounded-full">
+                            {jobStageLabel(claim.jobStatus)}
                           </span>
                         )}
                         {claim.stockBlocked && (
@@ -1205,97 +1378,57 @@ export default function TechnicianExpensesPage() {
         )}
       </div>
 
-      {/* ══════════ AUDITOR CONFIRMATION (item 11: paid vouchers awaiting
-          the auditor's final confirmation) ══════════ */}
-      {auditorVouchers.length > 0 && (
-        <div className="bg-white rounded-xl border border-purple-200 shadow-xs overflow-hidden">
-          <div className="px-4 sm:px-5 py-3.5 border-b border-purple-100 bg-purple-50/60 flex items-center justify-between gap-3 flex-wrap">
-            <div>
-              <h3 className="text-sm font-bold text-purple-950 flex items-center gap-2">
-                <Lock className="w-4 h-4 text-purple-700" />
-                Awaiting Auditor Confirmation ({auditorVouchers.length})
-              </h3>
-              <p className="text-[11px] text-purple-900/70 mt-0.5">
-                These expense vouchers are PAID and posted to the ledger. The auditor&apos;s confirmation is the final step — or send a voucher back to reverse the payment.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={fetchAuditorQueue}
-              className="h-8 px-3 rounded-lg border border-purple-200 bg-white hover:bg-purple-50 text-xs font-semibold text-purple-900 inline-flex items-center gap-1.5 transition"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Refresh
-            </button>
-          </div>
-          <div className="divide-y divide-[#F4F4F5]">
-            {auditorVouchers.map((voucher) => (
-              <div key={voucher.journalEntryId} className="px-4 sm:px-5 py-3 space-y-2">
-                <div className="flex items-center justify-between gap-3 flex-wrap">
-                  <div className="text-xs">
-                    <span className="font-mono font-bold text-zinc-900">{formatCurrency(voucher.total)}</span>
-                    <span className="text-[#71717A]">
-                      {" "}· paid by {voucher.postedBy} · {formatDateTime(voucher.postedAt)}
-                    </span>
-                    <span className="block text-[11px] text-[#52525B] mt-0.5">
-                      {voucher.payments
-                        .map((p) => `${p.technicianName} — ${p.jobNumber} · ${p.category} ${formatCurrency(p.amount)}`)
-                        .join("  |  ") || voucher.memo}
-                    </span>
-                  </div>
-                  {canApproveVouchers ? (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={auditorBusyId === voucher.journalEntryId}
-                        onClick={() => handleAuditorAction(voucher, "approve_voucher")}
-                        className="px-3 py-1.5 bg-purple-700 hover:bg-purple-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Confirm (Final Post)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={auditorBusyId === voucher.journalEntryId}
-                        onClick={() => {
-                          setSendBackFor(sendBackFor === voucher.journalEntryId ? "" : voucher.journalEntryId);
-                          setSendBackReason("");
-                        }}
-                        className="px-3 py-1.5 bg-white hover:bg-rose-50 disabled:opacity-40 text-rose-700 border border-rose-300 rounded-lg text-xs font-bold transition"
-                      >
-                        Send Back
-                      </button>
-                    </div>
-                  ) : (
-                    <span className="text-[11px] font-semibold text-purple-800 bg-purple-50 border border-purple-200 px-2 py-1 rounded-full">
-                      Awaiting auditor
-                    </span>
-                  )}
-                </div>
-                {canApproveVouchers && sendBackFor === voucher.journalEntryId && (
-                  <div className="flex items-center gap-2 flex-wrap bg-rose-50/60 border border-rose-100 rounded-lg p-2.5">
-                    <input
-                      type="text"
-                      value={sendBackReason}
-                      onChange={(e) => setSendBackReason(e.target.value)}
-                      placeholder="Reason for sending back (shown in the audit log)"
-                      className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white text-xs focus:ring-1 focus:ring-rose-400 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={auditorBusyId === voucher.journalEntryId}
-                      onClick={() => handleAuditorAction(voucher, "send_back_voucher")}
-                      className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition"
-                    >
-                      Reverse payment &amp; send back
-                    </button>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
+      {/* ══════════ 1 · FIND TECHNICIAN (client layout 2026-12-12) ══════════ */}
+      <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 sm:p-5 shadow-xs space-y-3">
+        <div>
+          <h3 className="text-sm font-bold text-[#18181B]">
+            <span className="text-[#0D7A5F]">1</span> Find technician
+          </h3>
+          <p className="text-[11px] text-[#71717A] mt-0.5">
+            Search by name or phone. The technician&apos;s jobs and claims open below — tick claims
+            and pay from the Payment panel.
+          </p>
         </div>
-      )}
+        <div className="relative max-w-md">
+          <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="Search technician, job, claim..."
+            className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+          />
+        </div>
+        {(data?.technicians || []).some((t) => t.hasPending) && (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[11px] font-semibold text-[#71717A]">Pending:</span>
+            {(data?.technicians || [])
+              .filter((t) => t.hasPending)
+              .map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery("");
+                    setStatusFilter("all");
+                    setExpandedTechIds((prev) => ({ ...prev, [t.id]: true }));
+                    if (panelSelection.techId !== t.id) {
+                      setPanelSelection({ techId: t.id, claimIds: [] });
+                    }
+                    setTimeout(() => {
+                      document
+                        .getElementById(`tech-card-${t.id}`)
+                        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }, 50);
+                  }}
+                  className="px-2.5 py-1 rounded-full bg-amber-50 hover:bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 transition"
+                >
+                  {t.name} · {formatCurrency(t.totalPending)}
+                </button>
+              ))}
+          </div>
+        )}
+      </div>
 
       {/* Date & Filter Toolbar */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
@@ -1393,18 +1526,8 @@ export default function TechnicianExpensesPage() {
           </button>
         </div>
 
-        {/* Search & Status Filters */}
+        {/* Status Filters */}
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search tech, job, claim..."
-              className="pl-9 pr-3 py-1.5 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none w-48 sm:w-60"
-            />
-          </div>
 
           <div className="inline-flex rounded-lg bg-[#E4E4E7]/70 p-0.5 text-xs font-semibold">
             <button
@@ -1459,8 +1582,11 @@ export default function TechnicianExpensesPage() {
         </div>
       </div>
 
-      {/* Main Technicians & Daily Jobs Breakdown Section */}
-      <div className="space-y-4" id="tech-breakdown">
+      {/* Main Technicians & Daily Jobs Breakdown + 2 · Payment panel
+          (client layout 2026-12-12: technician detail left, sticky
+          payment panel right; existing light theme throughout) */}
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
+      <div className="space-y-4 min-w-0" id="tech-breakdown">
         {loading ? (
           <div className="p-16 text-center text-xs text-[#71717A] bg-white rounded-xl border border-[#E4E4E7] flex items-center justify-center gap-2">
             <div className="w-4 h-4 border-2 border-[#0D7A5F] border-t-transparent rounded-full animate-spin" />
@@ -1492,6 +1618,7 @@ export default function TechnicianExpensesPage() {
             return (
               <div
                 key={tech.id}
+                id={`tech-card-${tech.id}`}
                 className={cn(
                   "bg-white rounded-xl border transition shadow-xs overflow-hidden",
                   tech.hasPending
@@ -1566,6 +1693,12 @@ export default function TechnicianExpensesPage() {
                         <span className="text-amber-800 font-bold">Due Payout:</span>
                         <span className="text-amber-900 text-sm">{formatCurrency(tech.totalPending)}</span>
                       </div>
+                      {(tech.totalPendingJobIncomplete || 0) > 0 && (
+                        <div className="text-[10px] text-zinc-600 font-semibold text-right">
+                          + {formatCurrency(tech.totalPendingJobIncomplete || 0)} waiting on job
+                          completion
+                        </div>
+                      )}
                     </div>
 
                     {/* Actions */}
@@ -1684,17 +1817,76 @@ export default function TechnicianExpensesPage() {
                       )}
                     </div>
 
-                    {/* SECTION 2: Itemized Claims Table */}
+                    {/* SECTION 2: Claims grouped under job headers, with
+                        Pending & partial / Cleared / All tabs (client
+                        layout 2026-12-12). Tick clearable claims and pay
+                        from the Payment panel. */}
                     <div>
-                      <div className="flex items-center justify-between pb-2 mb-3 border-b border-[#F4F4F5]">
+                      <div className="flex items-center justify-between pb-2 mb-3 border-b border-[#F4F4F5] flex-wrap gap-2">
                         <h4 className="text-xs font-bold uppercase tracking-wider text-[#18181B] flex items-center gap-1.5">
                           <Receipt className="w-3.5 h-3.5 text-amber-700" />
-                          Itemized Claims Breakdown ({tech.claims.length})
+                          Claims by Job ({tech.claims.length})
                         </h4>
-                        <span className="text-[11px] text-[#71717A]">
-                          Individual mobile claims submitted by technician with receipts, categories & status. Commission is listed in its own group below the expense claims.
-                        </span>
+                        <div className="flex items-center gap-3 flex-wrap">
+                          <div className="inline-flex rounded-lg bg-[#E4E4E7]/70 p-0.5 text-xs font-semibold">
+                            {(
+                              [
+                                ["pending", `Pending & partial (${tech.claims.filter((c) => c.status === "pending" || c.status === "partially_paid").length})`],
+                                ["cleared", `Cleared (${tech.claims.filter((c) => c.status === "paid").length})`],
+                                ["all", "All"],
+                              ] as const
+                            ).map(([tab, label]) => (
+                              <button
+                                key={tab}
+                                type="button"
+                                onClick={() =>
+                                  setClaimTabByTech((prev) => ({ ...prev, [tech.id]: tab }))
+                                }
+                                className={cn(
+                                  "px-2.5 py-1 rounded-md transition text-[11px]",
+                                  (claimTabByTech[tech.id] || "pending") === tab
+                                    ? "bg-white text-zinc-900 shadow-2xs font-bold"
+                                    : "text-zinc-600 hover:text-zinc-900"
+                                )}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                          <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-zinc-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              className="w-4 h-4 rounded accent-[#0D7A5F]"
+                              checked={
+                                tech.claims.some(isPanelSelectable) &&
+                                tech.claims
+                                  .filter(isPanelSelectable)
+                                  .every(
+                                    (c) =>
+                                      panelSelection.techId === tech.id &&
+                                      panelSelection.claimIds.includes(c.id)
+                                  )
+                              }
+                              onChange={(e) =>
+                                setPanelSelection({
+                                  techId: tech.id,
+                                  claimIds: e.target.checked
+                                    ? tech.claims.filter(isPanelSelectable).map((c) => c.id)
+                                    : [],
+                                })
+                              }
+                            />
+                            Select all pending
+                          </label>
+                        </div>
                       </div>
+                      {(tech.totalPendingJobIncomplete || 0) > 0 && (
+                        <p className="text-[11px] font-semibold text-zinc-600 bg-zinc-50 border border-zinc-200 rounded-lg px-3 py-2 mb-3">
+                          {formatCurrency(tech.totalPendingJobIncomplete || 0)} is on jobs not yet
+                          completed — those claims clear when the jobs complete. Daily food/petrol
+                          claims are clearable now.
+                        </p>
+                      )}
 
                       {tech.claims.length === 0 ? (
                         <div className="p-4 text-center bg-[#FAFAFA] rounded-lg border border-[#E4E4E7] text-xs text-[#71717A] italic">
@@ -1705,6 +1897,7 @@ export default function TechnicianExpensesPage() {
                           <table className="w-full text-left text-xs border-collapse">
                             <thead>
                               <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
+                                <th className="py-2.5 px-3 w-10"></th>
                                 <th className="py-2.5 px-4">Work Order</th>
                                 <th className="py-2.5 px-4">Category</th>
                                 <th className="py-2.5 px-4">Claim Description & Notes</th>
@@ -1718,19 +1911,132 @@ export default function TechnicianExpensesPage() {
                               {techClaimGroups(tech).map((g) => (
                                 <Fragment key={g.key}>
                                   <tr className="bg-[#F4F4F5]">
-                                    <td colSpan={7} className="py-1.5 px-4 text-[11px] font-bold uppercase tracking-wider text-[#52525B] border-y border-[#E4E4E7]">
+                                    <td colSpan={8} className="py-1.5 px-4 text-[11px] font-bold uppercase tracking-wider text-[#52525B] border-y border-[#E4E4E7]">
                                       {g.title} ({g.rows.length}) · Subtotal {formatCurrency(g.subtotal)}
                                     </td>
                                   </tr>
-                                  {g.rows.map((claim) => (
+                                  {g.jobGroups.map((jg) => (
+                                    <Fragment key={jg.key}>
+                                      <tr className={jg.clearanceEligible ? "bg-[#FAFAFA]" : "bg-zinc-100/70"}>
+                                        <td className="py-2 px-3">
+                                          <input
+                                            type="checkbox"
+                                            className="w-4 h-4 rounded accent-[#0D7A5F] disabled:opacity-30"
+                                            disabled={!jg.rows.some(isPanelSelectable)}
+                                            checked={
+                                              jg.rows.some(isPanelSelectable) &&
+                                              jg.rows
+                                                .filter(isPanelSelectable)
+                                                .every(
+                                                  (c) =>
+                                                    panelSelection.techId === tech.id &&
+                                                    panelSelection.claimIds.includes(c.id)
+                                                )
+                                            }
+                                            onChange={(e) => {
+                                              const ids = jg.rows.filter(isPanelSelectable).map((c) => c.id);
+                                              setPanelSelection((prev) => {
+                                                const base = prev.techId === tech.id ? prev.claimIds : [];
+                                                return {
+                                                  techId: tech.id,
+                                                  claimIds: e.target.checked
+                                                    ? [...new Set([...base, ...ids])]
+                                                    : base.filter((id) => !ids.includes(id)),
+                                                };
+                                              });
+                                            }}
+                                            title="Select this job's clearable claims"
+                                          />
+                                        </td>
+                                        <td colSpan={7} className="py-2 px-4">
+                                          <span className="flex items-center gap-2 flex-wrap text-[11px]">
+                                            {jg.jobId ? (
+                                              <Link href={`/jobs/${jg.jobId}`} target="_blank" className="font-mono font-bold text-[#0D7A5F] hover:underline">
+                                                {jg.jobNumber}
+                                              </Link>
+                                            ) : (
+                                              <span className="font-bold text-zinc-800">{jg.jobNumber}</span>
+                                            )}
+                                            <span className="text-zinc-600">{jg.customerName}</span>
+                                            {jg.jobId && (
+                                              <span className={cn(
+                                                "px-1.5 py-0.5 rounded-full border text-[9px] font-bold",
+                                                jg.clearanceEligible
+                                                  ? "bg-emerald-50 border-emerald-200 text-emerald-800"
+                                                  : "bg-amber-50 border-amber-200 text-amber-800"
+                                              )}>
+                                                {jobStageLabel(jg.jobStatus)}
+                                                {!jg.clearanceEligible && " — clears on completion"}
+                                              </span>
+                                            )}
+                                            {jg.stockBlocked && (
+                                              <span className="px-1.5 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-800 text-[9px] font-bold inline-flex items-center gap-1">
+                                                <Lock className="w-2.5 h-2.5" /> Stock not returned:{" "}
+                                                {jg.stockOutstanding.map((o) => `${o.description} (${o.qty})`).join(", ")}
+                                              </span>
+                                            )}
+                                            <span className="ml-auto flex items-center gap-2">
+                                              {jg.pendingTotal > 0 && (
+                                                <span className="font-mono font-bold text-zinc-900">
+                                                  Pending {formatCurrency(jg.pendingTotal)}
+                                                </span>
+                                              )}
+                                              {canFileExpense && jg.jobId && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setAddExpenseTarget({
+                                                      technicianId: tech.id,
+                                                      technicianName: tech.name,
+                                                      jobs: tech.jobs,
+                                                    });
+                                                    setAddExpenseJobId(jg.jobId || "");
+                                                    setQuickExpenseOpen(true);
+                                                  }}
+                                                  className="px-2 py-0.5 rounded border border-dashed border-amber-400 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[10px] font-bold transition"
+                                                  title="Add an expense claim on this job for this technician"
+                                                >
+                                                  + Add expense
+                                                </button>
+                                              )}
+                                            </span>
+                                          </span>
+                                        </td>
+                                      </tr>
+                                      {jg.rows.map((claim) => (
                                 <tr
                                   key={claim.id}
                                   className={
                                     claim.stockBlocked
                                       ? "bg-rose-50/40 opacity-60 transition"
-                                      : "hover:bg-[#FAFAFA] transition"
+                                      : claim.clearanceEligible === false &&
+                                          (claim.status === "pending" || claim.status === "partially_paid")
+                                        ? "bg-zinc-50 opacity-70 transition"
+                                        : "hover:bg-[#FAFAFA] transition"
                                   }
                                 >
+                                  {/* Select for Payment panel */}
+                                  <td className="py-2.5 px-3">
+                                    <input
+                                      type="checkbox"
+                                      className="w-4 h-4 rounded accent-[#0D7A5F] disabled:opacity-30"
+                                      disabled={!isPanelSelectable(claim)}
+                                      checked={
+                                        panelSelection.techId === tech.id &&
+                                        panelSelection.claimIds.includes(claim.id)
+                                      }
+                                      onChange={(e) =>
+                                        togglePanelClaim(tech.id, claim.id, e.target.checked)
+                                      }
+                                      title={
+                                        isPanelSelectable(claim)
+                                          ? "Select claim for payment"
+                                          : claim.clearanceBlock?.reason ||
+                                            "This claim cannot be cleared yet"
+                                      }
+                                    />
+                                  </td>
+
                                   {/* Work Order */}
                                   <td className="py-2.5 px-4 font-mono font-bold text-[#0D7A5F]">
                                     <Link href={`/jobs/${claim.jobId}`} target="_blank" className="hover:underline">
@@ -1867,6 +2173,14 @@ export default function TechnicianExpensesPage() {
                                             <X className="w-3 h-3" />
                                             Void claim
                                           </button>
+                                        ) : claim.clearanceEligible === false ? (
+                                          <span
+                                            className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
+                                            title={claim.clearanceBlock?.reason || "Only completed/closed jobs come for clearance"}
+                                          >
+                                            <Clock className="w-3 h-3 text-amber-600" />
+                                            {jobStageLabel(claim.jobStatus)} — clears on completion
+                                          </span>
                                         ) : claim.stockBlocked ? (
                                           <span
                                             className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-semibold cursor-not-allowed inline-flex items-center gap-1"
@@ -1895,6 +2209,8 @@ export default function TechnicianExpensesPage() {
                                     )}
                                   </td>
                                 </tr>
+                                      ))}
+                                    </Fragment>
                                   ))}
                                 </Fragment>
                               ))}
@@ -1910,6 +2226,325 @@ export default function TechnicianExpensesPage() {
           })
         )}
       </div>
+
+      {/* ══════════ 2 · PAYMENT PANEL ══════════ */}
+      <aside className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-3 xl:sticky xl:top-4">
+        <h3 className="text-sm font-bold text-[#18181B]">
+          <span className="text-[#0D7A5F]">2</span> Payment
+        </h3>
+        {panelClaims.length === 0 ? (
+          <p className="text-xs text-[#71717A]">
+            Tick claims on the left. The total builds here.
+          </p>
+        ) : (
+          <>
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#52525B]">Selected claims</span>
+              <span className="font-bold text-zinc-900">
+                {panelClaims.length} · {formatCurrency(panelTotal)}
+              </span>
+            </div>
+            <div className="text-xs">
+              <span className="text-[#52525B] block">Pay to</span>
+              <span className="font-bold text-zinc-900">
+                {panelTech?.name}
+                {panelTech?.phone ? <span className="font-mono font-semibold text-[#71717A]"> · {panelTech.phone}</span> : null}
+              </span>
+            </div>
+            <div>
+              <label className="text-xs font-bold text-[#18181B] block mb-1">Pay from account</label>
+              <select
+                value={disbursingAccountCode}
+                onChange={(e) => setDisbursingAccountCode(e.target.value)}
+                className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+              >
+                {cashBankAccounts.length === 0 && (
+                  <>
+                    <option value="11101">11101 — Cash on Hand</option>
+                    <option value="11102">11102 — Petty Cash</option>
+                    <option value="11103">11103 — Operating Bank</option>
+                  </>
+                )}
+                {cashBankAccounts.map((acc) => (
+                  <option key={acc.code} value={acc.code}>
+                    {acc.name}
+                    {typeof acc.balance === "number" ? ` (Bal: ${formatCurrency(acc.balance)})` : ""}
+                    {acc.isDefault ? " (Default)" : ""}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-xs font-bold text-[#18181B] block mb-1">Payment method</label>
+                <select
+                  value={payMethod}
+                  onChange={(e) => setPayMethod(e.target.value)}
+                  className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+                >
+                  {["Cash", "Bank transfer", "JazzCash", "EasyPaisa"].map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-bold text-[#18181B] block mb-1">Reference (optional)</label>
+                <input
+                  type="text"
+                  value={payReference}
+                  onChange={(e) => setPayReference(e.target.value)}
+                  placeholder="e.g. TXN-12345, cheque no."
+                  className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="text-xs font-bold text-[#18181B] block mb-1.5">Amount paying now (PKR)</label>
+              <div className="grid grid-cols-2 gap-2 mb-2">
+                <button
+                  type="button"
+                  onClick={() => setPayMode("full")}
+                  className={cn(
+                    "p-2 rounded-lg border text-xs font-bold transition",
+                    payMode === "full"
+                      ? "border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F]"
+                      : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
+                  )}
+                >
+                  Pay full
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPayMode("partial")}
+                  className={cn(
+                    "p-2 rounded-lg border text-xs font-bold transition",
+                    payMode === "partial"
+                      ? "border-amber-600 bg-amber-50 text-amber-900"
+                      : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
+                  )}
+                >
+                  Pay partial
+                </button>
+              </div>
+              {payMode === "partial" && (
+                <>
+                  <input
+                    type="number"
+                    min="1"
+                    max={panelTotal}
+                    value={payPartialAmount}
+                    onChange={(e) => setPayPartialAmount(e.target.value)}
+                    placeholder="Amount greater than 0"
+                    className="w-full bg-white p-2.5 rounded-lg border border-amber-300 font-mono font-bold text-xs focus:ring-2 focus:ring-amber-500 focus:outline-none"
+                  />
+                  {panelPayNow <= 0 && (
+                    <p className="text-[11px] font-semibold text-rose-700 mt-1">
+                      Enter an amount greater than 0
+                    </p>
+                  )}
+                </>
+              )}
+            </div>
+            <div className="p-3 bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg space-y-1 text-xs">
+              <div className="flex justify-between">
+                <span className="text-[#52525B]">Paying now</span>
+                <span className="font-mono font-black text-zinc-900">{formatCurrency(panelPayNow)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#52525B]">Balance after</span>
+                <span className="font-mono font-bold text-zinc-900">
+                  {formatCurrency(Math.max(0, panelTotal - panelPayNow))}
+                </span>
+              </div>
+            </div>
+            <p className="text-[10px] text-[#71717A] leading-snug">
+              Posts one payment voucher per claim to the General Ledger and marks these claims
+              cleared (partial pays oldest first; the remainder stays pending).
+            </p>
+            {canCollectPayment ? (
+              <button
+                type="button"
+                disabled={panelProcessing || panelPayNow <= 0}
+                onClick={() => setPayConfirmOpen(true)}
+                className="w-full px-4 py-2.5 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center justify-center gap-1.5"
+              >
+                <Banknote className="w-4 h-4" />
+                Pay {formatCurrency(panelPayNow)}
+              </button>
+            ) : (
+              <p className="text-[11px] text-[#71717A] italic">
+                Your role can view claims but cannot disburse payments.
+              </p>
+            )}
+          </>
+        )}
+      </aside>
+      </div>
+
+      {/* PAYMENT PANEL CONFIRM MODAL */}
+      {payConfirmOpen && panelClaims.length > 0 && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl border border-[#E4E4E7] text-xs max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
+              <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+                <Banknote className="w-4 h-4 text-[#0D7A5F]" />
+                Confirm payment
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPayConfirmOpen(false)}
+                className="text-[#71717A] hover:text-[#18181B] p-1 rounded-md hover:bg-[#F4F4F5]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-[#52525B]">Post this payment voucher to the General Ledger?</p>
+            <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg px-3">
+              {[
+                ["Pay to", `${panelTech?.name || "Technician"}${panelTech?.phone ? ` (${panelTech.phone})` : ""}`],
+                ["Claims cleared", String(panelClaims.length)],
+                ["Amount", formatCurrency(panelPayNow)],
+                [
+                  "From",
+                  cashBankAccounts.find((a) => a.code === disbursingAccountCode)?.name ||
+                    disbursingAccountCode,
+                ],
+                ["Method", payMethod],
+                ...(payReference.trim() ? [["Reference", payReference.trim()]] : []),
+              ].map(([label, value]) => (
+                <div key={label} className="flex items-center justify-between py-2">
+                  <span className="text-[#71717A] font-semibold">{label}</span>
+                  <span className="font-bold text-zinc-900">{value}</span>
+                </div>
+              ))}
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPayConfirmOpen(false)}
+                className="px-3.5 py-2 bg-white hover:bg-[#F4F4F5] text-zinc-800 border border-[#D4D4D8] rounded-lg text-xs font-bold transition"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={panelProcessing}
+                onClick={executePanelPayment}
+                className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5"
+              >
+                <Check className="w-3.5 h-3.5" />
+                {panelProcessing ? "Posting GL..." : "Post & pay"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ══════════ 3 · PAYMENT VOUCHERS (client layout 2026-12-12):
+          every payout posted to the General Ledger awaits the auditor's
+          final confirmation here; sending one back reverses the payment
+          and returns the claims to clearance. ══════════ */}
+      {true && (
+        <div className="bg-white rounded-xl border border-purple-200 shadow-xs overflow-hidden">
+          <div className="px-4 sm:px-5 py-3.5 border-b border-purple-100 bg-purple-50/60 flex items-center justify-between gap-3 flex-wrap">
+            <div>
+              <h3 className="text-sm font-bold text-purple-950 flex items-center gap-2">
+                <Lock className="w-4 h-4 text-purple-700" />
+                3 · Payment Vouchers — Awaiting Auditor Confirmation ({auditorVouchers.length})
+              </h3>
+              <p className="text-[11px] text-purple-900/70 mt-0.5">
+                These expense vouchers are PAID and posted to the ledger. The auditor&apos;s confirmation is the final step — or send a voucher back to reverse the payment.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={fetchAuditorQueue}
+              className="h-8 px-3 rounded-lg border border-purple-200 bg-white hover:bg-purple-50 text-xs font-semibold text-purple-900 inline-flex items-center gap-1.5 transition"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+          </div>
+          {auditorVouchers.length === 0 ? (
+            <p className="px-4 sm:px-5 py-6 text-center text-xs text-[#71717A]">
+              No payments awaiting auditor confirmation. Every payout you post appears here for the
+              auditor to confirm — or send back to reverse it into clearance again.
+            </p>
+          ) : (
+          <div className="divide-y divide-[#F4F4F5]">
+            {auditorVouchers.map((voucher) => (
+              <div key={voucher.journalEntryId} className="px-4 sm:px-5 py-3 space-y-2">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div className="text-xs">
+                    <span className="font-mono font-bold text-zinc-900">{formatCurrency(voucher.total)}</span>
+                    <span className="text-[#71717A]">
+                      {" "}· paid by {voucher.postedBy} · {formatDateTime(voucher.postedAt)}
+                    </span>
+                    <span className="block text-[11px] text-[#52525B] mt-0.5">
+                      {voucher.payments
+                        .map((p) => `${p.technicianName} — ${p.jobNumber} · ${p.category} ${formatCurrency(p.amount)}`)
+                        .join("  |  ") || voucher.memo}
+                    </span>
+                  </div>
+                  {canApproveVouchers ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={auditorBusyId === voucher.journalEntryId}
+                        onClick={() => handleAuditorAction(voucher, "approve_voucher")}
+                        className="px-3 py-1.5 bg-purple-700 hover:bg-purple-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Confirm (Final Post)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={auditorBusyId === voucher.journalEntryId}
+                        onClick={() => {
+                          setSendBackFor(sendBackFor === voucher.journalEntryId ? "" : voucher.journalEntryId);
+                          setSendBackReason("");
+                        }}
+                        className="px-3 py-1.5 bg-white hover:bg-rose-50 disabled:opacity-40 text-rose-700 border border-rose-300 rounded-lg text-xs font-bold transition"
+                      >
+                        Send Back
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="text-[11px] font-semibold text-purple-800 bg-purple-50 border border-purple-200 px-2 py-1 rounded-full">
+                      Awaiting auditor
+                    </span>
+                  )}
+                </div>
+                {canApproveVouchers && sendBackFor === voucher.journalEntryId && (
+                  <div className="flex items-center gap-2 flex-wrap bg-rose-50/60 border border-rose-100 rounded-lg p-2.5">
+                    <input
+                      type="text"
+                      value={sendBackReason}
+                      onChange={(e) => setSendBackReason(e.target.value)}
+                      placeholder="Reason for sending back (shown in the audit log)"
+                      className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white text-xs focus:ring-1 focus:ring-rose-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={auditorBusyId === voucher.journalEntryId}
+                      onClick={() => handleAuditorAction(voucher, "send_back_voucher")}
+                      className="px-3 py-1.5 bg-rose-700 hover:bg-rose-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition"
+                    >
+                      Reverse payment &amp; send back
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          )}
+        </div>
+      )}
+
 
       {/* ACCOUNTANT EXPENSE CLEARANCE MODAL (FULL & PARTIAL DISBURSEMENT) */}
       {clearanceModalOpen && clearanceTarget && (

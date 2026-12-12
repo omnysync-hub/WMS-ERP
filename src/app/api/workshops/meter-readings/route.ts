@@ -13,7 +13,12 @@ import {
   AutoExpenseService,
   getAutoExpenseSettings,
 } from "@/lib/services/AutoExpenseService";
-import { resolveAssignedBike, type AssignedBike } from "@/lib/assignedBike";
+import {
+  isVehicleAsset,
+  registrationOf,
+  resolveAssignedBike,
+  type AssignedBike,
+} from "@/lib/assignedBike";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -275,11 +280,8 @@ export async function GET(req: NextRequest) {
       orderBy: [{ bikeRegNo: "asc" }, { createdAt: "asc" }],
     });
 
-    // Per-bike day summary. NOTE: there is no fleet registry, so the
-    // expected-bike list is derived from the bikes that have at least one
-    // reading this day — a bike with NO readings at all cannot be flagged
-    // as missing. A bike with a morning but no afternoon (or vice versa)
-    // is flagged in `missing`.
+    // Per-bike day summary from submitted readings; the registered-fleet
+    // merge below adds bikes with no readings at all for reviewers.
     const byBike = new Map<string, { morning: any | null; afternoon: any | null }>();
     for (const r of readings) {
       const entry = byBike.get(r.bikeRegNo) ?? { morning: null, afternoon: null };
@@ -298,7 +300,71 @@ export async function GET(req: NextRequest) {
       isReviewer ? null : await resolveEmployeeId(actor)
     );
 
-    const bikes = Array.from(byBike.entries()).map(([bikeRegNo, entry]) => {
+    // Fleet register (client batch 2026-12-12): registered bikes are the
+    // vehicle assets in HRM → Assets (registration recorded there since
+    // 2026-12-01, rider assigned there). Reviewers see EVERY registered
+    // bike for the day — including one with no readings at all, flagged
+    // missing morning + afternoon — with its assigned rider, instead of
+    // only the bikes that happened to submit. A reading submitted under
+    // a plate with no registered asset still shows (registered: false).
+    interface RegisteredBike {
+      assetId: string;
+      assetName: string;
+      assetTag: string;
+      registration: string | null;
+      assignedRider: { id: string; name: string } | null;
+    }
+    const registeredByReg = new Map<string, RegisteredBike>();
+    const registeredWithoutReg: RegisteredBike[] = [];
+    let riders: Array<{ id: string; name: string; role: string }> = [];
+    if (isReviewer) {
+      const [assets, employees] = await Promise.all([
+        prisma.asset.findMany({ orderBy: { createdAt: "asc" } }),
+        prisma.employee.findMany({
+          where: { active: true },
+          select: { id: true, name: true, role: true },
+          orderBy: { name: "asc" },
+          take: 500,
+        }),
+      ]);
+      riders = employees;
+      const riderNameById = new Map(employees.map((e) => [e.id, e.name]));
+      // Open assignment rows are the current holder; currentEmployeeId
+      // mirrors it. Prefer the open row, fall back to the mirror.
+      const openAssignments = await prisma.assetAssignment.findMany({
+        where: { returnedAt: null },
+        select: { assetId: true, employeeId: true },
+        orderBy: { assignedAt: "desc" },
+      });
+      const holderByAsset = new Map<string, string>();
+      for (const a of openAssignments) {
+        if (!holderByAsset.has(a.assetId)) holderByAsset.set(a.assetId, a.employeeId);
+      }
+      for (const asset of assets.filter(isVehicleAsset)) {
+        const registration = registrationOf(asset);
+        const holderId = holderByAsset.get(asset.id) || asset.currentEmployeeId || null;
+        const entry: RegisteredBike = {
+          assetId: asset.id,
+          assetName: asset.name,
+          assetTag: asset.tag,
+          registration,
+          assignedRider: holderId
+            ? { id: holderId, name: riderNameById.get(holderId) || "Employee" }
+            : null,
+        };
+        if (registration) {
+          if (!registeredByReg.has(registration)) registeredByReg.set(registration, entry);
+        } else {
+          registeredWithoutReg.push(entry);
+        }
+      }
+    }
+
+    const bikeDay = (
+      bikeRegNo: string,
+      entry: { morning: any | null; afternoon: any | null },
+      registered: RegisteredBike | null
+    ) => {
       const missing = PERIODS.filter((p) => !entry[p]);
       const carriedStartKm =
         !entry.morning && suggestedStarts[bikeRegNo] != null
@@ -323,8 +389,38 @@ export async function GET(req: NextRequest) {
         petrolRatePerKm: petrolPerKm || null,
         petrolAmount,
         missing,
+        registered: Boolean(registered),
+        assetId: registered?.assetId ?? null,
+        assetName: registered?.assetName ?? null,
+        assetTag: registered?.assetTag ?? null,
+        assignedRider: registered?.assignedRider ?? null,
       };
-    });
+    };
+
+    const bikes = Array.from(byBike.entries()).map(([bikeRegNo, entry]) =>
+      bikeDay(bikeRegNo, entry, registeredByReg.get(bikeRegNo) ?? null)
+    );
+    if (isReviewer) {
+      // Registered bikes with no readings today still appear, flagged
+      // missing both readings (respecting the plate filter when given).
+      for (const [registration, registered] of registeredByReg) {
+        if (byBike.has(registration)) continue;
+        if (bikeFilter && registration !== bikeFilter) continue;
+        bikes.push(bikeDay(registration, { morning: null, afternoon: null }, registered));
+      }
+      // Registered vehicles whose registration was never recorded: shown
+      // honestly so HR can record it — readings cannot match them yet.
+      if (!bikeFilter) {
+        for (const registered of registeredWithoutReg) {
+          bikes.push({
+            ...bikeDay(registered.assetTag, { morning: null, afternoon: null }, registered),
+            bikeRegNo: registered.assetTag,
+            registrationMissing: true,
+          } as any);
+        }
+      }
+      bikes.sort((a, b) => a.bikeRegNo.localeCompare(b.bikeRegNo));
+    }
 
     const missing = bikes
       .filter((b) => b.missing.length > 0)
@@ -355,6 +451,10 @@ export async function GET(req: NextRequest) {
       suggestedStarts,
       petrolRatePerKm: petrolPerKm || null,
       assignedBike,
+      // Reviewer-only: employees for the assign-rider picker on the
+      // readings screen (assignment itself goes through the existing
+      // POST /api/hrm/assets assign action).
+      riders,
     });
   } catch (err: any) {
     console.error("GET /api/workshops/meter-readings error:", err);

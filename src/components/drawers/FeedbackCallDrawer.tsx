@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { PhoneCall, Check, AlertTriangle, Clock } from "lucide-react";
-import { formatJobType } from "@/lib/utils";
+import JobDetailSection from "@/components/jobs/JobDetailSection";
 
 interface FeedbackCallDrawerProps {
   isOpen: boolean;
@@ -88,6 +88,7 @@ export default function FeedbackCallDrawer({
     <SideDrawer
       isOpen={isOpen}
       onClose={onClose}
+      width="max-w-2xl"
       title="Outbound Quality Call"
       subtitle={`Work Order ${job.jobNumber} • ${job.customer?.name}`}
       footer={
@@ -112,25 +113,13 @@ export default function FeedbackCallDrawer({
       }
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-xs">
-        {/* Call context: customer + technician */}
-        <div className="p-3 bg-[#F4F4F5] rounded-xl border border-[#E4E4E7] space-y-1">
-          <p className="font-bold text-[#1A1D1F] text-xs">{job.customer?.name}</p>
-          <p className="text-[11px] text-[#71717A]">
-            Customer phone: <a href={`tel:${job.customer?.phone}`} className="font-semibold text-[#0D7A5F] underline">{job.customer?.phone}</a>
-          </p>
-          <p className="text-[11px] text-[#71717A]">
-            Service: {formatJobType(job.jobType)} • Tech: {job.assignedTechnician?.name || "Unassigned"}
-            {job.assignedTechnician?.phone ? (
-              <>
-                {" "}
-                (<a href={`tel:${job.assignedTechnician.phone}`} className="font-semibold text-[#0D7A5F] underline">{job.assignedTechnician.phone}</a>)
-              </>
-            ) : null}
-          </p>
-          <p className="text-[10px] text-amber-800 bg-amber-50 border border-amber-100 rounded px-2 py-1 mt-1">
-            Call the customer and the technician, then write remarks for both before logging the outcome.
-          </p>
-        </div>
+        {/* Full job detail (client complaint 2026-12-12): the caller must
+            see what work was done, what was installed and how much money
+            was taken before calling — not just names and phone numbers. */}
+        <JobDetailSection jobId={job.id} />
+        <p className="text-[10px] text-amber-800 bg-amber-50 border border-amber-100 rounded px-2 py-1">
+          Call the customer and the technician, then write remarks for both before logging the outcome.
+        </p>
 
         {errorMsg && (
           <div

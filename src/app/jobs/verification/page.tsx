@@ -25,6 +25,7 @@ import {
   Image as ImageIcon,
 } from "lucide-react";
 import ImageLightboxModal, { downloadImageFile } from "@/components/modals/ImageLightboxModal";
+import JobDetailSection from "@/components/jobs/JobDetailSection";
 
 type Checklist = {
   workConfirmed: boolean;
@@ -420,7 +421,7 @@ export default function AuditorVerificationPage() {
           role="dialog"
           aria-modal="true"
         >
-          <div className="bg-white rounded-xl max-w-md w-full p-6 space-y-4 shadow-xl border border-[#E4E4E7]">
+          <div className="bg-white rounded-xl max-w-2xl w-full p-6 space-y-4 shadow-xl border border-[#E4E4E7] max-h-[92vh] overflow-y-auto">
             <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
               <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
                 <FileCheck className="w-4 h-4 text-[#0D7A5F]" />
@@ -434,6 +435,11 @@ export default function AuditorVerificationPage() {
               Verify that the call center feedback was satisfactory, photos are verified, and ledger items match.
               Upon approval, the work order is marked <strong>Verified</strong> with audit sign-off.
             </p>
+
+            {/* Full job detail (client batch 2026-12-12): the auditor sees
+                the same complete picture as the feedback caller — work
+                done, items installed, money taken, stock, timeline. */}
+            <JobDetailSection jobId={selectedJob.id} />
 
             {/* Completion Photos Inspection Card */}
             {(() => {

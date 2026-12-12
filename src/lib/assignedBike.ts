@@ -42,7 +42,8 @@ interface AssetLike {
   registrationNo?: string | null;
 }
 
-function isVehicleAsset(asset: AssetLike): boolean {
+/** A vehicle asset (bike / company vehicle) in the Assets register. */
+export function isVehicleAsset(asset: AssetLike): boolean {
   if (/vehicle/i.test(asset.category)) return true;
   return /\b(bike|motorcycle|motor cycle|scooter)\b/i.test(
     `${asset.category} ${asset.name}`
@@ -69,7 +70,8 @@ export function extractRegistration(text: string | null | undefined): string | n
   return null;
 }
 
-function registrationOf(asset: AssetLike): string | null {
+/** Registration recorded on the asset, or a plate written in its name. */
+export function registrationOf(asset: AssetLike): string | null {
   const recorded = asset.registrationNo?.trim().toUpperCase();
   if (recorded) return recorded;
   return extractRegistration(asset.name);
