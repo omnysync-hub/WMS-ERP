@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { authenticateErpRequest } from "@/lib/auth/webAuth";
 import { effectivePermissionMap, signedOverridesFor } from "@/lib/auth/roleStore";
 import { AuditService } from "@/lib/services/AuditService";
+import { resolveCaller } from "@/lib/auth/mobileAuth";
 
 export type UserAdminContext = {
   auth: NonNullable<Awaited<ReturnType<typeof authenticateErpRequest>>>;
@@ -23,7 +24,22 @@ export async function requireUserAdmin(
   let auth, overrides;
   try {
     auth = await authenticateErpRequest(request);
-    if (!auth) return { error: NextResponse.json({ error: "Sign in required." }, { status: 401 }) };
+    if (!auth) {
+      // QA 2026-12-14 (P3): a valid MOBILE session is authenticated but
+      // never authorised for user administration — 403, not 401.
+      if ((request.headers.get("authorization") || "").startsWith("Bearer ")) {
+        const caller = await resolveCaller(request).catch(() => null);
+        if (caller) {
+          return {
+            error: NextResponse.json(
+              { error: "User administration requires a web sign-in with the manage-users permission.", code: "PERMISSION_DENIED" },
+              { status: 403 }
+            ),
+          };
+        }
+      }
+      return { error: NextResponse.json({ error: "Sign in required." }, { status: 401 }) };
+    }
     overrides = await signedOverridesFor(
       (auth.user.role || "").toLowerCase(),
       auth.user.permissionOverrides

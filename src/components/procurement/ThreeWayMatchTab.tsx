@@ -322,11 +322,15 @@ export default function ThreeWayMatchTab({
     }
   };
 
-  const handleApproveInvoice = async (invoiceId: string) => {
+  const handleApproveInvoice = async (invoiceId: string, matchStatus?: string) => {
     if (!canApproveInvoice) {
       toast.warning("Missing permission: procurement.invoice.approve", { title: "Permission Denied" });
       return;
     }
+    const varianceApproved = matchStatus === "discrepancy"
+      ? confirm("This bill has a 3-way match discrepancy. Approve the variance and release it for payment?")
+      : false;
+    if (matchStatus === "discrepancy" && !varianceApproved) return;
     setIsSubmitting(true);
     try {
       const res = await fetch("/api/procurement", {
@@ -336,7 +340,7 @@ export default function ThreeWayMatchTab({
         body: JSON.stringify({
           action: "approve_supplier_invoice",
           invoiceId,
-          actorName: `${activeUser?.name || currentPersona?.name || "Accountant"} (${currentPersona?.designation || "Finance & Accounts"})`,
+          varianceApproved,
         }),
       });
 
@@ -547,7 +551,7 @@ export default function ThreeWayMatchTab({
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleApproveInvoice(inv.id);
+                              handleApproveInvoice(inv.id, inv.matchStatus);
                             }}
                             disabled={isSubmitting}
                             className="text-[10px] bg-[#0D7A5F] hover:bg-[#0B6851] text-white font-bold px-2 py-1 rounded shadow-2xs transition"
@@ -1042,7 +1046,7 @@ export default function ThreeWayMatchTab({
                 {(activeInvoice.matchStatus === "matched" || activeInvoice.matchStatus === "discrepancy") && (
                   <button
                     type="button"
-                    onClick={() => handleApproveInvoice(activeInvoice.id)}
+                    onClick={() => handleApproveInvoice(activeInvoice.id, activeInvoice.matchStatus)}
                     disabled={isSubmitting || !canApproveInvoice}
                     title={!canApproveInvoice ? "Missing permission" : undefined}
                     className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-[#0D7A5F] hover:bg-[#0B6851] text-white font-bold text-xs rounded-lg shadow-2xs transition"

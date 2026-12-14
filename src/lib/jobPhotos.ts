@@ -81,9 +81,16 @@ export function isJobPhotoRef(value: unknown): value is string {
   return PHOTO_ID_PATTERN.test(value.slice(JOB_PHOTO_URL_PREFIX.length));
 }
 
+export interface JobPhotoMeta {
+  /** Employee id of the uploader (Jobs QA 2026-12-14: fetch is owner/job scoped). */
+  ownerId: string | null;
+  uploadedAt: string;
+}
+
 export async function saveJobPhoto(
   buf: Buffer,
-  mime: string
+  mime: string,
+  ownerId?: string | null
 ): Promise<{ id: string; url: string }> {
   const ext = MIME_TO_EXT[mime];
   if (!ext) throw new Error("Unsupported image type");
@@ -93,6 +100,16 @@ export async function saveJobPhoto(
   // "wx": never overwrite an existing photo — ids are uuids, so a collision
   // would mean something is deeply wrong; failing loudly beats clobbering.
   await fs.writeFile(path.join(dir, `${id}${ext}`), buf, { flag: "wx" });
+  // Ownership sidecar next to the photo: there is no photo table, and the
+  // fetch route must scope a technician to their own uploads (or photos on
+  // jobs assigned to them). Best-effort — a failed sidecar must not lose
+  // the photo; the fetch route falls back to job-assignment scoping.
+  try {
+    const meta: JobPhotoMeta = { ownerId: ownerId || null, uploadedAt: new Date().toISOString() };
+    await fs.writeFile(path.join(dir, `${id}.json`), JSON.stringify(meta), { flag: "wx" });
+  } catch {
+    // ignore — see above
+  }
   return { id, url: `${JOB_PHOTO_URL_PREFIX}${id}` };
 }
 
@@ -110,4 +127,35 @@ export async function readJobPhoto(
     }
   }
   return null;
+}
+
+/** Ownership metadata recorded at upload; null for pre-sidecar (legacy) photos. */
+export async function readJobPhotoMeta(id: string): Promise<JobPhotoMeta | null> {
+  if (!PHOTO_ID_PATTERN.test(id)) return null;
+  try {
+    const raw = await fs.readFile(path.join(jobPhotoDir(), `${id}.json`), "utf8");
+    const parsed = JSON.parse(raw);
+    return {
+      ownerId: typeof parsed?.ownerId === "string" ? parsed.ownerId : null,
+      uploadedAt: typeof parsed?.uploadedAt === "string" ? parsed.uploadedAt : "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** True when an uploaded-photo reference points at a file we actually hold. */
+export async function jobPhotoRefExists(ref: string): Promise<boolean> {
+  if (!isJobPhotoRef(ref)) return false;
+  const id = ref.slice(JOB_PHOTO_URL_PREFIX.length);
+  const dir = jobPhotoDir();
+  for (const ext of Object.keys(EXT_TO_MIME)) {
+    try {
+      await fs.access(path.join(dir, `${id}${ext}`));
+      return true;
+    } catch {
+      // Not stored under this extension — try the next one.
+    }
+  }
+  return false;
 }

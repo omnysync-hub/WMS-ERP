@@ -347,7 +347,7 @@ export default function Topbar({
           const matchedTechs = techData.technicians.filter(
             (t: any) =>
               t.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-              t.phone.includes(searchQuery)
+              (t.phone || "").includes(searchQuery)
           );
           matchedTechs.forEach((t: any) => {
             results.push({

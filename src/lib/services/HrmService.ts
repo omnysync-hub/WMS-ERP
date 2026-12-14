@@ -444,7 +444,7 @@ export class HrmService {
         reason: data.reason,
         status: "Pending",
       },
-      include: { leaveType: true, employee: true },
+      include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
     });
   }
 
@@ -484,7 +484,7 @@ export class HrmService {
 
       return tx.leaveRequest.findUniqueOrThrow({
         where: { id: requestId },
-        include: { leaveType: true, employee: true },
+        include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
       });
     });
   }
@@ -545,7 +545,7 @@ export class HrmService {
           approvedBy: data.approved ? `${data.actorName} (HR Admin)` : null,
           approvedAt: data.approved ? new Date() : null,
         },
-        include: { leaveType: true, employee: true },
+        include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
       });
 
       if (data.approved) {
@@ -593,7 +593,7 @@ export class HrmService {
     if (claimed.count !== 1) throw new Error("Only pending leave requests can be rejected.");
     return prisma.leaveRequest.findUniqueOrThrow({
       where: { id: requestId },
-      include: { leaveType: true, employee: true },
+      include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
     });
   }
 
@@ -702,7 +702,7 @@ export class HrmService {
       },
       include: {
         assignments: {
-          include: { employee: true },
+          include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
           take: 1,
           orderBy: { assignedAt: "desc" },
         },
@@ -1311,7 +1311,7 @@ export class HrmService {
         description: data.description,
         status: "Open",
       },
-      include: { employee: true },
+      include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
     });
 
     // Record initial status history

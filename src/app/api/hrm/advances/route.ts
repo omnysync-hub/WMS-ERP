@@ -11,7 +11,7 @@ export async function GET(req: NextRequest) {
     if (gate.error) return gate.error;
 
     const advances = await prisma.employeeAdvance.findMany({
-      include: { employee: true },
+      include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
       orderBy: { createdAt: "desc" },
     });
 

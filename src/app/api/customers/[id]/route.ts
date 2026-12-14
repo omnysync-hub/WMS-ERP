@@ -1,7 +1,13 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { actorHasPermission, requireJobsPermission, requirePermission } from "@/lib/auth/erpActor";
+import { actorHasPermission, requireJobsPermission, requireOfficePermission, requirePermission } from "@/lib/auth/erpActor";
+import {
+  canSeeCustomerContact,
+  canSeeJobFinancials,
+  canSeeTechnicianPhone,
+  stripCustomerContact,
+} from "@/lib/auth/exposure";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { SubLedgerService } from "@/lib/services/SubLedgerService";
@@ -13,7 +19,11 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> }
 ) {
   try {
-    const gate = await requireJobsPermission(req, "jobs.view_directory");
+    // QA 2026-12-14 (P1): any technician could read ANY customer by id
+    // (phone/address/coordinates, ledger, invoices, projects) — an IDOR
+    // past the correctly-scoped job list. Customer 360 is office-only;
+    // contact + money fields are stripped below per permission.
+    const gate = await requireOfficePermission(req, "jobs.view_directory");
     if (gate.error) return gate.error;
 
     const { id } = await params;
@@ -129,19 +139,45 @@ export async function GET(
       }
     });
 
+    const seeContact = canSeeCustomerContact(gate.actor);
+    const seeMoney = canSeeJobFinancials(gate.actor);
+    const seeTechPhone = canSeeTechnicianPhone(gate.actor);
+    const safeCustomer = seeContact ? customer : stripCustomerContact(customer);
     return NextResponse.json({
-      ...customer,
+      ...safeCustomer,
+      jobs: customer.jobs.map((j: any) => ({
+        ...j,
+        ...(seeMoney ? {} : { discountAmount: null, focAmountReceived: null }),
+        assignedTechnician: j.assignedTechnician
+          ? { ...j.assignedTechnician, phone: seeTechPhone ? j.assignedTechnician.phone : "" }
+          : j.assignedTechnician,
+        items: seeMoney
+          ? j.items
+          : (j.items || []).map((it: any) => ({ ...it, unitRate: null })),
+      })),
+      projects:
+        seeMoney || actorHasPermission(gate.actor, "projects.view")
+          ? customer.projects
+          : customer.projects.map((pr: any) => ({
+              ...pr,
+              totalBudget: null,
+              contractValue: null,
+              invoicedAmount: null,
+              paidAmount: null,
+            })),
+      // Ledger + invoices are billing data: view_financials only.
+      customerLedgerEntries: seeMoney ? customer.customerLedgerEntries : [],
       stats: {
         totalJobs,
         completedJobs,
         activeJobs,
         totalProjects: customer.projects.length,
-        totalDebits,
-        totalCredits,
-        ledgerBalance,
+        totalDebits: seeMoney ? totalDebits : null,
+        totalCredits: seeMoney ? totalCredits : null,
+        ledgerBalance: seeMoney ? ledgerBalance : null,
         totalFeedbackCalls: allFeedbackCalls.length,
       },
-      invoices: customerInvoices,
+      invoices: seeMoney ? customerInvoices : [],
       allFeedbackCalls,
       equipmentHistory,
     });

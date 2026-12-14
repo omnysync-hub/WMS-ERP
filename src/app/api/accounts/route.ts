@@ -23,6 +23,53 @@ import { AccountSuggestionAgent } from "@/lib/services/AccountSuggestionAgent";
 import { requirePermission, resolveJobsActor, actorHasPermission } from "@/lib/auth/erpActor";
 import { isJobCompleted } from "@/lib/jobStatus";
 import { pktDayFromString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
+import { parseMoneyAmount, parseMoneySide, parseVoucherDate, parsePktDay } from "@/lib/voucherValidation";
+import { generateCustomerReceiptNumber } from "@/lib/sequenceUtils";
+
+/** Views that expose company financial position. accounts.financial_reports
+ *  gates them — it previously gated NOTHING, so a cashier (financial_reports
+ *  = false) read trial balance / balance sheet / bank rec / party balances
+ *  through accounts.general_ledger (QA accounts-gl D8). */
+const FINANCIAL_REPORT_VIEWS = new Set([
+  "financial_statements",
+  "bank_reconciliation",
+  "subledger_reconciliation",
+  "parties",
+  "party_ledger",
+]);
+
+/** General-voucher actions protected by client idempotency (header or
+ *  payload key) — duplicate submission / timeout-retry must not double-post
+ *  (QA vouchers D8; only customer receipts were protected before). */
+const IDEMPOTENT_VOUCHER_ACTIONS = new Set([
+  "add_expense",
+  "record_customer_payment",
+  "give_tech_advance",
+  "record_vendor_payment",
+  "manual_journal_entry",
+  "record_cash_transaction",
+  "vendor_payment",
+  "post_vendor_payment_wht",
+  "record_commission",
+  "pay_commission",
+  "bank_rec_import",
+]);
+
+/** Business-rule error -> 400; anything else -> sanitized 500 (no Prisma /
+ *  JSON-parse internals leaked to the client, QA vouchers D9). */
+function accountsErrorResponse(err: any, context: string) {
+  const msg = String(err?.message || "Request failed.");
+  const isBusiness =
+    /^(Posting|Reversal|Payment|Vendor|Supplier|Customer|Bank|Statement|Journal|Account|Expense|Commission|Technician|Invalid|Missing|Choose|The |A |An |No |Cannot |cannot |must |Insufficient|already|exceeds|not found|rejected|duplicate|already exists)/i.test(
+      msg
+    ) && !/prisma|invocation|unique constraint/i.test(msg);
+  if (isBusiness) return NextResponse.json({ error: msg }, { status: 400 });
+  console.error(`${context} failed:`, err);
+  return NextResponse.json(
+    { error: "The accounting action could not be completed. Check the entries and try again." },
+    { status: 500 }
+  );
+}
 
 /** Every `view` this route serves. Anything else is a client bug — fail loudly instead of
  *  silently returning the chart of accounts (which masked typos as "the chart loaded"). */
@@ -48,6 +95,7 @@ const KNOWN_VIEWS = new Set([
   "invoices",
   "cashbook",
   "chart",
+  "vouchers",
 ]);
 
 /**
@@ -157,6 +205,20 @@ export async function GET(req: NextRequest) {
         { status: 403 }
       );
     }
+    if (
+      view !== null &&
+      FINANCIAL_REPORT_VIEWS.has(view) &&
+      !actorHasPermission(resolved.actor, "accounts.financial_reports")
+    ) {
+      return NextResponse.json(
+        {
+          error: "You do not have permission to view financial reports.",
+          permission: "accounts.financial_reports",
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
+    }
     const partyType = searchParams.get("partyType"); // "customer", "technician", "vendor"
     const partyId = searchParams.get("partyId");
     const accountId = searchParams.get("accountId");
@@ -198,6 +260,28 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: true, suggestions });
     }
 
+    // 0.09 TEMPORARY VOUCHERS queue (role spec, restored QA 2026-12-14):
+    // cashier-created vouchers awaiting an auditor/accountant/manager
+    // post. Pending-approval entries have no ledger effect until posted.
+    if (view === "vouchers") {
+      if (
+        !actorHasPermission(resolved.actor, "accounts.vouchers") &&
+        !actorHasPermission(resolved.actor, "accounts.post_voucher")
+      ) {
+        return NextResponse.json(
+          { error: "Forbidden: temporary vouchers require 'accounts.vouchers' or 'accounts.post_voucher'.", code: "PERMISSION_DENIED" },
+          { status: 403 }
+        );
+      }
+      const vouchers = await prisma.journalEntry.findMany({
+        where: { refType: "temporary_voucher", status: "pending_approval" },
+        include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
+        orderBy: { createdAt: "desc" },
+        take: 200,
+      });
+      return NextResponse.json({ success: true, vouchers });
+    }
+
     // 0.1 FINANCIAL STATEMENTS (Trial Balance, Balance Sheet, Income Statement, Cash Flow)
     if (view === "financial_statements") {
       const statement = searchParams.get("statement") || "all";
@@ -209,14 +293,23 @@ export async function GET(req: NextRequest) {
       // window is 00:00–23:59 PKT. Parsing them as UTC days shifted every report by one
       // day (statements came out dated tomorrow for PKT users).
       const asOfParts = asOfStr ? pktDayFromString(asOfStr) : null;
-      const asOfDate = asOfParts ? pktEndOfDay(asOfParts.year, asOfParts.month, asOfParts.day) : new Date();
       const startParts = startStr ? pktDayFromString(startStr) : null;
+      const endParts = endStr ? pktDayFromString(endStr) : null;
+      if ((asOfStr && !asOfParts) || (startStr && !startParts) || (endStr && !endParts)) {
+        return NextResponse.json(
+          { error: "Invalid statement date. Use a real calendar date as YYYY-MM-DD." },
+          { status: 400 }
+        );
+      }
+      const asOfDate = asOfParts ? pktEndOfDay(asOfParts.year, asOfParts.month, asOfParts.day) : new Date();
       const todayParts = pktParts();
       const startDate = startParts
         ? pktStartOfDay(startParts.year, startParts.month, startParts.day)
         : pktStartOfDay(todayParts.year, 0, 1);
-      const endParts = endStr ? pktDayFromString(endStr) : null;
       const endDate = endParts ? pktEndOfDay(endParts.year, endParts.month, endParts.day) : new Date();
+      if (startDate > endDate) {
+        return NextResponse.json({ error: "Start date must be on or before end date." }, { status: 400 });
+      }
 
       if (statement === "trial_balance") {
         const tb = await FinancialReportingService.getTrialBalance(asOfDate, startStr ? startDate : undefined);
@@ -274,16 +367,26 @@ export async function GET(req: NextRequest) {
       }
 
       const stmtDateStr = searchParams.get("statementDate");
-      const statementDate = stmtDateStr ? new Date(stmtDateStr) : new Date();
+      const stmtParts = stmtDateStr ? parsePktDay(stmtDateStr) : null;
+      if (stmtDateStr && !stmtParts) {
+        return NextResponse.json({ error: "Invalid statement date. Use YYYY-MM-DD." }, { status: 400 });
+      }
+      const statementDate = stmtParts
+        ? pktStartOfDay(stmtParts.year, stmtParts.month, stmtParts.day)
+        : new Date();
+      // Fake/unknown bank accounts are a 400, not a silent fallback to the
+      // mapped operating bank (QA accounts-gl D1).
+      const bankAccount = await BankReconciliationService.resolveBankAccount(bankAccountId);
+      const bankKeys = [bankAccount.id, bankAccount.code];
 
       const [unreconciled, statement, reconciled] = await Promise.all([
         prisma.bankStatementLine.findMany({
-          where: { bankAccountId, status: "unreconciled" },
-          orderBy: { statementDate: "desc" },
+          where: { bankAccountId: { in: bankKeys }, status: "unreconciled" },
+          orderBy: [{ statementDate: "desc" }, { createdAt: "desc" }],
         }),
-        BankReconciliationService.generateReconciliationStatement(bankAccountId),
+        BankReconciliationService.generateReconciliationStatement(bankAccount.id),
         prisma.bankStatementLine.findMany({
-          where: { bankAccountId, status: { in: ["matched", "manually_reconciled"] } },
+          where: { bankAccountId: { in: bankKeys }, status: { in: ["matched", "manually_reconciled"] } },
           orderBy: { reconciledAt: "desc" },
           take: 100,
         }),
@@ -321,6 +424,9 @@ export async function GET(req: NextRequest) {
       const asOfStr = searchParams.get("asOfDate");
       // As-of is a PKT calendar day: include everything posted on that Pakistan day.
       const asOfParts = asOfStr ? pktDayFromString(asOfStr) : null;
+      if (asOfStr && !asOfParts) {
+        return NextResponse.json({ error: "Invalid as-of date. Use YYYY-MM-DD." }, { status: 400 });
+      }
       const asOfDate = asOfParts ? pktEndOfDay(asOfParts.year, asOfParts.month, asOfParts.day) : new Date();
 
       const [drift, customerAging, vendorAging] = await Promise.all([
@@ -348,7 +454,11 @@ export async function GET(req: NextRequest) {
 
     // 0.5 FISCAL PERIODS
     if (view === "fiscal_periods") {
-      const year = searchParams.get("year") ? parseInt(searchParams.get("year")!) : pktParts().year;
+      const yearParam = searchParams.get("year");
+      const year = yearParam ? parseInt(yearParam, 10) : pktParts().year;
+      if (!Number.isInteger(year) || year < 2000 || year > 2100) {
+        return NextResponse.json({ error: "Invalid fiscal year." }, { status: 400 });
+      }
       const periods = await FiscalPeriodService.listPeriods(year);
       return NextResponse.json({
         success: true,
@@ -444,7 +554,7 @@ export async function GET(req: NextRequest) {
       // and the request is decided exactly once, through the request workflow.
       const pendingRequests = await prisma.jobDiscountRequest.findMany({
         where: { status: "pending", job: { finalizedAt: null } },
-        include: { job: { include: { customer: true, assignedTechnician: true, items: true } } },
+        include: { job: { include: { customer: true, assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, items: true } } },
         orderBy: { createdAt: "desc" },
       });
       const pendingRequestKeys = new Set(
@@ -462,7 +572,7 @@ export async function GET(req: NextRequest) {
         },
         include: {
           customer: true,
-          assignedTechnician: true,
+          assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } },
           items: true,
         },
         orderBy: { createdAt: "desc" },
@@ -541,7 +651,7 @@ export async function GET(req: NextRequest) {
         },
         include: {
           customer: true,
-          assignedTechnician: true,
+          assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } },
           items: true,
         },
       });
@@ -577,7 +687,7 @@ export async function GET(req: NextRequest) {
       // status "approved", newest decision first.
       const approvedRequests = await prisma.jobDiscountRequest.findMany({
         where: { status: "approved" },
-        include: { job: { include: { customer: true, assignedTechnician: true } } },
+        include: { job: { include: { customer: true, assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } } } },
         orderBy: { decidedAt: "desc" },
         take: 200,
       });
@@ -1241,16 +1351,60 @@ export async function GET(req: NextRequest) {
       }
 
       if (partyType === "vendor") {
-        const vendorName = searchParams.get("vendorName") || partyId;
-        const pos = await prisma.purchaseOrder.findMany({
-          where: { supplierName: vendorName || undefined },
-          include: { items: { include: { product: true } } },
-          orderBy: { createdAt: "desc" },
+        // Vendor statement = the vendor sub-ledger (bills, payments, WHT),
+        // not purchase orders only — payments never appeared before
+        // (QA vouchers 1.9). Orders are still returned for compatibility.
+        const vendorRef = partyId || searchParams.get("vendorName");
+        if (!vendorRef) {
+          return NextResponse.json({ error: "Vendor id or name is required" }, { status: 400 });
+        }
+        const vendor =
+          (await prisma.vendor.findUnique({ where: { id: vendorRef } })) ||
+          (await prisma.vendor.findFirst({
+            where: { name: { equals: vendorRef, mode: "insensitive" } },
+          }));
+        if (!vendor) {
+          return NextResponse.json({ error: "Vendor not found" }, { status: 404 });
+        }
+        const [ledgerEntries, pos] = await Promise.all([
+          prisma.vendorLedgerEntry.findMany({
+            where: { vendorId: vendor.id },
+            orderBy: [{ postingDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
+          }),
+          prisma.purchaseOrder.findMany({
+            where: { supplierName: vendor.name },
+            include: { items: { include: { product: true } } },
+            orderBy: { createdAt: "desc" },
+          }),
+        ]);
+        let vendorRunning = 0;
+        const statement = ledgerEntries.map((entry) => {
+          vendorRunning = Math.round((vendorRunning + entry.credit - entry.debit) * 100) / 100;
+          return {
+            id: entry.id,
+            date: entry.postingDate,
+            refNumber: entry.documentNumber,
+            type: entry.entryType.toUpperCase(),
+            description: entry.notes || `Ledger entry (${entry.entryType.replaceAll("_", " ")})`,
+            debit: entry.debit,
+            credit: entry.credit,
+            whtWithheld: entry.whtWithheld,
+            balance: vendorRunning,
+            status: entry.isFullyCleared ? "cleared" : "open",
+          };
         });
-
         return NextResponse.json({
           success: true,
-          vendorName,
+          vendorName: vendor.name,
+          party: {
+            id: vendor.id,
+            name: vendor.name,
+            phone: vendor.phone,
+            email: vendor.email,
+            address: vendor.addressText,
+            balanceDue: vendorRunning,
+          },
+          statement: statement.reverse(),
           orders: pos,
         });
       }
@@ -1279,6 +1433,7 @@ export async function GET(req: NextRequest) {
 
       const journalExpenses = await prisma.journalEntry.findMany({
         where: {
+          status: { in: ["posted", "reversed", "reversal"] },
           lines: {
             some: {
               accountId: { in: expenseAccIds },
@@ -1291,7 +1446,7 @@ export async function GET(req: NextRequest) {
             include: { account: true },
           },
         },
-        orderBy: { date: "desc" },
+        orderBy: [{ date: "desc" }, { createdAt: "desc" }],
         take: 50,
       });
 
@@ -1318,21 +1473,24 @@ export async function GET(req: NextRequest) {
       }
 
       for (const je of journalExpenses) {
-        const expLine = je.lines.find((l) => expenseAccIds.includes(l.accountId) && l.debit > 0);
+        const expLines = je.lines.filter((l) => expenseAccIds.includes(l.accountId) && l.debit > 0);
+        const expLine = expLines[0];
         const credLine = je.lines.find((l) => l.credit > 0);
         if (expLine) {
           formattedExpenses.push({
             id: je.id,
             source: "JOURNAL_EXPENSE",
             date: je.date,
-            voucherNumber: `JV-${je.id.slice(-6).toUpperCase()}`,
+            voucherNumber: je.voucherNumber || `JV-${je.id.slice(-6).toUpperCase()}`,
             payee: je.memo,
             category: expLine.account?.name || "Operating Expense",
-            amount: expLine.debit,
+            amount: Math.round(expLines.reduce((sum, l) => sum + l.debit, 0) * 100) / 100,
             accountCode: expLine.account?.code,
             accountName: expLine.account?.name,
             disbursingAccount: credLine ? `${credLine.account?.code} - ${credLine.account?.name}` : "Cash Drawer",
-            status: "Posted",
+            // Real status — reversed/pending used to display as "Posted".
+            status: je.status === "posted" ? "Posted" : je.status === "reversed" ? "Reversed" : "Reversal",
+            postedBy: je.postedBy,
             notes: je.memo,
             refType: je.refType,
           });
@@ -1381,6 +1539,7 @@ export async function GET(req: NextRequest) {
           where: { id: accountId },
           include: {
             journalLines: {
+              where: { journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
               include: {
                 journalEntry: true,
               },
@@ -1393,6 +1552,7 @@ export async function GET(req: NextRequest) {
           where: { code: accountCode },
           include: {
             journalLines: {
+              where: { journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
               include: {
                 journalEntry: true,
               },
@@ -1422,6 +1582,10 @@ export async function GET(req: NextRequest) {
           memo: jl.journalEntry.memo,
           refType: jl.journalEntry.refType,
           refId: jl.journalEntry.refId,
+          voucherNumber: jl.journalEntry.voucherNumber,
+          status: jl.journalEntry.status,
+          partyType: jl.partyType,
+          partyId: jl.partyId,
           debit: jl.debit,
           credit: jl.credit,
           runningBalance: Math.round(runningBalance * 100) / 100,
@@ -1510,18 +1674,65 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    // 8. GENERAL JOURNAL
+    // 8. GENERAL JOURNAL (filters + pagination; array shape kept for the UI,
+    // total/limit/offset ride in headers)
     if (view === "journal") {
-      const entries = await prisma.journalEntry.findMany({
-        include: {
-          lines: {
-            include: { account: true },
-          },
+      const limitParam = parseInt(searchParams.get("limit") || "100", 10);
+      const offsetParam = parseInt(searchParams.get("offset") || "0", 10);
+      if (!Number.isInteger(limitParam) || limitParam < 1 || !Number.isInteger(offsetParam) || offsetParam < 0) {
+        return NextResponse.json({ error: "Invalid limit/offset." }, { status: 400 });
+      }
+      const limit = Math.min(limitParam, 500);
+      const fromParam = searchParams.get("from");
+      const toParam = searchParams.get("to");
+      const fromParts = fromParam ? parsePktDay(fromParam) : null;
+      const toParts = toParam ? parsePktDay(toParam) : null;
+      if ((fromParam && !fromParts) || (toParam && !toParts)) {
+        return NextResponse.json({ error: "Invalid journal date filter. Use YYYY-MM-DD." }, { status: 400 });
+      }
+      const statusParam = searchParams.get("status");
+      if (statusParam && !["posted", "reversed", "reversal", "pending_approval", "draft"].includes(statusParam)) {
+        return NextResponse.json({ error: `Unknown journal status '${statusParam}'.` }, { status: 400 });
+      }
+      const searchParam = searchParams.get("search")?.trim();
+      const where: any = {
+        ...(searchParams.get("refType") ? { refType: searchParams.get("refType") } : {}),
+        ...(statusParam ? { status: statusParam } : {}),
+        ...(fromParts || toParts
+          ? {
+              date: {
+                ...(fromParts ? { gte: pktStartOfDay(fromParts.year, fromParts.month, fromParts.day) } : {}),
+                ...(toParts ? { lte: pktEndOfDay(toParts.year, toParts.month, toParts.day) } : {}),
+              },
+            }
+          : {}),
+        ...(searchParam
+          ? {
+              OR: [
+                { memo: { contains: searchParam, mode: "insensitive" } },
+                { voucherNumber: { contains: searchParam, mode: "insensitive" } },
+                { refId: { contains: searchParam, mode: "insensitive" } },
+              ],
+            }
+          : {}),
+      };
+      const [entries, total] = await Promise.all([
+        prisma.journalEntry.findMany({
+          where,
+          include: { lines: { include: { account: true } } },
+          orderBy: [{ date: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+          take: limit,
+          skip: offsetParam,
+        }),
+        prisma.journalEntry.count({ where }),
+      ]);
+      return NextResponse.json(entries, {
+        headers: {
+          "X-Total-Count": String(total),
+          "X-Limit": String(limit),
+          "X-Offset": String(offsetParam),
         },
-        orderBy: { date: "desc" },
-        take: 100,
       });
-      return NextResponse.json(entries);
     }
 
     // 9. INVOICES
@@ -1544,23 +1755,74 @@ export async function GET(req: NextRequest) {
       // 11105 Cash with Technicians, so its movements never appeared in the cashbook.
       const cashAccounts = await cashBankLeafAccounts();
 
+      if (
+        targetAccountCode &&
+        targetAccountCode !== "ALL" &&
+        !cashAccounts.some((a) => a.code === targetAccountCode)
+      ) {
+        return NextResponse.json(
+          { error: `Account '${targetAccountCode}' is not a cash or bank account.` },
+          { status: 400 }
+        );
+      }
       const cashAccountIds = targetAccountCode && targetAccountCode !== "ALL"
         ? cashAccounts.filter((a) => a.code === targetAccountCode).map((a) => a.id)
         : cashAccounts.map((a) => a.id);
 
-      // Fetch all journal lines involving cash accounts along with entry details and companion lines
+      // from/to may be full instants (the UI's rolling 7-day window is
+      // exactly 168h) or PKT calendar days (YYYY-MM-DD). Invalid values are
+      // a 400 — they used to 500 with raw Prisma text (QA D7).
+      const parseCashbookBound = (raw: string | null, endOfDay: boolean): Date | null | "invalid" => {
+        if (!raw) return null;
+        const day = parsePktDay(raw);
+        if (day) return endOfDay ? pktEndOfDay(day.year, day.month, day.day) : pktStartOfDay(day.year, day.month, day.day);
+        const instant = new Date(raw);
+        return Number.isNaN(instant.getTime()) ? "invalid" : instant;
+      };
+      const fromBound = parseCashbookBound(fromDate, false);
+      const toBound = parseCashbookBound(toDate, true);
+      if (fromBound === "invalid" || toBound === "invalid") {
+        return NextResponse.json(
+          { error: "Invalid cashbook date filter. Use YYYY-MM-DD or a full timestamp." },
+          { status: 400 }
+        );
+      }
+      if (fromBound && toBound && fromBound > toBound) {
+        return NextResponse.json({ error: "Cashbook 'from' must be on or before 'to'." }, { status: 400 });
+      }
+
+      // Opening balance: everything posted before the window. The filtered
+      // closing used to restart from 0, so "7 Days/Today/Month" closing was
+      // period movement mislabelled as balance (QA accounts-gl D7).
+      let openingBalance = 0;
+      if (fromBound) {
+        const openingAgg = await prisma.journalLine.aggregate({
+          where: {
+            accountId: { in: cashAccountIds },
+            journalEntry: {
+              status: { in: ["posted", "reversed", "reversal"] },
+              date: { lt: fromBound },
+            },
+          },
+          _sum: { debit: true, credit: true },
+        });
+        openingBalance =
+          Math.round(((openingAgg._sum.debit || 0) - (openingAgg._sum.credit || 0)) * 100) / 100;
+      }
+
       const entries = await prisma.journalEntry.findMany({
         where: {
+          status: { in: ["posted", "reversed", "reversal"] },
           lines: {
             some: {
               accountId: { in: cashAccountIds },
             },
           },
-          ...(fromDate || toDate
+          ...(fromBound || toBound
             ? {
                 date: {
-                  ...(fromDate ? { gte: new Date(fromDate) } : {}),
-                  ...(toDate ? { lte: new Date(toDate) } : {}),
+                  ...(fromBound ? { gte: fromBound } : {}),
+                  ...(toBound ? { lte: toBound } : {}),
                 },
               }
             : {}),
@@ -1572,11 +1834,10 @@ export async function GET(req: NextRequest) {
             },
           },
         },
-        orderBy: { date: "asc" },
+        orderBy: [{ date: "asc" }, { createdAt: "asc" }, { id: "asc" }],
       });
 
-      // Calculate running cashbook transactions
-      let runningBalance = 0;
+      let runningBalance = openingBalance;
       let totalReceipts = 0;
       let totalPayments = 0;
 
@@ -1604,7 +1865,10 @@ export async function GET(req: NextRequest) {
             id: cl.id,
             entryId: je.id,
             date: je.date,
-            voucherRef: je.refId || `JV-${je.id.slice(0, 8).toUpperCase()}`,
+            voucherRef: je.voucherNumber || je.refId || `JV-${je.id.slice(0, 8).toUpperCase()}`,
+            voucherNumber: je.voucherNumber,
+            status: je.status,
+            postedBy: je.postedBy,
             refType: je.refType,
             memo: je.memo,
             cashAccount: {
@@ -1632,8 +1896,10 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({
         success: true,
         summary: {
+          openingBalance,
           totalReceipts: Math.round(totalReceipts * 100) / 100,
           totalPayments: Math.round(totalPayments * 100) / 100,
+          periodNet: Math.round((totalReceipts - totalPayments) * 100) / 100,
           netClosingBalance: Math.round(runningBalance * 100) / 100,
           totalTransactions: cashbookLines.length,
         },
@@ -1653,6 +1919,7 @@ export async function GET(req: NextRequest) {
       }),
       prisma.journalLine.groupBy({
         by: ["accountId"],
+        where: { journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
         _sum: { debit: true, credit: true },
         _count: { _all: true },
       }),
@@ -1692,7 +1959,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(accountsWithBalance.filter((a) => a.level >= 4));
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return accountsErrorResponse(err, "GET /api/accounts");
   }
 }
 
@@ -1734,11 +2001,130 @@ async function resolveJournalLines(
     const acc = ref ? await prisma.account.findFirst({ where: { OR: [{ id: ref }, { code: ref }] } }) : null;
     if (!acc) return { error: `Line ${i + 1}: choose a valid account.` };
     if (!acc.isActive || acc.level < 4) return { error: `Line ${i + 1}: account ${acc.code} is inactive or a group account.` };
-    const dr = Number(l.debit) || 0, cr = Number(l.credit) || 0;
-    if (dr < 0 || cr < 0 || (dr > 0) === (cr > 0)) return { error: `Line ${i + 1}: enter either a debit or a credit (not both, not zero).` };
-    resolvedLines.push({ ...l, accountId: acc.id });
+    const drParsed = parseMoneySide(l.debit, `Line ${i + 1} debit`);
+    if ("error" in drParsed) return { error: drParsed.error };
+    const crParsed = parseMoneySide(l.credit, `Line ${i + 1} credit`);
+    if ("error" in crParsed) return { error: crParsed.error };
+    const dr = drParsed.amount, cr = crParsed.amount;
+    if ((dr > 0) === (cr > 0)) return { error: `Line ${i + 1}: enter either a debit or a credit (not both, not zero).` };
+    // Party attribution is preserved (it used to be silently dropped), but
+    // the party must exist — a fake partyId would corrupt sub-ledger views.
+    let partyType: string | null = null;
+    let partyId: string | null = null;
+    if (l.partyType || l.partyId) {
+      partyType = String(l.partyType || "").trim().toLowerCase();
+      partyId = String(l.partyId || "").trim();
+      const partyExists =
+        partyType === "customer"
+          ? await prisma.customer.findUnique({ where: { id: partyId }, select: { id: true } })
+          : partyType === "vendor" || partyType === "supplier"
+            ? await prisma.vendor.findUnique({ where: { id: partyId }, select: { id: true } })
+            : partyType === "technician" || partyType === "employee"
+              ? await prisma.employee.findUnique({ where: { id: partyId }, select: { id: true } })
+              : partyType === "care_of"
+                ? await prisma.careOfParty.findUnique({ where: { id: partyId }, select: { id: true } })
+                : null;
+      if (!partyId || !partyExists) {
+        return { error: `Line ${i + 1}: party '${l.partyType}/${l.partyId}' not found. Choose a real customer, vendor, technician or care-of party.` };
+      }
+      if (partyType === "supplier") partyType = "vendor";
+    }
+    resolvedLines.push({ accountId: acc.id, debit: dr, credit: cr, partyType, partyId });
+  }
+  // Same account on both sides is a net-zero wash that hides movement.
+  const sidesByAccount = new Map<string, Set<string>>();
+  for (const l of resolvedLines) {
+    const sides = sidesByAccount.get(l.accountId) || new Set<string>();
+    sides.add(l.debit > 0 ? "debit" : "credit");
+    sidesByAccount.set(l.accountId, sides);
+  }
+  for (const sides of Array.from(sidesByAccount.values())) {
+    if (sides.size > 1) {
+      return { error: "The same account cannot be both debited and credited in one voucher. Net it to a single line." };
+    }
   }
   return { resolvedLines };
+}
+
+/** Namespaced journal idempotency key from payload, or null. */
+function voucherIdempotencyKey(action: string, payload: any): string | null {
+  const raw = typeof payload?.idempotencyKey === "string" ? payload.idempotencyKey.trim() : "";
+  return raw ? `${action}:${raw}`.slice(0, 190) : null;
+}
+
+/** Optional voucher date from payload with the back/future policy applied. */
+function voucherDateFromPayload(payload: any): { date?: Date } | { error: string } {
+  const raw = payload?.date ?? payload?.voucherDate ?? payload?.paymentDate;
+  if (raw === undefined || raw === null || raw === "") return {};
+  const parsed = parseVoucherDate(raw);
+  if ("error" in parsed) return { error: parsed.error };
+  return { date: parsed.date };
+}
+
+/**
+ * Approval-threshold enforcement for general vouchers (QA D5): above
+ * CompanySettings.approvalThreshold (default PKR 50,000) a manual journal /
+ * cashbook / expense voucher needs a second-person role — admin, manager,
+ * or accounts.approve_vouchers — instead of posting on one accountant's
+ * say-so. Party payments (customer/vendor) are exempt: they carry their
+ * own sub-ledger balance guards. Returns an error message or null.
+ */
+async function approvalThresholdError(
+  actor: { role: string },
+  amount: number,
+  actorHas: (permission: string) => boolean
+): Promise<string | null> {
+  const settings = await prisma.companySettings.findFirst({ select: { approvalThreshold: true } });
+  const threshold = settings?.approvalThreshold && settings.approvalThreshold > 0 ? settings.approvalThreshold : 50000;
+  if (amount <= threshold) return null;
+  const role = String(actor.role || "").toLowerCase();
+  if (role === "admin" || role === "manager" || actorHas("accounts.approve_vouchers")) return null;
+  return `This voucher of PKR ${amount.toLocaleString()} is above the approval threshold of PKR ${threshold.toLocaleString()}. A manager, admin or voucher approver must post or approve it.`;
+}
+
+/**
+ * COA shape validation (QA accounts-gl D3/D4): real type, level 1-4, trimmed
+ * code/name, and a parent exactly one level up of the same class (level 1
+ * has no parent). Returns an error message or null. `parent` is the resolved
+ * parent account or null when no parentId was given.
+ */
+function coaShapeError(opts: {
+  code: unknown;
+  name: unknown;
+  type: unknown;
+  level: unknown;
+  parentId: unknown;
+  parent: { level: number; type: string; isActive: boolean; code: string } | null;
+}): string | null {
+  const code = typeof opts.code === "string" ? opts.code.trim() : "";
+  if (!code) return "Account code is required.";
+  if (code !== opts.code || /\s/.test(code)) return "Account code cannot contain spaces.";
+  if (code.length > 20) return "Account code is too long (max 20 characters).";
+  const name = typeof opts.name === "string" ? opts.name.trim() : "";
+  if (!name) return "Account name is required.";
+  const type = typeof opts.type === "string" ? opts.type.trim().toLowerCase() : "";
+  if (!(ACCOUNT_TYPES as readonly string[]).includes(type)) {
+    return `Account type must be one of ${ACCOUNT_TYPES.join(", ")}.`;
+  }
+  const level = Number(opts.level);
+  if (!Number.isInteger(level) || level < 1 || level > 4) {
+    return "Account level must be a whole number from 1 to 4.";
+  }
+  if (level === 1) {
+    if (opts.parentId) return "A level-1 account cannot have a parent.";
+    return null;
+  }
+  if (!opts.parentId || !opts.parent) {
+    return `Choose a parent group (level ${level - 1}) for the new account.`;
+  }
+  if (opts.parent.level !== level - 1) {
+    return `Parent ${opts.parent.code} is level ${opts.parent.level}; a level-${level} account needs a level-${level - 1} parent.`;
+  }
+  if (!opts.parent.isActive) return `Parent account ${opts.parent.code} is inactive.`;
+  if (!typeFitsGroup(type, opts.parent.type)) {
+    return `A ${type} account cannot sit under parent ${opts.parent.code} (${opts.parent.type}). Choose a parent of the same class.`;
+  }
+  return null;
 }
 
 /** Permission required per POST action (anything not listed needs accounts.post_entries). */
@@ -1762,24 +2148,54 @@ const ACCOUNTS_ACTION_PERMISSION: Record<string, string> = {
   // Discount decisions belong to the discount approvers, same key as the job discount flow
   approve_item_discount: "jobs.approve_discount",
   reject_item_discount: "jobs.approve_discount",
+  // Temporary vouchers (role spec): cashier creates, auditor posts.
+  create_voucher: "accounts.vouchers",
+  post_voucher: "accounts.post_voucher",
+  reject_voucher: "accounts.post_voucher",
 };
 
-// Client-supplied idempotency (FIX-ALL #7): customer receipts honour an
-// Idempotency-Key header — a replay returns the original receipt instead
-// of recording the payment twice.
+// Client-supplied idempotency: every general-voucher action honours an
+// Idempotency-Key header — a replay returns the original response instead
+// of posting twice (timeout-retry safe). Payload idempotencyKey is also
+// honoured at the journal level inside each action.
 export async function POST(req: NextRequest) {
   const action = await peekBodyAction(req);
-  if (action === "record_customer_payment") {
-    return withClientIdempotency(req, "POST /api/accounts:record_customer_payment", null, () => postAccounts(req));
+  if (action && IDEMPOTENT_VOUCHER_ACTIONS.has(action)) {
+    return withClientIdempotency(req, `POST /api/accounts:${action}`, null, () => postAccounts(req));
   }
   return postAccounts(req);
+}
+
+/** Vouchers are append-only: correction is by reversal, never edit/delete. */
+export async function PATCH() {
+  return NextResponse.json(
+    { error: "Method not allowed. Posted vouchers cannot be edited; reverse the entry and post a corrected voucher." },
+    { status: 405 }
+  );
+}
+export async function PUT() {
+  return PATCH();
+}
+export async function DELETE() {
+  return PATCH();
 }
 
 async function postAccounts(req: NextRequest) {
   try {
     const gate = requirePermission(req, "accounts.general_ledger");
     if (gate.error) return gate.error;
-    const body = await req.json();
+    let body: any;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Request body must be valid JSON." },
+        { status: 400 }
+      );
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Request body must be a JSON object with an action." }, { status: 400 });
+    }
     const { action, ...payload } = body;
 
     // Per-action permission: viewing the ledger is not enough to change it.
@@ -1810,6 +2226,7 @@ async function postAccounts(req: NextRequest) {
     // The audit trail always records the signed-in user, never a name sent by the browser.
     payload.actorName = gate.actor.name;
     payload.accountantName = gate.actor.name;
+    payload.actorRole = gate.actor.role;
 
     switch (action) {
       // 1. APPROVE ITEM DISCOUNT
@@ -1828,7 +2245,7 @@ async function postAccounts(req: NextRequest) {
 
         await AuditService.logActivity({
           actorName: accountantName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Approved item discount of PKR ${discountAmount} on Job #${updatedJob?.jobNumber}`,
           target: `Job:${jobId}:Item:${itemId}`,
@@ -1854,7 +2271,7 @@ async function postAccounts(req: NextRequest) {
 
         await AuditService.logActivity({
           actorName: accountantName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Rejected item discount request on Job #${updatedJob?.jobNumber}`,
           target: `Job:${jobId}:Item:${itemId}`,
@@ -1878,36 +2295,103 @@ async function postAccounts(req: NextRequest) {
           actorName = "Finance & Accounts",
         } = payload;
 
-        const numAmount = Number(amount);
-        if (!numAmount || numAmount <= 0) {
-          return NextResponse.json({ error: "Invalid expense amount" }, { status: 400 });
+        const parsedAmount = parseMoneyAmount(amount, "Expense amount");
+        if ("error" in parsedAmount) {
+          return NextResponse.json({ error: parsedAmount.error }, { status: 400 });
+        }
+        const numAmount = parsedAmount.amount;
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
+        const thresholdErr = await approvalThresholdError(gate.actor, numAmount, (perm) =>
+          actorHasPermission(gate.actor, perm)
+        );
+        if (thresholdErr) return NextResponse.json({ error: thresholdErr }, { status: 400 });
+
+        // Fake technician / job must not create orphan ledger rows (D4).
+        let technician: { id: string; name: string } | null = null;
+        if (technicianId) {
+          technician = await prisma.employee.findUnique({
+            where: { id: String(technicianId) },
+            select: { id: true, name: true },
+          });
+          if (!technician) {
+            return NextResponse.json({ error: "Technician not found. Choose a real technician." }, { status: 404 });
+          }
+        }
+        if (payload.jobId) {
+          const job = await prisma.job.findUnique({ where: { id: String(payload.jobId) }, select: { id: true } });
+          if (!job) return NextResponse.json({ error: "Job not found." }, { status: 404 });
+        }
+        // Duplicate receipt reference = duplicate submission guard.
+        const cleanReceiptRef = typeof receiptRef === "string" ? receiptRef.trim() : receiptRef;
+        if (cleanReceiptRef) {
+          const duplicate = await prisma.journalEntry.findFirst({
+            where: { refType: "expense_voucher", refId: String(cleanReceiptRef), status: "posted" },
+            select: { id: true, voucherNumber: true },
+          });
+          if (duplicate) {
+            return NextResponse.json(
+              {
+                error: `Expense receipt reference '${cleanReceiptRef}' was already posted${duplicate.voucherNumber ? ` as ${duplicate.voucherNumber}` : ""}. Use a new reference if this is a different expense.`,
+              },
+              { status: 400 }
+            );
+          }
         }
 
         const expenseAcc = expenseAccountCode
-          ? await AccountsPostingService.getAccountByCode(expenseAccountCode)
+          ? await AccountsPostingService.getAccountByCode(String(expenseAccountCode))
           : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_expense" });
+        // An expense voucher debits an EXPENSE account only — cash, income
+        // and AR/AP control accounts were all accepted before (QA D2/D9),
+        // desyncing control accounts from their sub-ledgers.
+        if (expenseAcc.type !== "expense") {
+          return NextResponse.json(
+            {
+              error: `Account ${expenseAcc.code} (${expenseAcc.name}) is a ${expenseAcc.type} account. An expense voucher must debit an expense account; use a journal voucher for other adjustments.`,
+            },
+            { status: 400 }
+          );
+        }
+        const expenseControlMsg = await controlAccountMessage([expenseAcc.id]);
+        if (expenseControlMsg) return NextResponse.json({ error: expenseControlMsg }, { status: 400 });
         const disbursingAcc = disbursingAccountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode)
+          ? await AccountsPostingService.getCashBankAccountByCode(String(disbursingAccountCode))
           : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" });
+        if (disbursingAcc.id === expenseAcc.id) {
+          return NextResponse.json({ error: "Expense and disbursing accounts cannot be the same." }, { status: 400 });
+        }
 
         const journal = await prisma.$transaction(async (tx) => {
           const posted = await AccountsPostingService.post({
-            memo: memo || `Expense: ${payeeName} (${receiptRef || "Voucher"})`,
+            ...(vDate.date ? { date: vDate.date } : {}),
+            memo: memo || `Expense: ${payeeName} (${cleanReceiptRef || "Voucher"})`,
             refType: "expense_voucher",
-            refId: receiptRef || null,
+            refId: cleanReceiptRef ? String(cleanReceiptRef) : null,
+            postedBy: actorName,
+            actorRole: payload.actorRole,
+            idempotencyKey: voucherIdempotencyKey("add_expense", payload),
             lines: [
-              { accountId: expenseAcc.id, debit: numAmount, credit: 0 },
+              {
+                accountId: expenseAcc.id,
+                debit: numAmount,
+                credit: 0,
+                ...(technician ? { partyType: "technician", partyId: technician.id } : {}),
+              },
               { accountId: disbursingAcc.id, debit: 0, credit: numAmount },
             ],
             tx,
           });
-          if (technicianId) {
+          if (technician) {
             await tx.technicianLedgerEntry.create({
               data: {
-                technicianId,
+                technicianId: technician.id,
                 type: "expense_paid",
                 amount: numAmount,
-                notes: `${memo || "Field expense clearance"} [Ref: ${receiptRef || "JV-" + posted.id.slice(-4)}]`,
+                refJobId: payload.jobId ? String(payload.jobId) : null,
+                journalEntryId: posted.id,
+                ...(vDate.date ? { createdAt: vDate.date } : {}),
+                notes: `${memo || "Field expense clearance"} [Ref: ${cleanReceiptRef || posted.voucherNumber || posted.id.slice(-4)}]`,
               },
             });
           }
@@ -1916,7 +2400,7 @@ async function postAccounts(req: NextRequest) {
 
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Recorded expense of PKR ${numAmount} for ${payeeName} [${expenseAcc.name}]`,
           target: `JournalEntry:${journal.id}`,
@@ -1939,10 +2423,13 @@ async function postAccounts(req: NextRequest) {
           actorName = "Finance & Accounts",
         } = payload;
 
-        const numAmount = Number(amount);
-        if (!numAmount || numAmount <= 0) {
-          return NextResponse.json({ error: "Invalid payment amount" }, { status: 400 });
+        const parsedAmount = parseMoneyAmount(amount, "Payment amount");
+        if ("error" in parsedAmount) {
+          return NextResponse.json({ error: parsedAmount.error }, { status: 400 });
         }
+        const numAmount = parsedAmount.amount;
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
         const mode = ["cash", "bank", "wallet"].includes(String(receiptMode)) ? (receiptMode as ReceiptMode) : null;
 
         let targetInvoice = null;
@@ -1957,6 +2444,18 @@ async function postAccounts(req: NextRequest) {
           if (targetInvoice.status === "paid") {
             return NextResponse.json(
               { error: `Invoice ${targetInvoice.invoiceNumber} is already fully paid.` },
+              { status: 400 }
+            );
+          }
+          if (targetInvoice.status === "cancelled") {
+            return NextResponse.json(
+              { error: `Invoice ${targetInvoice.invoiceNumber} is cancelled and cannot receive a payment.` },
+              { status: 400 }
+            );
+          }
+          if (effectiveCustomerId && targetInvoice.customerId && effectiveCustomerId !== targetInvoice.customerId) {
+            return NextResponse.json(
+              { error: `Invoice ${targetInvoice.invoiceNumber} belongs to a different customer.` },
               { status: 400 }
             );
           }
@@ -1986,6 +2485,14 @@ async function postAccounts(req: NextRequest) {
             { status: 400 }
           );
         }
+        // Fake customer was a 500; it is a clean 404 now.
+        const customerExists = await prisma.customer.findUnique({
+          where: { id: String(effectiveCustomerId) },
+          select: { id: true },
+        });
+        if (!customerExists) {
+          return NextResponse.json({ error: "Customer not found. Choose a real customer." }, { status: 404 });
+        }
 
         const journal = await prisma.$transaction(async (tx) => {
           // Receipt mode decides the ledger: Cash -> 11101, Bank -> 11103, Wallet -> 11104.
@@ -2006,7 +2513,9 @@ async function postAccounts(req: NextRequest) {
               receivingAccount: cashAcc,
               memo: notes || `Customer payment received via ${paymentMethod.toUpperCase()}`,
               postedBy: actorName,
-              documentNumber: `REC-${Date.now().toString().slice(-8)}`,
+              postedByRole: payload.actorRole,
+              date: vDate.date,
+              documentNumber: await generateCustomerReceiptNumber(tx, vDate.date || new Date()),
             });
           }
           const arAcc = await AccountMappingService.resolveAccount({
@@ -2027,10 +2536,13 @@ async function postAccounts(req: NextRequest) {
             );
           }
           const posted = await AccountsPostingService.post({
+            ...(vDate.date ? { date: vDate.date } : {}),
             memo: notes || `Customer payment received via ${paymentMethod.toUpperCase()}`,
             refType: "customer_payment",
             refId: invoiceId,
             postedBy: actorName,
+            actorRole: payload.actorRole,
+            idempotencyKey: voucherIdempotencyKey("record_customer_payment", payload),
             lines: [
               { accountId: cashAcc.id, debit: numAmount, credit: 0 },
               { accountId: arAcc.id, debit: 0, credit: numAmount, partyType: "customer", partyId: effectiveCustomerId },
@@ -2061,6 +2573,7 @@ async function postAccounts(req: NextRequest) {
             debit: 0,
             credit: numAmount,
             notes: notes || `Customer payment receipt via ${paymentMethod}`,
+            postingDate: vDate.date,
             tx,
           });
           return posted;
@@ -2068,7 +2581,7 @@ async function postAccounts(req: NextRequest) {
 
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Recorded customer payment receipt of PKR ${numAmount} via ${paymentMethod}`,
           target: customerId ? `Customer:${customerId}` : "CustomerPayment",
@@ -2090,13 +2603,14 @@ async function postAccounts(req: NextRequest) {
           actorName = "Finance & Accounts",
         } = payload;
 
-        const numAmount = Number(amount);
-        if (!jobId || !numAmount || numAmount <= 0) {
+        const parsedJobAmount = parseMoneyAmount(amount, "Payment amount");
+        if (!jobId || "error" in parsedJobAmount) {
           return NextResponse.json(
-            { error: "Valid Job ID and positive payment amount are required." },
+            { error: "error" in parsedJobAmount ? parsedJobAmount.error : "Valid Job ID and positive payment amount are required." },
             { status: 400 }
           );
         }
+        const numAmount = parsedJobAmount.amount;
 
         const job = await prisma.job.findUnique({
           where: { id: jobId },
@@ -2138,7 +2652,7 @@ async function postAccounts(req: NextRequest) {
           );
           await AuditService.logActivity({
             actorName,
-            actorRole: "accountant",
+            actorRole: payload.actorRole || "accountant",
             category: "DATA_MUTATION",
             action: `Recorded FOC company payment of PKR ${numAmount} on Job #${job.jobNumber} via ${paymentMethod}`,
             target: `Job:${job.id}`,
@@ -2159,7 +2673,7 @@ async function postAccounts(req: NextRequest) {
           });
           await AuditService.logActivity({
             actorName,
-            actorRole: "accountant",
+            actorRole: payload.actorRole || "accountant",
             category: "DATA_MUTATION",
             action: `Recorded office receipt of PKR ${numAmount} on Job #${job.jobNumber} via ${paymentMethod}`,
             target: `Job:${job.id}`,
@@ -2189,7 +2703,7 @@ async function postAccounts(req: NextRequest) {
 
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Recorded ${job.isFoc ? "FOC " : ""}job payment of PKR ${numAmount} on Job #${job.jobNumber} via ${paymentMethod}`,
           target: `Job:${job.id}`,
@@ -2209,32 +2723,52 @@ async function postAccounts(req: NextRequest) {
           actorName = "Finance & Accounts",
         } = payload;
 
-        const numAmount = Number(amount);
-        if (!numAmount || numAmount <= 0 || !technicianId) {
-          return NextResponse.json({ error: "Invalid technician or advance amount" }, { status: 400 });
+        const parsedAmount = parseMoneyAmount(amount, "Advance amount");
+        if ("error" in parsedAmount || !technicianId) {
+          return NextResponse.json(
+            { error: "error" in parsedAmount ? parsedAmount.error : "Technician is required." },
+            { status: 400 }
+          );
+        }
+        const numAmount = parsedAmount.amount;
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
+        // Fake technician paid cash to nobody with an orphan ledger row (D4).
+        const technician = await prisma.employee.findUnique({
+          where: { id: String(technicianId) },
+          select: { id: true, name: true },
+        });
+        if (!technician) {
+          return NextResponse.json({ error: "Technician not found. Choose a real technician." }, { status: 404 });
         }
 
         const advanceAcc = await AccountMappingService.resolveAccount({ transactionType: "advance_granted_receivable" });
         const cashAcc = disbursingAccountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode)
+          ? await AccountsPostingService.getCashBankAccountByCode(String(disbursingAccountCode))
           : await AccountMappingService.resolveAccount({ transactionType: "advance_granted_disbursing" });
 
         const { journal, entry } = await prisma.$transaction(async (tx) => {
           const journal = await AccountsPostingService.post({
-            memo: `Cash advance / float disbursed to technician`,
+            ...(vDate.date ? { date: vDate.date } : {}),
+            memo: `Cash advance / float disbursed to technician ${technician.name}`,
             refType: "tech_advance",
-            refId: technicianId,
+            refId: technician.id,
+            postedBy: actorName,
+            actorRole: payload.actorRole,
+            idempotencyKey: voucherIdempotencyKey("give_tech_advance", payload),
             lines: [
-              { accountId: advanceAcc.id, debit: numAmount, credit: 0 },
+              { accountId: advanceAcc.id, debit: numAmount, credit: 0, partyType: "technician", partyId: technician.id },
               { accountId: cashAcc.id, debit: 0, credit: numAmount },
             ],
             tx,
           });
           const entry = await tx.technicianLedgerEntry.create({
             data: {
-              technicianId,
+              technicianId: technician.id,
               type: "advance",
               amount: numAmount,
+              journalEntryId: journal.id,
+              ...(vDate.date ? { createdAt: vDate.date } : {}),
               notes: notes || "Cash advance disbursed by accounting",
             },
           });
@@ -2243,7 +2777,7 @@ async function postAccounts(req: NextRequest) {
 
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Issued cash advance of PKR ${numAmount} to technician`,
           target: `Technician:${technicianId}`,
@@ -2263,10 +2797,13 @@ async function postAccounts(req: NextRequest) {
           actorName = "Finance & Accounts",
         } = payload;
 
-        const numAmount = Number(amount);
-        if (!numAmount || numAmount <= 0) {
-          return NextResponse.json({ error: "Invalid vendor payment amount" }, { status: 400 });
+        const parsedAmount = parseMoneyAmount(amount, "Vendor payment amount");
+        if ("error" in parsedAmount) {
+          return NextResponse.json({ error: parsedAmount.error }, { status: 400 });
         }
+        const numAmount = parsedAmount.amount;
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
 
         // AP control may only move together with a supplier's sub-ledger, so the supplier must exist.
         const vendor = payload.vendorId
@@ -2284,29 +2821,174 @@ async function postAccounts(req: NextRequest) {
         // One payment path for on-account supplier payments: the same service the WHT screen uses
         // (applies the supplier's WHT rate when WHT is on, checks the paying account is cash/bank,
         // and writes the supplier sub-ledger).
-        if (disbursingAccountCode) await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode);
+        if (disbursingAccountCode) await AccountsPostingService.getCashBankAccountByCode(String(disbursingAccountCode));
         const paid = await TaxService.postVendorPaymentWithWht({
           vendorId: vendor.id,
           grossAmount: numAmount,
-          disbursingAccountCode,
+          disbursingAccountCode: disbursingAccountCode ? String(disbursingAccountCode) : undefined,
+          paymentDate: vDate.date,
+          supplierInvoiceId: payload.supplierInvoiceId ? String(payload.supplierInvoiceId) : undefined,
           memo: memo || `Payment to supplier: ${vendor.name}`,
           postedBy: actorName,
+          postedByRole: payload.actorRole,
+          idempotencyKey: voucherIdempotencyKey("record_vendor_payment", payload),
         });
         const journal = paid.journal;
 
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Disbursed supplier payment of PKR ${numAmount} to ${vendor.name}`,
           target: `Vendor:${vendorName}`,
           metadata: { amount: numAmount, vendorName },
         });
 
-        return NextResponse.json({ success: true, journal });
+        return NextResponse.json({ success: true, journal, taxCalculation: paid.taxCalculation });
       }
 
       // 7. MANUAL BALANCED JOURNAL ENTRY
+      // TEMPORARY VOUCHER — create (cashier step). Written as
+      // pending_approval ("hold"): no balance/report effect until an
+      // auditor/accountant/manager posts it. The posting service still
+      // runs its balanced-entry, period-lock and cash/bank funds checks
+      // at draft time, so a cashier cannot draft a cash-out voucher
+      // larger than the posted balance (role-spec residual, kept).
+      case "create_voucher": {
+        const { memo, lines, actorName = "Cashier" } = payload;
+        if (!Array.isArray(lines) || lines.length < 2) {
+          return NextResponse.json({ error: "At least two lines required for double-entry" }, { status: 400 });
+        }
+        let voucherDate: Date | undefined;
+        if (payload.date) {
+          const parts = pktDayFromString(String(payload.date));
+          if (!parts) {
+            return NextResponse.json({ error: "Invalid voucher date. Use YYYY-MM-DD." }, { status: 400 });
+          }
+          voucherDate = pktStartOfDay(parts.year, parts.month, parts.day);
+        }
+        const resolved = await resolveJournalLines(lines as any[]);
+        if ("error" in resolved) return NextResponse.json({ error: resolved.error }, { status: 400 });
+        const controlMsg = await controlAccountMessage(resolved.resolvedLines.map((l: any) => String(l.accountId)));
+        if (controlMsg) return NextResponse.json({ error: controlMsg }, { status: 400 });
+        try {
+          const voucher = await AccountsPostingService.post({
+            ...(voucherDate ? { date: voucherDate } : {}),
+            memo: memo || "Temporary voucher",
+            postedBy: actorName,
+            refType: "temporary_voucher",
+            requiresApproval: true,
+            approvalMode: "hold",
+            lines: resolved.resolvedLines.map((l: any) => ({
+              accountId: l.accountId,
+              debit: Number(l.debit) || 0,
+              credit: Number(l.credit) || 0,
+            })),
+          });
+          await AuditService.logActivity({
+            actorName,
+            actorRole: gate.actor.role,
+            category: "DATA_MUTATION",
+            action: `Created temporary voucher: "${voucher.memo}" (awaiting post)`,
+            target: `JournalEntry:${voucher.id}`,
+            metadata: { memo: voucher.memo, linesCount: lines.length },
+          });
+          return NextResponse.json({ success: true, voucher }, { status: 201 });
+        } catch (err: any) {
+          return NextResponse.json({ error: err.message || "Could not create voucher." }, { status: 400 });
+        }
+      }
+
+      // TEMPORARY VOUCHER — post (auditor step) / reject. Posting flips
+      // pending_approval -> posted after a cash/bank overdraw re-check
+      // against POSTED balances (funds may have moved since drafting).
+      // Maker-checker: the creator cannot post their own voucher, except
+      // admin/manager whose actions need no verification (spec interp. 4).
+      case "post_voucher":
+      case "reject_voucher": {
+        const voucherId = String(payload.voucherId || payload.entryId || payload.id || "");
+        if (!voucherId) {
+          return NextResponse.json({ error: "voucherId is required." }, { status: 400 });
+        }
+        const voucher = await prisma.journalEntry.findUnique({
+          where: { id: voucherId },
+          include: { lines: { include: { account: { include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } } } } } },
+        });
+        if (!voucher || voucher.refType !== "temporary_voucher") {
+          return NextResponse.json({ error: "Temporary voucher not found." }, { status: 404 });
+        }
+        if (voucher.status !== "pending_approval") {
+          return NextResponse.json(
+            { error: `Voucher is '${voucher.status}', not awaiting post.` },
+            { status: 409 }
+          );
+        }
+        const actorName = payload.actorName || gate.actor.name;
+        if (action === "reject_voucher") {
+          const reason = String(payload.reason || "").trim();
+          if (!reason) {
+            return NextResponse.json({ error: "A rejection reason is required." }, { status: 400 });
+          }
+          const rejected = await prisma.journalEntry.update({
+            where: { id: voucher.id },
+            data: { status: "rejected", approvedBy: actorName, approvedAt: new Date() },
+            include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
+          });
+          await AuditService.logActivity({
+            actorName,
+            actorRole: gate.actor.role,
+            category: "DATA_MUTATION",
+            action: `Rejected temporary voucher: "${voucher.memo}" — ${reason}`,
+            target: `JournalEntry:${voucher.id}`,
+            metadata: { reason },
+          });
+          return NextResponse.json({ success: true, voucher: rejected });
+        }
+        const role = (gate.actor.role || "").toLowerCase();
+        if (voucher.postedBy === actorName && role !== "admin" && role !== "manager") {
+          return NextResponse.json(
+            { error: "You created this voucher; another auditor/accountant must post it.", code: "PERMISSION_DENIED" },
+            { status: 403 }
+          );
+        }
+        // Overdraw re-check on the voucher's net effect per cash/bank account.
+        const netByAccount = new Map<string, number>();
+        for (const l of voucher.lines) {
+          netByAccount.set(l.accountId, Math.round(((netByAccount.get(l.accountId) || 0) + l.debit - l.credit) * 100) / 100);
+        }
+        for (const [accountId, net] of Array.from(netByAccount.entries())) {
+          if (net >= 0) continue;
+          const line = voucher.lines.find((l) => l.accountId === accountId);
+          const account = line?.account;
+          if (!account || account.code === "11105" || !AccountsPostingService.isCashBankAccount(account as any)) continue;
+          const bal = await prisma.journalLine.aggregate({
+            where: { accountId, journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
+            _sum: { debit: true, credit: true },
+          });
+          const available = Math.round(((bal._sum.debit || 0) - (bal._sum.credit || 0)) * 100) / 100;
+          if (available + net < -0.005) {
+            return NextResponse.json(
+              { error: `Insufficient funds in ${account.name} (${account.code}): available PKR ${available.toLocaleString()}, this voucher needs PKR ${Math.abs(net).toLocaleString()}.` },
+              { status: 400 }
+            );
+          }
+        }
+        const posted = await prisma.journalEntry.update({
+          where: { id: voucher.id },
+          data: { status: "posted", approvedBy: actorName, approvedAt: new Date() },
+          include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
+        });
+        await AuditService.logActivity({
+          actorName,
+          actorRole: gate.actor.role,
+          category: "DATA_MUTATION",
+          action: `Posted temporary voucher: "${voucher.memo}" (created by ${voucher.postedBy})`,
+          target: `JournalEntry:${voucher.id}`,
+          metadata: { createdBy: voucher.postedBy },
+        });
+        return NextResponse.json({ success: true, voucher: posted });
+      }
+
       case "manual_journal_entry": {
         const { memo, lines, actorName = "Finance & Accounts" } = payload;
         if (!lines || lines.length < 2) {
@@ -2318,14 +3000,9 @@ async function postAccounts(req: NextRequest) {
         // stamped with the server's current instant, so a voucher belonging
         // to a prior month could never be posted into it (and one posted
         // near a PKT month boundary could land in the wrong fiscal period).
-        let voucherDate: Date | undefined;
-        if (payload.date) {
-          const parts = pktDayFromString(String(payload.date));
-          if (!parts) {
-            return NextResponse.json({ error: "Invalid voucher date. Use YYYY-MM-DD." }, { status: 400 });
-          }
-          voucherDate = pktStartOfDay(parts.year, parts.month, parts.day);
-        }
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
+        const voucherDate = vDate.date;
 
         // Accept an account id or code per line; reject unknown accounts and one-sided lines with a clear message.
         const resolved = await resolveJournalLines(lines as any[]);
@@ -2335,21 +3012,25 @@ async function postAccounts(req: NextRequest) {
         const controlMsg = await controlAccountMessage(resolvedLines.map((l: any) => String(l.accountId)));
         if (controlMsg) return NextResponse.json({ error: controlMsg }, { status: 400 });
 
+        const journalTotal = resolvedLines.reduce((sum: number, l: any) => sum + l.debit, 0);
+        const thresholdErr = await approvalThresholdError(gate.actor, journalTotal, (perm) =>
+          actorHasPermission(gate.actor, perm)
+        );
+        if (thresholdErr) return NextResponse.json({ error: thresholdErr }, { status: 400 });
+
         const journal = await AccountsPostingService.post({
           ...(voucherDate ? { date: voucherDate } : {}),
           memo: memo || "Manual General Journal Adjustment",
           postedBy: actorName,
+          actorRole: payload.actorRole,
           refType: "manual_journal",
-          lines: resolvedLines.map((l: any) => ({
-            accountId: l.accountId,
-            debit: Number(l.debit) || 0,
-            credit: Number(l.credit) || 0,
-          })),
+          idempotencyKey: voucherIdempotencyKey("manual_journal_entry", payload),
+          lines: resolvedLines,
         });
 
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Posted manual balanced journal entry: "${memo}"`,
           target: `JournalEntry:${journal.id}`,
@@ -2372,40 +3053,82 @@ async function postAccounts(req: NextRequest) {
           actorName = "Finance & Accounts",
         } = payload;
 
-        const numAmount = Number(amount);
-        if (!numAmount || numAmount <= 0) {
-          return NextResponse.json({ error: "A valid positive transaction amount is required" }, { status: 400 });
+        const parsedAmount = parseMoneyAmount(amount, "Transaction amount");
+        if ("error" in parsedAmount) {
+          return NextResponse.json({ error: parsedAmount.error }, { status: 400 });
         }
+        const numAmount = parsedAmount.amount;
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
+        const thresholdErr = await approvalThresholdError(gate.actor, numAmount, (perm) =>
+          actorHasPermission(gate.actor, perm)
+        );
+        if (thresholdErr) return NextResponse.json({ error: thresholdErr }, { status: 400 });
 
         const cashAcc = cashAccountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(cashAccountCode)
+          ? await AccountsPostingService.getCashBankAccountByCode(String(cashAccountCode))
           : await AccountMappingService.resolveAccount({ transactionType: "customer_payment_receiving" });
-        let postingLines: Array<{ accountId: string; debit: number; credit: number }> = [];
+        let postingLines: Array<{ accountId: string; debit: number; credit: number; partyType?: string; partyId?: string }> = [];
 
-        if (transactionType === "receipt") {
-          // Cash Inflow: Debit Cash/Bank, Credit Contra Account (e.g. 4000 Revenue or 1100 AR or 3000 Capital)
+        // Optional party attribution, validated + preserved on the contra line.
+        let party: { partyType: string; partyId: string } | undefined;
+        if (payload.partyType || payload.partyId) {
+          const partyType = String(payload.partyType || "").trim().toLowerCase();
+          const partyId = String(payload.partyId || "").trim();
+          const exists =
+            partyType === "customer"
+              ? await prisma.customer.findUnique({ where: { id: partyId }, select: { id: true } })
+              : partyType === "vendor" || partyType === "supplier"
+                ? await prisma.vendor.findUnique({ where: { id: partyId }, select: { id: true } })
+                : partyType === "technician" || partyType === "employee"
+                  ? await prisma.employee.findUnique({ where: { id: partyId }, select: { id: true } })
+                  : null;
+          if (!partyId || !exists) {
+            return NextResponse.json({ error: "Party not found. Choose a real customer, vendor or technician." }, { status: 404 });
+          }
+          party = { partyType: partyType === "supplier" ? "vendor" : partyType, partyId };
+        }
+
+        if (transactionType === "receipt" || transactionType === "payment") {
           const contraAcc = contraAccountCode
-            ? await AccountsPostingService.getAccountByCode(contraAccountCode)
-            : await AccountMappingService.resolveAccount({ transactionType: "cashbook_contra_revenue" });
-          postingLines = [
-            { accountId: cashAcc.id, debit: numAmount, credit: 0 },
-            { accountId: contraAcc.id, debit: 0, credit: numAmount },
-          ];
-        } else if (transactionType === "payment") {
-          // Cash Outflow: Debit Contra Account, Credit Cash/Bank
-          const contraAcc = contraAccountCode
-            ? await AccountsPostingService.getAccountByCode(contraAccountCode)
-            : await AccountMappingService.resolveAccount({ transactionType: "cashbook_contra_expense" });
-          postingLines = [
-            { accountId: contraAcc.id, debit: numAmount, credit: 0 },
-            { accountId: cashAcc.id, debit: 0, credit: numAmount },
-          ];
+            ? await AccountsPostingService.getAccountByCode(String(contraAccountCode))
+            : await AccountMappingService.resolveAccount({
+                transactionType: transactionType === "receipt" ? "cashbook_contra_revenue" : "cashbook_contra_expense",
+              });
+          if (contraAcc.id === cashAcc.id) {
+            return NextResponse.json(
+              { error: "Contra account cannot be the same cash/bank account. A movement between cash/bank accounts is a transfer." },
+              { status: 400 }
+            );
+          }
+          const contraFull = await prisma.account.findUnique({
+            where: { id: contraAcc.id },
+            include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
+          });
+          if (contraFull && AccountsPostingService.isCashBankAccount(contraFull)) {
+            return NextResponse.json(
+              { error: `Contra account ${contraAcc.code} is another cash/bank account. Record this as a transfer, not a ${transactionType}.` },
+              { status: 400 }
+            );
+          }
+          postingLines =
+            transactionType === "receipt"
+              ? [
+                  { accountId: cashAcc.id, debit: numAmount, credit: 0 },
+                  { accountId: contraAcc.id, debit: 0, credit: numAmount, ...party },
+                ]
+              : [
+                  { accountId: contraAcc.id, debit: numAmount, credit: 0, ...party },
+                  { accountId: cashAcc.id, debit: 0, credit: numAmount },
+                ];
         } else if (transactionType === "transfer") {
-          // Contra Transfer: e.g. From Bank to Cash Drawer or Cash Drawer to Bank
-          if (!transferToAccountCode || transferToAccountCode === cashAccountCode) {
+          if (!transferToAccountCode) {
             return NextResponse.json({ error: "A distinct destination account is required for transfers" }, { status: 400 });
           }
-          const toAcc = await AccountsPostingService.getCashBankAccountByCode(transferToAccountCode);
+          const toAcc = await AccountsPostingService.getCashBankAccountByCode(String(transferToAccountCode));
+          if (toAcc.id === cashAcc.id) {
+            return NextResponse.json({ error: "A distinct destination account is required for transfers" }, { status: 400 });
+          }
           postingLines = [
             { accountId: toAcc.id, debit: numAmount, credit: 0 },
             { accountId: cashAcc.id, debit: 0, credit: numAmount },
@@ -2417,16 +3140,25 @@ async function postAccounts(req: NextRequest) {
         const controlMsg = await controlAccountMessage(postingLines.map((l) => l.accountId));
         if (controlMsg) return NextResponse.json({ error: controlMsg }, { status: 400 });
 
+        const cleanPartyName = typeof partyName === "string" ? partyName.trim() : "";
         const journal = await AccountsPostingService.post({
+          ...(vDate.date ? { date: vDate.date } : {}),
           postedBy: actorName,
-          memo: memo || `Cashbook ${transactionType.toUpperCase()} - ${partyName || "Direct Transaction"}`,
+          actorRole: payload.actorRole,
+          // Party name is preserved even when a memo is supplied.
+          memo: memo
+            ? cleanPartyName && !String(memo).includes(cleanPartyName)
+              ? `${memo} (${cleanPartyName})`
+              : memo
+            : `Cashbook ${transactionType.toUpperCase()} - ${cleanPartyName || "Direct Transaction"}`,
           refType: `cashbook_${transactionType}`,
+          idempotencyKey: voucherIdempotencyKey("record_cash_transaction", payload),
           lines: postingLines,
         });
 
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `Recorded Cashbook ${transactionType}: PKR ${numAmount} (${memo || "Direct Entry"})`,
           target: `JournalEntry:${journal.id}`,
@@ -2443,9 +3175,10 @@ async function postAccounts(req: NextRequest) {
           return NextResponse.json({ error: "Missing entryId to reverse" }, { status: 400 });
         }
         const reversal = await AccountsPostingService.reverseEntry({
-          journalEntryId: entryId,
+          journalEntryId: String(entryId),
           reason: reason || "Manual correction via reversal voucher",
           reversedBy: actorName,
+          reversedByRole: payload.actorRole,
         });
         return NextResponse.json({ success: true, reversal });
       }
@@ -2465,15 +3198,25 @@ async function postAccounts(req: NextRequest) {
         if (!vendorId) {
           return NextResponse.json({ error: "Missing vendorId" }, { status: 400 });
         }
-        if (paymentAccountCode) await AccountsPostingService.getCashBankAccountByCode(paymentAccountCode);
+        const parsedGross = parseMoneyAmount(grossAmount, "Gross payment amount");
+        if ("error" in parsedGross) {
+          return NextResponse.json({ error: parsedGross.error }, { status: 400 });
+        }
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
+        if (paymentAccountCode) await AccountsPostingService.getCashBankAccountByCode(String(paymentAccountCode));
 
         const result = await TaxService.postVendorPaymentWithWht({
-          vendorId,
-          grossAmount: Number(grossAmount) || 0,
-          disbursingAccountCode: paymentAccountCode,
+          vendorId: String(vendorId),
+          grossAmount: parsedGross.amount,
+          disbursingAccountCode: paymentAccountCode ? String(paymentAccountCode) : undefined,
+          paymentDate: vDate.date,
+          supplierInvoiceId: payload.supplierInvoiceId ? String(payload.supplierInvoiceId) : undefined,
           memo,
           cprNumber,
           postedBy: actorName,
+          postedByRole: payload.actorRole,
+          idempotencyKey: voucherIdempotencyKey("vendor_payment", payload),
         });
 
         return NextResponse.json(result);
@@ -2485,7 +3228,7 @@ async function postAccounts(req: NextRequest) {
         if (!bankAccountId || !csvText) {
           return NextResponse.json({ error: "Missing bankAccountId or csvText" }, { status: 400 });
         }
-        const result = await BankReconciliationService.importCsvStatement(bankAccountId, csvText);
+        const result = await BankReconciliationService.importCsvStatement(String(bankAccountId), String(csvText));
         return NextResponse.json(result);
       }
 
@@ -2495,7 +3238,7 @@ async function postAccounts(req: NextRequest) {
         if (!bankAccountId) {
           return NextResponse.json({ error: "Missing bankAccountId" }, { status: 400 });
         }
-        const result = await BankReconciliationService.autoMatch(bankAccountId);
+        const result = await BankReconciliationService.autoMatch(String(bankAccountId));
         return NextResponse.json(result);
       }
 
@@ -2505,7 +3248,7 @@ async function postAccounts(req: NextRequest) {
         if (!statementLineId || !journalLineId) {
           return NextResponse.json({ error: "Missing statementLineId or journalLineId" }, { status: 400 });
         }
-        const matched = await BankReconciliationService.manualMatch(statementLineId, journalLineId, actorName);
+        const matched = await BankReconciliationService.manualMatch(String(statementLineId), String(journalLineId), actorName, payload.actorRole);
         return NextResponse.json({ success: true, matched });
       }
 
@@ -2515,7 +3258,7 @@ async function postAccounts(req: NextRequest) {
         if (!statementLineId) {
           return NextResponse.json({ error: "Missing statementLineId" }, { status: 400 });
         }
-        const unmatched = await BankReconciliationService.unmatch(statementLineId, actorName);
+        const unmatched = await BankReconciliationService.unmatch(String(statementLineId), actorName, payload.actorRole);
         return NextResponse.json({ success: true, unmatched });
       }
 
@@ -2534,6 +3277,13 @@ async function postAccounts(req: NextRequest) {
           accumDepAccountCode,
         } = payload;
 
+        const inServiceParts = inServiceDate ? parsePktDay(String(inServiceDate).slice(0, 10)) : null;
+        if (inServiceDate && !inServiceParts) {
+          return NextResponse.json({ error: "Invalid in-service date. Use a real calendar date as YYYY-MM-DD." }, { status: 400 });
+        }
+        if (typeof cost === "boolean" || Array.isArray(cost) || (cost !== undefined && cost !== null && cost !== "" && !Number.isFinite(Number(cost)))) {
+          return NextResponse.json({ error: "Asset cost must be a valid number." }, { status: 400 });
+        }
         // Bought on credit (Cr 2000 AP) needs the supplier, so the AP sub-ledger knows who is owed.
         const onCredit = (Number(cost) || 0) > 0 && payload.paidFromAccountCode !== "none" &&
           (!payload.paidFromAccountCode || payload.paidFromAccountCode === "ap");
@@ -2557,7 +3307,9 @@ async function postAccounts(req: NextRequest) {
           cost: Number(cost) || 0,
           salvageValue: Number(salvageValue) || 0,
           usefulLifeMonths: Number(usefulLifeMonths) || 12,
-          inServiceDate: inServiceDate ? new Date(inServiceDate) : new Date(),
+          inServiceDate: inServiceParts
+            ? pktStartOfDay(inServiceParts.year, inServiceParts.month, inServiceParts.day)
+            : new Date(),
           assetAccountCode,
           depExpenseAccountCode,
           accumDepAccountCode,
@@ -2579,6 +3331,7 @@ async function postAccounts(req: NextRequest) {
             refType: "fixed_asset_purchase",
             refId: asset.id,
             postedBy: payload.actorName || "Accountant",
+            actorRole: payload.actorRole,
             idempotencyKey: `fixed_asset_purchase:${asset.id}`,
             lines: [
               { accountId: assetAcc.id, debit: assetCost, credit: 0 },
@@ -2611,12 +3364,27 @@ async function postAccounts(req: NextRequest) {
       case "record_commission":
       case "pay_commission": {
         const { technicianId, amount, jobId, memo, cashAccountCode, actorName = "Accountant" } = payload;
-        const numAmount = Math.round(Number(amount) * 100) / 100;
-        if (!technicianId || !(numAmount > 0)) {
-          return NextResponse.json({ error: "technicianId and a positive amount are required" }, { status: 400 });
+        const parsedAmount = parseMoneyAmount(amount, "Commission amount");
+        if (!technicianId || "error" in parsedAmount) {
+          return NextResponse.json(
+            { error: "error" in parsedAmount ? parsedAmount.error : "technicianId and a positive amount are required" },
+            { status: 400 }
+          );
         }
+        const numAmount = parsedAmount.amount;
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
         const tech = await prisma.employee.findUnique({ where: { id: String(technicianId) }, select: { id: true, name: true } });
         if (!tech) return NextResponse.json({ error: "Technician not found" }, { status: 404 });
+        // Fake jobId was accepted and stored as the ref (QA D9).
+        let commissionJob: { id: string; jobNumber: string } | null = null;
+        if (jobId) {
+          commissionJob = await prisma.job.findUnique({
+            where: { id: String(jobId) },
+            select: { id: true, jobNumber: true },
+          });
+          if (!commissionJob) return NextResponse.json({ error: "Job not found. Choose a real job." }, { status: 404 });
+        }
         const payable = await AccountMappingService.resolveAccount({ transactionType: "technician_commission_payable" });
         const isPay = action === "pay_commission";
         const other = isPay
@@ -2624,8 +3392,14 @@ async function postAccounts(req: NextRequest) {
             ? await AccountsPostingService.getCashBankAccountByCode(String(cashAccountCode))
             : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" })
           : await AccountMappingService.resolveAccount({ transactionType: "technician_commission_expense" });
+        if (!isPay && other.type !== "expense") {
+          return NextResponse.json(
+            { error: `Commission expense mapping points at ${other.code} (${other.name}), a ${other.type} account. Fix the account mapping to an expense account.` },
+            { status: 400 }
+          );
+        }
         const refType = isPay ? "commission_payment" : "commission_accrual";
-        const refId = jobId ? String(jobId) : tech.id;
+        const refId = commissionJob ? commissionJob.id : tech.id;
         const clientKey = typeof payload.idempotencyKey === "string" && payload.idempotencyKey.trim()
           ? `${refType}:${payload.idempotencyKey.trim()}`.slice(0, 190)
           : null;
@@ -2660,10 +3434,12 @@ async function postAccounts(req: NextRequest) {
             }
           }
           return AccountsPostingService.post({
-            memo: memo || `${isPay ? "Commission paid to" : "Commission earned by"} ${tech.name}${jobId ? ` (job ${jobId})` : ""}`,
+            ...(vDate.date ? { date: vDate.date } : {}),
+            memo: memo || `${isPay ? "Commission paid to" : "Commission earned by"} ${tech.name}${commissionJob ? ` (job ${commissionJob.jobNumber})` : ""}`,
             refType,
             refId,
             postedBy: actorName,
+            actorRole: payload.actorRole,
             idempotencyKey: clientKey,
             lines: isPay
               ? [
@@ -2679,7 +3455,7 @@ async function postAccounts(req: NextRequest) {
         }, { maxWait: 10000, timeout: 30000 });
         await AuditService.logActivity({
           actorName,
-          actorRole: "accountant",
+          actorRole: payload.actorRole || "accountant",
           category: "DATA_MUTATION",
           action: `${isPay ? "Paid" : "Recorded"} commission PKR ${numAmount} for ${tech.name}`,
           target: `Technician:${tech.id}`,
@@ -2693,7 +3469,11 @@ async function postAccounts(req: NextRequest) {
         // Default depreciation period = the current Pakistan calendar month.
         const pktNow = pktParts();
         const { year = pktNow.year, month = pktNow.month + 1, actorName = "Finance & Accounts" } = payload;
-        const periodStr = `${year}-${String(month).padStart(2, "0")}`;
+        if (!Number.isInteger(Number(year)) || Number(year) < 2000 || Number(year) > 2100 ||
+            !Number.isInteger(Number(month)) || Number(month) < 1 || Number(month) > 12) {
+          return NextResponse.json({ error: "Depreciation year must be 2000-2100 and month 1-12." }, { status: 400 });
+        }
+        const periodStr = `${Number(year)}-${String(Number(month)).padStart(2, "0")}`;
         const result = await FixedAssetService.runMonthlyDepreciation(
           periodStr,
           actorName
@@ -2714,8 +3494,8 @@ async function postAccounts(req: NextRequest) {
       // 18. FISCAL PERIOD - YEAR END CLOSE
       case "year_end_close": {
         const { year, actorName = "Finance & Accounts" } = payload;
-        if (!year) {
-          return NextResponse.json({ error: "Missing fiscal year" }, { status: 400 });
+        if (!year || !Number.isInteger(Number(year)) || Number(year) < 2000 || Number(year) > 2100) {
+          return NextResponse.json({ error: "Fiscal year must be a whole year from 2000 to 2100." }, { status: 400 });
         }
         const result = await FiscalPeriodService.runYearEndClose(Number(year), actorName);
         return NextResponse.json(result);
@@ -2863,32 +3643,41 @@ async function postAccounts(req: NextRequest) {
       // 21. CREATE ACCOUNT (WITH 4-LEVEL HIERARCHY SUPPORT)
       case "create_account": {
         const { code, name, type, description, parentId, level = 4, currency = "PKR", companyId = "DEFAULT" } = payload;
-        if (!code || !name || !type) {
-          return NextResponse.json({ error: "code, name, and type are required" }, { status: 400 });
+        const cleanCode = typeof code === "string" ? code.trim() : code;
+        const cleanName = typeof name === "string" ? name.trim() : name;
+        const cleanType = typeof type === "string" ? type.trim().toLowerCase() : type;
+        const parent = parentId
+          ? await prisma.account.findUnique({ where: { id: String(parentId) } })
+          : null;
+        if (parentId && !parent) {
+          return NextResponse.json({ error: "Parent account not found." }, { status: 400 });
         }
-        const existing = await prisma.account.findUnique({ where: { code } });
+        const shapeError = coaShapeError({
+          code: cleanCode,
+          name: cleanName,
+          type: cleanType,
+          level,
+          parentId: parentId || null,
+          parent,
+        });
+        // Whitespace-padded codes are rejected, not silently trimmed into a
+        // different account (" 99908 " was created verbatim before).
+        if (typeof code === "string" && code !== cleanCode) {
+          return NextResponse.json({ error: "Account code cannot contain spaces." }, { status: 400 });
+        }
+        if (shapeError) return NextResponse.json({ error: shapeError }, { status: 400 });
+        const existing = await prisma.account.findUnique({ where: { code: cleanCode } });
         if (existing) {
-          return NextResponse.json({ error: `Account with code '${code}' already exists.` }, { status: 400 });
-        }
-        if (Number(level) === 4 || level === undefined) {
-          // A posting account must sit under an active Level 3 group of the same kind.
-          if (!parentId) {
-            return NextResponse.json({ error: "Choose a parent group for the new account." }, { status: 400 });
-          }
-          const parentGroup = await prisma.account.findUnique({ where: { id: parentId } });
-          const typeOk = parentGroup && typeFitsGroup(type, parentGroup.type);
-          if (!parentGroup || !parentGroup.isActive || parentGroup.level !== 3 || !typeOk) {
-            return NextResponse.json({ error: "The parent must be an active group (Level 3) of the same account type." }, { status: 400 });
-          }
+          return NextResponse.json({ error: `Account with code '${cleanCode}' already exists.` }, { status: 400 });
         }
         const account = await prisma.account.create({
           data: {
-            code,
-            name,
-            type,
-            description: description || null,
-            parentId: parentId || null,
-            level: Number(level) || 4,
+            code: cleanCode,
+            name: cleanName,
+            type: cleanType,
+            description: typeof description === "string" ? description.trim() || null : null,
+            parentId: parentId ? String(parentId) : null,
+            level: Number(level),
             currency: currency || "PKR",
             companyId: companyId || "DEFAULT",
             isSystem: false,
@@ -2900,16 +3689,85 @@ async function postAccounts(req: NextRequest) {
 
       // 22. UPDATE ACCOUNT (RENAME, REPARENT, DEACTIVATE WITH REASSIGNMENT GUARD)
       case "update_account": {
-        const { id, name, description, isActive, parentId, level, forceDeactivate = false } = payload;
+        const { id, name, description, isActive, parentId, level, type, forceDeactivate = false } = payload;
         if (!id) return NextResponse.json({ error: "Account ID is required" }, { status: 400 });
-        
+
         const existing = await prisma.account.findUnique({
-          where: { id },
-          include: {
-            mappings: true,
-          },
+          where: { id: String(id) },
+          include: { mappings: true, children: { select: { id: true } } },
         });
         if (!existing) return NextResponse.json({ error: "Account not found" }, { status: 404 });
+
+        if (name !== undefined && (typeof name !== "string" || !name.trim())) {
+          return NextResponse.json({ error: "Account name cannot be blank." }, { status: 400 });
+        }
+        // Type is immutable once created (retyping corrupts statements);
+        // bulk import had the same hole.
+        if (type !== undefined && String(type).trim().toLowerCase() !== existing.type) {
+          return NextResponse.json(
+            { error: `Account type cannot be changed (${existing.code} is ${existing.type}). Create a new account of the right type instead.` },
+            { status: 400 }
+          );
+        }
+        const newLevel = level !== undefined ? Number(level) : existing.level;
+        if (!Number.isInteger(newLevel) || newLevel < 1 || newLevel > 4) {
+          return NextResponse.json({ error: "Account level must be a whole number from 1 to 4." }, { status: 400 });
+        }
+        if (newLevel !== existing.level) {
+          if (existing.isSystem) {
+            return NextResponse.json({ error: "System-defined control accounts cannot change level." }, { status: 400 });
+          }
+          const [lineCount] = await Promise.all([
+            prisma.journalLine.count({ where: { accountId: existing.id } }),
+          ]);
+          if (lineCount > 0 || existing.children.length > 0 || existing.mappings.length > 0) {
+            return NextResponse.json(
+              { error: `Account ${existing.code} has ${lineCount} journal line(s), ${existing.children.length} sub-account(s) and ${existing.mappings.length} mapping(s); its level cannot change. Create a new account at the right level instead.` },
+              { status: 400 }
+            );
+          }
+        }
+        const newParentId = parentId !== undefined ? (parentId ? String(parentId) : null) : existing.parentId;
+        if (existing.isSystem && (newParentId !== existing.parentId || isActive === false)) {
+          return NextResponse.json(
+            { error: "System-defined control accounts cannot be reparented or deactivated." },
+            { status: 400 }
+          );
+        }
+        if (newParentId !== existing.parentId || newLevel !== existing.level) {
+          if (newParentId === existing.id) {
+            return NextResponse.json({ error: "An account cannot be its own parent." }, { status: 400 });
+          }
+          const parent = newParentId
+            ? await prisma.account.findUnique({ where: { id: newParentId } })
+            : null;
+          if (newParentId && !parent) {
+            return NextResponse.json({ error: "Parent account not found." }, { status: 400 });
+          }
+          // No cycles: the new parent must not be a descendant.
+          let cursor: string | null = parent?.parentId || null;
+          const seen = new Set<string>();
+          while (cursor && !seen.has(cursor)) {
+            if (cursor === existing.id) {
+              return NextResponse.json({ error: "That parent is a sub-account of this account; reparenting would create a cycle." }, { status: 400 });
+            }
+            seen.add(cursor);
+            const next: { parentId: string | null } | null = await prisma.account.findUnique({
+              where: { id: cursor },
+              select: { parentId: true },
+            });
+            cursor = next?.parentId || null;
+          }
+          const shapeError = coaShapeError({
+            code: existing.code,
+            name: name !== undefined ? name : existing.name,
+            type: existing.type,
+            level: newLevel,
+            parentId: newParentId,
+            parent,
+          });
+          if (shapeError) return NextResponse.json({ error: shapeError }, { status: 400 });
+        }
 
         // Deactivation Guard: check if account is currently used in active account mappings
         if (isActive === false && existing.mappings.length > 0 && !forceDeactivate) {
@@ -2925,22 +3783,16 @@ async function postAccounts(req: NextRequest) {
           );
         }
 
-        // Prevent reparenting system accounts
-        if (existing.isSystem && parentId !== undefined && parentId !== existing.parentId) {
-          return NextResponse.json(
-            { error: "System-defined control accounts cannot be reparented." },
-            { status: 400 }
-          );
-        }
-
         const account = await prisma.account.update({
-          where: { id },
+          where: { id: existing.id },
           data: {
-            ...(name ? { name } : {}),
-            ...(description !== undefined ? { description } : {}),
+            ...(name !== undefined ? { name: String(name).trim() } : {}),
+            ...(description !== undefined
+              ? { description: typeof description === "string" ? description.trim() || null : null }
+              : {}),
             ...(isActive !== undefined ? { isActive: Boolean(isActive) } : {}),
-            ...(parentId !== undefined ? { parentId } : {}),
-            ...(level !== undefined ? { level: Number(level) } : {}),
+            ...(parentId !== undefined ? { parentId: newParentId } : {}),
+            ...(level !== undefined ? { level: newLevel } : {}),
           },
         });
         return NextResponse.json({ success: true, account });
@@ -2952,17 +3804,15 @@ async function postAccounts(req: NextRequest) {
         if (!id) return NextResponse.json({ error: "Account ID is required" }, { status: 400 });
 
         const acc = await prisma.account.findUnique({
-          where: { id },
-          include: {
-            mappings: true,
-            journalLines: { select: { id: true }, take: 10 },
-          },
+          where: { id: String(id) },
+          include: { mappings: true },
         });
 
         if (!acc) return NextResponse.json({ error: "Account not found" }, { status: 404 });
 
         const mappedTypes = acc.mappings.map((m) => m.transactionType);
-        const journalLinesCount = acc.journalLines.length;
+        // Real count, not capped at 10 (QA low list).
+        const journalLinesCount = await prisma.journalLine.count({ where: { accountId: acc.id } });
         const canDelete = !acc.isSystem && journalLinesCount === 0 && mappedTypes.length === 0;
 
         return NextResponse.json({
@@ -3029,7 +3879,7 @@ async function postAccounts(req: NextRequest) {
 
         await AuditService.logActivity({
           actorName: payload.actorName || "Admin User",
-          actorRole: "admin",
+          actorRole: payload.actorRole || "admin",
           category: "DATA_MUTATION",
           action: `Permanently deleted unused Level 4 account ${existing.code} (${existing.name})`,
           target: `Account:${existing.id}`,
@@ -3040,130 +3890,180 @@ async function postAccounts(req: NextRequest) {
       }
 
       // 23. BULK IMPORT ACCOUNTS (CSV BATCH IMPORT)
+      // Guarded + atomic (QA accounts-gl D3): existing accounts keep their
+      // type/level/parent/active flag — only name/description may update,
+      // and system/control accounts are never touched. Any invalid row
+      // rejects the WHOLE batch (no partial chart corruption).
       case "bulk_import_accounts": {
-        const { accounts: importAccounts, companyId = "DEFAULT", replaceInactive = false } = payload;
+        const { accounts: importAccounts, companyId = "DEFAULT" } = payload;
         if (!Array.isArray(importAccounts) || importAccounts.length === 0) {
           return NextResponse.json({ error: "A valid array of accounts is required" }, { status: 400 });
         }
+        if (importAccounts.length > 1000) {
+          return NextResponse.json({ error: "Bulk import is limited to 1000 accounts per batch." }, { status: 400 });
+        }
 
-        const VALID_ACCOUNT_TYPES: string[] = [...ACCOUNT_TYPES];
-        const seenCodes = new Set<string>();
         const errors: string[] = [];
-        let createdCount = 0;
-        let updatedCount = 0;
-        let deactivatedCount = 0;
-
-        // Pre-validate uniqueness within the batch
+        const seenCodes = new Set<string>();
+        type ImportRow = {
+          code: string; name: string; type: string; level: number;
+          parentCode: string | null; parentId: string | null;
+          description: string | null; isActive: boolean; currency: string;
+        };
+        const rows: ImportRow[] = [];
         for (let i = 0; i < importAccounts.length; i++) {
-          const item = importAccounts[i];
-          const code = item?.code != null ? String(item.code).trim() : "";
-          if (!code) {
-            errors.push(`Row ${i + 1}: code is required`);
+          const item = importAccounts[i] || {};
+          const code = item.code != null ? String(item.code).trim() : "";
+          if (!code || /\s/.test(code)) {
+            errors.push(`Row ${i + 1}: code is required and cannot contain spaces`);
             continue;
           }
-          if (seenCodes.has(code)) {
-            errors.push(`Row ${i + 1}: duplicate code "${code}" in import file`);
-          }
+          if (seenCodes.has(code)) errors.push(`Row ${i + 1}: duplicate code "${code}" in import file`);
           seenCodes.add(code);
-          if (!item.name || !String(item.name).trim()) {
-            errors.push(`Row ${i + 1} (${code}): name is required`);
-          }
+          const name = item.name != null ? String(item.name).trim() : "";
+          if (!name) errors.push(`Row ${i + 1} (${code}): name is required`);
           const type = item.type ? String(item.type).trim().toLowerCase() : "";
-          if (!VALID_ACCOUNT_TYPES.includes(type)) {
-            errors.push(`Row ${i + 1} (${code}): type must be one of ${VALID_ACCOUNT_TYPES.join(", ")}`);
+          if (!(ACCOUNT_TYPES as readonly string[]).includes(type)) {
+            errors.push(`Row ${i + 1} (${code}): type must be one of ${ACCOUNT_TYPES.join(", ")}`);
           }
+          const level = item.level != null && item.level !== "" ? Number(item.level) : 4;
+          if (!Number.isInteger(level) || level < 1 || level > 4) {
+            errors.push(`Row ${i + 1} (${code}): level must be a whole number from 1 to 4`);
+          }
+          rows.push({
+            code,
+            name,
+            type,
+            level,
+            parentCode: item.parentCode ? String(item.parentCode).trim() : null,
+            parentId: item.parentId ? String(item.parentId) : null,
+            description: item.description ? String(item.description).trim() : null,
+            isActive:
+              item.isActive === undefined || item.isActive === null
+                ? true
+                : String(item.isActive).toLowerCase() !== "false" && item.isActive !== false && item.isActive !== 0 && item.isActive !== "0",
+            currency: item.currency ? String(item.currency) : "PKR",
+          });
         }
         if (errors.length) {
           return NextResponse.json({ error: "COA import validation failed", details: errors.slice(0, 25) }, { status: 400 });
         }
 
-        // Resolve parentCode → parentId (parents may be in the same batch — two-pass)
-        for (const item of importAccounts) {
-          const code = String(item.code).trim();
-          const type = String(item.type).trim().toLowerCase();
-          const name = String(item.name).trim();
-          const isActive =
-            item.isActive === undefined || item.isActive === null
-              ? true
-              : String(item.isActive).toLowerCase() !== "false" && item.isActive !== false && item.isActive !== 0 && item.isActive !== "0";
-          const level = item.level != null ? Number(item.level) : 4;
-          let parentId: string | null = item.parentId || null;
+        const result = await prisma.$transaction(async (tx) => {
+          const allExisting = await tx.account.findMany({ include: { mappings: { select: { id: true } } } });
+          const byCode = new Map(allExisting.map((a) => [a.code, a]));
+          const byId = new Map(allExisting.map((a) => [a.id, a]));
+          const batchByCode = new Map(rows.map((r) => [r.code, r]));
+          const txErrors: string[] = [];
 
-          if (item.parentCode) {
-            const parent = await prisma.account.findUnique({ where: { code: String(item.parentCode).trim() } });
-            if (!parent) {
-              // Parent may be created earlier in this loop — look up again after creates
-              const pendingParent = await prisma.account.findUnique({ where: { code: String(item.parentCode).trim() } });
-              if (pendingParent) parentId = pendingParent.id;
-              else {
-                errors.push(`Account ${code}: parentCode "${item.parentCode}" not found`);
-                continue;
+          const resolveParent = (row: ImportRow) => {
+            if (row.parentId) return byId.get(row.parentId) || null;
+            if (row.parentCode) return byCode.get(row.parentCode) || null;
+            return null;
+          };
+
+          // Validate everything before writing anything.
+          for (const row of rows) {
+            const existing = byCode.get(row.code);
+            const parent = resolveParent(row);
+            const parentInBatch = row.parentCode ? batchByCode.get(row.parentCode) : undefined;
+            if (existing) {
+              const protectedAccount = existing.isSystem || existing.mappings.length > 0;
+              if (row.type !== existing.type) {
+                txErrors.push(`Account ${row.code}: type cannot change from ${existing.type} to ${row.type} via import`);
+              }
+              if (row.level !== existing.level) {
+                txErrors.push(`Account ${row.code}: level cannot change from ${existing.level} to ${row.level} via import`);
+              }
+              const wantedParentId = parent?.id || (parentInBatch ? "batch" : row.parentCode || row.parentId ? "missing" : null);
+              if (wantedParentId === "missing") {
+                txErrors.push(`Account ${row.code}: parent "${row.parentCode || row.parentId}" not found`);
+              } else if (wantedParentId && wantedParentId !== "batch" && wantedParentId !== existing.parentId) {
+                txErrors.push(`Account ${row.code}: reparenting via import is not allowed; use Edit Account`);
+              } else if (wantedParentId === "batch" && existing.parentId) {
+                txErrors.push(`Account ${row.code}: reparenting via import is not allowed; use Edit Account`);
+              }
+              if (protectedAccount && row.isActive !== existing.isActive) {
+                txErrors.push(`Account ${row.code}: system/mapped accounts cannot be ${row.isActive ? "activated" : "deactivated"} via import`);
+              }
+              if (protectedAccount && row.name !== existing.name) {
+                txErrors.push(`Account ${row.code}: system/mapped account name cannot change via import`);
               }
             } else {
-              parentId = parent.id;
+              if (row.level > 1 && !parent && !parentInBatch) {
+                txErrors.push(`Account ${row.code}: parent "${row.parentCode || row.parentId || ""}" not found (level-${row.level} accounts need a level-${row.level - 1} parent)`);
+              } else if (parent) {
+                const shapeError = coaShapeError({
+                  code: row.code, name: row.name, type: row.type, level: row.level,
+                  parentId: parent.id, parent,
+                });
+                if (shapeError) txErrors.push(`Account ${row.code}: ${shapeError}`);
+              } else if (parentInBatch) {
+                if (parentInBatch.level !== row.level - 1 || !typeFitsGroup(row.type, parentInBatch.type)) {
+                  txErrors.push(`Account ${row.code}: batch parent ${parentInBatch.code} must be an active level-${row.level - 1} account of the same class`);
+                }
+              } else if (row.level === 1 && (row.parentCode || row.parentId)) {
+                txErrors.push(`Account ${row.code}: a level-1 account cannot have a parent`);
+              }
             }
           }
+          if (txErrors.length) {
+            throw new Error(`COA import validation failed: ${txErrors.slice(0, 10).join("; ")}`);
+          }
 
-          const existing = await prisma.account.findUnique({ where: { code } });
-          if (existing) {
-            // Do not wipe historical posted accounts — only update metadata / active flag
-            await prisma.account.update({
+          let createdCount = 0;
+          let updatedCount = 0;
+          let deactivatedCount = 0;
+          // Create parents before children (level order), then updates.
+          const createdIdByCode = new Map<string, string>();
+          for (const row of [...rows].sort((a, b) => a.level - b.level)) {
+            if (byCode.has(row.code)) continue;
+            const parentId =
+              resolveParent(row)?.id ||
+              (row.parentCode ? createdIdByCode.get(row.parentCode) || null : null);
+            const created = await tx.account.create({
+              data: {
+                code: row.code,
+                name: row.name,
+                type: row.type,
+                description: row.description,
+                level: row.level,
+                parentId,
+                companyId,
+                currency: row.currency,
+                isSystem: false,
+                isActive: row.isActive,
+              },
+            });
+            createdIdByCode.set(row.code, created.id);
+            createdCount++;
+          }
+          for (const row of rows) {
+            const existing = byCode.get(row.code);
+            if (!existing) continue;
+            await tx.account.update({
               where: { id: existing.id },
               data: {
-                name,
-                type,
-                description: item.description || existing.description,
-                level: Number.isFinite(level) ? level : existing.level,
-                parentId: parentId !== undefined && parentId !== null ? parentId : existing.parentId,
-                isActive,
-                companyId: existing.companyId || companyId,
+                name: row.name,
+                description: row.description || existing.description,
+                // Non-protected accounts may toggle active; type/level/parent
+                // were validated unchanged above.
+                isActive: row.isActive,
               },
             });
             updatedCount++;
-            if (!isActive && existing.isActive) deactivatedCount++;
-          } else {
-            await prisma.account.create({
-              data: {
-                code,
-                name,
-                type,
-                description: item.description || null,
-                level: Number.isFinite(level) ? level : 4,
-                parentId,
-                companyId,
-                currency: item.currency || "PKR",
-                isSystem: false,
-                isActive,
-              },
-            });
-            createdCount++;
+            if (!row.isActive && existing.isActive) deactivatedCount++;
           }
-        }
+          return { createdCount, updatedCount, deactivatedCount };
+        });
 
-        if (errors.length) {
-          return NextResponse.json({
-            success: true,
-            createdCount,
-            updatedCount,
-            deactivatedCount,
-            warnings: errors,
-          });
-        }
-
-        return NextResponse.json({ success: true, createdCount, updatedCount, deactivatedCount });
+        return NextResponse.json({ success: true, ...result });
       }
 
       default:
         return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });
     }
   } catch (err: any) {
-    // Business-rule refusals (locked period, already reversed, control-account rules…) are the
-    // user's to fix: answer 400 with the message. Anything else is a real server error.
-    const msg = String(err?.message || "Request failed.");
-    if (/^(Posting|Reversal) rejected|rejected:|not found|must |cannot |Cannot |Insufficient|already/i.test(msg) && !/prisma|invocation/i.test(msg)) {
-      return NextResponse.json({ error: msg }, { status: 400 });
-    }
-    console.error("POST /api/accounts failed:", err);
-    return NextResponse.json({ error: /prisma|invocation/i.test(msg) ? "The accounting action could not be completed. Check the entries and try again." : msg }, { status: 500 });
+    return accountsErrorResponse(err, "POST /api/accounts");
   }
 }

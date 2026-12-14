@@ -1,0 +1,122 @@
+/**
+ * Field-level exposure rules (QA 2026-12-14, P1): several list/detail
+ * endpoints gated only on `jobs.view_directory` — held by almost every
+ * role — and then shipped technician live location/phone, customer
+ * phone/address/coordinates, job financials and product cost prices to
+ * roles that never need them (Creator, cashier, purchasing, storekeeper,
+ * technician). The gates stay broad enough for each role's real work
+ * (assign pickers, job creation, stock queue); the SENSITIVE FIELDS are
+ * stripped unless the actor holds the permission that represents the
+ * need. Permission-based, so Settings → Roles overrides keep working:
+ * granting the key grants the field, revoking it strips the field.
+ */
+import { actorHasPermission, type ErpActor } from "@/lib/auth/erpActor";
+
+/**
+ * Live technician position (lat/lng/ping) + phone: dispatch work only.
+ * `dispatch.view_map` is the spec's "view technician location" right
+ * (dispatcher + call_center); `dispatch.surveillance` is the stronger
+ * tracking right (manager/admin/auditor). Supervisor-designation
+ * technicians are handled by the caller via workshop identity, since
+ * their ERP role is plain "technician".
+ */
+export function canSeeTechnicianLocation(actor: ErpActor): boolean {
+  return (
+    actorHasPermission(actor, "dispatch.surveillance") ||
+    actorHasPermission(actor, "dispatch.view_map")
+  );
+}
+
+/** Technician phone: dispatch (above) plus HR, who manage the roster. */
+export function canSeeTechnicianPhone(actor: ErpActor): boolean {
+  return canSeeTechnicianLocation(actor) || actorHasPermission(actor, "hrm.view_employees");
+}
+
+/**
+ * Customer contact details (phone/address/coordinates): roles that talk
+ * to or visit the customer, bill them, or create their jobs. Creator and
+ * call_center/dispatcher create jobs; cashier/accountant bill and take
+ * payment (jobs.view_financials / collect_payment); auditor reads all.
+ * Storekeeper/purchasing/technician(web directory) get name-only.
+ * A technician opening their OWN assigned job is handled by the caller
+ * (they need the address to attend) — see jobs/[id].
+ */
+export function canSeeCustomerContact(actor: ErpActor): boolean {
+  return (
+    actorHasPermission(actor, "jobs.create_customer") ||
+    actorHasPermission(actor, "jobs.create_job") ||
+    actorHasPermission(actor, "jobs.view_financials") ||
+    actorHasPermission(actor, "jobs.collect_payment") ||
+    actorHasPermission(actor, "dispatch.view_map")
+  );
+}
+
+/** Job money (invoice, discount, FOC amounts, billing summary). */
+export function canSeeJobFinancials(actor: ErpActor): boolean {
+  return actorHasPermission(actor, "jobs.view_financials");
+}
+
+/** Product cost price / stock value. */
+export function canSeeCosts(actor: ErpActor): boolean {
+  return (
+    actorHasPermission(actor, "inventory.view_costs") ||
+    actorHasPermission(actor, "procurement.costs.view")
+  );
+}
+
+/**
+ * Strip the never-ship employee fields from a full Employee row (or a
+ * nested relation carrying one) before it leaves the API: credential
+ * material, face template/embedding, salary/bank/CNIC, device/session
+ * ids and live location. Several endpoints `include: { employee: true }`
+ * / `assignedTechnician: true`, which shipped ALL of these — including
+ * `mobilePasswordHash` — to any role passing a directory gate.
+ * Returns a shallow copy; non-objects pass through.
+ */
+const EMPLOYEE_SECRET_FIELDS = [
+  "mobilePasswordHash",
+  "mobileSessionId",
+  "mobileDeviceId",
+  "mobileDeviceLabel",
+  "faceEmbedding",
+  "faceTemplateUrl",
+  "salary",
+  "monthlyIncomeTax",
+  "eobiEmployeeShare",
+  "eobiEmployerShare",
+  "cnic",
+  "bankName",
+  "bankAccountTitle",
+  "bankAccountNumber",
+  "bankIban",
+  "emergencyContactName",
+  "emergencyContactPhone",
+  "address",
+  "lat",
+  "lng",
+  "lastPingAt",
+  "lastPingAccuracy",
+  "lastGoodFixAt",
+  "failedLoginAttempts",
+  "lockedUntil",
+] as const;
+
+export function stripEmployeeSecrets<T>(employee: T): T {
+  if (!employee || typeof employee !== "object") return employee;
+  const copy: Record<string, unknown> = { ...(employee as Record<string, unknown>) };
+  for (const field of EMPLOYEE_SECRET_FIELDS) delete copy[field];
+  return copy as T;
+}
+
+/** Customer row with contact fields blanked (name/id kept for pickers). */
+export function stripCustomerContact<T>(customer: T): T {
+  if (!customer || typeof customer !== "object") return customer;
+  return {
+    ...(customer as Record<string, unknown>),
+    phone: "",
+    email: null,
+    addressText: "",
+    lat: null,
+    lng: null,
+  } as T;
+}

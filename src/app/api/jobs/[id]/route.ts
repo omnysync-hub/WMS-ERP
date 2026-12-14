@@ -5,7 +5,16 @@ import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { JobsService } from "@/lib/services/JobsService";
 import { actorHasPermission, requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
+import {
+  canSeeCustomerContact,
+  canSeeJobFinancials,
+  canSeeTechnicianPhone,
+  stripCustomerContact,
+  stripEmployeeSecrets,
+} from "@/lib/auth/exposure";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
+import { contentLengthTooLarge, MAX_JOB_JSON_BYTES, readJsonBodyLimited } from "@/lib/requestBody";
+import { jobLineError } from "@/lib/jobInputValidation";
 
 export async function GET(
   req: NextRequest,
@@ -41,7 +50,7 @@ export async function GET(
       include: {
         customer: true,
         careOfParty: true,
-        assignedTechnician: true,
+        assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true } },
         parentJob: { select: { id: true, jobNumber: true, status: true } },
         childJobs: { select: { id: true, jobNumber: true, status: true, assignedTechnicianId: true } },
         assignments: {
@@ -89,41 +98,46 @@ export async function GET(
       }
     }
 
-    const invoice = await prisma.invoice.findFirst({
-      where: { jobId: params.id },
-      orderBy: { createdAt: "desc" },
-    });
-
-    let customerJobHistory: any[] = [];
-    if (job.customerId && !(resolved.viaMobileToken && gate.actor.role === "technician")) {
-      customerJobHistory = await prisma.job.findMany({
-        where: {
-          customerId: job.customerId,
-          id: { not: params.id },
-        },
+    // Invoice + customer history are independent reads — one parallel
+    // batch instead of two sequential round-trips (scaling fix 2026-12-14).
+    const showHistory =
+      Boolean(job.customerId) &&
+      !(resolved.viaMobileToken && gate.actor.role === "technician");
+    const [invoice, customerJobHistory] = await Promise.all([
+      prisma.invoice.findFirst({
+        where: { jobId: params.id },
         orderBy: { createdAt: "desc" },
-        take: 8,
-        select: {
-          id: true,
-          jobNumber: true,
-          status: true,
-          jobType: true,
-          remarks: true,
-          createdAt: true,
-          finalizedAt: true,
-          assignedTechnician: { select: { id: true, name: true, phone: true } },
-          items: {
+      }),
+      showHistory
+        ? prisma.job.findMany({
+            where: {
+              customerId: job.customerId,
+              id: { not: params.id },
+            },
+            orderBy: { createdAt: "desc" },
+            take: 8,
             select: {
               id: true,
-              description: true,
-              quantityPlanned: true,
-              quantityActual: true,
-              unitRate: true,
+              jobNumber: true,
+              status: true,
+              jobType: true,
+              remarks: true,
+              createdAt: true,
+              finalizedAt: true,
+              assignedTechnician: { select: { id: true, name: true, phone: true } },
+              items: {
+                select: {
+                  id: true,
+                  description: true,
+                  quantityPlanned: true,
+                  quantityActual: true,
+                  unitRate: true,
+                },
+              },
             },
-          },
-        },
-      });
-    }
+          })
+        : Promise.resolve([] as any[]),
+    ]);
 
     // Server-side billing summary (same math as finalize) so ERP + app show one amount due.
     const totals = JobsService.computeJobTotals(job);
@@ -155,7 +169,67 @@ export async function GET(
     // or a manager override (with its reason), otherwise finalize is shut.
     const feedbackGate = await JobsService.feedbackGateState(job);
 
-    return NextResponse.json({ ...job, invoice, customerJobHistory, billingSummary, feedbackGate });
+    // QA 2026-12-14 (P1 sibling sweep): job detail shipped the invoice,
+    // discount/FOC amounts, rate-change requests, the customer's contact
+    // details and the FULL assigned-technician Employee row (salary,
+    // CNIC, bank, face embedding, mobile password hash, live lat/lng)
+    // to any view_directory role. Strip by permission; an assigned
+    // technician keeps customer contact + collection amounts for their
+    // own job (ownership already enforced above).
+    const isTechnician = (gate.actor.role || "").toLowerCase() === "technician";
+    const seeContact = isTechnician || canSeeCustomerContact(gate.actor);
+    const seePhone = isTechnician || canSeeTechnicianPhone(gate.actor);
+    const seeMoney = isTechnician || canSeeJobFinancials(gate.actor);
+    const safeAssignedTechnician = job.assignedTechnician
+      ? {
+          ...stripEmployeeSecrets(job.assignedTechnician),
+          phone: seePhone ? job.assignedTechnician.phone : "",
+        }
+      : job.assignedTechnician;
+    return NextResponse.json({
+      ...job,
+      ...(seeMoney ? {} : { discountAmount: null, focAmountReceived: null }),
+      customer: seeContact ? job.customer : stripCustomerContact(job.customer),
+      careOfParty:
+        seeContact || !job.careOfParty ? job.careOfParty : { ...job.careOfParty, phone: null },
+      assignedTechnician: safeAssignedTechnician,
+      assignments: (job.assignments || []).map((a: any) => ({
+        ...a,
+        technician: a.technician
+          ? { ...a.technician, phone: seePhone ? a.technician.phone : "" }
+          : a.technician,
+      })),
+      items: seeMoney ? job.items : (job.items || []).map((it: any) => ({ ...it, unitRate: null })),
+      expenseClaims: seeMoney ? job.expenseClaims : [],
+      discountRequests: seeMoney ? job.discountRequests : [],
+      rateChangeRequests: seeMoney ? job.rateChangeRequests : [],
+      hisaabSettlements: seeMoney ? job.hisaabSettlements : [],
+      invoice: seeMoney ? invoice : null,
+      customerJobHistory: seeMoney
+        ? customerJobHistory
+        : customerJobHistory.map((h: any) => ({
+            ...h,
+            items: (h.items || []).map((it: any) => ({ ...it, unitRate: null })),
+            assignedTechnician: h.assignedTechnician
+              ? { ...h.assignedTechnician, phone: seePhone ? h.assignedTechnician.phone : "" }
+              : h.assignedTechnician,
+          })),
+      billingSummary: seeMoney
+        ? billingSummary
+        : {
+            ...billingSummary,
+            gross: null,
+            discount: null,
+            net: null,
+            customerPays: null,
+            tax: null,
+            totalWithTax: null,
+            focAmountReceived: null,
+            technicianExpectedCollection: null,
+            receivable: null,
+          },
+      feedbackGate,
+    });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
@@ -251,6 +325,8 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const tooLarge = contentLengthTooLarge(req, MAX_JOB_JSON_BYTES);
+  if (tooLarge) return tooLarge;
   const action = await peekBodyAction(req);
   if (action && IDEMPOTENT_JOB_ACTIONS.has(action)) {
     const { id } = await context.params;
@@ -267,7 +343,9 @@ async function patchJob(
 ) {
   try {
     const params = await context.params;
-    const body = await req.json();
+    const parsed = await readJsonBodyLimited(req);
+    if (parsed.error) return parsed.error;
+    const body = parsed.body;
     const { action, ...payload } = body;
 
     const permission = ACTION_PERMISSION[action];
@@ -703,7 +781,12 @@ async function patchJob(
         ).map((s: any) => ({
           description: s?.description,
           quantity: Number(s?.quantity),
-          unitRate: Number(s?.unitRate || 0),
+          // Preserve NaN for a non-numeric rate so validation rejects it
+          // instead of silently pricing the line at 0.
+          unitRate:
+            s?.unitRate === undefined || s?.unitRate === null || s?.unitRate === ""
+              ? 0
+              : Number(s.unitRate),
         }));
         for (let i = 0; i < servicesToAdd.length; i++) {
           const s = servicesToAdd[i];
@@ -714,6 +797,13 @@ async function patchJob(
               },
               { status: 400 }
             );
+          }
+          // Whole-batch rate/cap validation BEFORE adding anything (Jobs QA
+          // 2026-12-14): a negative or absurd rate on line 2 must not leave
+          // line 1 already added. Same shared rule as job create.
+          const lineError = jobLineError(s.quantity, s.unitRate, `service ${i + 1}`);
+          if (lineError) {
+            return NextResponse.json({ error: lineError }, { status: 400 });
           }
         }
         const addedItems = [];

@@ -53,8 +53,25 @@ export async function GET(req: NextRequest) {
   } catch {
     rows = []; // table not migrated yet
   }
+  // QA 2026-12-14 (P1): every signed-in role read every setting,
+  // including payroll_settings (tax slabs/EOBI/absent policy),
+  // tech_commission_rates and food/petrol rates. Money-policy scalars
+  // are now returned only to roles that administer or audit them;
+  // operational lists/toggles and the storekeeper work phone (handed
+  // to field staff by design) stay readable. Server-side readers use
+  // prisma directly and are unaffected.
+  const SENSITIVE_READ_PERMISSIONS: Record<string, string[]> = {
+    payroll_settings: ["settings.accounting", "hrm.payroll", "audit.view_logs"],
+    tech_commission_rates: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
+    food_expense_per_day: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
+    petrol_rate_per_km: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
+  };
+  const visible = rows.filter((r) => {
+    const needed = SENSITIVE_READ_PERMISSIONS[r.key];
+    return !needed || needed.some((k) => actorHasPermission(resolved.actor, k));
+  });
   return NextResponse.json(
-    { settings: Object.fromEntries(rows.map((r) => [r.key, r.value])) },
+    { settings: Object.fromEntries(visible.map((r) => [r.key, r.value])) },
     { headers: { "Cache-Control": "private, max-age=30, stale-while-revalidate=120" } }
   );
 }

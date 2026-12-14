@@ -119,7 +119,7 @@ export default function RfqSourcingTab({
   const [formError, setFormError] = useState("");
 
   const eligiblePrs = prs.filter(
-    (p) => p.status === "approved" || p.status === "submitted" || p.status === "partially_converted"
+    (p) => p.status === "approved" || p.status === "partially_converted"
   );
 
   const rebuildRfqItemsFromSelection = (prIds: string[], itemKeys: string[]) => {
@@ -682,7 +682,7 @@ export default function RfqSourcingTab({
                 </label>
                 <div className="border border-[#EDEDED] rounded-xl max-h-56 overflow-y-auto divide-y divide-[#EDEDED] bg-[#F8FAFC]">
                   {eligiblePrs.length === 0 ? (
-                    <p className="text-[11px] text-[#A1A1AA] p-3 text-center">No approved/submitted PRs available.</p>
+                    <p className="text-[11px] text-[#A1A1AA] p-3 text-center">No approved PRs available.</p>
                   ) : (
                     eligiblePrs.map((p) => {
                       const prChecked = selectedPrIds.includes(p.id);

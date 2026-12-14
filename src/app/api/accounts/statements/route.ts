@@ -5,6 +5,7 @@ import { actorHasPermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { normalizeAgingBuckets } from "@/lib/accountingConfig";
 import { pktDayFromString, pktEndOfDay, pktStartOfDay } from "@/lib/pktTime";
+import { fifoAging } from "@/lib/voucherValidation";
 
 type PartyType = "customer" | "vendor" | "employee" | "care_of";
 type Aging = { current: number; days31To60: number; days61To90: number; days90Plus: number };
@@ -45,16 +46,23 @@ function finalizeAging(aging: Aging) {
 }
 
 function agingForBalance(aging: Aging, balance: number) {
+  // FIFO trim, NOT proportional scaling (QA accounts-gl D6): payments settle
+  // the oldest charges first, so any excess of gross aged charges over the
+  // outstanding balance is removed from the OLDEST bucket first. Customer /
+  // vendor rows use exact per-charge fifoAging below; this covers the
+  // employee / care-of aggregates.
   const raw = aging.current + aging.days31To60 + aging.days61To90 + aging.days90Plus;
   const outstanding = Math.max(0, balance);
   if (raw <= 0 || outstanding <= 0) return { ...ZERO_AGING };
-  const ratio = outstanding / raw;
-  return finalizeAging({
-    current: aging.current * ratio,
-    days31To60: aging.days31To60 * ratio,
-    days61To90: aging.days61To90 * ratio,
-    days90Plus: aging.days90Plus * ratio,
-  });
+  const result = { ...aging };
+  let excess = round(raw - outstanding);
+  for (const key of ["days90Plus", "days61To90", "days31To60", "current"] as const) {
+    if (excess <= 0) break;
+    const cut = Math.min(result[key], excess);
+    result[key] = round(result[key] - cut);
+    excess = round(excess - cut);
+  }
+  return finalizeAging(result);
 }
 
 function makeStatement(lines: LedgerLine[], partyType: PartyType, fromText: string | null, toText: string | null) {
@@ -153,7 +161,15 @@ async function directory(asOf: Date) {
       // so the two screens disagreed about what the same customer owes.
       balance = entries.reduce((sum, entry) => sum + entry.debit - entry.credit, 0);
       transactionCount = entries.length;
-      for (const entry of entries) addToAging(aging, Math.max(0, entry.debit - entry.clearedAmount), entry.dueDate || entry.postingDate, asOf, agingBuckets);
+      Object.assign(
+        aging,
+        fifoAging(
+          entries.filter((e) => e.debit > 0).map((e) => ({ amount: e.debit, date: e.postingDate, dueDate: e.dueDate })),
+          entries.reduce((sum, e) => sum + e.credit, 0),
+          asOf,
+          agingBuckets
+        )
+      );
     } else {
       const invoices = (invoicesByCustomer.get(customer.id) || []).filter((invoice) => invoice.createdAt <= asOf);
       balance = invoices.filter((invoice) => invoice.status !== "paid" && invoice.status !== "cancelled").reduce((sum, invoice) => sum + invoice.amount, 0);
@@ -162,7 +178,7 @@ async function directory(asOf: Date) {
     }
     return {
       id: customer.id, type: "customer" as const, name: customer.name, secondary: customer.phone,
-      detail: customer.addressText, balance: round(balance), transactionCount, aging: agingForBalance(aging, balance),
+      detail: customer.addressText, balance: round(balance), advanceBalance: round(Math.max(0, -balance)), transactionCount, aging: agingForBalance(aging, balance),
     };
   });
 
@@ -177,7 +193,15 @@ async function directory(asOf: Date) {
       // runningBalance, which can be stale.
       balance = entries.reduce((sum, entry) => sum + entry.credit - entry.debit, 0);
       transactionCount = entries.length;
-      for (const entry of entries) addToAging(aging, Math.max(0, entry.credit - entry.clearedAmount), entry.dueDate || entry.postingDate, asOf, agingBuckets);
+      Object.assign(
+        aging,
+        fifoAging(
+          entries.filter((e) => e.credit > 0).map((e) => ({ amount: e.credit, date: e.postingDate, dueDate: e.dueDate })),
+          entries.reduce((sum, e) => sum + e.debit, 0),
+          asOf,
+          agingBuckets
+        )
+      );
     } else {
       // Fallback only counts bills that were approved/posted to the GL
       // (ProcurementService approval sets matchStatus "approved_for_payment";
@@ -191,7 +215,7 @@ async function directory(asOf: Date) {
     }
     return {
       id: vendor.id, type: "vendor" as const, name: vendor.name, secondary: vendor.phone || vendor.contactPerson,
-      detail: vendor.category, balance: round(balance), transactionCount, aging: agingForBalance(aging, balance),
+      detail: vendor.category, balance: round(balance), advanceBalance: round(Math.max(0, -balance)), transactionCount, aging: agingForBalance(aging, balance),
     };
   });
 
@@ -298,9 +322,17 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
     if (!customer) return null;
     party = { id, type, name: customer.name, phone: customer.phone, email: customer.email, address: customer.addressText };
     if (customer.customerLedgerEntries.length) {
+      Object.assign(
+        aging,
+        fifoAging(
+          customer.customerLedgerEntries.filter((e) => e.debit > 0).map((e) => ({ amount: e.debit, date: e.postingDate, dueDate: e.dueDate })),
+          customer.customerLedgerEntries.reduce((sum, e) => sum + e.credit, 0),
+          asOf,
+          agingBuckets
+        )
+      );
       for (const entry of customer.customerLedgerEntries) {
         lines.push({ id: entry.id, date: entry.postingDate, reference: entry.documentNumber, type: entry.entryType, description: entry.notes || entry.entryType.replaceAll("_", " "), debit: entry.debit, credit: entry.credit, status: entry.isFullyCleared ? "cleared" : "open", source: "Customer sub-ledger" });
-        addToAging(aging, Math.max(0, entry.debit - entry.clearedAmount), entry.dueDate || entry.postingDate, asOf, agingBuckets);
       }
     } else {
       const invoices = await prisma.invoice.findMany({ where: { customerId: id }, orderBy: { createdAt: "asc" } });
@@ -315,9 +347,17 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
     if (!vendor) return null;
     party = { id, type, name: vendor.name, phone: vendor.phone, email: vendor.email, address: vendor.addressText, contactPerson: vendor.contactPerson, ntnNumber: vendor.ntnNumber };
     if (vendor.vendorLedgerEntries.length) {
+      Object.assign(
+        aging,
+        fifoAging(
+          vendor.vendorLedgerEntries.filter((e) => e.credit > 0).map((e) => ({ amount: e.credit, date: e.postingDate, dueDate: e.dueDate })),
+          vendor.vendorLedgerEntries.reduce((sum, e) => sum + e.debit, 0),
+          asOf,
+          agingBuckets
+        )
+      );
       for (const entry of vendor.vendorLedgerEntries) {
         lines.push({ id: entry.id, date: entry.postingDate, reference: entry.documentNumber, type: entry.entryType, description: entry.notes || entry.entryType.replaceAll("_", " "), debit: entry.debit, credit: entry.credit, status: entry.isFullyCleared ? "cleared" : "open", source: "Vendor sub-ledger" });
-        addToAging(aging, Math.max(0, entry.credit - entry.clearedAmount), entry.dueDate || entry.postingDate, asOf, agingBuckets);
       }
     } else {
       // Bug 13: only approved/posted supplier bills appear as payables here —
@@ -398,8 +438,11 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
 export async function GET(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
   if (resolved.error) return resolved.error;
-  if (!actorHasPermission(resolved.actor, "accounts.general_ledger")) {
-    return NextResponse.json({ error: "You do not have permission to view statements of account." }, { status: 403 });
+  if (!actorHasPermission(resolved.actor, "accounts.financial_reports")) {
+    return NextResponse.json(
+      { error: "You do not have permission to view statements of account.", permission: "accounts.financial_reports", code: "PERMISSION_DENIED" },
+      { status: 403 }
+    );
   }
 
   try {
@@ -429,7 +472,7 @@ export async function GET(req: NextRequest) {
     if (!result) return NextResponse.json({ error: "Ledger party not found" }, { status: 404 });
     return NextResponse.json({ success: true, ...result });
   } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : "Could not load statements";
-    return NextResponse.json({ error: message }, { status: 500 });
+    console.error("GET /api/accounts/statements failed:", error);
+    return NextResponse.json({ error: "Could not load statements. Try again." }, { status: 500 });
   }
 }

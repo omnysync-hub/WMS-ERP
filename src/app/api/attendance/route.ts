@@ -117,6 +117,34 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    const body = await req.json().catch(() => ({}));
+    // QA 2026-12-14 (P3): flag approval is a WEB action (PATCH below,
+    // hrm.attendance), but clients posting {action:"approve"} here hit
+    // the mobile-punch auth and got 401 even when signed in with the
+    // attendance permission. Route approve/dismiss to the same gate +
+    // service as PATCH; punch submissions are unchanged.
+    if (body?.action === "approve" || body?.action === "dismiss") {
+      const gate = requirePermission(req, "hrm.attendance");
+      if (gate.error) return gate.error;
+      const logId = body.logId || body.id;
+      if (!logId) {
+        return NextResponse.json(
+          { error: "logId is required to resolve attendance flag." },
+          { status: 400 }
+        );
+      }
+      const updated = await AttendanceService.resolveFlaggedLog({
+        logId,
+        resolvedBy: gate.actor.name,
+        notes: body.notes,
+        action: body.action === "dismiss" ? "dismiss" : "approve",
+      });
+      return NextResponse.json({
+        success: true,
+        message: `Attendance flag ${body.action === "approve" ? "approved" : "dismissed"} successfully.`,
+        log: updated,
+      });
+    }
     const caller = await resolveCaller(req);
     if (!caller) {
       return NextResponse.json(
@@ -129,7 +157,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const body = await req.json();
     const {
       employeeId,
       geofenceZoneId,

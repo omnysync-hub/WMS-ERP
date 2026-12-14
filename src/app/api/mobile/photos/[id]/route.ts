@@ -2,7 +2,8 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
-import { readJobPhoto } from "@/lib/jobPhotos";
+import { JOB_PHOTO_URL_PREFIX, readJobPhoto, readJobPhotoMeta } from "@/lib/jobPhotos";
+import { prisma } from "@/lib/prisma";
 
 /**
  * Authenticated serving for uploaded job photos (app audit P8, 2026-12-08).
@@ -12,6 +13,13 @@ import { readJobPhoto } from "@/lib/jobPhotos";
  * gate accepts any of the jobs read/act permissions those callers hold.
  * Anonymous callers are refused by the gate — job photos are client-site
  * photos and are never public files.
+ *
+ * Owner/job scoping (Jobs QA 2026-12-14): a technician may fetch only
+ * photos they uploaded themselves, or proof photos attached to a job
+ * assigned to them (legacy uploads predate the ownership sidecar).
+ * Previously any jobs.complete holder could fetch any client-site photo
+ * by id. Desk roles (view_directory / verify) keep full read access for
+ * the ERP job and verification pages.
  */
 export async function GET(
   req: NextRequest,
@@ -25,6 +33,27 @@ export async function GET(
   if (gate.error) return gate.error;
 
   const { id } = await context.params;
+
+  if ((gate.actor.role || "").toLowerCase() === "technician") {
+    const meta = await readJobPhotoMeta(id);
+    const ownUpload = Boolean(meta?.ownerId && meta.ownerId === gate.actor.id);
+    if (!ownUpload) {
+      const onOwnJob = await prisma.job.findFirst({
+        where: {
+          completionPhotos: { contains: `${JOB_PHOTO_URL_PREFIX}${id}` },
+          OR: [
+            { assignedTechnicianId: gate.actor.id },
+            { assignments: { some: { technicianId: gate.actor.id } } },
+          ],
+        },
+        select: { id: true },
+      });
+      if (!onOwnJob) {
+        return NextResponse.json({ error: "Photo not found." }, { status: 404 });
+      }
+    }
+  }
+
   const photo = await readJobPhoto(id);
   if (!photo) {
     return NextResponse.json({ error: "Photo not found." }, { status: 404 });

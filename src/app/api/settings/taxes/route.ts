@@ -25,7 +25,10 @@ async function roleAccounts() {
   return out;
 }
 
-/** Any signed-in user can read tax settings (POS, job screens and the app need them). */
+/** Signed-in users can read tax rates/policy (POS, job screens and the
+ * app need them to price invoices). The GL role-account mapping is
+ * finance configuration and is stripped for non-finance roles
+ * (QA 2026-12-14: a technician read rates + policy + role accounts). */
 export async function GET(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
   if (resolved.error) return resolved.error;
@@ -34,11 +37,13 @@ export async function GET(req: NextRequest) {
   }
   const settings = await prisma.companySettings.findFirst({ select: { taxRules: true, taxPolicy: true } });
   const canEdit = WRITE_KEYS.some((k) => actorHasPermission(resolved.actor, k));
+  const canSeeRoleAccounts =
+    canEdit || actorHasPermission(resolved.actor, "accounts.financial_reports");
   return NextResponse.json({
     rates: normalizeTaxRates(settings?.taxRules),
     policy: normalizeTaxPolicy(settings?.taxPolicy),
     defaults: DEFAULT_TAX_POLICY,
-    roleAccounts: await roleAccounts(),
+    roleAccounts: canSeeRoleAccounts ? await roleAccounts() : {},
     canEdit,
   });
 }

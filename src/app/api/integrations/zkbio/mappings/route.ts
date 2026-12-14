@@ -19,7 +19,7 @@ import { resolveCaller } from "@/lib/auth/mobileAuth";
  */
 
 async function requireAdminHr(req: NextRequest) {
-  const caller = await resolveCaller(req);
+  const caller = await resolveCaller(req, { allowWebActor: true });
   if (!caller) {
     return {
       error: NextResponse.json(

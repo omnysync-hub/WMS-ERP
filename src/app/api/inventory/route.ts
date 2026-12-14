@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { apiErrorResponse } from "@/lib/apiError";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { canSeeCosts } from "@/lib/auth/exposure";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { JobsService } from "@/lib/services/JobsService";
@@ -58,6 +59,13 @@ export async function GET(req: NextRequest) {
     "jobs.view_directory",
   ]);
   if (gate.error) return gate.error;
+  // QA 2026-12-14 (P1): costPrice shipped to technician/creator/cashier/
+  // call_center despite inventory.view_costs=false. Mask on every view
+  // below (list, single, transfers, movements) unless the actor holds a
+  // costs permission — same policy workshops/options already applied.
+  const seeCosts = canSeeCosts(gate.actor);
+  const maskCost = <T extends { costPrice?: unknown }>(row: T): T =>
+    seeCosts ? row : { ...row, costPrice: null };
   try {
     const { searchParams } = new URL(req.url);
     const view = searchParams.get("view"); // "products", "requests", "returns", "purchasing", "pos"
@@ -195,7 +203,7 @@ export async function GET(req: NextRequest) {
         },
         include: {
           assignments: {
-            include: { employee: true },
+            include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
             orderBy: { assignedAt: "desc" },
           },
         },
@@ -220,7 +228,7 @@ export async function GET(req: NextRequest) {
           },
           include: {
             assignments: {
-              include: { employee: true },
+              include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
               orderBy: { assignedAt: "desc" },
             },
           },
@@ -244,7 +252,9 @@ export async function GET(req: NextRequest) {
       });
       const order = (s: string) => (s === "in_transit" ? 0 : s === "partially_received" ? 1 : 2);
       transfers.sort((a, b) => order(a.status) - order(b.status));
-      return NextResponse.json(transfers);
+      return NextResponse.json(
+        transfers.map((t) => ({ ...t, product: t.product ? maskCost(t.product) : t.product }))
+      );
     }
 
     if (view === "movements") {
@@ -256,7 +266,9 @@ export async function GET(req: NextRequest) {
         orderBy: { createdAt: "desc" },
         take: 60,
       });
-      return NextResponse.json(movements);
+      return NextResponse.json(
+        movements.map((m) => ({ ...m, product: m.product ? maskCost(m.product) : m.product }))
+      );
     }
 
     // Field-stock ("stock on job") derivation — LEDGER-EXACT (client batch
@@ -414,7 +426,7 @@ export async function GET(req: NextRequest) {
       const stockOnJob = allocations.reduce((sum, a) => sum + a.quantity, 0);
 
       return NextResponse.json({
-        ...product,
+        ...maskCost(product),
         ...ledgerFieldsFor(product),
         stockOnJob,
         totalStock: (ledgerBalanceByProduct.get(product.id) ?? 0) + stockOnJob,
@@ -438,7 +450,7 @@ export async function GET(req: NextRequest) {
       const stockOnJob = allocations.reduce((sum, a) => sum + a.quantity, 0);
 
       return {
-        ...p,
+        ...maskCost(p),
         ...ledgerFieldsFor(p),
         isService,
         stockOnJob,
@@ -795,14 +807,39 @@ async function postInventory(req: NextRequest) {
       }
 
       case "create_product": {
+        // QA 2026-12-14 (P3): an invalid payload reached Prisma and
+        // returned 500. Validate the required fields up front.
+        const sku = typeof payload.sku === "string" ? payload.sku.trim() : "";
+        const name = typeof payload.name === "string" ? payload.name.trim() : "";
+        if (!sku || !name) {
+          return NextResponse.json(
+            { error: "Product SKU and name are required." },
+            { status: 400 }
+          );
+        }
+        for (const field of ["unitPrice", "costPrice", "stockQuantity", "reorderLevel"] as const) {
+          if (payload[field] !== undefined && (!Number.isFinite(Number(payload[field])) || Number(payload[field]) < 0)) {
+            return NextResponse.json(
+              { error: `${field} must be a number of 0 or more.` },
+              { status: 400 }
+            );
+          }
+        }
+        const existingSku = await prisma.product.findUnique({ where: { sku }, select: { id: true } });
+        if (existingSku) {
+          return NextResponse.json(
+            { error: `Product with SKU '${sku}' already exists.` },
+            { status: 409 }
+          );
+        }
         const isService =
           payload.itemType === "service" ||
           (payload.sku && (payload.sku.startsWith("SRV-") || payload.sku.startsWith("SVC-"))) ||
           ["service", "visit", "job", "hr", "hour"].includes((payload.unit || "").toLowerCase());
 
         const product = await InventoryService.createProduct({
-          sku: payload.sku,
-          name: payload.name,
+          sku,
+          name,
           unit: payload.unit || (isService ? "service" : "unit"),
           unitPrice: Number(payload.unitPrice) || 0,
           costPrice: Number(payload.costPrice) || 0,
@@ -816,8 +853,21 @@ async function postInventory(req: NextRequest) {
 
       case "update_product": {
         const { id, unitPrice, costPrice, name, unit, forDirectSale } = payload;
+        if (!id || typeof id !== "string") {
+          return NextResponse.json({ error: "Product id is required." }, { status: 400 });
+        }
+        for (const [field, value] of [["unitPrice", unitPrice], ["costPrice", costPrice]] as const) {
+          if (value !== undefined && (!Number.isFinite(Number(value)) || Number(value) < 0)) {
+            return NextResponse.json(
+              { error: `${field} must be a number of 0 or more.` },
+              { status: 400 }
+            );
+          }
+        }
         const current = await prisma.product.findUnique({ where: { id } });
-        if (!current) throw new Error("Product not found");
+        if (!current) {
+          return NextResponse.json({ error: "Product not found" }, { status: 404 });
+        }
         // "Stock on hand" is decided on the LEDGER (FIX-ALL #1); the
         // counter is checked too, so a drift in EITHER record blocks these
         // edits rather than being masked by the other.

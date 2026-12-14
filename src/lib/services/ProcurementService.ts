@@ -30,6 +30,64 @@ import {
   type PrAttachment,
 } from "@/lib/procurement/prRules";
 
+
+/** Business error carrying an HTTP status so routes never guess / leak Prisma text. */
+export class ProcurementError extends Error {
+  status: number;
+  constructor(message: string, status = 400) { super(message); this.status = status; }
+}
+export const badRequest = (m: string) => new ProcurementError(m, 400);
+export const notFound = (m: string) => new ProcurementError(m, 404);
+export const conflict = (m: string) => new ProcurementError(m, 409);
+
+export interface ProcActor { name?: string; role?: string; id?: string }
+
+const MAX_QTY = 1_000_000;
+const MAX_MONEY = 1_000_000_000;
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+function reqNum(value: unknown, label: string, opts: { min?: number; max?: number; exclusiveMin?: boolean } = {}): number {
+  const n = typeof value === "string" && value.trim() !== "" ? Number(value) : (value as number);
+  if (typeof n !== "number" || !Number.isFinite(n)) throw badRequest(`${label} must be a valid number.`);
+  const min = opts.min ?? 0;
+  if (opts.exclusiveMin ? n <= min : n < min) throw badRequest(`${label} must be ${opts.exclusiveMin ? "greater than" : "at least"} ${min}.`);
+  if (opts.max !== undefined && n > opts.max) throw badRequest(`${label} cannot exceed ${opts.max.toLocaleString()}.`);
+  return n;
+}
+function qty(value: unknown, label = "Quantity"): number {
+  return reqNum(value, label, { min: 0, exclusiveMin: true, max: MAX_QTY });
+}
+function money(value: unknown, label: string): number {
+  return reqNum(value, label, { min: 0, max: MAX_MONEY });
+}
+function percent(value: unknown, label: string): number {
+  if (value === undefined || value === null || value === "") return 0;
+  return reqNum(value, label, { min: 0, max: 100 });
+}
+function validDate(value: string | Date | undefined | null, label: string): Date | null {
+  if (value === undefined || value === null || value === "") return null;
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) throw badRequest(`${label} must be a valid date.`);
+  return d;
+}
+function assertVendorActive(vendor: { name: string; status?: string | null }) {
+  if (String(vendor.status || "Active").toLowerCase() !== "active") {
+    throw badRequest(`Vendor '${vendor.name}' is ${vendor.status} and cannot be used for new procurement. Choose an active vendor.`);
+  }
+}
+/** Serialise a critical section inside a transaction (Postgres advisory xact lock). */
+async function advisoryLock(tx: any, key: string) {
+  await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, key);
+}
+async function assertProductsExist(db: any, ids: Array<string | undefined | null>) {
+  const wanted = Array.from(new Set(ids.filter(Boolean))) as string[];
+  if (!wanted.length) return new Map<string, any>();
+  const rows = await db.product.findMany({ where: { id: { in: wanted } } });
+  if (rows.length !== wanted.length) throw notFound("Product not found. Choose an existing product.");
+  return new Map(rows.map((r: any) => [r.id, r]));
+}
+const PO_SPEND_STATUSES = ["approved", "sent", "sent_to_vendor", "partially_received", "fully_received", "closed"];
+
 /**
  * Best-effort activity trail for procurement documents (Activity Logs tab).
  * Writes to the shared ActivityLog with target "<Entity>:<id>"; a logging
@@ -89,7 +147,7 @@ function normalizePrAttachmentsInput(
   if (!input) return [];
   const attachments = Array.isArray(input) ? input : parsePrAttachments(input);
   const error = validatePrAttachments(attachments);
-  if (error) throw new Error(error);
+  if (error) throw badRequest(error);
   return attachments;
 }
 
@@ -150,6 +208,7 @@ export interface CreatePrInput {
 }
 
 export interface CreateRfqInput {
+  actor?: ProcActor;
   title: string;
   dueDate: string | Date;
   notes?: string;
@@ -162,10 +221,12 @@ export interface CreateRfqInput {
     quantity: number;
     unit?: string;
     targetPrice?: number;
+    prItemId?: string;
   }[];
 }
 
 export interface SubmitQuoteInput {
+  actor?: ProcActor;
   rfqVendorId: string;
   deliveryDays?: number;
   paymentTerms?: string;
@@ -210,6 +271,7 @@ export interface CreatePoInput {
   createdById?: string;
   actorName?: string;
   actorId?: string;
+  actorRole?: string;
   items: CreatePoItemInput[];
 }
 
@@ -232,6 +294,8 @@ export interface CreateGrnItemInput {
 export interface CreateGrnInput {
   poId: string;
   receivedBy: string;
+  actorRole?: string;
+  actorId?: string;
   receivedDate?: string | Date;
   warehouseLocation?: string;
   deliveryChallan?: string;
@@ -241,6 +305,7 @@ export interface CreateGrnInput {
 }
 
 export interface CreateSupplierInvoiceInput {
+  actor?: ProcActor;
   invoiceNumber: string;
   vendorId: string;
   poId?: string;
@@ -284,6 +349,7 @@ export class ProcurementService {
   // 1. VENDOR MASTER (Supplier Management)
   // ==========================================
 
+
   static async getVendors(filter?: { status?: string; category?: string; search?: string }) {
     const where: any = {};
     if (filter?.status && filter.status !== "all") where.status = filter.status;
@@ -296,78 +362,102 @@ export class ProcurementService {
         { email: { contains: filter.search, mode: "insensitive" } },
       ];
     }
-
     const vendors = await prisma.vendor.findMany({
       where,
       include: {
-        purchaseOrders: {
-          select: { id: true, totalAmount: true, status: true },
-        },
-        vendorLedgerEntries: {
-          orderBy: { postingDate: "desc" },
-          take: 1,
-          select: { runningBalance: true },
-        },
-        supplierInvoices: {
-          select: { id: true, totalAmount: true, paidAmount: true, paymentStatus: true },
-        },
+        purchaseOrders: { select: { id: true, totalAmount: true, status: true } },
+        vendorLedgerEntries: { orderBy: { postingDate: "desc" }, take: 1, select: { runningBalance: true } },
+        supplierInvoices: { select: { id: true, totalAmount: true, paidAmount: true, paymentStatus: true, matchStatus: true } },
       },
       orderBy: { createdAt: "desc" },
     });
-
     return vendors.map((v) => {
-      const totalPoSpend = v.purchaseOrders.reduce((sum, po) => sum + po.totalAmount, 0);
-      const totalInvoiced = v.supplierInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0);
-      const totalPaid = v.supplierInvoices.reduce((sum, inv) => sum + inv.paidAmount, 0);
-      const outstandingPayable = totalInvoiced - totalPaid;
+      // Spend = committed POs only; drafts/rejected/cancelled (and any legacy
+      // negative drafts) must not inflate vendor spend.
+      const spendPos = v.purchaseOrders.filter((po) => PO_SPEND_STATUSES.includes(po.status));
+      const totalPoSpend = round2(spendPos.reduce((sum, po) => sum + po.totalAmount, 0));
+      const approvedBills = v.supplierInvoices.filter((inv) => ["approved_for_payment", "paid"].includes(inv.matchStatus));
+      const totalInvoiced = round2(approvedBills.reduce((sum, inv) => sum + inv.totalAmount, 0));
+      const totalPaid = round2(approvedBills.reduce((sum, inv) => sum + inv.paidAmount, 0));
+      const outstandingPayable = round2(totalInvoiced - totalPaid);
       const runningBalance = v.vendorLedgerEntries[0]?.runningBalance ?? outstandingPayable;
-
-      return {
-        ...v,
-        totalPoSpend,
-        totalInvoiced,
-        totalPaid,
-        outstandingPayable,
-        runningBalance,
-        poCount: v.purchaseOrders.length,
-      };
+      return { ...v, totalPoSpend, totalInvoiced, totalPaid, outstandingPayable, runningBalance, poCount: v.purchaseOrders.length };
     });
   }
 
-  static async createVendor(data: CreateVendorInput) {
-    let vendorCode = data.vendorCode;
-    if (!vendorCode) {
-      const count = await prisma.vendor.count();
-      vendorCode = `VND-${String(count + 1).padStart(4, "0")}`;
+  
+  static async createVendor(data: CreateVendorInput, actor?: ProcActor) {
+    const name = String(data.name || "").trim();
+    if (!name) throw badRequest("Vendor name is required.");
+    const status = data.status || "Active";
+    if (!["Active", "Blocked", "Blacklisted"].includes(status)) throw badRequest(`Invalid vendor status '${status}'. Use Active, Blocked, or Blacklisted.`);
+    if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(data.email).trim())) throw badRequest("Vendor email must be a valid email address.");
+    const whtRate = data.whtRate === undefined ? 0 : percent(data.whtRate, "WHT rate");
+    const paymentTermsDays = data.paymentTermsDays === undefined ? 30 : reqNum(data.paymentTermsDays, "Payment terms days", { min: 0, max: 365 });
+    if (!Number.isInteger(paymentTermsDays)) throw badRequest("Payment terms days must be a whole number.");
+    const vendor = await prisma.$transaction(async (tx) => {
+      await advisoryLock(tx, "proc-vendor-create");
+      const dupName = await tx.vendor.findFirst({ where: { name: { equals: name, mode: "insensitive" } }, select: { id: true } });
+      if (dupName) throw conflict(`A vendor named '${name}' already exists.`);
+      let vendorCode = data.vendorCode?.trim() || "";
+      if (vendorCode) {
+        const dupCode = await tx.vendor.findFirst({ where: { vendorCode }, select: { id: true } });
+        if (dupCode) throw conflict(`Vendor code '${vendorCode}' is already in use.`);
+      } else {
+        const codes = await tx.vendor.findMany({ where: { vendorCode: { startsWith: "VND-" } }, select: { vendorCode: true } });
+        let seq = 1;
+        for (const c of codes) { const m = String(c.vendorCode || "").match(/^VND-(\d+)$/); if (m) seq = Math.max(seq, parseInt(m[1], 10) + 1); }
+        vendorCode = `VND-${String(seq).padStart(4, "0")}`;
+      }
+      return tx.vendor.create({
+        data: {
+          vendorCode, name,
+          contactPerson: data.contactPerson?.trim() || null,
+          phone: data.phone?.trim() || null,
+          email: data.email?.trim() || null,
+          addressText: data.addressText?.trim() || null,
+          ntnNumber: data.ntnNumber?.trim() || null,
+          strnNumber: data.strnNumber?.trim() || null,
+          taxId: data.taxId?.trim() || data.ntnNumber?.trim() || null,
+          paymentTerms: data.paymentTerms || "Net 30",
+          paymentTermsDays,
+          currency: data.currency || "PKR",
+          bankName: data.bankName?.trim() || null,
+          bankAccountTitle: data.bankAccountTitle?.trim() || null,
+          bankAccountNumber: data.bankAccountNumber?.trim() || null,
+          category: data.category || "Spares & Raw Material",
+          status, whtRate, whtExempt: Boolean(data.whtExempt),
+        },
+      });
+    }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "Vendor", entityId: vendor.id, entityNumber: vendor.vendorCode || vendor.name,
+      action: `Vendor ${vendor.name} (${vendor.vendorCode}) created by ${actor?.name || "procurement"}`,
+      actorName: actor?.name || "procurement", actorRole: actor?.role, actorId: actor?.id,
+    });
+    return vendor;
+  }
+
+  
+  static async updateVendor(id: string, data: Partial<CreateVendorInput>, actor?: ProcActor) {
+    if (!data || typeof data !== "object") throw badRequest("Vendor details are required ('data').");
+    const existing = await prisma.vendor.findUnique({ where: { id } });
+    if (!existing) throw notFound("Vendor not found.");
+    if (data.status !== undefined && !["Active", "Blocked", "Blacklisted"].includes(data.status)) {
+      throw badRequest(`Invalid vendor status '${data.status}'. Use Active, Blocked, or Blacklisted.`);
     }
-
-    return await prisma.vendor.create({
-      data: {
-        vendorCode,
-        name: data.name.trim(),
-        contactPerson: data.contactPerson?.trim() || null,
-        phone: data.phone?.trim() || null,
-        email: data.email?.trim() || null,
-        addressText: data.addressText?.trim() || null,
-        ntnNumber: data.ntnNumber?.trim() || null,
-        strnNumber: data.strnNumber?.trim() || null,
-        taxId: data.taxId?.trim() || data.ntnNumber?.trim() || null,
-        paymentTerms: data.paymentTerms || "Net 30",
-        paymentTermsDays: data.paymentTermsDays ?? 30,
-        currency: data.currency || "PKR",
-        bankName: data.bankName?.trim() || null,
-        bankAccountTitle: data.bankAccountTitle?.trim() || null,
-        bankAccountNumber: data.bankAccountNumber?.trim() || null,
-        category: data.category || "Spares & Raw Material",
-        status: data.status || "Active",
-        whtRate: data.whtRate ?? 0,
-        whtExempt: Boolean(data.whtExempt),
-      },
-    });
-  }
-
-  static async updateVendor(id: string, data: Partial<CreateVendorInput>) {
-    return await prisma.vendor.update({
+    if (data.name !== undefined && !String(data.name).trim()) throw badRequest("Vendor name is required.");
+    if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(data.email).trim())) throw badRequest("Vendor email must be a valid email address.");
+    if (data.whtRate !== undefined) percent(data.whtRate, "WHT rate");
+    if (data.paymentTermsDays !== undefined) {
+      const d = reqNum(data.paymentTermsDays, "Payment terms days", { min: 0, max: 365 });
+      if (!Number.isInteger(d)) throw badRequest("Payment terms days must be a whole number.");
+    }
+    if (data.name && data.name.trim().toLowerCase() !== existing.name.toLowerCase()) {
+      const dup = await prisma.vendor.findFirst({ where: { name: { equals: data.name.trim(), mode: "insensitive" }, id: { not: id } }, select: { id: true } });
+      if (dup) throw conflict(`A vendor named '${data.name.trim()}' already exists.`);
+    }
+    const updated = await prisma.vendor.update({
       where: { id },
       data: {
         ...(data.name && { name: data.name.trim() }),
@@ -390,9 +480,15 @@ export class ProcurementService {
         ...(data.whtExempt !== undefined && { whtExempt: data.whtExempt }),
       },
     });
+    await logProcurementActivity({
+      entityType: "Vendor", entityId: updated.id, entityNumber: updated.vendorCode || updated.name,
+      action: `Vendor ${updated.name} (${updated.vendorCode}) updated by ${actor?.name || "procurement"}`,
+      actorName: actor?.name || "procurement", actorRole: actor?.role, actorId: actor?.id,
+    });
+    return updated;
   }
 
-  // ==========================================
+    // ==========================================
   // 2. PURCHASE REQUISITION (PR) & APPROVAL
   // ==========================================
 
@@ -431,207 +527,170 @@ export class ProcurementService {
     });
   }
 
-  static async createPurchaseRequisition(data: CreatePrInput) {
-    if (data.priority && !isValidPrPriority(data.priority)) {
-      throw new Error(`Invalid priority '${data.priority}'. Use Low, Normal, High, or Urgent.`);
+
+  /** Validate + normalise PR lines. Shared by create/update. */
+  static async buildPrItems(items: CreatePrItemInput[], opts: { projectId?: string | null; excludePrId?: string } = {}) {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw badRequest("At least one requisition line item is required ('items').");
     }
-    const attachments = normalizePrAttachmentsInput(data.attachments);
-    const prNumber = await generatePrNumber();
-
-    const itemsData = [];
-    for (const it of data.items) {
-      let desc = it.description;
-      let unit = it.unit || "unit";
-      let price = it.estimatedPrice ?? 0;
-      let code = it.itemCode;
-
-      if (it.productId) {
-        const prod = await prisma.product.findUnique({ where: { id: it.productId } });
-        if (prod) {
-          desc = desc || prod.name;
-          unit = unit || prod.unit;
-          price = price || prod.costPrice || 0;
-          code = code || prod.sku;
-        }
+    if (items.length > 200) throw badRequest("A requisition cannot have more than 200 line items.");
+    const products = await assertProductsExist(prisma, items.map((i) => i.productId));
+    const boqIds = Array.from(new Set(items.map((i) => i.boqItemId).filter(Boolean))) as string[];
+    if (boqIds.length !== items.filter((i) => i.boqItemId).length) throw badRequest("Duplicate BOQ items on one requisition are not allowed.");
+    if (boqIds.length) {
+      const boqItems = await prisma.bOQItem.findMany({ where: { id: { in: boqIds } } });
+      if (boqItems.length !== boqIds.length) throw notFound("BOQ item not found.");
+      for (const b of boqItems) {
+        if (opts.projectId && b.projectId !== opts.projectId) throw badRequest("BOQ item does not belong to the selected project.");
       }
-
-      itemsData.push({
+      const already = await prisma.purchaseRequisitionItem.findFirst({
+        where: {
+          boqItemId: { in: boqIds },
+          ...(opts.excludePrId ? { prId: { not: opts.excludePrId } } : {}),
+          pr: { status: { notIn: ["void", "rejected"] } },
+        },
+        include: { pr: { select: { prNumber: true } } },
+      });
+      if (already) throw conflict(`BOQ item is already requisitioned on ${already.pr.prNumber}. It cannot be requisitioned again.`);
+    }
+    return items.map((it, idx) => {
+      const prod = it.productId ? products.get(it.productId) : null;
+      const description = String(it.description || prod?.name || "").trim();
+      if (!description) throw badRequest(`Line ${idx + 1}: description is required.`);
+      return {
         productId: it.productId || null,
-        itemCode: code || null,
-        description: desc || "Procurement Item",
-        quantity: Number(it.quantity) || 1,
-        unit,
-        estimatedPrice: price,
+        itemCode: it.itemCode || prod?.sku || null,
+        description,
+        quantity: qty(it.quantity, `Line ${idx + 1} quantity`),
+        unit: it.unit || prod?.unit || "unit",
+        estimatedPrice: it.estimatedPrice === undefined || it.estimatedPrice === null ? (prod?.costPrice || 0) : money(it.estimatedPrice, `Line ${idx + 1} estimated price`),
         convertedQuantity: 0,
         boqItemId: it.boqItemId || null,
-      });
-    }
+      };
+    });
+  }
 
+  static async createPurchaseRequisition(data: CreatePrInput) {
+    if (data.priority && !isValidPrPriority(data.priority)) {
+      throw badRequest(`Invalid priority '${data.priority}'. Use Low, Normal, High, or Urgent.`);
+    }
+    const dateRequired = validDate(data.dateRequired, "Date required");
+    if (data.projectId) {
+      const project = await prisma.project.findUnique({ where: { id: data.projectId }, select: { id: true } });
+      if (!project) throw notFound("Project not found.");
+    }
+    const attachments = normalizePrAttachmentsInput(data.attachments);
+    const itemsData = await this.buildPrItems(data.items, { projectId: data.projectId || null });
+    // Requester is the signed actor, never a client-supplied name.
+    const requestedBy = String(data.actorName || data.requestedBy || "").trim();
+    if (!requestedBy) throw badRequest("Requested by is required.");
     const techInfo = data.technicianName ? `[Tech: ${data.technicianName}]` : "";
     const supInfo = data.supervisorName ? `[Supervisor: ${data.supervisorName}]` : "";
     const targetInfo = data.targetType ? `[Target: ${data.targetType.toUpperCase()}${data.targetName ? ` - ${data.targetName}` : ""}]` : "";
     const prefix = [techInfo, supInfo, targetInfo].filter(Boolean).join(" ");
     const finalNotes = prefix ? (data.notes ? `${prefix} ${data.notes}` : prefix) : data.notes || null;
-
-    return await prisma.purchaseRequisition.create({
-      data: {
-        prNumber,
-        requestedBy: data.requestedBy.trim(),
-        department: data.department || "HVAC Operations",
-        site: data.site || (data.targetName || "Central Store / General"),
-        dateRequired: data.dateRequired ? new Date(data.dateRequired) : null,
-        costCenter: data.costCenter || null,
-        projectCode: data.projectCode || null,
-        budgetCode: data.budgetCode || null,
-        projectId: data.projectId || null,
-        priority: data.priority || "Normal",
-        status: data.submit ? "submitted" : "draft",
-        notes: finalNotes,
-        attachments: serializePrAttachments(attachments),
-        items: {
-          create: itemsData,
+    const pr = await prisma.$transaction(async (tx) => {
+      const prNumber = await generatePrNumber(tx);
+      return tx.purchaseRequisition.create({
+        data: {
+          prNumber, requestedBy,
+          department: data.department || "HVAC Operations",
+          site: data.site || (data.targetName || "Central Store / General"),
+          dateRequired,
+          costCenter: data.costCenter || null,
+          projectCode: data.projectCode || null,
+          budgetCode: data.budgetCode || null,
+          projectId: data.projectId || null,
+          priority: data.priority || "Normal",
+          status: data.submit ? "submitted" : "draft",
+          notes: finalNotes,
+          attachments: serializePrAttachments(attachments),
+          items: { create: itemsData },
         },
-      },
-      include: {
-        items: { include: { product: true } },
-      },
-    }).then(async (pr) => {
-      await logProcurementActivity({
-        entityType: "PurchaseRequisition",
-        entityId: pr.id,
-        entityNumber: pr.prNumber,
-        action: data.submit
-          ? `Purchase requisition ${pr.prNumber} created and submitted for approval by ${data.actorName || data.requestedBy}`
-          : `Purchase requisition ${pr.prNumber} saved as draft by ${data.actorName || data.requestedBy}`,
-        actorName: data.actorName || data.requestedBy,
-        actorRole: data.actorRole,
-        actorId: data.actorId,
+        include: { items: { include: { product: true } } },
       });
-      return pr;
+    }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "PurchaseRequisition", entityId: pr.id, entityNumber: pr.prNumber,
+      action: data.submit
+        ? `Purchase requisition ${pr.prNumber} created and submitted for approval by ${requestedBy}`
+        : `Purchase requisition ${pr.prNumber} saved as draft by ${requestedBy}`,
+      actorName: requestedBy, actorRole: data.actorRole, actorId: data.actorId,
     });
+    return pr;
   }
 
-  static async updatePurchaseRequisition(
-    id: string,
-    data: Partial<CreatePrInput>
-  ) {
-    const existingPr = await prisma.purchaseRequisition.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-    if (!existingPr) throw new Error("Purchase requisition not found");
-
+  
+  static async updatePurchaseRequisition(id: string, data: Partial<CreatePrInput>) {
+    const existingPr = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { items: true } });
+    if (!existingPr) throw notFound("Purchase requisition not found.");
     if (!canEditPr(existingPr.status)) {
-      throw new Error(
-        `PR in '${existingPr.status}' status cannot be edited. Only Draft or Rejected PRs can be edited.`
-      );
+      throw badRequest(`PR in '${existingPr.status}' status cannot be edited. Only Draft or Rejected PRs can be edited.`);
     }
     if (data.priority && !isValidPrPriority(data.priority)) {
-      throw new Error(`Invalid priority '${data.priority}'. Use Low, Normal, High, or Urgent.`);
+      throw badRequest(`Invalid priority '${data.priority}'. Use Low, Normal, High, or Urgent.`);
     }
-
+    if (data.projectId) {
+      const project = await prisma.project.findUnique({ where: { id: data.projectId }, select: { id: true } });
+      if (!project) throw notFound("Project not found.");
+    }
     const updateData: any = {};
     if (data.department !== undefined) updateData.department = data.department;
     if (data.site !== undefined) updateData.site = data.site || data.targetName;
-    if (data.dateRequired !== undefined) {
-      updateData.dateRequired = data.dateRequired ? new Date(data.dateRequired) : null;
-    }
+    if (data.dateRequired !== undefined) updateData.dateRequired = validDate(data.dateRequired, "Date required");
     if (data.costCenter !== undefined) updateData.costCenter = data.costCenter;
     if (data.projectCode !== undefined) updateData.projectCode = data.projectCode;
     if (data.budgetCode !== undefined) updateData.budgetCode = data.budgetCode;
     if (data.priority !== undefined) updateData.priority = data.priority;
     if (data.projectId !== undefined) updateData.projectId = data.projectId || null;
     if (data.attachments !== undefined) {
-      updateData.attachments = serializePrAttachments(
-        normalizePrAttachmentsInput(data.attachments)
-      );
+      updateData.attachments = serializePrAttachments(normalizePrAttachmentsInput(data.attachments));
     }
-    // Save & Submit from the edit form: draft/rejected -> submitted.
     if (data.submit) {
-      if (!canTransitionPr(existingPr.status, "submitted")) {
-        throw new Error(prTransitionError(existingPr.status, "submitted"));
-      }
+      if (!canTransitionPr(existingPr.status, "submitted")) throw badRequest(prTransitionError(existingPr.status, "submitted"));
+      const lineCount = data.items !== undefined ? (Array.isArray(data.items) ? data.items.length : 0) : existingPr.items.length;
+      if (lineCount === 0) throw badRequest("A requisition with no line items cannot be submitted. Add at least one item.");
       updateData.status = "submitted";
-      updateData.rejectedBy = null;
-      updateData.rejectedAt = null;
-      updateData.rejectionReason = null;
+      updateData.rejectedBy = null; updateData.rejectedAt = null; updateData.rejectionReason = null;
     }
-
     let finalNotes = data.notes;
     if (finalNotes !== undefined) {
       const techInfo = data.technicianName ? `[Tech: ${data.technicianName}]` : "";
       const supInfo = data.supervisorName ? `[Supervisor: ${data.supervisorName}]` : "";
-      const targetInfo = data.targetType
-        ? `[Target: ${data.targetType.toUpperCase()}${data.targetName ? ` - ${data.targetName}` : ""}]`
-        : "";
+      const targetInfo = data.targetType ? `[Target: ${data.targetType.toUpperCase()}${data.targetName ? ` - ${data.targetName}` : ""}]` : "";
       const prefix = [techInfo, supInfo, targetInfo].filter(Boolean).join(" ");
       if (prefix && (!finalNotes || !finalNotes.includes(prefix))) {
         finalNotes = finalNotes ? `${prefix} ${finalNotes}` : prefix;
       }
       updateData.notes = finalNotes || null;
     }
-
-    // If items are provided, replace items atomically
-    if (data.items && Array.isArray(data.items)) {
-      const itemsData: any[] = [];
-      for (const it of data.items) {
-        let desc = it.description;
-        let unit = it.unit || "unit";
-        let price = it.estimatedPrice ?? 0;
-        let code = it.itemCode;
-
-        if (it.productId) {
-          const prod = await prisma.product.findUnique({ where: { id: it.productId } });
-          if (prod) {
-            desc = desc || prod.name;
-            unit = unit || prod.unit;
-            price = price || prod.costPrice || 0;
-            code = code || prod.sku;
-          }
-        }
-
-        itemsData.push({
-          productId: it.productId || null,
-          itemCode: code || null,
-          description: desc || "Procurement Item",
-          quantity: Number(it.quantity) || 1,
-          unit,
-          estimatedPrice: price,
-          convertedQuantity: 0,
-          boqItemId: it.boqItemId || null,
-        });
-      }
-
-      const updated = await prisma.$transaction(async (tx) => {
-        await tx.purchaseRequisitionItem.deleteMany({ where: { prId: id } });
-        return await tx.purchaseRequisition.update({
-          where: { id },
-          data: {
-            ...updateData,
-            items: {
-              create: itemsData,
-            },
-          },
-          include: {
-            items: { include: { product: true } },
-          },
-        });
+    if (data.items !== undefined) {
+      // items:[] must not silently empty a draft.
+      const itemsData = await this.buildPrItems(data.items, {
+        projectId: data.projectId !== undefined ? data.projectId : existingPr.projectId,
+        excludePrId: id,
       });
+      const updated = await prisma.$transaction(async (tx) => {
+        // CAS on the status we validated, so a concurrent submit/approve wins.
+        const claimed = await tx.purchaseRequisition.updateMany({
+          where: { id, status: existingPr.status }, data: updateData,
+        });
+        if (claimed.count === 0) throw conflict("This requisition changed while you were editing it. Refresh and retry.");
+        await tx.purchaseRequisitionItem.deleteMany({ where: { prId: id } });
+        await tx.purchaseRequisitionItem.createMany({ data: itemsData.map((it) => ({ ...it, prId: id })) });
+        return tx.purchaseRequisition.findUniqueOrThrow({ where: { id }, include: { items: { include: { product: true } } } });
+      }, { maxWait: 10000, timeout: 30000 });
       await logPrUpdateActivity(updated, data);
       return updated;
     }
-
-    const updated = await prisma.purchaseRequisition.update({
-      where: { id },
-      data: updateData,
-      include: {
-        items: { include: { product: true } },
-      },
-    });
+    const claimed = await prisma.purchaseRequisition.updateMany({ where: { id, status: existingPr.status }, data: updateData });
+    if (claimed.count === 0) throw conflict("This requisition changed while you were editing it. Refresh and retry.");
+    const updated = await prisma.purchaseRequisition.findUniqueOrThrow({ where: { id }, include: { items: { include: { product: true } } } });
     await logPrUpdateActivity(updated, data);
     return updated;
   }
 
+  
   static async updateRequisitionStatus(
     id: string,
     status: "submitted" | "approved" | "rejected" | "void",
@@ -639,158 +698,118 @@ export class ProcurementService {
     reason?: string,
     actor?: { role?: string; id?: string }
   ) {
-    const pr = await prisma.purchaseRequisition.findUnique({ where: { id } });
-    if (!pr) throw new Error("Purchase requisition not found");
-
-    // Root guard: no bare status jumps (e.g. draft -> approved skipping the
-    // manager queue, or resurrecting a converted requisition).
-    if (!canTransitionPr(pr.status, status)) {
-      throw new Error(prTransitionError(pr.status, status));
+    const pr = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { items: { select: { id: true } } } });
+    if (!pr) throw notFound("Purchase requisition not found.");
+    if (!canTransitionPr(pr.status, status)) throw badRequest(prTransitionError(pr.status, status));
+    if (status === "submitted" && pr.items.length === 0) {
+      throw badRequest("A requisition with no line items cannot be submitted. Add at least one item.");
     }
-
     const now = new Date();
     const updateData: any = { status };
-
     if (status === "approved") {
-      updateData.approvedBy = actorName;
-      updateData.approvedAt = now;
-      updateData.rejectedBy = null;
-      updateData.rejectedAt = null;
-      updateData.rejectionReason = null;
+      updateData.approvedBy = actorName; updateData.approvedAt = now;
+      updateData.rejectedBy = null; updateData.rejectedAt = null; updateData.rejectionReason = null;
     } else if (status === "rejected") {
-      updateData.rejectedBy = actorName;
-      updateData.rejectedAt = now;
+      updateData.rejectedBy = actorName; updateData.rejectedAt = now;
       updateData.rejectionReason = reason || "Requisition was not approved.";
     } else if (status === "submitted") {
-      // Resubmission after rejection clears the old decision.
-      updateData.rejectedBy = null;
-      updateData.rejectedAt = null;
-      updateData.rejectionReason = null;
+      updateData.rejectedBy = null; updateData.rejectedAt = null; updateData.rejectionReason = null;
     }
-
-    const updated = await prisma.purchaseRequisition.update({
-      where: { id },
-      data: updateData,
-      include: { items: { include: { product: true } } },
-    });
-
-    const verb =
-      status === "submitted"
-        ? "submitted for approval"
-        : status === "approved"
-          ? "approved"
-          : status === "rejected"
-            ? `rejected${reason ? ` — ${reason}` : ""}`
-            : `made void${reason ? ` — ${reason}` : ""}`;
+    // Compare-and-set on the validated status: two concurrent approvals ->
+    // exactly one wins, the other gets a clean 409 (not a second 200).
+    const claimed = await prisma.purchaseRequisition.updateMany({ where: { id, status: pr.status }, data: updateData });
+    if (claimed.count === 0) throw conflict(`Purchase requisition ${pr.prNumber} was already actioned by someone else. Refresh and retry.`);
+    const updated = await prisma.purchaseRequisition.findUniqueOrThrow({ where: { id }, include: { items: { include: { product: true } } } });
+    const verb = status === "submitted" ? "submitted for approval"
+      : status === "approved" ? "approved"
+      : status === "rejected" ? `rejected${reason ? ` — ${reason}` : ""}`
+      : `made void${reason ? ` — ${reason}` : ""}`;
     await logProcurementActivity({
-      entityType: "PurchaseRequisition",
-      entityId: updated.id,
-      entityNumber: updated.prNumber,
+      entityType: "PurchaseRequisition", entityId: updated.id, entityNumber: updated.prNumber,
       action: `Purchase requisition ${updated.prNumber} ${verb} by ${actorName}`,
-      actorName,
-      actorRole: actor?.role,
-      actorId: actor?.id,
+      actorName, actorRole: actor?.role, actorId: actor?.id,
     });
     return updated;
   }
 
-  /** Duplicate any non-void requisition into a fresh draft (new PR number). */
+    /** Duplicate any non-void requisition into a fresh draft (new PR number). */
+
   static async duplicatePurchaseRequisition(
     id: string,
     actor: { name: string; role?: string; id?: string }
   ) {
-    const source = await prisma.purchaseRequisition.findUnique({
-      where: { id },
-      include: { items: true },
-    });
-    if (!source) throw new Error("Purchase requisition not found");
-    if (!canDuplicatePr(source.status)) {
-      throw new Error("A void purchase requisition cannot be duplicated.");
-    }
-
-    const prNumber = await generatePrNumber();
-    const copy = await prisma.purchaseRequisition.create({
-      data: {
-        prNumber,
-        requestedBy: actor.name,
-        department: source.department,
-        site: source.site,
-        dateRequired: source.dateRequired,
-        costCenter: source.costCenter,
-        projectCode: source.projectCode,
-        projectId: source.projectId,
-        budgetCode: source.budgetCode,
-        priority: source.priority,
-        status: "draft",
-        notes: `[Duplicated from ${source.prNumber}]${source.notes ? ` ${source.notes}` : ""}`,
-        attachments: source.attachments,
-        items: {
-          create: source.items.map((it) => ({
-            productId: it.productId,
-            itemCode: it.itemCode,
-            description: it.description,
-            quantity: it.quantity,
-            unit: it.unit,
-            estimatedPrice: it.estimatedPrice,
-            convertedQuantity: 0,
-            boqItemId: it.boqItemId,
-          })),
+    const source = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { items: true } });
+    if (!source) throw notFound("Purchase requisition not found.");
+    if (!canDuplicatePr(source.status)) throw badRequest("A void purchase requisition cannot be duplicated.");
+    if (source.items.length === 0) throw badRequest("A requisition with no line items cannot be duplicated.");
+    const copy = await prisma.$transaction(async (tx) => {
+      const prNumber = await generatePrNumber(tx);
+      return tx.purchaseRequisition.create({
+        data: {
+          prNumber, requestedBy: actor.name,
+          department: source.department, site: source.site,
+          dateRequired: source.dateRequired, costCenter: source.costCenter,
+          projectCode: source.projectCode, projectId: source.projectId,
+          budgetCode: source.budgetCode, priority: source.priority,
+          status: "draft",
+          notes: `[Duplicated from ${source.prNumber}]${source.notes ? ` ${source.notes}` : ""}`,
+          attachments: source.attachments,
+          items: {
+            create: source.items.map((it) => ({
+              productId: it.productId, itemCode: it.itemCode, description: it.description,
+              quantity: it.quantity, unit: it.unit, estimatedPrice: it.estimatedPrice,
+              convertedQuantity: 0,
+              // A copy must not re-requisition the same BOQ item.
+              boqItemId: null,
+            })),
+          },
         },
-      },
-      include: { items: { include: { product: true } } },
-    });
-
+        include: { items: { include: { product: true } } },
+      });
+    }, { maxWait: 10000, timeout: 30000 });
     await logProcurementActivity({
-      entityType: "PurchaseRequisition",
-      entityId: copy.id,
-      entityNumber: copy.prNumber,
+      entityType: "PurchaseRequisition", entityId: copy.id, entityNumber: copy.prNumber,
       action: `Purchase requisition ${copy.prNumber} duplicated from ${source.prNumber} by ${actor.name}`,
-      actorName: actor.name,
-      actorRole: actor.role,
-      actorId: actor.id,
+      actorName: actor.name, actorRole: actor.role, actorId: actor.id,
     });
     await logProcurementActivity({
-      entityType: "PurchaseRequisition",
-      entityId: source.id,
-      entityNumber: source.prNumber,
+      entityType: "PurchaseRequisition", entityId: source.id, entityNumber: source.prNumber,
       action: `Purchase requisition ${source.prNumber} duplicated as ${copy.prNumber} by ${actor.name}`,
-      actorName: actor.name,
-      actorRole: actor.role,
-      actorId: actor.id,
+      actorName: actor.name, actorRole: actor.role, actorId: actor.id,
     });
     return copy;
   }
 
-  /** Replace the attachment set (Attachments tab upload/remove). */
+    /** Replace the attachment set (Attachments tab upload/remove). */
+
   static async updatePrAttachments(
     id: string,
     attachmentsInput: PrAttachment[],
     actor: { name: string; role?: string; id?: string }
   ) {
     const pr = await prisma.purchaseRequisition.findUnique({ where: { id } });
-    if (!pr) throw new Error("Purchase requisition not found");
-    if (pr.status === "void") {
-      throw new Error("Attachments cannot change on a void purchase requisition.");
+    if (!pr) throw notFound("Purchase requisition not found.");
+    // Once approved (or converted/void) the requisition is a controlled
+    // document: its evidence set must not change underneath the approval.
+    if (!["draft", "rejected", "submitted"].includes(pr.status)) {
+      throw badRequest(`Attachments cannot change on a purchase requisition in '${pr.status}' status. Only Draft, Rejected, or Submitted requisitions can change attachments.`);
     }
     const attachments = normalizePrAttachmentsInput(attachmentsInput);
-    const updated = await prisma.purchaseRequisition.update({
-      where: { id },
+    const claimed = await prisma.purchaseRequisition.updateMany({
+      where: { id, status: pr.status },
       data: { attachments: serializePrAttachments(attachments) },
-      include: { items: { include: { product: true } } },
     });
+    if (claimed.count === 0) throw conflict("This requisition changed while attachments were being saved. Refresh and retry.");
+    const updated = await prisma.purchaseRequisition.findUniqueOrThrow({ where: { id }, include: { items: { include: { product: true } } } });
     await logProcurementActivity({
-      entityType: "PurchaseRequisition",
-      entityId: updated.id,
-      entityNumber: updated.prNumber,
+      entityType: "PurchaseRequisition", entityId: updated.id, entityNumber: updated.prNumber,
       action: `Attachments updated on purchase requisition ${updated.prNumber} (${attachments.length} file(s)) by ${actor.name}`,
-      actorName: actor.name,
-      actorRole: actor.role,
-      actorId: actor.id,
+      actorName: actor.name, actorRole: actor.role, actorId: actor.id,
     });
     return updated;
   }
 
-  /** Activity trail for one procurement document (Activity Logs tab). */
+    /** Activity trail for one procurement document (Activity Logs tab). */
   static async getDocumentActivity(entityType: string, entityId: string) {
     return await prisma.activityLog.findMany({
       where: { target: `${entityType}:${entityId}` },
@@ -835,268 +854,310 @@ export class ProcurementService {
     });
   }
 
+
   static async createRfq(data: CreateRfqInput) {
-    const rfqNumber = await generateRfqNumber();
+    const title = String(data.title || "").trim();
+    if (!title) throw badRequest("RFQ title is required.");
+    const dueDate = validDate(data.dueDate, "RFQ due date");
+    if (!dueDate) throw badRequest("RFQ due date is required.");
+    if (!Array.isArray(data.items) || data.items.length === 0) throw badRequest("At least one RFQ line item is required ('items').");
+    if (data.items.length > 200) throw badRequest("An RFQ cannot have more than 200 line items.");
+    const invited = Array.isArray(data.invitedVendorIds) ? data.invitedVendorIds.filter(Boolean) : [];
+    if (invited.length === 0) throw badRequest("Invite at least one vendor to this RFQ.");
+    if (new Set(invited).size !== invited.length) throw badRequest("Duplicate invited vendors are not allowed.");
+    const vendors = await prisma.vendor.findMany({ where: { id: { in: invited } } });
+    if (vendors.length !== invited.length) throw notFound("Invited vendor not found. Choose existing vendors.");
+    vendors.forEach(assertVendorActive);
+    const prIds = Array.from(new Set((data.prIds || []).filter(Boolean)));
+    if (prIds.length !== (data.prIds || []).filter(Boolean).length) throw badRequest("Duplicate linked requisitions are not allowed.");
+    let linkedPrs: any[] = [];
+    if (prIds.length) {
+      linkedPrs = await prisma.purchaseRequisition.findMany({ where: { id: { in: prIds } }, include: { items: true } });
+      if (linkedPrs.length !== prIds.length) throw notFound("Linked purchase requisition not found.");
+      // Purchasing cannot view PRs; sourcing may only start from a
+      // manager-approved requisition (same gate as conversion/award).
+      const ineligible = linkedPrs.filter((pr) => pr.status !== "approved" && pr.status !== "partially_converted");
+      if (ineligible.length) {
+        throw badRequest(`Linked purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} are not approved, so they cannot be linked to an RFQ.`);
+      }
+    }
+    const products = await assertProductsExist(prisma, data.items.map((i) => i.productId));
+    const prItemById = new Map<string, any>(linkedPrs.flatMap((pr) => pr.items.map((it: any) => [it.id, { ...it, prId: pr.id }] as [string, any])));
+    const itemsData = data.items.map((it, idx) => {
+      const prod = it.productId ? products.get(it.productId) : null;
+      const description = String(it.description || prod?.name || "").trim();
+      if (!description) throw badRequest(`Line ${idx + 1}: description is required.`);
+      const quantity = qty(it.quantity, `Line ${idx + 1} quantity`);
+      if (it.prItemId) {
+        const prItem = prItemById.get(it.prItemId);
+        if (!prItem) throw badRequest(`Line ${idx + 1} does not belong to a linked approved requisition.`);
+        const remaining = Math.max(0, prItem.quantity - prItem.convertedQuantity);
+        if (quantity > remaining + 1e-9) throw badRequest(`Line ${idx + 1} quantity ${quantity} exceeds the ${remaining} remaining on the approved requisition.`);
+      }
+      return {
+        productId: it.productId || null,
+        itemCode: it.itemCode || prod?.sku || null,
+        description, quantity,
+        unit: it.unit || prod?.unit || "unit",
+        targetPrice: it.targetPrice === undefined || it.targetPrice === null ? null : money(it.targetPrice, `Line ${idx + 1} target price`),
+      };
+    });
+    const rfq = await prisma.$transaction(async (tx) => {
+      const rfqNumber = await generateRfqNumber(tx);
+      return tx.requestForQuotation.create({
+        data: {
+          rfqNumber, title, dueDate, status: "sent", notes: data.notes || null,
+          items: { create: itemsData },
+          vendors: { create: invited.map((vId) => ({ vendorId: vId, status: "invited", qualityScore: 85 })) },
+          prLinks: { create: prIds.map((prId) => ({ prId })) },
+        },
+        include: { items: true, vendors: { include: { vendor: true } }, prLinks: true },
+      });
+    }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "RequestForQuotation", entityId: rfq.id, entityNumber: rfq.rfqNumber,
+      action: `RFQ ${rfq.rfqNumber} created by ${data.actor?.name || "purchasing"} (${invited.length} vendor(s) invited)`,
+      actorName: data.actor?.name || "purchasing", actorRole: data.actor?.role, actorId: data.actor?.id,
+    });
+    return rfq;
+  }
 
-    const itemsData = [];
-    for (const it of data.items) {
-      let code = it.itemCode;
-      let desc = it.description;
-      let unit = it.unit || "unit";
+  
+  static async submitVendorQuote(input: SubmitQuoteInput) {
+    if (!input.rfqVendorId) throw badRequest("RFQ vendor entry is required ('rfqVendorId').");
+    if (!Array.isArray(input.items) || input.items.length === 0) throw badRequest("At least one quotation line is required ('items').");
+    const deliveryDays = input.deliveryDays === undefined || input.deliveryDays === null ? null
+      : reqNum(input.deliveryDays, "Delivery days", { min: 0, max: 365 });
+    if (deliveryDays !== null && !Number.isInteger(deliveryDays)) throw badRequest("Delivery days must be a whole number.");
+    const qualityScore = input.qualityScore === undefined || input.qualityScore === null ? 85
+      : reqNum(input.qualityScore, "Quality score", { min: 0, max: 100 });
+    const result = await prisma.$transaction(async (tx) => {
+      const rfqVendor = await tx.rfqVendor.findUnique({
+        where: { id: input.rfqVendorId },
+        include: { rfq: { include: { items: true } }, vendor: true },
+      });
+      if (!rfqVendor) throw notFound("RFQ vendor entry not found.");
+      await advisoryLock(tx, `proc-rfq:${rfqVendor.rfqId}`);
+      // Re-read under the lock: an awarded/closed RFQ can never be un-awarded
+      // by a late quote resetting its status.
+      const rfq = await tx.requestForQuotation.findUniqueOrThrow({ where: { id: rfqVendor.rfqId }, include: { items: true } });
+      if (!["sent", "quotes_received", "evaluated"].includes(rfq.status)) {
+        throw badRequest(`Quotes cannot be submitted for an RFQ in '${rfq.status}' status.`);
+      }
+      const freshVendor = await tx.rfqVendor.findUniqueOrThrow({ where: { id: input.rfqVendorId } });
+      if (!["invited", "quoted"].includes(freshVendor.status)) {
+        throw badRequest(`This vendor entry is '${freshVendor.status}' and cannot submit a quote.`);
+      }
+      assertVendorActive(rfqVendor.vendor);
+      const rfqItemById = new Map(rfq.items.map((i) => [i.id, i]));
+      const seen = new Set<string>();
+      let totalQuoted = 0;
+      const quoteItemsData = input.items.map((item, idx) => {
+        const rfqItem = rfqItemById.get(item.rfqItemId);
+        if (!rfqItem) throw badRequest(`Quotation line ${idx + 1} does not belong to this RFQ.`);
+        if (seen.has(item.rfqItemId)) throw badRequest("Duplicate quotation lines for the same RFQ item are not allowed.");
+        seen.add(item.rfqItemId);
+        const unitPrice = reqNum(item.unitPrice, `Line ${idx + 1} unit price`, { min: 0, exclusiveMin: true, max: MAX_MONEY });
+        const taxRate = percent(item.taxRate, `Line ${idx + 1} tax rate`);
+        // Quoted totals are tax-inclusive, matching PO line totals.
+        const lineTotal = round2(unitPrice * rfqItem.quantity * (1 + taxRate / 100));
+        totalQuoted = round2(totalQuoted + lineTotal);
+        return { rfqItemId: item.rfqItemId, unitPrice, taxRate, lineTotal, notes: item.notes || null };
+      });
+      if (seen.size !== rfq.items.length) {
+        throw badRequest("The quotation must price every RFQ line item before it can be awarded.");
+      }
+      await tx.vendorQuotationItem.deleteMany({ where: { rfqVendorId: input.rfqVendorId } });
+      const updatedVendor = await tx.rfqVendor.update({
+        where: { id: input.rfqVendorId },
+        data: {
+          status: "quoted", deliveryDays,
+          paymentTerms: input.paymentTerms || null,
+          quotationReference: input.quotationReference || null,
+          qualityScore, remarks: input.remarks || null,
+          totalQuoted, submittedAt: new Date(),
+          quotationItems: { create: quoteItemsData },
+        },
+        include: { vendor: true, quotationItems: true },
+      });
+      const claimed = await tx.requestForQuotation.updateMany({
+        where: { id: rfq.id, status: { in: ["sent", "quotes_received", "evaluated"] } },
+        data: { status: "quotes_received" },
+      });
+      if (claimed.count === 0) throw conflict("This RFQ changed while the quote was being saved. Refresh and retry.");
+      return { updatedVendor, rfqNumber: rfq.rfqNumber, rfqId: rfq.id, vendorName: rfqVendor.vendor.name };
+    }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "RequestForQuotation", entityId: result.rfqId, entityNumber: result.rfqNumber,
+      action: `Vendor quote from ${result.vendorName} recorded on RFQ ${result.rfqNumber} by ${input.actor?.name || "purchasing"}`,
+      actorName: input.actor?.name || "purchasing", actorRole: input.actor?.role, actorId: input.actor?.id,
+    });
+    return result.updatedVendor;
+  }
 
-      if (it.productId) {
-        const prod = await prisma.product.findUnique({ where: { id: it.productId } });
-        if (prod) {
-          code = code || prod.sku;
-          desc = desc || prod.name;
-          unit = unit || prod.unit;
+  
+  static async awardRfqAndGeneratePo(rfqId: string, winnerVendorId: string, actorName = "Procurement Lead", actorId?: string, actorRole?: string) {
+    const result = await prisma.$transaction(async (tx) => {
+      await advisoryLock(tx, `proc-rfq:${rfqId}`);
+      const rfq = await tx.requestForQuotation.findUnique({
+        where: { id: rfqId },
+        include: {
+          items: { include: { product: true } },
+          vendors: { include: { vendor: true, quotationItems: true } },
+          prLinks: true,
+        },
+      });
+      if (!rfq) throw notFound("RFQ not found.");
+      if (!["sent", "quotes_received", "evaluated"].includes(rfq.status)) {
+        throw badRequest(`RFQ in '${rfq.status}' status cannot be awarded again.`);
+      }
+      const winner = rfq.vendors.find((v) => v.vendorId === winnerVendorId || v.id === winnerVendorId);
+      if (!winner) throw notFound("Winner vendor not found for this RFQ.");
+      assertVendorActive(winner.vendor);
+      // Only a vendor who actually quoted (every line priced) can win; the PO
+      // is priced from the quote, never from product cost.
+      if (winner.status !== "quoted" || winner.quotationItems.length === 0) {
+        throw badRequest(`Vendor '${winner.vendor.name}' has not submitted a quotation for this RFQ and cannot be awarded it.`);
+      }
+      const quoteByItem = new Map(winner.quotationItems.map((qi) => [qi.rfqItemId, qi]));
+      for (const item of rfq.items) {
+        const qi = quoteByItem.get(item.id);
+        if (!qi || !(qi.unitPrice > 0)) throw badRequest(`The winning quotation does not price '${item.description}'. A complete quotation is required to award.`);
+      }
+      // Linked requisitions: approved only, and the award CONVERTS them
+      // (convertedQuantity + status) so the same requisition cannot be
+      // ordered twice. Allocation matches RFQ lines to PR lines by product,
+      // then description+unit; exceeding the approved remainder blocks award.
+      const prIds = rfq.prLinks.map((l) => l.prId);
+      const allocations: Array<{ rfqItemId: string; prItemId: string; prId: string; quantity: number }> = [];
+      if (prIds.length) {
+        for (const prId of [...prIds].sort()) await advisoryLock(tx, `proc-pr:${prId}`);
+        const linkedPrs = await tx.purchaseRequisition.findMany({ where: { id: { in: prIds } }, include: { items: true } });
+        if (linkedPrs.length !== prIds.length) throw notFound("Linked purchase requisition not found.");
+        const ineligible = linkedPrs.filter((pr) => pr.status !== "approved" && pr.status !== "partially_converted");
+        if (ineligible.length) {
+          throw badRequest(`Linked purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} are not approved, so this RFQ cannot be awarded into a PO.`);
+        }
+        const remaining = new Map<string, number>();
+        const prItemMeta = new Map<string, any>();
+        for (const pr of linkedPrs) for (const it of pr.items) {
+          remaining.set(it.id, Math.max(0, it.quantity - it.convertedQuantity));
+          prItemMeta.set(it.id, { ...it, prId: pr.id });
+        }
+        const norm = (v: string) => String(v || "").trim().toLowerCase();
+        for (const rfqItem of rfq.items) {
+          let need = rfqItem.quantity;
+          const candidates = Array.from(prItemMeta.values()).filter((it) =>
+            (rfqItem.productId && it.productId === rfqItem.productId) ||
+            (!rfqItem.productId && norm(it.description) === norm(rfqItem.description) && norm(it.unit) === norm(rfqItem.unit))
+          );
+          for (const cand of candidates) {
+            if (need <= 1e-9) break;
+            const avail = remaining.get(cand.id) || 0;
+            if (avail <= 1e-9) continue;
+            const take = Math.min(avail, need);
+            allocations.push({ rfqItemId: rfqItem.id, prItemId: cand.id, prId: cand.prId, quantity: take });
+            remaining.set(cand.id, avail - take);
+            need = round2(need - take);
+          }
+          if (need > 1e-9) {
+            throw badRequest(`Awarding '${rfqItem.description}' (${rfqItem.quantity}) exceeds the quantity remaining on the approved requisition(s). Convert the requisition directly or reduce the RFQ quantity.`);
+          }
         }
       }
-
-      itemsData.push({
-        productId: it.productId || null,
-        itemCode: code || null,
-        description: desc,
-        quantity: Number(it.quantity) || 1,
-        unit,
-        targetPrice: it.targetPrice ? Number(it.targetPrice) : null,
+      const now = new Date();
+      const claimed = await tx.requestForQuotation.updateMany({
+        where: { id: rfqId, status: { in: ["sent", "quotes_received", "evaluated"] } },
+        data: { status: "awarded", winnerVendorId: winner.vendorId, awardedAt: now },
       });
-    }
-
-    const vendorsData = (data.invitedVendorIds || []).map((vId) => ({
-      vendorId: vId,
-      status: "invited",
-      qualityScore: 85,
-    }));
-
-    const prLinksData = (data.prIds || []).map((prId) => ({
-      prId,
-    }));
-
-    return await prisma.requestForQuotation.create({
-      data: {
-        rfqNumber,
-        title: data.title.trim(),
-        dueDate: new Date(data.dueDate),
-        status: "sent",
-        notes: data.notes || null,
-        items: {
-          create: itemsData,
-        },
-        vendors: {
-          create: vendorsData,
-        },
-        prLinks: {
-          create: prLinksData,
-        },
-      },
-      include: {
-        items: true,
-        vendors: { include: { vendor: true } },
-        prLinks: { include: { pr: true } },
-      },
-    });
-  }
-
-  static async submitVendorQuote(input: SubmitQuoteInput) {
-    const rfqVendor = await prisma.rfqVendor.findUnique({
-      where: { id: input.rfqVendorId },
-      include: { rfq: { include: { items: true } } },
-    });
-    if (!rfqVendor) throw new Error("RFQ Vendor entry not found");
-
-    // Clear any previous quotation items for this vendor
-    await prisma.vendorQuotationItem.deleteMany({
-      where: { rfqVendorId: input.rfqVendorId },
-    });
-
-    let totalQuoted = 0;
-    const quoteItemsData = [];
-
-    for (const item of input.items) {
-      const lineTotal = Number(item.unitPrice) * (rfqVendor.rfq.items.find((i) => i.id === item.rfqItemId)?.quantity || 1);
-      totalQuoted += lineTotal;
-      quoteItemsData.push({
-        rfqItemId: item.rfqItemId,
-        unitPrice: Number(item.unitPrice),
-        taxRate: Number(item.taxRate) || 0,
-        lineTotal,
-        notes: item.notes || null,
-      });
-    }
-
-    const updatedVendor = await prisma.rfqVendor.update({
-      where: { id: input.rfqVendorId },
-      data: {
-        status: "quoted",
-        deliveryDays: input.deliveryDays !== undefined ? Number(input.deliveryDays) : null,
-        paymentTerms: input.paymentTerms || null,
-        quotationReference: input.quotationReference || null,
-        qualityScore: input.qualityScore !== undefined ? Number(input.qualityScore) : 85,
-        remarks: input.remarks || null,
-        totalQuoted,
-        submittedAt: new Date(),
-        quotationItems: {
-          create: quoteItemsData,
-        },
-      },
-      include: {
-        vendor: true,
-        quotationItems: true,
-      },
-    });
-
-    // Update parent RFQ status to quotes_received
-    await prisma.requestForQuotation.update({
-      where: { id: rfqVendor.rfqId },
-      data: { status: "quotes_received" },
-    });
-
-    return updatedVendor;
-  }
-
-  static async awardRfqAndGeneratePo(rfqId: string, winnerVendorId: string, actorName = "Procurement Lead", actorId?: string) {
-    const rfq = await prisma.requestForQuotation.findUnique({
-      where: { id: rfqId },
-      include: {
-        items: { include: { product: true } },
-        vendors: {
-          include: { vendor: true, quotationItems: true },
-        },
-        prLinks: true,
-      },
-    });
-    if (!rfq) throw new Error("RFQ not found");
-    if (["awarded", "closed", "cancelled"].includes(rfq.status)) {
-      throw new Error(`RFQ in '${rfq.status}' status cannot be awarded again.`);
-    }
-    // Awarding generates a PO: linked requisitions must be manager-approved,
-    // same rule as direct PR -> PO conversion.
-    if (rfq.prLinks.length > 0) {
-      const linkedPrs = await prisma.purchaseRequisition.findMany({
-        where: { id: { in: rfq.prLinks.map((l) => l.prId) } },
-        select: { prNumber: true, status: true },
-      });
-      const ineligible = linkedPrs.filter(
-        (pr) => pr.status !== "approved" && pr.status !== "partially_converted"
-      );
-      if (ineligible.length > 0) {
-        throw new Error(
-          `Linked purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} are not approved, so this RFQ cannot be awarded into a PO.`
-        );
+      if (claimed.count === 0) throw conflict("This RFQ was already awarded. Refresh and retry.");
+      await tx.rfqVendor.updateMany({ where: { rfqId }, data: { isWinner: false, status: "declined" } });
+      await tx.rfqVendor.update({ where: { id: winner.id }, data: { isWinner: true, status: "winner" } });
+      // PO lines: one per allocation segment (keeps prItemId traceability),
+      // tax-inclusive line totals consistent with direct POs.
+      let totalAmount = 0;
+      const poItemsData: any[] = [];
+      for (const rfqItem of rfq.items) {
+        const qi = quoteByItem.get(rfqItem.id)!;
+        const segments = allocations.filter((a) => a.rfqItemId === rfqItem.id);
+        const parts = segments.length ? segments.map((a) => ({ quantity: a.quantity, prItemId: a.prItemId })) : [{ quantity: rfqItem.quantity, prItemId: null as string | null }];
+        for (const part of parts) {
+          const lineTotal = round2(qi.unitPrice * part.quantity * (1 + (qi.taxRate || 0) / 100));
+          totalAmount = round2(totalAmount + lineTotal);
+          poItemsData.push({
+            productId: rfqItem.productId || null,
+            itemCode: rfqItem.itemCode || rfqItem.product?.sku || null,
+            description: rfqItem.description || rfqItem.product?.name || "RFQ Item",
+            quantity: part.quantity, unit: rfqItem.unit,
+            unitCost: qi.unitPrice, discountPercent: 0,
+            taxPercent: qi.taxRate || 0, lineTotal,
+            prItemId: part.prItemId,
+          });
+        }
       }
-    }
-
-    const winnerRfqVendor = rfq.vendors.find((v) => v.vendorId === winnerVendorId || v.id === winnerVendorId);
-    if (!winnerRfqVendor) throw new Error("Winner vendor quote not found for this RFQ");
-
-    // Reset winner flag for others and set for winner
-    await prisma.rfqVendor.updateMany({
-      where: { rfqId },
-      data: { isWinner: false, status: "declined" },
+      const poNumber = await generatePoNumber(tx);
+      const deliveryDays = winner.deliveryDays || 7;
+      const expectedDate = new Date(Date.now() + deliveryDays * 24 * 60 * 60 * 1000);
+      const po = await tx.purchaseOrder.create({
+        data: {
+          poNumber, poType: "standard",
+          vendorId: winner.vendorId, rfqId: rfq.id,
+          prId: prIds[0] || null,
+          supplierName: winner.vendor.name,
+          supplierEmail: winner.vendor.email || "orders@vendor.pk",
+          poDate: now, expectedDeliveryDate: expectedDate,
+          paymentTerms: winner.paymentTerms || winner.vendor.paymentTerms || "Net 30",
+          currency: winner.vendor.currency || "PKR",
+          shippingAddress: "Central Warehouse, Workshop St, Gulberg III, Lahore, Pakistan",
+          termsAndConditions: "Standard Commercial Terms: Goods subject to Quality Inspection upon receipt. 3-Way Invoice Matching strictly enforced before disbursement.",
+          status: "draft",
+          createdBy: actorName || null, createdById: actorId || null,
+          approvedBy: null, approvedAt: null,
+          totalAmount, whtAmount: 0, netPayable: totalAmount,
+          items: { create: poItemsData },
+        },
+        include: { items: true, vendor: true },
+      });
+      for (const a of allocations) {
+        const updated: number = await tx.$executeRawUnsafe(
+          `UPDATE "PurchaseRequisitionItem" SET "convertedQuantity" = "convertedQuantity" + $1 WHERE "id" = $2 AND "convertedQuantity" + $1 <= "quantity" + 0.000000001`,
+          a.quantity, a.prItemId
+        );
+        if (updated === 0) throw conflict("The approved requisition quantity changed during award. Refresh and retry.");
+      }
+      for (const prId of prIds) {
+        const items = await tx.purchaseRequisitionItem.findMany({ where: { prId } });
+        const allConverted = items.length > 0 && items.every((it) => it.convertedQuantity >= it.quantity - 1e-9);
+        const anyConverted = items.some((it) => it.convertedQuantity > 0);
+        await tx.purchaseRequisition.update({
+          where: { id: prId },
+          data: { status: allConverted ? "converted_to_po" : anyConverted ? "partially_converted" : "approved" },
+        });
+      }
+      const freshRfq = await tx.requestForQuotation.findUniqueOrThrow({ where: { id: rfqId } });
+      return { rfq: freshRfq, winner, po, prIds };
+    }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "RequestForQuotation", entityId: result.rfq.id, entityNumber: result.rfq.rfqNumber,
+      action: `RFQ ${result.rfq.rfqNumber} awarded to ${result.winner.vendor.name}, generating purchase order ${result.po.poNumber}, by ${actorName}`,
+      actorName, actorRole, actorId,
     });
-    await prisma.rfqVendor.update({
-      where: { id: winnerRfqVendor.id },
-      data: { isWinner: true, status: "winner" },
+    await logProcurementActivity({
+      entityType: "PurchaseOrder", entityId: result.po.id, entityNumber: result.po.poNumber,
+      action: `Purchase order ${result.po.poNumber} created from RFQ ${result.rfq.rfqNumber} award by ${actorName}`,
+      actorName, actorRole, actorId,
     });
-
-    const now = new Date();
-    await prisma.requestForQuotation.update({
-      where: { id: rfqId },
-      data: {
-        status: "awarded",
-        winnerVendorId: winnerRfqVendor.vendorId,
-        awardedAt: now,
-      },
-    });
-
-    // Generate PO automatically
-    const poNumber = await generatePoNumber();
-
-    let totalAmount = 0;
-    const poItemsData = [];
-
-    for (const rfqItem of rfq.items) {
-      const quoteItem = winnerRfqVendor.quotationItems.find((qi) => qi.rfqItemId === rfqItem.id);
-      const unitCost = quoteItem?.unitPrice ?? (rfqItem.product?.costPrice || 0);
-      const lineTotal = unitCost * rfqItem.quantity;
-      totalAmount += lineTotal;
-
-      poItemsData.push({
-        productId: rfqItem.productId || null,
-        itemCode: rfqItem.itemCode || rfqItem.product?.sku || null,
-        description: rfqItem.description || rfqItem.product?.name || "RFQ Item",
-        quantity: rfqItem.quantity,
-        unit: rfqItem.unit,
-        unitCost,
-        discountPercent: 0,
-        taxPercent: quoteItem?.taxRate || 0,
-        lineTotal,
+    for (const prId of result.prIds) {
+      await logProcurementActivity({
+        entityType: "PurchaseRequisition", entityId: prId,
+        action: `Purchase requisition converted to purchase order ${result.po.poNumber} via RFQ ${result.rfq.rfqNumber} award by ${actorName}`,
+        actorName, actorRole, actorId,
       });
     }
-
-    // Expected delivery = today + deliveryDays as Pakistan calendar days.
-    // Adding whole days to the instant (instead of setDate on server-local
-    // time) makes the PKT day of the result exactly PKT-today + N.
-    const deliveryDays = winnerRfqVendor.deliveryDays || 7;
-    const expectedDate = new Date(Date.now() + deliveryDays * 24 * 60 * 60 * 1000);
-
-    const po = await prisma.purchaseOrder.create({
-      data: {
-        poNumber,
-        poType: "standard",
-        vendorId: winnerRfqVendor.vendorId,
-        rfqId: rfq.id,
-        prId: rfq.prLinks[0]?.prId || null,
-        supplierName: winnerRfqVendor.vendor.name,
-        supplierEmail: winnerRfqVendor.vendor.email || "orders@vendor.pk",
-        poDate: now,
-        expectedDeliveryDate: expectedDate,
-        paymentTerms: winnerRfqVendor.paymentTerms || winnerRfqVendor.vendor.paymentTerms || "Net 30",
-        currency: winnerRfqVendor.vendor.currency || "PKR",
-        shippingAddress: "Central Warehouse, Workshop St, Gulberg III, Lahore, Pakistan",
-        termsAndConditions: "Standard Commercial Terms: Goods subject to Quality Inspection upon receipt. 3-Way Invoice Matching strictly enforced before disbursement.",
-        status: "draft",
-        // Maker–checker: the user who awarded the RFQ is the PO's creator, so the
-        // segregation-of-duties check in approvePurchaseOrder applies to RFQ-generated POs too.
-        createdBy: actorName || null,
-        createdById: actorId || null,
-        approvedBy: null,
-        approvedAt: null,
-        totalAmount,
-        whtAmount: 0,
-        netPayable: totalAmount,
-        items: {
-          create: poItemsData,
-        },
-      },
-      include: {
-        items: true,
-        vendor: true,
-      },
-    });
-
-    await logProcurementActivity({
-      entityType: "RequestForQuotation",
-      entityId: rfq.id,
-      entityNumber: rfq.rfqNumber,
-      action: `RFQ ${rfq.rfqNumber} awarded to ${winnerRfqVendor.vendor.name}, generating purchase order ${po.poNumber}, by ${actorName}`,
-      actorName,
-      actorId,
-    });
-    await logProcurementActivity({
-      entityType: "PurchaseOrder",
-      entityId: po.id,
-      entityNumber: po.poNumber,
-      action: `Purchase order ${po.poNumber} created from RFQ ${rfq.rfqNumber} award by ${actorName}`,
-      actorName,
-      actorId,
-    });
-
-    return { rfq, winner: winnerRfqVendor, po };
+    return { rfq: result.rfq, winner: result.winner, po: result.po };
   }
 
-  // ==========================================
+    // ==========================================
   // 4. PURCHASE ORDER (PO) LIFECYCLE
   // ==========================================
 
@@ -1125,224 +1186,216 @@ export class ProcurementService {
     });
   }
 
+
   static async createPurchaseOrder(data: CreatePoInput) {
-    const poNumber = await generatePoNumber();
-
-    let vendor = null;
-    if (data.vendorId) {
-      vendor = await prisma.vendor.findUnique({ where: { id: data.vendorId } });
+    const poType = data.poType || "standard";
+    if (!["standard", "blanket", "service"].includes(poType)) {
+      throw badRequest(`Invalid PO type '${poType}'. Use standard, blanket, or service.`);
     }
-
-    let totalAmount = 0;
-    const poItemsData = [];
-
-    for (const it of data.items) {
-      let code = it.itemCode;
-      let desc = it.description;
-      let unit = it.unit || "unit";
-      let cost = Number(it.unitCost) || 0;
-
-      if (it.productId) {
-        const prod = await prisma.product.findUnique({ where: { id: it.productId } });
-        if (prod) {
-          code = code || prod.sku;
-          desc = desc || prod.name;
-          unit = unit || prod.unit;
-          if (!cost) cost = prod.costPrice;
-        }
-      }
-
-      const qty = Number(it.quantity) || 1;
-      const discount = Number(it.discountPercent) || 0;
-      const tax = Number(it.taxPercent) || 0;
-      const sub = cost * qty * (1 - discount / 100);
-      const lineTot = sub * (1 + tax / 100);
-      totalAmount += lineTot;
-
-      poItemsData.push({
+    if (data.rfqId) throw badRequest("A purchase order linked to an RFQ can only be created by awarding the RFQ.");
+    if (!data.vendorId) throw badRequest("Choose a vendor for this purchase order. Direct purchase orders without a vendor are not allowed.");
+    if (!Array.isArray(data.items) || data.items.length === 0) throw badRequest("At least one order line item is required ('items').");
+    if (data.items.length > 200) throw badRequest("A purchase order cannot have more than 200 line items.");
+    const poDate = validDate(data.poDate, "PO date") || new Date();
+    const expectedDeliveryDate = validDate(data.expectedDeliveryDate, "Expected delivery date");
+    const vendor = await prisma.vendor.findUnique({ where: { id: data.vendorId } });
+    if (!vendor) throw notFound("Vendor not found.");
+    assertVendorActive(vendor);
+    const products = await assertProductsExist(prisma, data.items.map((i) => i.productId));
+    // Normalise + validate lines before any write.
+    const lines = data.items.map((it, idx) => {
+      const prod = it.productId ? products.get(it.productId) : null;
+      const description = String(it.description || prod?.name || "").trim();
+      if (!description) throw badRequest(`Line ${idx + 1}: description is required.`);
+      const quantity = qty(it.quantity, `Line ${idx + 1} quantity`);
+      const unitCost = it.unitCost === undefined || it.unitCost === null
+        ? (prod ? money(prod.costPrice, `Line ${idx + 1} unit cost`) : (() => { throw badRequest(`Line ${idx + 1}: unit cost is required.`); })())
+        : money(it.unitCost, `Line ${idx + 1} unit cost`);
+      const discountPercent = percent(it.discountPercent, `Line ${idx + 1} discount percent`);
+      const taxPercent = percent(it.taxPercent, `Line ${idx + 1} tax percent`);
+      const lineTotal = round2(unitCost * quantity * (1 - discountPercent / 100) * (1 + taxPercent / 100));
+      return {
         productId: it.productId || null,
-        itemCode: code || null,
-        description: desc || "Ordered Material",
-        quantity: qty,
-        unitCost: cost,
-        unit,
-        discountPercent: discount,
-        taxPercent: tax,
-        lineTotal: Math.round(lineTot * 100) / 100,
+        itemCode: it.itemCode || prod?.sku || null,
+        description, quantity, unitCost,
+        unit: it.unit || prod?.unit || "unit",
+        discountPercent, taxPercent, lineTotal,
         deliverySchedule: it.deliverySchedule || null,
         prItemId: it.prItemId || null,
-        quantityReceived: 0,
-        quantityInvoiced: 0,
-      });
-
-      // Update PR item converted quantity if linked
-      if (it.prItemId) {
-        const prItem = await prisma.purchaseRequisitionItem.findUnique({
-          where: { id: it.prItemId },
-        });
-        if (prItem) {
-          const remaining = Math.max(0, prItem.quantity - prItem.convertedQuantity);
-          if (qty > remaining + 1e-9) {
-            throw new Error(
-              `Quantity ${qty} for item '${prItem.description || desc}' cannot be converted. Only ${remaining} remaining of ${prItem.quantity} approved on PR.`
-            );
+        quantityReceived: 0, quantityInvoiced: 0,
+      };
+    });
+    const totalAmount = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
+    const po = await prisma.$transaction(async (tx) => {
+      // Any PR linkage (header prId and/or line prItemIds) requires a
+      // manager-approved requisition — direct PO creation must not bypass
+      // PR approval. Locks serialise concurrent conversions of the same PR.
+      const prItemIds = Array.from(new Set(lines.map((l) => l.prItemId).filter(Boolean))) as string[];
+      let prItems: any[] = [];
+      if (prItemIds.length) {
+        prItems = await tx.purchaseRequisitionItem.findMany({ where: { id: { in: prItemIds } } });
+        if (prItems.length !== prItemIds.length) throw notFound("Linked requisition line not found.");
+      }
+      const involvedPrIds = Array.from(new Set([
+        ...(data.prId ? [data.prId] : []),
+        ...prItems.map((it) => it.prId),
+      ]));
+      for (const prId of [...involvedPrIds].sort()) await advisoryLock(tx, `proc-pr:${prId}`);
+      if (involvedPrIds.length) {
+        const prs = await tx.purchaseRequisition.findMany({ where: { id: { in: involvedPrIds } }, select: { id: true, prNumber: true, status: true } });
+        if (prs.length !== involvedPrIds.length) throw notFound("Linked purchase requisition not found.");
+        const ineligible = prs.filter((pr) => pr.status !== "approved" && pr.status !== "partially_converted");
+        if (ineligible.length) {
+          throw badRequest(`Purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} cannot be converted to a PO. Only manager-approved requisitions can become purchase orders.`);
+        }
+        if (data.prId) {
+          const foreign = prItems.filter((it) => it.prId !== data.prId);
+          // Multi-PR conversion passes prId of the first PR with lines from
+          // several approved PRs; that is allowed only when every line's PR
+          // is itself approved (checked above). A single foreign line whose
+          // PR was not part of the request is still approved-checked above.
+          void foreign;
+        }
+        // Aggregate duplicate lines per PR item, then claim atomically.
+        const claimByPrItem = new Map<string, number>();
+        for (const l of lines) if (l.prItemId) claimByPrItem.set(l.prItemId, (claimByPrItem.get(l.prItemId) || 0) + l.quantity);
+        for (const [prItemId, claimQty] of claimByPrItem) {
+          const updated: number = await tx.$executeRawUnsafe(
+            `UPDATE "PurchaseRequisitionItem" SET "convertedQuantity" = "convertedQuantity" + $1 WHERE "id" = $2 AND "convertedQuantity" + $1 <= "quantity" + 0.000000001`,
+            claimQty, prItemId
+          );
+          if (updated === 0) {
+            const fresh = await tx.purchaseRequisitionItem.findUnique({ where: { id: prItemId } });
+            const remaining = fresh ? Math.max(0, fresh.quantity - fresh.convertedQuantity) : 0;
+            throw badRequest(`Quantity ${claimQty} for item '${fresh?.description || prItemId}' cannot be converted. Only ${remaining} remaining of ${fresh?.quantity ?? 0} approved on the requisition.`);
           }
         }
-        await prisma.purchaseRequisitionItem.update({
-          where: { id: it.prItemId },
-          data: { convertedQuantity: { increment: qty } },
+      }
+      const poNumber = await generatePoNumber(tx);
+      const created = await tx.purchaseOrder.create({
+        data: {
+          poNumber, poType,
+          vendorId: vendor.id,
+          // Supplier identity comes from the vendor master, not the request.
+          supplierName: vendor.name,
+          supplierEmail: vendor.email || "orders@vendor.pk",
+          prId: data.prId || involvedPrIds[0] || null,
+          rfqId: null,
+          poDate, expectedDeliveryDate,
+          paymentTerms: data.paymentTerms || vendor.paymentTerms || "Net 30",
+          currency: data.currency || vendor.currency || "PKR",
+          shippingAddress: data.shippingAddress || "Central Warehouse, Workshop St, Gulberg III, Lahore, Pakistan",
+          termsAndConditions: data.termsAndConditions || "Standard Purchase Terms: 100% inspection upon receipt. Discrepancies reportable within 48h.",
+          status: "draft",
+          createdBy: data.createdBy || data.actorName || null,
+          createdById: data.createdById || data.actorId || null,
+          totalAmount, whtAmount: 0, netPayable: totalAmount,
+          items: { create: lines },
+        },
+        include: { items: { include: { product: true } }, vendor: true },
+      });
+      // Requisition status follows actual converted quantities (partial vs full).
+      for (const prId of involvedPrIds) {
+        const items = await tx.purchaseRequisitionItem.findMany({ where: { prId } });
+        const allConverted = items.length > 0 && items.every((it) => it.convertedQuantity >= it.quantity - 1e-9);
+        const anyConverted = items.some((it) => it.convertedQuantity > 0);
+        await tx.purchaseRequisition.update({
+          where: { id: prId },
+          data: { status: allConverted ? "converted_to_po" : anyConverted ? "partially_converted" : "approved" },
         });
       }
-    }
-
-    const whtAmount = 0;
-    const netPayable = totalAmount;
-
-    const po = await prisma.purchaseOrder.create({
-      data: {
-        poNumber,
-        poType: data.poType || "standard",
-        vendorId: data.vendorId || null,
-        supplierName: data.supplierName || vendor?.name || "Direct Supplier",
-        supplierEmail: data.supplierEmail || vendor?.email || "orders@vendor.pk",
-        prId: data.prId || null,
-        rfqId: data.rfqId || null,
-        poDate: data.poDate ? new Date(data.poDate) : new Date(),
-        expectedDeliveryDate: data.expectedDeliveryDate ? new Date(data.expectedDeliveryDate) : null,
-        paymentTerms: data.paymentTerms || vendor?.paymentTerms || "Net 30",
-        currency: data.currency || vendor?.currency || "PKR",
-        shippingAddress: data.shippingAddress || "Central Warehouse, Workshop St, Gulberg III, Lahore, Pakistan",
-        termsAndConditions: data.termsAndConditions || "Standard Purchase Terms: 100% inspection upon receipt. Discrepancies reportable within 48h.",
-        status: "draft",
-        createdBy: data.createdBy || data.actorName || null,
-        createdById: data.createdById || data.actorId || null,
-        totalAmount,
-        whtAmount,
-        netPayable,
-        items: {
-          create: poItemsData,
-        },
-      },
-      include: {
-        items: { include: { product: true } },
-        vendor: true,
-      },
+      return created;
+    }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "PurchaseOrder", entityId: po.id, entityNumber: po.poNumber,
+      action: `Purchase order ${po.poNumber} created by ${data.createdBy || data.actorName || "purchasing"}`,
+      actorName: data.createdBy || data.actorName || "purchasing",
+      actorRole: (data as any).actorRole, actorId: data.createdById || data.actorId,
     });
-
-    // If linked to a PR, mark PR as converted or partially converted
-    if (data.prId) {
-      await prisma.purchaseRequisition.update({
-        where: { id: data.prId },
-        data: { status: "converted_to_po" },
-      });
-    }
-
     return po;
   }
 
-  static async approvePurchaseOrder(id: string, actorName = "Admin", actorId?: string) {
+  
+  static async approvePurchaseOrder(id: string, actorName = "Admin", actorId?: string, actorRole?: string) {
     const po = await prisma.purchaseOrder.findUnique({ where: { id } });
-    if (!po) throw new Error("Purchase order not found");
-
-    // Segregation of duties: prefer the stable user ID (immune to name variants / shared names);
-    // fall back to the creator name for POs recorded before createdById existed.
-    // Legacy POs with no creator recorded at all stay approvable — their creator is unknowable.
+    if (!po) throw notFound("Purchase order not found.");
+    // Segregation of duties by stable user ID. Name comparison is only a
+    // legacy fallback when neither side has an ID — two different people who
+    // share a name must not block each other.
     const sameById = Boolean(po.createdById && actorId && po.createdById === actorId);
     const sameByName = Boolean(
-      po.createdBy && actorName && po.createdBy.trim().toLowerCase() === actorName.trim().toLowerCase()
+      !po.createdById && !actorId && po.createdBy && actorName &&
+      po.createdBy.trim().toLowerCase() === actorName.trim().toLowerCase()
     );
     if (sameById || sameByName) {
-      throw new Error(
-        `Segregation of Duties Violation: You cannot approve Purchase Order #${po.poNumber} because you created it (${po.createdBy}). An independent approver must review and approve this PO.`
+      throw new ProcurementError(
+        `Segregation of Duties Violation: You cannot approve Purchase Order #${po.poNumber} because you created it (${po.createdBy}). An independent approver must review and approve this PO.`,
+        403
       );
     }
-
     if (po.status !== "draft") {
-      throw new Error(
-        `Purchase order in '${po.status}' status cannot be approved. Only Draft POs await approval.`
-      );
+      throw badRequest(`Purchase order in '${po.status}' status cannot be approved. Only Draft POs await approval.`);
     }
-
-    const updated = await prisma.purchaseOrder.update({
-      where: { id },
-      data: {
-        status: "approved",
-        approvedBy: actorName,
-        approvedAt: new Date(),
-      },
-      include: { items: true, vendor: true },
+    const claimed = await prisma.purchaseOrder.updateMany({
+      where: { id, status: "draft" },
+      data: { status: "approved", approvedBy: actorName, approvedAt: new Date() },
     });
+    if (claimed.count === 0) throw conflict(`Purchase order ${po.poNumber} was already actioned by someone else. Refresh and retry.`);
+    const updated = await prisma.purchaseOrder.findUniqueOrThrow({ where: { id }, include: { items: true, vendor: true } });
     await logProcurementActivity({
-      entityType: "PurchaseOrder",
-      entityId: updated.id,
-      entityNumber: updated.poNumber,
+      entityType: "PurchaseOrder", entityId: updated.id, entityNumber: updated.poNumber,
       action: `Purchase order ${updated.poNumber} approved by ${actorName}`,
-      actorName,
-      actorId,
+      actorName, actorRole, actorId,
     });
     return updated;
   }
 
-  static async rejectPurchaseOrder(id: string, actorName = "Admin", reason?: string) {
+  
+  static async rejectPurchaseOrder(id: string, actorName = "Admin", reason?: string, actorId?: string, actorRole?: string) {
     const po = await prisma.purchaseOrder.findUnique({ where: { id } });
-    if (!po) throw new Error("Purchase order not found");
-
-    const rejectionNote = `[REJECTED by ${actorName} on ${formatPktDate(new Date())}: ${reason || "Purchase order rejected"}]`;
-    const updatedTerms = po.termsAndConditions
-      ? `${rejectionNote}\n\n${po.termsAndConditions}`
-      : rejectionNote;
-
+    if (!po) throw notFound("Purchase order not found.");
     if (po.status !== "draft") {
-      throw new Error(
-        `Purchase order in '${po.status}' status cannot be rejected. Only Draft POs await approval.`
-      );
+      throw badRequest(`Purchase order in '${po.status}' status cannot be rejected. Only Draft POs await approval.`);
     }
-
-    const updated = await prisma.purchaseOrder.update({
-      where: { id },
-      data: {
-        status: "rejected",
-        termsAndConditions: updatedTerms,
-      },
-      include: { items: true, vendor: true },
+    const rejectionNote = `[REJECTED by ${actorName} on ${formatPktDate(new Date())}: ${reason || "Purchase order rejected"}]`;
+    const updatedTerms = po.termsAndConditions ? `${rejectionNote}\n\n${po.termsAndConditions}` : rejectionNote;
+    const claimed = await prisma.purchaseOrder.updateMany({
+      where: { id, status: "draft" },
+      data: { status: "rejected", termsAndConditions: updatedTerms },
     });
+    if (claimed.count === 0) throw conflict(`Purchase order ${po.poNumber} was already actioned by someone else. Refresh and retry.`);
+    const updated = await prisma.purchaseOrder.findUniqueOrThrow({ where: { id }, include: { items: true, vendor: true } });
     await logProcurementActivity({
-      entityType: "PurchaseOrder",
-      entityId: updated.id,
-      entityNumber: updated.poNumber,
+      entityType: "PurchaseOrder", entityId: updated.id, entityNumber: updated.poNumber,
       action: `Purchase order ${updated.poNumber} rejected by ${actorName}${reason ? ` — ${reason}` : ""}`,
-      actorName,
+      actorName, actorRole, actorId,
     });
     return updated;
   }
 
-  static async sendPoToVendor(id: string, actorName = "Procurement") {
+  
+  static async sendPoToVendor(id: string, actorName = "Procurement", actorId?: string, actorRole?: string) {
     const po = await prisma.purchaseOrder.findUnique({ where: { id } });
-    if (!po) throw new Error("Purchase order not found");
+    if (!po) throw notFound("Purchase order not found.");
     if (po.status !== "approved") {
-      throw new Error(
-        `Purchase order in '${po.status}' status cannot be sent to the vendor. Only Approved POs can be sent.`
-      );
+      throw badRequest(`Purchase order in '${po.status}' status cannot be sent to the vendor. Only Approved POs can be sent.`);
     }
-    const updated = await prisma.purchaseOrder.update({
-      where: { id },
-      data: {
-        status: "sent_to_vendor",
-        sentAt: new Date(),
-      },
-      include: { items: true, vendor: true },
+    const claimed = await prisma.purchaseOrder.updateMany({
+      where: { id, status: "approved" },
+      data: { status: "sent_to_vendor", sentAt: new Date() },
     });
+    if (claimed.count === 0) throw conflict(`Purchase order ${po.poNumber} was already actioned by someone else. Refresh and retry.`);
+    const updated = await prisma.purchaseOrder.findUniqueOrThrow({ where: { id }, include: { items: true, vendor: true } });
     await logProcurementActivity({
-      entityType: "PurchaseOrder",
-      entityId: updated.id,
-      entityNumber: updated.poNumber,
+      entityType: "PurchaseOrder", entityId: updated.id, entityNumber: updated.poNumber,
       action: `Purchase order ${updated.poNumber} sent to vendor by ${actorName}`,
-      actorName,
+      actorName, actorRole, actorId,
     });
     return updated;
   }
 
-  // Convert multiple PRs or single PR into a single PO
+    // Convert multiple PRs or single PR into a single PO
+
   static async convertPrsToPo(params: {
     prIds: string[];
     vendorId: string;
@@ -1351,30 +1404,31 @@ export class ProcurementService {
     items?: CreatePoItemInput[];
     actorName?: string;
     actorId?: string;
+    actorRole?: string;
   }) {
+    const prIds = Array.from(new Set((params.prIds || []).filter(Boolean)));
+    if (prIds.length === 0) throw badRequest("At least one purchase requisition is required ('prIds').");
     const prs = await prisma.purchaseRequisition.findMany({
-      where: { id: { in: params.prIds } },
+      where: { id: { in: prIds } },
       include: { items: { include: { product: true } } },
     });
-    if (prs.length === 0) throw new Error("No purchase requisitions found");
-
-    // Only manager-approved requisitions may become purchase orders —
-    // converting a draft/submitted PR would bypass approval entirely.
-    const ineligible = prs.filter(
-      (pr) => pr.status !== "approved" && pr.status !== "partially_converted"
-    );
+    // Every requested PR must exist — a fake id must not be silently ignored.
+    if (prs.length !== prIds.length) throw notFound("Purchase requisition not found. One or more requisition ids do not exist.");
+    const ineligible = prs.filter((pr) => pr.status !== "approved" && pr.status !== "partially_converted");
     if (ineligible.length > 0) {
-      throw new Error(
-        `Purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} cannot be converted to a PO. Only Approved requisitions can be converted.`
-      );
+      throw badRequest(`Purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} cannot be converted to a PO. Only Approved requisitions can be converted.`);
     }
-
     const vendor = await prisma.vendor.findUnique({ where: { id: params.vendorId } });
-    if (!vendor) throw new Error("Vendor not found");
-
+    if (!vendor) throw notFound("Vendor not found.");
+    assertVendorActive(vendor);
     let poItems: CreatePoItemInput[] = [];
-
     if (params.items && params.items.length > 0) {
+      const allowedPrItemIds = new Set(prs.flatMap((pr) => pr.items.map((it) => it.id)));
+      for (const [idx, it] of params.items.entries()) {
+        if (!it.prItemId || !allowedPrItemIds.has(it.prItemId)) {
+          throw badRequest(`Line ${idx + 1} does not belong to the selected approved requisition(s).`);
+        }
+      }
       poItems = params.items;
     } else {
       for (const pr of prs) {
@@ -1394,11 +1448,10 @@ export class ProcurementService {
         }
       }
     }
-
-    if (poItems.length === 0) {
-      throw new Error("All items from selected PRs have already been converted to POs.");
-    }
-
+    if (poItems.length === 0) throw badRequest("All items from selected PRs have already been converted to POs.");
+    // createPurchaseOrder atomically claims convertedQuantity and updates PR
+    // status exactly once (the old second increment here double-counted
+    // partial conversions).
     const createdPo = await this.createPurchaseOrder({
       poType: params.poType || "standard",
       vendorId: vendor.id,
@@ -1407,67 +1460,22 @@ export class ProcurementService {
       prId: prs[0]?.id,
       expectedDeliveryDate: params.expectedDeliveryDate,
       paymentTerms: vendor.paymentTerms || "Net 30",
-      // Maker–checker: record who converted the PR(s), so they cannot approve this PO themselves.
       createdBy: params.actorName || undefined,
       createdById: params.actorId || undefined,
+      actorRole: params.actorRole,
       items: poItems,
-    });
-
-    // Atomically update convertedQuantity per PR line and set requisition status
-    await prisma.$transaction(async (tx) => {
-      for (const poItem of poItems) {
-        if (!poItem.prItemId) continue;
-        const qty = Number(poItem.quantity) || 0;
-        if (qty <= 0) continue;
-        await tx.purchaseRequisitionItem.update({
-          where: { id: poItem.prItemId },
-          data: { convertedQuantity: { increment: qty } },
-        });
-      }
-
-      for (const pr of prs) {
-        const freshItems = await tx.purchaseRequisitionItem.findMany({
-          where: { prId: pr.id },
-        });
-        const allConverted = freshItems.every(
-          (it) => (it.convertedQuantity || 0) >= it.quantity - 1e-9
-        );
-        const anyConverted = freshItems.some((it) => (it.convertedQuantity || 0) > 0);
-        const nextStatus = allConverted
-          ? "converted_to_po"
-          : anyConverted
-            ? "partially_converted"
-            : pr.status;
-        await tx.purchaseRequisition.update({
-          where: { id: pr.id },
-          data: { status: nextStatus },
-        });
-      }
-    }, { maxWait: 10000, timeout: 30000 });
-
+    } as CreatePoInput);
     for (const pr of prs) {
       await logProcurementActivity({
-        entityType: "PurchaseRequisition",
-        entityId: pr.id,
-        entityNumber: pr.prNumber,
+        entityType: "PurchaseRequisition", entityId: pr.id, entityNumber: pr.prNumber,
         action: `Purchase requisition ${pr.prNumber} converted to purchase order ${createdPo.poNumber} by ${params.actorName || "purchasing"}`,
-        actorName: params.actorName || "purchasing",
-        actorId: params.actorId,
+        actorName: params.actorName || "purchasing", actorRole: params.actorRole, actorId: params.actorId,
       });
     }
-    await logProcurementActivity({
-      entityType: "PurchaseOrder",
-      entityId: createdPo.id,
-      entityNumber: createdPo.poNumber,
-      action: `Purchase order ${createdPo.poNumber} created from requisition(s) ${prs.map((pr) => pr.prNumber).join(", ")} by ${params.actorName || "purchasing"}`,
-      actorName: params.actorName || "purchasing",
-      actorId: params.actorId,
-    });
-
     return createdPo;
   }
 
-  // ==========================================
+    // ==========================================
   // 5. GOODS RECEIPT NOTE (GRN) & INVENTORY RECEIPT
   // ==========================================
 
@@ -1490,14 +1498,20 @@ export class ProcurementService {
       where: { id: data.poId },
       include: { items: { include: { product: true } }, vendor: true },
     });
-    if (!po) throw new Error("Purchase order not found");
+    if (!po) throw notFound("Purchase order not found.");
     if (!ProcurementService.GRN_RECEIVABLE_PO_STATUSES.includes(po.status)) {
-      throw new Error(
+      throw badRequest(
         `Goods cannot be received against PO ${po.poNumber} in status '${po.status}'. Allowed: approved, sent_to_vendor, partially_received.`
       );
     }
+    const QUALITY_STATUSES = ["Accepted", "Rejected", "Hold"];
+    if (data.qualityStatus && !QUALITY_STATUSES.includes(data.qualityStatus)) {
+      throw badRequest(`Invalid quality status '${data.qualityStatus}'. Use Accepted, Rejected, or Hold.`);
+    }
+    const receivedDate = validDate(data.receivedDate, "Received date") || new Date();
+    if (!String(data.receivedBy || "").trim()) throw badRequest("Received by is required.");
     if (!Array.isArray(data.items) || data.items.length === 0) {
-      throw new Error("At least one GRN line is required");
+      throw badRequest("At least one GRN line is required.");
     }
 
     // Pre-validate all lines for over-receive before any mutations
@@ -1505,33 +1519,34 @@ export class ProcurementService {
     for (const item of data.items) {
       const poItem = po.items.find((pi) => pi.id === item.poItemId);
       if (!poItem) {
-        throw new Error(`GRN line '${item.poItemId || "(missing)"}' does not belong to PO ${po.poNumber}.`);
+        throw badRequest(`GRN line '${item.poItemId || "(missing)"}' does not belong to PO ${po.poNumber}.`);
       }
       // Duplicate lines for the same PO item each passed the remaining
       // check individually while their SUM over-received (the in-tx
       // re-check reads the same pre-increment snapshot per line). One
       // GRN line per PO item, always.
       if (seenPoItemIds.has(poItem.id)) {
-        throw new Error(`Duplicate GRN lines for PO item '${poItem.description || poItem.itemCode || poItem.id}'. Combine them into one line.`);
+        throw badRequest(`Duplicate GRN lines for PO item '${poItem.description || poItem.itemCode || poItem.id}'. Combine them into one line.`);
       }
       seenPoItemIds.add(poItem.id);
       // The stocked product is the PO LINE's product: a caller-supplied
       // productId previously overrode it, so stock landed in a different
       // product than the one ordered while the PO line was marked received.
       if (item.productId && poItem.productId && item.productId !== poItem.productId) {
-        throw new Error(
+        throw badRequest(
           `GRN line product does not match the PO line's product for '${poItem.description || poItem.itemCode || poItem.id}'. Receive the product that was ordered.`
         );
       }
-      const qtyRec = Number(item.quantityReceived);
-      if (!Number.isFinite(qtyRec) || qtyRec <= 0) {
-        throw new Error(`Received quantity for '${poItem.description || poItem.itemCode}' must be a positive number.`);
+      if (item.qualityStatus && !["Accepted", "Rejected", "Hold"].includes(item.qualityStatus)) {
+        throw badRequest(`Invalid quality status '${item.qualityStatus}'. Use Accepted, Rejected, or Hold.`);
       }
+      validDate(item.expiryDate, "Expiry date");
+      const qtyRec = qty(item.quantityReceived, `Received quantity for '${poItem.description || poItem.itemCode}'`);
       const alreadyReceived = Number(poItem.quantityReceived) || 0;
       const ordered = Number(poItem.quantity) || 0;
       const remaining = Math.max(0, ordered - alreadyReceived);
       if (qtyRec > remaining + 1e-9) {
-        throw new Error(
+        throw badRequest(
           `Cannot over-receive for PO line "${poItem.description || poItem.itemCode || poItem.id}": received ${qtyRec} but only ${remaining} remaining of ${ordered} ordered`
         );
       }
@@ -1567,7 +1582,7 @@ export class ProcurementService {
       const quality = item.qualityStatus || "Accepted";
       const qtyAcc = quality === "Accepted" ? Number(item.quantityAccepted ?? qtyRec) : 0;
       if (!Number.isFinite(qtyAcc) || qtyAcc < 0 || qtyAcc > qtyRec) {
-        throw new Error(`Accepted quantity for '${poItem?.description || item.itemCode}' must be between 0 and the received quantity.`);
+        throw badRequest(`Accepted quantity for '${poItem?.description || item.itemCode}' must be between 0 and the received quantity.`);
       }
       const qtyRej = qtyRec - qtyAcc;
 
@@ -1591,6 +1606,7 @@ export class ProcurementService {
       });
     }
 
+    await assertProductsExist(prisma, grnItemsData.map((g) => g.productId));
     // Resolve GL accounts before the write transaction (read-only)
     const roundedValue = Math.round(totalAcceptedValue * 100) / 100;
     // Inventory debit is split by stock account: direct-sale goods (forDirectSale) -> 1210, others -> 1200.
@@ -1614,13 +1630,16 @@ export class ProcurementService {
     // GRN + PO lines + PO status + stock movements + GL: all-or-nothing
     const createdGrn = await prisma.$transaction(
       async (tx) => {
+        // Serialise receipts against this PO: concurrent GRNs can no longer
+        // both pass the remaining-quantity check (over-receive).
+        await advisoryLock(tx, `proc-grn-po:${po.id}`);
         // Re-check PO status inside the transaction (concurrent GRN / cancel)
         const livePo = await tx.purchaseOrder.findUnique({
           where: { id: po.id },
           include: { items: true },
         });
         if (!livePo || !ProcurementService.GRN_RECEIVABLE_PO_STATUSES.includes(livePo.status)) {
-          throw new Error(`PO ${po.poNumber} is no longer receivable (status '${livePo?.status}').`);
+          throw conflict(`PO ${po.poNumber} is no longer receivable (status '${livePo?.status}').`);
         }
         for (const gi of grnItemsData) {
           if (!gi.poItemId) continue;
@@ -1628,7 +1647,7 @@ export class ProcurementService {
           if (!li) continue;
           const remaining = Math.max(0, (Number(li.quantity) || 0) - (Number(li.quantityReceived) || 0));
           if (gi.quantityReceived > remaining + 1e-9) {
-            throw new Error(
+            throw conflict(
               `Cannot over-receive for PO line "${li.description || li.itemCode || li.id}": received ${gi.quantityReceived} but only ${remaining} remaining`
             );
           }
@@ -1641,7 +1660,7 @@ export class ProcurementService {
             grnNumber,
             poId: po.id,
             receivedBy: data.receivedBy.trim(),
-            receivedDate: data.receivedDate ? new Date(data.receivedDate) : new Date(),
+            receivedDate,
             warehouseLocation: data.warehouseLocation || "Central Warehouse",
             deliveryChallan: data.deliveryChallan || null,
             qualityStatus: data.qualityStatus || "Accepted",
@@ -1654,13 +1673,15 @@ export class ProcurementService {
         for (let gIdx = 0; gIdx < grnItemsData.length; gIdx++) {
           const gi = grnItemsData[gIdx];
           if (gi.poItemId && gi.quantityAccepted > 0) {
-            await tx.purchaseOrderItem.update({
-              where: { id: gi.poItemId },
-              data: { quantityReceived: { increment: gi.quantityAccepted } },
-            });
+            const updated: number = await tx.$executeRawUnsafe(
+              `UPDATE "PurchaseOrderItem" SET "quantityReceived" = "quantityReceived" + $1 WHERE "id" = $2 AND "quantityReceived" + $1 <= "quantity" + 0.000000001`,
+              gi.quantityAccepted, gi.poItemId
+            );
+            if (updated === 0) throw conflict(`Cannot over-receive PO line '${gi.description}': it was already received by a concurrent GRN. Refresh and retry.`);
           }
           if (gi.productId && gi.quantityAccepted > 0) {
             // Moving-average cost: new cost = (old qty x old cost + received qty x PO cost) / new qty.
+            await tx.$queryRawUnsafe(`SELECT "id" FROM "Product" WHERE "id" = $1 FOR UPDATE`, gi.productId);
             const liveProduct = await tx.product.findUnique({ where: { id: gi.productId } });
             const lineCost = unitCostByIndex[gIdx] || 0;
             await tx.product.update({
@@ -1705,11 +1726,16 @@ export class ProcurementService {
         }
 
         const updatedItems = await tx.purchaseOrderItem.findMany({ where: { poId: po.id } });
-        const isFullyReceived = updatedItems.every((it) => it.quantityReceived >= it.quantity);
-        await tx.purchaseOrder.update({
-          where: { id: po.id },
-          data: { status: isFullyReceived ? "fully_received" : "partially_received" },
-        });
+        const isFullyReceived = updatedItems.every((it) => it.quantityReceived >= it.quantity - 1e-9);
+        const anyReceived = updatedItems.some((it) => it.quantityReceived > 0);
+        // A fully rejected / on-hold receipt (0 accepted) must not flip the
+        // PO to partially_received.
+        if (isFullyReceived || anyReceived) {
+          await tx.purchaseOrder.update({
+            where: { id: po.id },
+            data: { status: isFullyReceived ? "fully_received" : "partially_received" },
+          });
+        }
 
         return tx.goodsReceipt.findUniqueOrThrow({
           where: { id: grn.id },
@@ -1723,14 +1749,14 @@ export class ProcurementService {
       entityId: createdGrn.id,
       entityNumber: createdGrn.grnNumber,
       action: `Goods receipt ${createdGrn.grnNumber} recorded against purchase order ${po.poNumber} by ${data.receivedBy}`,
-      actorName: data.receivedBy,
+      actorName: data.receivedBy, actorRole: data.actorRole, actorId: data.actorId,
     });
     await logProcurementActivity({
       entityType: "PurchaseOrder",
       entityId: po.id,
       entityNumber: po.poNumber,
       action: `Goods received under purchase order ${po.poNumber} (GRN ${createdGrn.grnNumber}) by ${data.receivedBy}`,
-      actorName: data.receivedBy,
+      actorName: data.receivedBy, actorRole: data.actorRole, actorId: data.actorId,
     });
     return createdGrn;
   }
@@ -1756,234 +1782,226 @@ export class ProcurementService {
     });
   }
 
+
   static async createSupplierInvoice(data: CreateSupplierInvoiceInput) {
-    const po = data.poId
-      ? await prisma.purchaseOrder.findUnique({
-          where: { id: data.poId },
-          include: { items: true, vendor: true },
-        })
-      : null;
-
-    // A bill may only be raised against an APPROVED purchase order (the AP
-    // chain is: PO approved by manager -> goods received -> bill -> payment).
-    // Draft / rejected / cancelled POs take no bills; a dangling poId is a
-    // client error, not a silent direct bill.
-    if (data.poId) {
-      if (!po) {
-        throw new Error("Purchase order not found for this bill.");
-      }
-      const BILLABLE_PO_STATUSES = ["approved", "sent", "sent_to_vendor", "partially_received", "fully_received"];
-      if (!BILLABLE_PO_STATUSES.includes(po.status)) {
-        throw new Error(
-          `Bill cannot be recorded against Purchase Order ${po.poNumber}: the PO must be approved before bills can be raised against it (current status: '${po.status}').`
-        );
-      }
-    }
-
-    // Support single or multiple GRNs
-    const allGrnIds = Array.from(new Set([
-      ...(data.grnId ? [data.grnId] : []),
-      ...(data.grnIds || []),
-    ])).filter(Boolean);
-
-    const grnList = allGrnIds.length > 0
-      ? await prisma.goodsReceipt.findMany({
-          where: { id: { in: allGrnIds } },
-          include: { items: true },
-        })
-      : [];
-
-    const primaryGrn = grnList[0] || null;
-    if (!data.vendorId && !po?.vendorId) {
-      throw new Error("Choose the supplier for this bill (or link it to a purchase order).");
-    }
-
-    let totalQuantityVariance = 0;
-    let totalPriceVariance = 0;
-    let hasDiscrepancy = false;
-
-    const allGrnItems = grnList.flatMap((g) => g.items);
-
-    const invoiceItemsData: any[] = [];
-    // PO quantityInvoiced increments are COLLECTED here and applied inside
-    // the create transaction below — they previously ran during this loop,
-    // outside any transaction, so a bill that failed afterwards (or a
-    // duplicate submission) left PO lines marked invoiced with no bill.
-    const poInvoicedIncrements: Array<{ id: string; qty: number }> = [];
-
-    // Discount math (validates percent 0-100 and fixed amount <= subtotal) — throws before any write
-    // Settings > Taxes: optionally work out the bill's sales tax from the configured purchase rate.
-    let billTaxAmount = data.taxAmount;
-    // No tax entered on the bill: carry the tax % agreed on the PO lines over to the billed lines.
-    if ((billTaxAmount === undefined || billTaxAmount === null) && po) {
-      let poTax = 0;
-      for (const it of data.items) {
-        const poItem = po.items.find((p) => p.id === it.poItemId);
-        const pct = Number(poItem?.taxPercent) || 0;
-        if (!pct) continue;
-        const net = (Number(it.billedQuantity) || 0) * (Number(it.billedUnitPrice) || 0) * (1 - (Number(it.discountPercent) || 0) / 100);
-        poTax += (net * pct) / 100;
-      }
-      billTaxAmount = Math.round(poTax * 100) / 100;
-    }
-    const { rates: taxRates, policy: taxPolicy } = await TaxSettingsService.load();
-    if (taxPolicy.procurement.autoCalculate && taxPolicy.procurement.rateCode) {
-      const rate = findRate(taxRates, taxPolicy.procurement.rateCode, data.invoiceDate ? new Date(data.invoiceDate) : new Date());
-      if (rate) {
-        const pre = computeSupplierBillTotals({ items: data.items, discountType: data.discountType, discountValue: data.discountValue, taxAmount: 0 });
-        const base = taxPolicy.procurement.applyAfterDiscount ? pre.subtotal : pre.grossAmount;
-        billTaxAmount = roundTax((base * rate.rate) / 100, taxPolicy.rounding);
-      }
-    }
-    const totals = computeSupplierBillTotals({
-      items: data.items,
-      discountType: data.discountType,
-      discountValue: data.discountValue,
-      taxAmount: billTaxAmount,
-    });
-    // Share of the bill-level discount carried by each net line (for matching at NET cost)
-    const billDiscountFactor = totals.netLines > 0 ? 1 - totals.billDiscount / totals.netLines : 1;
-
+    const invoiceNumber = String(data.invoiceNumber || "").trim();
+    if (!invoiceNumber) throw badRequest("Supplier invoice number is required.");
+    if (!Array.isArray(data.items) || data.items.length === 0) throw badRequest("At least one bill line item is required ('items').");
+    if (data.items.length > 200) throw badRequest("A supplier bill cannot have more than 200 line items.");
+    const invoiceDate = validDate(data.invoiceDate, "Invoice date") || new Date();
+    const dueDate = validDate(data.dueDate, "Due date");
+    if (data.taxAmount !== undefined && data.taxAmount !== null) money(data.taxAmount, "Tax amount");
     for (const [idx, item] of data.items.entries()) {
-      const poItem = po?.items.find((p) => p.id === item.poItemId);
-      const grnItem = allGrnItems.find((g) => g.id === item.grnItemId);
-      const lineCalc = totals.lines[idx];
-
-      const billedQty = Number(item.billedQuantity) || 0;
-      const billedPrice = Number(item.billedUnitPrice) || 0;
-      const lineTotal = lineCalc.net; // net of line discount
-
-      const expectedPoPrice = poItem ? poItem.unitCost : billedPrice;
-      // Received-quantity expectation for the match. A line linked to a GRN
-      // item matches against that receipt's accepted quantity. A line linked
-      // to a PO item WITHOUT a GRN item must still match against what was
-      // actually received on that PO line (PurchaseOrderItem.quantityReceived,
-      // maintained by GRN posting) — previously it silently expected the
-      // billed quantity itself, so a bill against an approved PO with no
-      // goods receipt at all computed a clean "matched" and could be approved
-      // and paid. Service POs (poType "service") are billed without goods
-      // receipt by design and keep the billed-quantity expectation.
-      const expectedGrnQty = grnItem
-        ? grnItem.quantityAccepted
-        : poItem && po && po.poType !== "service"
-          ? Number(poItem.quantityReceived) || 0
-          : billedQty;
-
-      // Variances: compare the NET unit cost (after line + allocated bill discount) with the PO price
-      const qtyVar = billedQty - expectedGrnQty;
-      const netLineCost = lineTotal * billDiscountFactor;
-      const priceVar = poItem
-        ? Math.round((netLineCost - expectedPoPrice * billedQty) * 100) / 100
-        : 0;
-
-      totalQuantityVariance += qtyVar;
-      totalPriceVariance += priceVar;
-
-      // Flag discrepancy if vendor billed more than received OR price exceeds PO agreed price
-      if (qtyVar > 0.001 || priceVar > 0.01) {
-        hasDiscrepancy = true;
-      }
-
-      invoiceItemsData.push({
-        poItemId: item.poItemId || null,
-        grnItemId: item.grnItemId || null,
-        productId: item.productId || poItem?.productId || null,
-        description: item.description || poItem?.description || "Invoiced Product/Service",
-        billedQuantity: billedQty,
-        billedUnitPrice: billedPrice,
-        poUnitPrice: expectedPoPrice,
-        grnQuantity: expectedGrnQty,
-        lineTotal,
-        variance: priceVar,
-        discountPercent: lineCalc.discountPercent,
-        discountAmount: lineCalc.discountAmount,
-      });
-
-      // PO item invoiced quantity — applied inside the transaction below.
-      if (poItem) {
-        poInvoicedIncrements.push({ id: poItem.id, qty: billedQty });
-      }
+      qty(item.billedQuantity, `Line ${idx + 1} billed quantity`);
+      money(item.billedUnitPrice, `Line ${idx + 1} billed unit price`);
+      if (item.discountPercent !== undefined) percent(item.discountPercent, `Line ${idx + 1} discount percent`);
     }
+    await assertProductsExist(prisma, data.items.map((i) => i.productId));
+    // The creator can never pre-approve their own variance.
+    const creatorNotes = String(data.matchNotes || "").replace(/\[\s*variance approved\s*\]/gi, "").trim();
 
-    const { subtotal, taxAmount, totalAmount } = totals;
-    // Non-PO lines carry no PO price; any bill discount on them is still a cost reduction
-    const nonPoBillDiscount = data.items.reduce((sum, item, idx) => {
-      const poItem = po?.items.find((p) => p.id === item.poItemId);
-      return poItem ? sum : sum + totals.lines[idx].net * (1 - billDiscountFactor);
-    }, 0);
-    totalPriceVariance = Math.round((totalPriceVariance - nonPoBillDiscount) * 100) / 100;
-
-    const matchStatus = hasDiscrepancy ? "discrepancy" : "matched";
-    const grnNotesPrefix = allGrnIds.length > 1
-      ? `[Consolidated Bill for ${allGrnIds.length} GRNs: ${grnList.map(g => g.grnNumber).join(", ")}]`
-      : "";
-    const finalMatchNotes = [
-      grnNotesPrefix,
-      data.matchNotes || (hasDiscrepancy ? "Discrepancy detected during 3-Way Match calculation." : "3-Way Match Passed successfully.")
-    ].filter(Boolean).join(" ");
-
-    // Number + insert in one transaction under the VINV advisory lock: race-safe.
-    return await prisma.$transaction(async (tx) => {
-     // One bill per (vendor, vendor invoice number): the number was never
-     // checked, so the same supplier bill could be recorded — and paid —
-     // twice. Checked inside the locked transaction so it cannot be raced.
-     const vendorIdForBill = (data.vendorId || po?.vendorId) as string;
-     const duplicateBill = await tx.supplierInvoice.findFirst({
-       where: {
-         vendorId: vendorIdForBill,
-         invoiceNumber: { equals: data.invoiceNumber.trim(), mode: "insensitive" },
-       },
-       select: { id: true, referenceNumber: true },
-     });
-     if (duplicateBill) {
-       throw new Error(
-         `A bill with invoice number '${data.invoiceNumber.trim()}' from this supplier is already recorded (${duplicateBill.referenceNumber}). Refusing to record it twice.`
-       );
-     }
-     for (const inc of poInvoicedIncrements) {
-       await tx.purchaseOrderItem.update({
-         where: { id: inc.id },
-         data: { quantityInvoiced: { increment: inc.qty } },
-       });
-     }
-     const referenceNumber = await generateSupplierInvoiceNumber(tx);
-     return tx.supplierInvoice.create({
-      data: {
-        invoiceNumber: data.invoiceNumber.trim(),
-        referenceNumber,
-        vendorId: (data.vendorId || po?.vendorId) as string,
-        poId: data.poId || null,
-        grnId: primaryGrn?.id || data.grnId || null,
-        invoiceDate: data.invoiceDate ? new Date(data.invoiceDate) : new Date(),
-        dueDate: data.dueDate ? new Date(data.dueDate) : null,
-        subtotal,
-        taxAmount,
-        totalAmount,
-        grossAmount: totals.grossAmount,
-        lineDiscountTotal: totals.lineDiscountTotal,
-        discountType: totals.discountType,
-        discountValue: totals.discountValue,
-        discountAmount: totals.billDiscount,
-        matchStatus,
-        priceVariance: totalPriceVariance,
-        quantityVariance: totalQuantityVariance,
-        matchNotes: finalMatchNotes,
-        items: {
-          create: invoiceItemsData,
+    const created = await prisma.$transaction(async (tx) => {
+      // Resolve PO / GRNs under locks so concurrent bills cannot both match
+      // against the same received quantity.
+      let po: any = null;
+      if (data.poId) {
+        await advisoryLock(tx, `proc-invoice-po:${data.poId}`);
+        po = await tx.purchaseOrder.findUnique({ where: { id: data.poId }, include: { items: true, vendor: true } });
+        if (!po) throw notFound("Purchase order not found for this bill.");
+        const BILLABLE_PO_STATUSES = ["approved", "sent", "sent_to_vendor", "partially_received", "fully_received"];
+        if (!BILLABLE_PO_STATUSES.includes(po.status)) {
+          throw badRequest(`Bill cannot be recorded against Purchase Order ${po.poNumber}: the PO must be approved before bills can be raised against it (current status: '${po.status}').`);
+        }
+      }
+      const allGrnIds = Array.from(new Set([...(data.grnId ? [data.grnId] : []), ...(data.grnIds || [])])).filter(Boolean);
+      let grnList: any[] = [];
+      if (allGrnIds.length) {
+        grnList = await tx.goodsReceipt.findMany({ where: { id: { in: allGrnIds } }, include: { items: true } });
+        if (grnList.length !== allGrnIds.length) throw notFound("Goods receipt not found for this bill.");
+        for (const g of grnList) {
+          if (po && g.poId !== po.id) throw badRequest(`Goods receipt ${g.grnNumber} does not belong to purchase order ${po.poNumber}.`);
+        }
+        if (!po) {
+          const poIds = Array.from(new Set(grnList.map((g) => g.poId)));
+          if (poIds.length !== 1) throw badRequest("All goods receipts on one bill must belong to the same purchase order.");
+          await advisoryLock(tx, `proc-invoice-po:${poIds[0]}`);
+          po = await tx.purchaseOrder.findUnique({ where: { id: poIds[0] }, include: { items: true, vendor: true } });
+          if (!po) throw notFound("Purchase order not found for this bill.");
+        }
+      }
+      const vendorIdForBill = data.vendorId || po?.vendorId;
+      if (!vendorIdForBill) throw badRequest("Choose the supplier for this bill (or link it to a purchase order).");
+      const vendor = await tx.vendor.findUnique({ where: { id: vendorIdForBill } });
+      if (!vendor) throw notFound("Vendor not found for this bill.");
+      if (po?.vendorId && vendorIdForBill !== po.vendorId) {
+        throw badRequest(`Bill vendor '${vendor.name}' does not match the purchase order vendor '${po.vendor?.name || po.supplierName}'. A bill can only be raised by the PO supplier.`);
+      }
+      const isDirectBill = !po;
+      // Already-invoiced quantities (authoritative: prior bill lines).
+      const poItemIds = po ? po.items.map((i: any) => i.id) : [];
+      const priorByPoItem = new Map<string, number>();
+      const priorByGrnItem = new Map<string, number>();
+      if (poItemIds.length) {
+        const sums = await tx.supplierInvoiceItem.groupBy({
+          by: ["poItemId"], where: { poItemId: { in: poItemIds } }, _sum: { billedQuantity: true },
+        });
+        for (const r of sums) if (r.poItemId) priorByPoItem.set(r.poItemId, r._sum.billedQuantity || 0);
+      }
+      const allGrnItems = grnList.flatMap((g) => g.items);
+      if (allGrnItems.length) {
+        const sums = await tx.supplierInvoiceItem.groupBy({
+          by: ["grnItemId"], where: { grnItemId: { in: allGrnItems.map((g: any) => g.id) } }, _sum: { billedQuantity: true },
+        });
+        for (const r of sums) if (r.grnItemId) priorByGrnItem.set(r.grnItemId, r._sum.billedQuantity || 0);
+      }
+      // Tax / discount totals (validates discount bounds).
+      let billTaxAmount = data.taxAmount;
+      if ((billTaxAmount === undefined || billTaxAmount === null) && po) {
+        let poTax = 0;
+        for (const it of data.items) {
+          const poItem = po.items.find((p: any) => p.id === it.poItemId);
+          const pct = Number(poItem?.taxPercent) || 0;
+          if (!pct) continue;
+          const net = (Number(it.billedQuantity) || 0) * (Number(it.billedUnitPrice) || 0) * (1 - (Number(it.discountPercent) || 0) / 100);
+          poTax += (net * pct) / 100;
+        }
+        billTaxAmount = round2(poTax);
+      }
+      const { rates: taxRates, policy: taxPolicy } = await TaxSettingsService.load();
+      if (taxPolicy.procurement.autoCalculate && taxPolicy.procurement.rateCode) {
+        const rate = findRate(taxRates, taxPolicy.procurement.rateCode, invoiceDate);
+        if (rate) {
+          const pre = computeSupplierBillTotals({ items: data.items, discountType: data.discountType, discountValue: data.discountValue, taxAmount: 0 });
+          const base = taxPolicy.procurement.applyAfterDiscount ? pre.subtotal : pre.grossAmount;
+          billTaxAmount = roundTax((base * rate.rate) / 100, taxPolicy.rounding);
+        }
+      }
+      const totals = computeSupplierBillTotals({
+        items: data.items, discountType: data.discountType,
+        discountValue: data.discountValue, taxAmount: billTaxAmount,
+      });
+      if (!(totals.totalAmount > 0)) throw badRequest("Bill total must be greater than zero.");
+      const billDiscountFactor = totals.netLines > 0 ? 1 - totals.billDiscount / totals.netLines : 1;
+      let totalQuantityVariance = 0;
+      let totalPriceVariance = 0;
+      let hasDiscrepancy = isDirectBill; // no PO/GRN = no 3-way match possible
+      const invoiceItemsData: any[] = [];
+      const poInvoicedIncrements: Array<{ id: string; qty: number }> = [];
+      const cumulativeByPoItem = new Map<string, number>();
+      const cumulativeByGrnItem = new Map<string, number>();
+      for (const [idx, item] of data.items.entries()) {
+        const billedQty = Number(item.billedQuantity);
+        const billedPrice = Number(item.billedUnitPrice);
+        const lineCalc = totals.lines[idx];
+        let poItem: any = null;
+        let grnItem: any = null;
+        if (po) {
+          if (!item.poItemId) throw badRequest(`Line ${idx + 1} must be linked to a purchase order line for 3-way matching.`);
+          poItem = po.items.find((p: any) => p.id === item.poItemId);
+          if (!poItem) throw badRequest(`Line ${idx + 1} does not belong to purchase order ${po.poNumber}.`);
+        } else if (item.poItemId) {
+          throw badRequest(`Line ${idx + 1} references a purchase order line but the bill has no purchase order.`);
+        }
+        if (item.grnItemId) {
+          grnItem = allGrnItems.find((g: any) => g.id === item.grnItemId);
+          if (!grnItem) throw badRequest(`Line ${idx + 1} goods receipt line does not belong to the selected goods receipt(s).`);
+          if (poItem && grnItem.poItemId && grnItem.poItemId !== poItem.id) {
+            throw badRequest(`Line ${idx + 1} goods receipt line does not match its purchase order line.`);
+          }
+        }
+        if (item.productId && poItem?.productId && item.productId !== poItem.productId) {
+          throw badRequest(`Line ${idx + 1} product does not match the purchase order line product.`);
+        }
+        const expectedPoPrice = poItem ? poItem.unitCost : billedPrice;
+        // Match against what remains UNBILLED: received (or, for service
+        // POs, ordered) minus already-invoiced minus earlier lines of this
+        // same bill. Duplicate lines and re-bills therefore discrepate.
+        let expectedGrnQty = billedQty;
+        if (poItem) {
+          const alreadyPo = (priorByPoItem.get(poItem.id) || 0) + (cumulativeByPoItem.get(poItem.id) || 0);
+          const basis = po.poType === "service" ? Number(poItem.quantity) || 0 : Number(poItem.quantityReceived) || 0;
+          expectedGrnQty = Math.max(0, basis - alreadyPo);
+          if (grnItem) {
+            const alreadyGrn = (priorByGrnItem.get(grnItem.id) || 0) + (cumulativeByGrnItem.get(grnItem.id) || 0);
+            expectedGrnQty = Math.min(expectedGrnQty, Math.max(0, (Number(grnItem.quantityAccepted) || 0) - alreadyGrn));
+          }
+        }
+        const qtyVar = round2(billedQty - expectedGrnQty);
+        const netLineCost = lineCalc.net * billDiscountFactor;
+        const priceVar = poItem ? round2(netLineCost - expectedPoPrice * billedQty) : 0;
+        totalQuantityVariance = round2(totalQuantityVariance + qtyVar);
+        totalPriceVariance = round2(totalPriceVariance + priceVar);
+        if (qtyVar > 0.001 || priceVar > 0.01) hasDiscrepancy = true;
+        const description = String(item.description || poItem?.description || "").trim();
+        if (!description) throw badRequest(`Line ${idx + 1}: description is required.`);
+        invoiceItemsData.push({
+          poItemId: item.poItemId || null,
+          grnItemId: item.grnItemId || null,
+          productId: item.productId || poItem?.productId || null,
+          description, billedQuantity: billedQty, billedUnitPrice: billedPrice,
+          poUnitPrice: expectedPoPrice, grnQuantity: expectedGrnQty,
+          lineTotal: lineCalc.net, variance: priceVar,
+          discountPercent: lineCalc.discountPercent, discountAmount: lineCalc.discountAmount,
+        });
+        if (poItem) {
+          cumulativeByPoItem.set(poItem.id, (cumulativeByPoItem.get(poItem.id) || 0) + billedQty);
+          poInvoicedIncrements.push({ id: poItem.id, qty: billedQty });
+        }
+        if (grnItem) cumulativeByGrnItem.set(grnItem.id, (cumulativeByGrnItem.get(grnItem.id) || 0) + billedQty);
+      }
+      const nonPoBillDiscount = data.items.reduce((sum, item, idx) => {
+        return item.poItemId ? sum : sum + totals.lines[idx].net * (1 - billDiscountFactor);
+      }, 0);
+      totalPriceVariance = round2(totalPriceVariance - nonPoBillDiscount);
+      const matchStatus = hasDiscrepancy ? "discrepancy" : "matched";
+      const grnNotesPrefix = allGrnIds.length > 1
+        ? `[Consolidated Bill for ${allGrnIds.length} GRNs: ${grnList.map((g) => g.grnNumber).join(", ")}]`
+        : "";
+      const directPrefix = isDirectBill ? "[Direct Bill - No PO: 3-way match not possible, variance approval required]" : "";
+      const finalMatchNotes = [
+        directPrefix, grnNotesPrefix,
+        creatorNotes || (hasDiscrepancy ? "Discrepancy detected during 3-Way Match calculation." : "3-Way Match Passed successfully."),
+      ].filter(Boolean).join(" ");
+      await advisoryLock(tx, `proc-bill:${vendorIdForBill}:${invoiceNumber.toLowerCase()}`);
+      const duplicateBill = await tx.supplierInvoice.findFirst({
+        where: { vendorId: vendorIdForBill, invoiceNumber: { equals: invoiceNumber, mode: "insensitive" } },
+        select: { id: true, referenceNumber: true },
+      });
+      if (duplicateBill) {
+        throw conflict(`A bill with invoice number '${invoiceNumber}' from this supplier is already recorded (${duplicateBill.referenceNumber}). Refusing to record it twice.`);
+      }
+      for (const inc of poInvoicedIncrements) {
+        await tx.purchaseOrderItem.update({ where: { id: inc.id }, data: { quantityInvoiced: { increment: inc.qty } } });
+      }
+      const referenceNumber = await generateSupplierInvoiceNumber(tx);
+      return tx.supplierInvoice.create({
+        data: {
+          invoiceNumber, referenceNumber,
+          vendorId: vendorIdForBill,
+          poId: po?.id || null,
+          grnId: grnList[0]?.id || null,
+          invoiceDate, dueDate,
+          subtotal: totals.subtotal, taxAmount: totals.taxAmount, totalAmount: totals.totalAmount,
+          grossAmount: totals.grossAmount, lineDiscountTotal: totals.lineDiscountTotal,
+          discountType: totals.discountType, discountValue: totals.discountValue,
+          discountAmount: totals.billDiscount,
+          matchStatus, priceVariance: totalPriceVariance,
+          quantityVariance: totalQuantityVariance, matchNotes: finalMatchNotes,
+          items: { create: invoiceItemsData },
         },
-      },
-      include: {
-        items: true,
-        vendor: true,
-        po: true,
-        grn: true,
-      },
-     });
+        include: { items: true, vendor: true, po: true, grn: true },
+      });
     }, { maxWait: 10000, timeout: 30000 });
+    await logProcurementActivity({
+      entityType: "SupplierInvoice", entityId: created.id, entityNumber: created.invoiceNumber,
+      action: `Supplier bill ${created.invoiceNumber} (${created.referenceNumber}) recorded by ${data.actor?.name || "procurement"} — match status ${created.matchStatus}`,
+      actorName: data.actor?.name || "procurement", actorRole: data.actor?.role, actorId: data.actor?.id,
+    });
+    return created;
   }
 
-  // Approve invoice for payment & post to General Ledger & Vendor Sub-Ledger
-  static async approveSupplierInvoice(invoiceId: string, actorName = "Chief Financial Accountant") {
+    // Approve invoice for payment & post to General Ledger & Vendor Sub-Ledger
+  static async approveSupplierInvoice(invoiceId: string, actorName = "Chief Financial Accountant", actorId?: string, actorRole?: string, varianceApproved = false) {
     const invoice = await prisma.supplierInvoice.findUnique({
       where: { id: invoiceId },
       include: {
@@ -1992,15 +2010,18 @@ export class ProcurementService {
         po: true,
       },
     });
-    if (!invoice) throw new Error("Supplier invoice not found");
+    if (!invoice) throw notFound("Supplier invoice not found.");
 
     if (invoice.matchStatus === "approved_for_payment" || invoice.matchStatus === "paid") {
       return invoice; // Idempotent no-op to prevent duplicate GL and AP posting
     }
 
-    if (invoice.matchStatus === "discrepancy" && !invoice.matchNotes?.includes("[Variance Approved]")) {
-      throw new Error(
-        `Approval refused: invoice ${invoice.invoiceNumber} cannot be approved — it has an unresolved 3-Way Match discrepancy (Qty variance: ${invoice.quantityVariance}, Price variance: ${invoice.priceVariance}). Please reconcile or add '[Variance Approved]' to match notes before approving.`
+    // Variance approval is an explicit act by the APPROVER at approval time.
+    // A "[Variance Approved]" string in creator-supplied notes proves nothing
+    // and is stripped at bill creation.
+    if (invoice.matchStatus === "discrepancy" && !varianceApproved) {
+      throw badRequest(
+        `Approval refused: invoice ${invoice.invoiceNumber} cannot be approved — it has an unresolved 3-Way Match discrepancy (Qty variance: ${invoice.quantityVariance}, Price variance: ${invoice.priceVariance}). Reconcile it, or explicitly approve the variance to proceed.`
       );
     }
 
@@ -2020,6 +2041,7 @@ export class ProcurementService {
     try {
       const approved = await prisma.$transaction(
         async (tx) => {
+          await advisoryLock(tx, `proc-invoice-approve:${invoiceId}`);
           const fresh = await tx.supplierInvoice.findUnique({ where: { id: invoiceId }, select: { matchStatus: true } });
           if (fresh && (fresh.matchStatus === "approved_for_payment" || fresh.matchStatus === "paid")) {
             return tx.supplierInvoice.findUniqueOrThrow({
@@ -2116,6 +2138,9 @@ export class ProcurementService {
               approvedBy: actorName,
               approvedAt: now,
               journalEntryId: journal.id,
+              ...(invoice.matchStatus === "discrepancy"
+                ? { matchNotes: `${invoice.matchNotes || ""} [Variance Approved by ${actorName} on ${formatPktDate(now)}]`.trim() }
+                : {}),
             },
             include: { vendor: true, items: true, payments: true },
           });
@@ -2126,18 +2151,19 @@ export class ProcurementService {
         entityType: "SupplierInvoice",
         entityId: invoice.id,
         entityNumber: invoice.invoiceNumber,
-        action: `Supplier bill ${invoice.invoiceNumber} approved for payment (3-way match) by ${actorName}`,
-        actorName,
+        action: `Supplier bill ${invoice.invoiceNumber} approved for payment (3-way match${invoice.matchStatus === "discrepancy" ? ", variance explicitly approved" : ""}) by ${actorName}`,
+        actorName, actorRole, actorId,
       });
       return approved;
     } catch (err: any) {
-      throw new Error(`Invoice approval aborted: ${err.message || err}. Nothing was posted.`);
+      if (err instanceof ProcurementError) throw err;
+      throw new ProcurementError(`Invoice approval aborted: ${err.message || err}. Nothing was posted.`, 400);
     }
   }
 
   static async processVendorBill(data: any, actorName = "Chief Financial Accountant") {
     const invoice = await this.createSupplierInvoice(data);
-    return await this.approveSupplierInvoice(invoice.id, actorName);
+    return await this.approveSupplierInvoice(invoice.id, actorName, data?.actor?.id, data?.actor?.role, Boolean(data?.varianceApproved));
   }
 
   static recordSupplierInvoice = this.createSupplierInvoice;
@@ -2146,10 +2172,20 @@ export class ProcurementService {
   // 7. VENDOR PAYMENT & DISBURSEMENT
   // ==========================================
 
-  static async recordSupplierPayment(data: RecordPaymentInput, actorName = "Finance & Accounts") {
+  static async recordSupplierPayment(data: RecordPaymentInput, actorName = "Finance & Accounts", actorId?: string, actorRole?: string) {
+    // Payment method must be a configured active method (or a legacy code).
+    const paymentMethod = String(data.paymentMethod || "bank_transfer").trim();
+    const settings = await prisma.companySettings.findFirst({ select: { paymentMethods: true } }).catch(() => null);
+    const configured = Array.isArray((settings as any)?.paymentMethods)
+      ? ((settings as any).paymentMethods as any[]).filter((m) => m?.active).flatMap((m) => [m.code, m.kind]).filter(Boolean)
+      : [];
+    const allowedMethods = new Set(["bank_transfer", "cheque", "cash", "bank", "digital", "card", ...configured]);
+    if (!allowedMethods.has(paymentMethod)) {
+      throw badRequest(`Invalid payment method '${paymentMethod}'. Choose a configured payment method.`);
+    }
     const amountPaid = Math.round(Number(data.amount) * 100) / 100;
     if (!Number.isFinite(amountPaid) || amountPaid <= 0) {
-      throw new Error("Payment amount must be greater than zero.");
+      throw badRequest("Payment amount must be greater than zero.");
     }
     // WHT not given by the caller: apply the vendor's own WHT rate (Vendor master, Sec 153) when
     // Settings > Taxes says WHT is deducted on supplier payments and the vendor is not exempt.
@@ -2169,59 +2205,64 @@ export class ProcurementService {
       }
     }
     if (!Number.isFinite(whtAmount) || whtAmount < 0) {
-      throw new Error("Withholding tax amount cannot be negative.");
+      throw badRequest("Withholding tax amount cannot be negative.");
     }
     if (whtAmount > amountPaid) {
-      throw new Error(`Withholding tax (PKR ${whtAmount}) cannot exceed total payment amount (PKR ${amountPaid}).`);
+      throw badRequest(`Withholding tax (PKR ${whtAmount}) cannot exceed total payment amount (PKR ${amountPaid}).`);
     }
     if (whtAmount > 0 && !(await TaxSettingsService.load()).policy.wht.deductOnSupplierPayments) {
-      throw new Error("WHT deduction on supplier payments is switched off in Settings > Taxes.");
+      throw badRequest("WHT deduction on supplier payments is switched off in Settings > Taxes.");
     }
     const netDisbursed = Math.round((amountPaid - whtAmount) * 100) / 100;
 
     const apAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_payment_payable" });
-    let bankAccount = data.bankAccountId
-      ? await prisma.account.findFirst({
-          where: { OR: [{ code: data.bankAccountId }, { id: data.bankAccountId }], isActive: true },
-        })
-      : null;
-    if (bankAccount) bankAccount = await AccountsPostingService.getCashBankAccountByCode(bankAccount.code);
-    if (!bankAccount) {
+    // A supplied bank account must exist and be a cash/bank ledger — never
+    // silently disburse from the default account while storing a fake id.
+    let bankAccount: any = null;
+    if (data.bankAccountId) {
+      const found = await prisma.account.findFirst({
+        where: { OR: [{ code: String(data.bankAccountId) }, { id: String(data.bankAccountId) }], isActive: true },
+      });
+      if (!found) throw badRequest(`Bank account '${data.bankAccountId}' not found. Choose an existing cash or bank account.`);
+      try {
+        bankAccount = await AccountsPostingService.getCashBankAccountByCode(found.code);
+      } catch {
+        throw badRequest(`Account ${found.code} (${found.name}) is not a cash or bank account. Choose a Cash & Bank account.`);
+      }
+    } else {
       bankAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_payment_disbursing" });
     }
     const whtAccount = whtAmount > 0
       ? await AccountMappingService.resolveAccount({ transactionType: "vendor_payment_wht" })
       : null;
-    const fallbackBankCode = data.bankAccountId || await AccountMappingService.resolveAccountCode({
-      transactionType: "vendor_payment_disbursing",
-    });
+    const fallbackBankCode = bankAccount.code;
 
     const recordedPayment = await prisma.$transaction(async (tx) => {
       const invoice = await tx.supplierInvoice.findUnique({
         where: { id: data.supplierInvoiceId },
         include: { vendor: true },
       });
-      if (!invoice) throw new Error("Supplier invoice not found");
+      if (!invoice) throw notFound("Supplier invoice not found.");
       // Only invoices explicitly approved for payment may be paid ("matched" still needs approval).
       if (invoice.matchStatus !== "approved_for_payment") {
         if (invoice.matchStatus === "discrepancy") {
           // Name the mismatch: the bill failed the 3-way match computed at
           // bill entry (billed vs GRN-received quantities / billed vs PO price).
-          throw new Error(
+          throw badRequest(
             `Payment rejected: Bill ${invoice.invoiceNumber} failed the 3-way match (quantity variance: ${invoice.quantityVariance}, price variance: PKR ${invoice.priceVariance}) — the billed quantity exceeds the received (GRN) quantity or the billed price exceeds the PO price. The match must be reconciled and the bill approved for payment before it can be paid.`
           );
         }
-        throw new Error(
+        throw badRequest(
           `Payment rejected: invoice matchStatus must be 'approved_for_payment' (current: '${invoice.matchStatus}')`
         );
       }
       if (invoice.paymentStatus === "paid") {
-        throw new Error(`Invoice ${invoice.invoiceNumber} is already fully paid.`);
+        throw badRequest(`Invoice ${invoice.invoiceNumber} is already fully paid.`);
       }
 
       const remainingBalance = Math.round((invoice.totalAmount - invoice.paidAmount) * 100) / 100;
       if (amountPaid > remainingBalance + 0.01) {
-        throw new Error(
+        throw badRequest(
           `Payment amount (PKR ${amountPaid}) cannot exceed remaining balance of PKR ${remainingBalance} on Invoice ${invoice.invoiceNumber}.`
         );
       }
@@ -2239,10 +2280,11 @@ export class ProcurementService {
         data: {
           paidAmount: newPaidAmount,
           paymentStatus: newPaidAmount >= invoice.totalAmount - 0.01 ? "paid" : "partially_paid",
+          ...(newPaidAmount >= invoice.totalAmount - 0.01 ? { matchStatus: "paid" } : {}),
         },
       });
       if (claimed.count === 0) {
-        throw new Error("Invoice balance changed while this payment was being recorded. Refresh and retry.");
+        throw conflict("Invoice balance changed while this payment was being recorded. Refresh and retry.");
       }
 
       const paymentNumber = await generateSupplierPaymentNumber(tx);
@@ -2279,7 +2321,7 @@ export class ProcurementService {
           credit: 0,
           runningBalance: (latestLedger?.runningBalance || 0) - amountPaid,
           whtWithheld: whtAmount,
-          notes: `Disbursement against Invoice ${invoice.invoiceNumber} (${data.paymentMethod || "bank_transfer"})`,
+          notes: `Disbursement against Invoice ${invoice.invoiceNumber} (${paymentMethod})`,
         },
       });
 
@@ -2290,7 +2332,7 @@ export class ProcurementService {
           vendorId: invoice.vendorId,
           paymentDate: now,
           amount: amountPaid,
-          paymentMethod: data.paymentMethod || "bank_transfer",
+          paymentMethod,
           reference: data.reference || null,
           bankAccountId: fallbackBankCode,
           whtAmount,
@@ -2305,7 +2347,7 @@ export class ProcurementService {
       entityType: "SupplierInvoice",
       entityId: data.supplierInvoiceId,
       action: `Vendor payment ${recordedPayment.paymentNumber} of PKR ${amountPaid.toLocaleString()} recorded by ${actorName}`,
-      actorName,
+      actorName, actorRole, actorId,
     });
     return recordedPayment;
   }
@@ -2373,16 +2415,19 @@ export class ProcurementService {
     // 5. Vendor-wise Spend
     const allVendors = await prisma.vendor.findMany({
       include: {
-        purchaseOrders: { select: { totalAmount: true } },
-        supplierInvoices: { select: { totalAmount: true, paidAmount: true } },
+        purchaseOrders: { select: { totalAmount: true, status: true } },
+        supplierInvoices: { select: { totalAmount: true, paidAmount: true, matchStatus: true } },
       },
     });
 
     let globalSpend = 0;
     const vendorSpendList = allVendors.map((v) => {
-      const poTotal = v.purchaseOrders.reduce((sum, po) => sum + po.totalAmount, 0);
-      const invoicedTotal = v.supplierInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0);
-      const paidTotal = v.supplierInvoices.reduce((sum, inv) => sum + inv.paidAmount, 0);
+      // Committed spend only: draft/rejected/cancelled POs are not spend.
+      const spendPos = v.purchaseOrders.filter((po) => PO_SPEND_STATUSES.includes(po.status));
+      const poTotal = round2(spendPos.reduce((sum, po) => sum + po.totalAmount, 0));
+      const approvedBills = v.supplierInvoices.filter((inv) => ["approved_for_payment", "paid"].includes(inv.matchStatus));
+      const invoicedTotal = round2(approvedBills.reduce((sum, inv) => sum + inv.totalAmount, 0));
+      const paidTotal = round2(approvedBills.reduce((sum, inv) => sum + inv.paidAmount, 0));
       globalSpend += poTotal;
 
       return {
@@ -2392,7 +2437,7 @@ export class ProcurementService {
         category: v.category,
         status: v.status,
         paymentTerms: v.paymentTerms,
-        orderCount: v.purchaseOrders.length,
+        orderCount: spendPos.length,
         totalPoAmount: poTotal,
         totalInvoiced: invoicedTotal,
         totalPaid: paidTotal,
@@ -2444,12 +2489,12 @@ export class ProcurementService {
       where: {
         prId: { not: null },
         goodsReceipts: { some: {} },
-        supplierInvoices: { some: { matchStatus: "approved_for_payment" } },
+        supplierInvoices: { some: { matchStatus: { in: ["approved_for_payment", "paid"] } } },
       },
       include: {
         pr: true,
         goodsReceipts: { orderBy: { createdAt: "asc" }, take: 1 },
-        supplierInvoices: { where: { matchStatus: "approved_for_payment" }, take: 1 },
+        supplierInvoices: { where: { matchStatus: { in: ["approved_for_payment", "paid"] } }, take: 1 },
       },
       take: 20,
     });
@@ -2461,11 +2506,14 @@ export class ProcurementService {
       const grnReceived = po.goodsReceipts[0]?.createdAt ? new Date(po.goodsReceipts[0].createdAt).getTime() : poIssued;
       const invoiceApproved = po.supplierInvoices[0]?.approvedAt ? new Date(po.supplierInvoices[0].approvedAt).getTime() : grnReceived;
 
-      const prApprovalHours = prApproved > prCreated ? Math.round((prApproved - prCreated) / (1000 * 3600)) : 2;
-      const poIssuanceHours = poIssued > prApproved ? Math.round((poIssued - prApproved) / (1000 * 3600)) : 4;
-      const deliveryDays = grnReceived > poIssued ? Math.round((grnReceived - poIssued) / (1000 * 3600 * 24)) : 3;
-      const matchingHours = invoiceApproved > grnReceived ? Math.round((invoiceApproved - grnReceived) / (1000 * 3600)) : 6;
-      const totalCycleDays = Math.round((invoiceApproved - prCreated) / (1000 * 3600 * 24)) || 4;
+      // Real elapsed times only — never fabricated defaults.
+      const hours = (from: number, to: number) => Math.max(0, Math.round(((to - from) / (1000 * 3600)) * 10) / 10);
+      const days = (from: number, to: number) => Math.max(0, Math.round(((to - from) / (1000 * 3600 * 24)) * 10) / 10);
+      const prApprovalHours = hours(prCreated, prApproved);
+      const poIssuanceHours = hours(prApproved, poIssued);
+      const deliveryDays = days(poIssued, grnReceived);
+      const matchingHours = hours(grnReceived, invoiceApproved);
+      const totalCycleDays = days(prCreated, invoiceApproved);
 
       return {
         poNumber: po.poNumber,

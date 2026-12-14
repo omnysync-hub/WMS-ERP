@@ -151,8 +151,11 @@ export class FinancialReportingService {
       totalPeriodDebit: Math.round(totalPeriodDebits * 100) / 100,
       totalPeriodCredit: Math.round(totalPeriodCredits * 100) / 100,
       variance,
-      isInBalance: Math.abs(variance) <= 0.01,
-      isBalanced: Math.abs(variance) <= 0.01,
+      // Exact to the paisa: a 0.01 variance is a real imbalance, not
+      // "balanced" (QA accounts-gl D11 masked 0.01-0.02 at huge magnitudes;
+      // the voucher cap now prevents those magnitudes too).
+      isInBalance: variance === 0,
+      isBalanced: variance === 0,
       // Group rows (levels 1-3) only organise the tree; reports list posting accounts.
       accounts: accountsWithBalance.filter((a) => a.level >= 4),
       tree,
@@ -235,7 +238,7 @@ export class FinancialReportingService {
       totalLiabilitiesAndEquity,
       accountingEquationDifference,
       discrepancy: accountingEquationDifference,
-      isBalanced: Math.abs(accountingEquationDifference) <= 0.05,
+      isBalanced: accountingEquationDifference === 0,
     };
   }
 

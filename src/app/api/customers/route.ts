@@ -1,7 +1,8 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { requireJobsPermission, requireOfficePermission } from "@/lib/auth/erpActor";
+import { canSeeCustomerContact, stripCustomerContact } from "@/lib/auth/exposure";
 import { AuditService } from "@/lib/services/AuditService";
 
 /**
@@ -31,7 +32,11 @@ async function findCustomerByPhoneKey(
 
 export async function GET(req: NextRequest) {
   try {
-    const gate = await requireJobsPermission(req, "jobs.view_directory");
+    // QA 2026-12-14 (P1): technicians held jobs.view_directory and could
+    // enumerate every customer's phone/address. The directory is an
+    // office surface (job creation / billing / dispatch); a technician
+    // sees customer contact only on jobs assigned to them (jobs APIs).
+    const gate = await requireOfficePermission(req, "jobs.view_directory");
     if (gate.error) return gate.error;
     const { searchParams } = new URL(req.url);
     const search = searchParams.get("search");
@@ -46,17 +51,41 @@ export async function GET(req: NextRequest) {
       ];
     }
 
-    const customers = await prisma.customer.findMany({
-      where,
-      include: {
-        _count: {
-          select: { jobs: true, projects: true, customerLedgerEntries: true },
+    // Pagination (backward-compatible, scaling fix 2026-12-14): bare-array
+    // response preserved; ?limit= (default 500, max 1000) + ?cursor=<last
+    // customer id> page newest-first, paging state in X-Total-Count /
+    // X-Has-More / X-Next-Cursor headers. Callers passing nothing get the
+    // 500 most recent matches — identical until the set grows past 500.
+    const rawLimit = parseInt(searchParams.get("limit") || "500", 10);
+    const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 500, 1), 1000);
+    const cursor = searchParams.get("cursor");
+    const [page, totalCount] = await Promise.all([
+      prisma.customer.findMany({
+        where,
+        include: {
+          _count: {
+            select: { jobs: true, projects: true, customerLedgerEntries: true },
+          },
         },
-      },
-      orderBy: { createdAt: "desc" },
-    });
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: limit + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      }),
+      prisma.customer.count({ where }),
+    ]);
+    const hasMore = page.length > limit;
+    const customers = hasMore ? page.slice(0, limit) : page;
 
-    return NextResponse.json(customers);
+    const visibleCustomers = canSeeCustomerContact(gate.actor)
+      ? customers
+      : customers.map((c) => stripCustomerContact(c));
+    return NextResponse.json(visibleCustomers, {
+      headers: {
+        "X-Total-Count": String(totalCount),
+        "X-Has-More": hasMore ? "true" : "false",
+        ...(hasMore ? { "X-Next-Cursor": customers[customers.length - 1].id } : {}),
+      },
+    });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }

@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
       },
       include: {
         customer: true,
-        assignedTechnician: true,
+        assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } },
         items: true,
         expenseClaims: {
           where: { status: { in: ["pending", "partially_paid"] } },

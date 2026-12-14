@@ -14,7 +14,7 @@ const r2 = (n: number) => Math.round(n * 100) / 100;
  * GL figures come from the accounts mapped to the tax roles; document figures are for cross-checking.
  */
 export async function GET(req: NextRequest) {
-  const gate = await requireJobsPermission(req, ["accounts.financial_reports", "accounts.general_ledger", "settings.taxes"]);
+  const gate = await requireJobsPermission(req, ["accounts.financial_reports", "settings.taxes"]);
   if (gate.error) return gate.error;
 
   const sp = req.nextUrl.searchParams;

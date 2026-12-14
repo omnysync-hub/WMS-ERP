@@ -10,6 +10,7 @@ import { DocumentSequenceService } from "@/lib/services/DocumentSequenceService"
 import { generateProjectCode, generateProjectPrNumber } from "@/lib/sequenceUtils";
 import { actorHasPermission, requireJobsPermission, resolveJobsActor, type ErpActor } from "@/lib/auth/erpActor";
 import { logProcurementActivity } from "@/lib/services/ProcurementService";
+import { canViewPrs, isValidPrPriority } from "@/lib/procurement/prRules";
 
 function permissionDenied(actor: ErpActor, what: string) {
   return NextResponse.json(
@@ -48,11 +49,11 @@ async function fetchProjectDetail(id: string) {
     include: {
       customer: true,
       boqItems: {
-        include: { tasks: { include: { assignedTechnician: true } } },
+        include: { tasks: { include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } } } },
         orderBy: { itemCode: "asc" },
       },
       tasks: {
-        include: { assignedTechnician: true, boqItem: true },
+        include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, boqItem: true },
         orderBy: [{ startDate: "asc" }, { createdAt: "desc" }],
       },
       changeOrders: {
@@ -289,6 +290,11 @@ export async function GET(req: NextRequest) {
           ((detail as any).teamMembers || []).some((m: any) => m.employeeId === memberEmployeeId);
         if (!isMember) return gate.error;
       }
+      // Rights model: PRs are invisible to purchasing/accountant etc. — the
+      // project payload must not embed requisitions for them.
+      if (!canViewPrs((k) => actorHasPermission(gate.actor, k))) {
+        return NextResponse.json({ ...detail, requisitions: [] });
+      }
       return NextResponse.json(detail);
     }
 
@@ -327,7 +333,7 @@ export async function GET(req: NextRequest) {
           orderBy: { itemCode: "asc" },
         },
         tasks: {
-          include: { assignedTechnician: true, boqItem: true },
+          include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, boqItem: true },
           orderBy: { createdAt: "desc" },
         },
         changeOrders: {
@@ -375,50 +381,90 @@ export async function POST(req: NextRequest) {
       if (!has("procurement.pr.create")) {
         return permissionDenied(actor, "procurement.pr.create");
       }
-      const { projectId, boqItemIds, requestedBy, department, priority, dateRequired, notes } = payload;
+      const { projectId, boqItemIds, department, priority, dateRequired, notes } = payload;
       if (!projectId || !boqItemIds || !Array.isArray(boqItemIds) || boqItemIds.length === 0) {
         return NextResponse.json({ error: "Project ID and at least one BOQ item are required." }, { status: 400 });
       }
-
-      const project = await prisma.project.findUnique({
-        where: { id: projectId },
-      });
+      if (new Set(boqItemIds).size !== boqItemIds.length) {
+        return NextResponse.json({ error: "Duplicate BOQ items are not allowed." }, { status: 400 });
+      }
+      if (priority && !isValidPrPriority(priority)) {
+        return NextResponse.json({ error: `Invalid priority '${priority}'. Use Low, Normal, High, or Urgent.` }, { status: 400 });
+      }
+      const parsedDateRequired = dateRequired ? new Date(dateRequired) : null;
+      if (parsedDateRequired && Number.isNaN(parsedDateRequired.getTime())) {
+        return NextResponse.json({ error: "Date required must be a valid date." }, { status: 400 });
+      }
+      const project = await prisma.project.findUnique({ where: { id: projectId } });
       if (!project) {
         return NextResponse.json({ error: "Project not found" }, { status: 404 });
       }
-
-      const boqItems = await prisma.bOQItem.findMany({
-        where: { id: { in: boqItemIds } },
-      });
-
-      const prNumber = await generateProjectPrNumber();
-
-      const requisition = await prisma.purchaseRequisition.create({
-        data: {
-          prNumber,
-          requestedBy: requestedBy || "Project Manager",
-          department: department || "HVAC Project Execution",
-          site: `${project.name} (${project.projectNumber})`,
-          dateRequired: dateRequired ? new Date(dateRequired) : null,
-          projectCode: project.projectNumber,
-          projectId: project.id,
-          priority: priority || "Normal",
-          notes: notes || `Direct procurement requisition generated from BOQ items for project ${project.projectNumber}`,
-          status: "draft",
-          items: {
-            create: boqItems.map((item) => ({
-              boqItemId: item.id,
-              itemCode: item.itemCode,
-              description: item.description,
-              quantity: item.plannedQty,
-              unit: item.unit,
-              estimatedPrice: item.unitRate,
-            })),
-          },
-        },
-        include: { items: true },
-      });
-
+      let requisition: any;
+      try {
+        requisition = await prisma.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `proc-boq-pr:${projectId}`);
+          const boqItems = await tx.bOQItem.findMany({ where: { id: { in: boqItemIds } } });
+          if (boqItems.length !== boqItemIds.length) {
+            throw Object.assign(new Error("BOQ item not found."), { status: 404 });
+          }
+          const foreign = boqItems.filter((b) => b.projectId !== projectId);
+          if (foreign.length) {
+            throw Object.assign(new Error("BOQ item does not belong to this project."), { status: 400 });
+          }
+          for (const b of boqItems) {
+            if (!(b.plannedQty > 0) || !(b.unitRate >= 0)) {
+              throw Object.assign(new Error(`BOQ item '${b.description}' has an invalid quantity or rate and cannot be requisitioned.`), { status: 400 });
+            }
+          }
+          const already = await tx.purchaseRequisitionItem.findFirst({
+            where: { boqItemId: { in: boqItemIds }, pr: { status: { notIn: ["void", "rejected"] } } },
+            include: { pr: { select: { prNumber: true } } },
+          });
+          if (already) {
+            throw Object.assign(new Error(`BOQ item is already requisitioned on ${already.pr.prNumber}. It cannot be requisitioned again.`), { status: 409 });
+          }
+          const prNumber = await generateProjectPrNumber(tx);
+          const created = await tx.purchaseRequisition.create({
+            data: {
+              prNumber,
+              // Requester is the signed actor, never a client-supplied name.
+              requestedBy: actor.name,
+              department: department || "HVAC Project Execution",
+              site: `${project.name} (${project.projectNumber})`,
+              dateRequired: parsedDateRequired,
+              projectCode: project.projectNumber,
+              projectId: project.id,
+              priority: priority || "Normal",
+              notes: notes || `Direct procurement requisition generated from BOQ items for project ${project.projectNumber}`,
+              status: "draft",
+              items: {
+                create: boqItems.map((item) => ({
+                  boqItemId: item.id,
+                  itemCode: item.itemCode,
+                  description: item.description,
+                  quantity: item.plannedQty,
+                  unit: item.unit,
+                  estimatedPrice: item.unitRate,
+                })),
+              },
+            },
+            include: { items: true },
+          });
+          await tx.bOQItem.updateMany({
+            where: { id: { in: boqItemIds }, projectId },
+            data: { status: "procuring" },
+          });
+          return created;
+        }, { maxWait: 10000, timeout: 30000 });
+      } catch (err: any) {
+        if (typeof err?.status === "number") {
+          return NextResponse.json({ error: err.message }, { status: err.status });
+        }
+        if (err?.code === "P2002") {
+          return NextResponse.json({ error: "This requisition already exists. Refresh and retry." }, { status: 409 });
+        }
+        throw err;
+      }
       await logProcurementActivity({
         entityType: "PurchaseRequisition",
         entityId: requisition.id,
@@ -428,13 +474,6 @@ export async function POST(req: NextRequest) {
         actorRole: actor.role,
         actorId: actor.id,
       });
-
-      // Update BOQ item status to procuring
-      await prisma.bOQItem.updateMany({
-        where: { id: { in: boqItemIds } },
-        data: { status: "procuring" },
-      });
-
       return NextResponse.json(requisition, { status: 201 });
     }
 
@@ -699,7 +738,7 @@ export async function POST(req: NextRequest) {
       const task = await prisma.projectTask.update({
         where: { id: targetId },
         data: updateData,
-        include: { assignedTechnician: true, boqItem: true },
+        include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, boqItem: true },
       });
 
       return NextResponse.json(task);
@@ -791,7 +830,7 @@ export async function POST(req: NextRequest) {
           estimatedHours: Number(estimatedHours) || 0,
           priority: priority || "normal",
         },
-        include: { assignedTechnician: true, boqItem: true },
+        include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, boqItem: true },
       });
       return NextResponse.json(task, { status: 201 });
     }
@@ -828,7 +867,7 @@ export async function POST(req: NextRequest) {
       const task = await prisma.projectTask.update({
         where: { id: targetId },
         data: updateData,
-        include: { assignedTechnician: true, boqItem: true },
+        include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, boqItem: true },
       });
       return NextResponse.json(task);
     }
@@ -852,7 +891,7 @@ export async function POST(req: NextRequest) {
       const task = await prisma.projectTask.update({
         where: { id: targetId },
         data: { status },
-        include: { assignedTechnician: true, boqItem: true },
+        include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, boqItem: true },
       });
       return NextResponse.json(task);
     }
@@ -1012,7 +1051,7 @@ export async function POST(req: NextRequest) {
         include: {
           customer: true,
           boqItems: { include: { tasks: true } },
-          tasks: { include: { assignedTechnician: true, boqItem: true } },
+          tasks: { include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } }, boqItem: true } },
           changeOrders: true,
           milestones: true,
         },
@@ -1463,7 +1502,7 @@ export async function POST(req: NextRequest) {
       include: {
         customer: true,
         boqItems: { include: { tasks: true } },
-        tasks: { include: { assignedTechnician: true } },
+        tasks: { include: { assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } } },
         changeOrders: true,
         milestones: true,
       },

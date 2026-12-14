@@ -3,6 +3,11 @@ import { ERP_SESSION_COOKIE, authenticateErpRequest, clearErpSessionCookie, setE
 import { stampActorHeaders, stripActorHeaders } from "@/lib/auth/actorHeaders";
 import { signedOverridesFor } from "@/lib/auth/roleStore";
 import { actorHasPermission } from "@/lib/auth/erpActor";
+import {
+  contentLengthTooLarge,
+  MAX_JOB_JSON_BYTES,
+  MAX_PHOTO_UPLOAD_BYTES,
+} from "@/lib/requestBody";
 
 export const runtime = "nodejs";
 
@@ -42,6 +47,22 @@ function isPublic(request: NextRequest) {
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
+
+  // Clean JSON 413 for oversized job/photo bodies on every host (Jobs QA
+  // 2026-12-14): the public edge used to 413 while a direct Next.js hit
+  // returned 500 HTML. Declared-length check only — routes re-check the
+  // actual bytes, so chunked bodies are covered there.
+  if (request.method === "POST" || request.method === "PATCH" || request.method === "PUT") {
+    const cap = pathname.startsWith("/api/mobile/photos")
+      ? MAX_PHOTO_UPLOAD_BYTES
+      : pathname.startsWith("/api/jobs")
+        ? MAX_JOB_JSON_BYTES
+        : null;
+    if (cap) {
+      const tooLarge = contentLengthTooLarge(request, cap);
+      if (tooLarge) return withCors(tooLarge);
+    }
+  }
 
   // 1. Handle CORS Preflight across all API routes (workshop apps, mobile apps, web)
   if (pathname.startsWith("/api/") && request.method === "OPTIONS") {

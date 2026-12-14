@@ -100,7 +100,7 @@ export async function GET(req: NextRequest) {
         prisma.vendor.count({ where: { status: "Active" } }),
         prisma.purchaseOrder.count({ where: { status: { in: ["approved", "sent_to_vendor", "partially_received", "sent"] } } }),
         prisma.requestForQuotation.count({ where: { status: { notIn: ["awarded", "cancelled", "closed"] } } }),
-        prisma.goodsReceipt.count(),
+        prisma.goodsReceipt.count({ where: { supplierInvoices: { none: {} } } }),
         prisma.purchaseRequisition.count({ where: { status: "submitted" } }),
         prisma.purchaseOrder.count({ where: { status: "draft" } }),
         prisma.supplierInvoice.count({ where: { matchStatus: { in: ["pending_match", "matched", "discrepancy"] } } }),
@@ -139,6 +139,7 @@ export async function GET(req: NextRequest) {
         RequestForQuotation: ["procurement.rfq.manage", "procurement.rfq.award"],
         GoodsReceipt: ["procurement.grn.create", "procurement.grn.quality"],
         SupplierInvoice: ["procurement.invoice.create", "procurement.invoice.match", "procurement.invoice.approve", "procurement.payment.record"],
+        Vendor: ["procurement.vendor.manage", "procurement.po.create", "procurement.rfq.manage"],
       };
       const keys = entityPerms[entityType];
       if (!keys) {
@@ -173,7 +174,8 @@ export async function GET(req: NextRequest) {
 
     if (view === "rfqs") {
       const rfqs = await ProcurementService.getRfqs();
-      return NextResponse.json(canViewCosts ? rfqs : maskRfqCosts(rfqs));
+      const prSafe = canViewPrs((k) => actorHasPermission(actor, k)) ? rfqs : stripPrFromRfqs(rfqs);
+      return NextResponse.json(canViewCosts ? prSafe : maskRfqCosts(prSafe));
     }
 
     if (view === "pos") {
@@ -181,7 +183,8 @@ export async function GET(req: NextRequest) {
         status: searchParams.get("status") || undefined,
         poType: searchParams.get("poType") || undefined,
       });
-      return NextResponse.json(canViewCosts ? pos : maskPoCosts(pos));
+      const prSafe = canViewPrs((k) => actorHasPermission(actor, k)) ? pos : stripPrFromPos(pos);
+      return NextResponse.json(canViewCosts ? prSafe : maskPoCosts(prSafe));
     }
 
     if (view === "grns") {
@@ -202,7 +205,11 @@ export async function GET(req: NextRequest) {
         : {
             ...reports,
             kpi: { ...reports.kpi, pendingPrsCount: 0 },
-            reports: { ...reports.reports, pendingRequisitions: [] },
+            reports: {
+              ...reports.reports,
+              pendingRequisitions: [],
+              purchaseCycleTime: (reports.reports.purchaseCycleTime || []).map((r: any) => ({ ...r, prNumber: null })),
+            },
           };
       if (!canViewCosts) {
         return NextResponse.json({
@@ -272,7 +279,13 @@ export async function GET(req: NextRequest) {
     const actorCanViewPrs = canViewPrs((k) => actorHasPermission(actor, k));
     const safeReports = actorCanViewPrs
       ? reportsData.reports
-      : { ...reportsData.reports, pendingRequisitions: [] };
+      : {
+          ...reportsData.reports,
+          pendingRequisitions: [],
+          purchaseCycleTime: (reportsData.reports.purchaseCycleTime || []).map((r: any) => ({ ...r, prNumber: null })),
+        };
+    const safeRfqs = actorCanViewPrs ? rfqs : stripPrFromRfqs(rfqs);
+    const safePos = actorCanViewPrs ? pos : stripPrFromPos(pos);
     const safeKpi = actorCanViewPrs
       ? reportsData.kpi
       : { ...reportsData.kpi, pendingPrsCount: 0 };
@@ -280,8 +293,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({
       vendors,
       prs: actorCanViewPrs ? prs : [],
-      rfqs: canViewCosts ? rfqs : maskRfqCosts(rfqs),
-      pos: canViewCosts ? pos : maskPoCosts(pos),
+      rfqs: canViewCosts ? safeRfqs : maskRfqCosts(safeRfqs),
+      pos: canViewCosts ? safePos : maskPoCosts(safePos),
       grns,
       invoices: canViewCosts ? invoices : maskInvoiceCosts(invoices),
       products: safeProducts,
@@ -298,8 +311,19 @@ export async function GET(req: NextRequest) {
     });
   } catch (err: any) {
     console.error("Procurement API GET Error:", err);
-    return NextResponse.json({ error: err.message || "Failed to load procurement data" }, { status: 500 });
+    return NextResponse.json({ error: "Failed to load procurement data. Please retry." }, { status: 500 });
   }
+}
+
+/** Rights model: roles without PR-view rights must not receive embedded PRs. */
+function stripPrFromPos(pos: any[]) {
+  return pos.map((po) => ({ ...po, pr: null }));
+}
+function stripPrFromRfqs(rfqs: any[]) {
+  return rfqs.map((rfq) => ({
+    ...rfq,
+    prLinks: (rfq.prLinks || []).map((l: any) => ({ id: l.id, rfqId: l.rfqId, pr: null })),
+  }));
 }
 
 function maskPoCosts(pos: any[]) {
@@ -380,7 +404,8 @@ async function postProcurement(req: NextRequest) {
     const gated = requireProcurementPermission(req, permKey);
     if (gated.error) return gated.error;
     const actor = gated.actor;
-    const actorName = payload.actorName || actor.name;
+    // Actor attribution always comes from the signed session, never the body.
+    const actorName = actor.name;
 
     // Extra hard gate: discrepancy invoice approve requires invoice.approve (already gated),
     // but double-check when client signals discrepancy or invoice is discrepancy.
@@ -407,13 +432,13 @@ async function postProcurement(req: NextRequest) {
         // The service calls `name.trim()` unguarded — a missing name used to
         // surface as a raw TypeError 500. Validate up front instead.
         if (!payload.name || !String(payload.name).trim()) return missingField("name");
-        const vendor = await ProcurementService.createVendor(payload);
+        const vendor = await ProcurementService.createVendor(payload, { name: actor.name, role: actor.role, id: actor.id });
         return NextResponse.json(vendor, { status: 201 });
       }
 
       case "update_vendor": {
         if (!payload.id) return missingField("id");
-        const vendor = await ProcurementService.updateVendor(payload.id, payload.data);
+        const vendor = await ProcurementService.updateVendor(payload.id, payload.data, { name: actor.name, role: actor.role, id: actor.id });
         return NextResponse.json(vendor);
       }
 
@@ -421,9 +446,7 @@ async function postProcurement(req: NextRequest) {
         // The service calls `requestedBy.trim()` and iterates `items`
         // unguarded — missing either used to surface as a raw TypeError 500.
         // Validate up front instead.
-        if (!payload.requestedBy || !String(payload.requestedBy).trim()) {
-          return missingField("requestedBy");
-        }
+        // requestedBy is derived from the signed actor in the service.
         if (!Array.isArray(payload.items) || payload.items.length === 0) {
           return NextResponse.json(
             { error: "At least one requisition line item is required ('items')." },
@@ -445,6 +468,7 @@ async function postProcurement(req: NextRequest) {
         }
         const pr = await ProcurementService.createPurchaseRequisition({
           ...payload,
+          requestedBy: actor.name,
           actorName: actor.name,
           actorRole: actor.role,
           actorId: actor.id,
@@ -540,6 +564,7 @@ async function postProcurement(req: NextRequest) {
           // Maker–checker: creator = the signed actor, never a name sent by the browser.
           actorName: actor.name,
           actorId: actor.id,
+          actorRole: actor.role,
         });
         return NextResponse.json(po, { status: 201 });
       }
@@ -548,12 +573,12 @@ async function postProcurement(req: NextRequest) {
         // The service calls `title.trim()` unguarded — a missing title used
         // to surface as a raw TypeError 500. Validate up front instead.
         if (!payload.title || !String(payload.title).trim()) return missingField("title");
-        const rfq = await ProcurementService.createRfq(payload);
+        const rfq = await ProcurementService.createRfq({ ...payload, actor: { name: actor.name, role: actor.role, id: actor.id } });
         return NextResponse.json(rfq, { status: 201 });
       }
 
       case "submit_vendor_quote": {
-        const quote = await ProcurementService.submitVendorQuote(payload);
+        const quote = await ProcurementService.submitVendorQuote({ ...payload, actor: { name: actor.name, role: actor.role, id: actor.id } });
         return NextResponse.json(quote);
       }
 
@@ -578,7 +603,8 @@ async function postProcurement(req: NextRequest) {
           payload.rfqId,
           payload.winnerVendorId,
           actor.name,
-          actor.id
+          actor.id,
+          actor.role
         );
         return NextResponse.json(result);
       }
@@ -595,6 +621,9 @@ async function postProcurement(req: NextRequest) {
         // Segregation of duties: the creator is the logged-in user, never a name sent by the browser.
         payload.createdBy = actor.name;
         payload.createdById = actor.id;
+        payload.actorName = actor.name;
+        payload.actorId = actor.id;
+        payload.actorRole = actor.role;
         const po = await ProcurementService.createPurchaseOrder(payload);
         return NextResponse.json(po, { status: 201 });
       }
@@ -602,7 +631,7 @@ async function postProcurement(req: NextRequest) {
       case "approve_po": {
         if (!payload.id) return missingField("id");
         // Approver = the logged-in user (the creator cannot approve their own PO; compared by user ID first).
-        const po = await ProcurementService.approvePurchaseOrder(payload.id, actor.name, actor.id);
+        const po = await ProcurementService.approvePurchaseOrder(payload.id, actor.name, actor.id, actor.role);
         return NextResponse.json(po);
       }
 
@@ -611,15 +640,17 @@ async function postProcurement(req: NextRequest) {
         if (!payload.id) return missingField("id");
         const po = await ProcurementService.rejectPurchaseOrder(
           payload.id,
-          actorName,
-          payload.reason
+          actor.name,
+          payload.reason,
+          actor.id,
+          actor.role
         );
         return NextResponse.json(po);
       }
 
       case "send_po": {
         if (!payload.id) return missingField("id");
-        const po = await ProcurementService.sendPoToVendor(payload.id, actor.name);
+        const po = await ProcurementService.sendPoToVendor(payload.id, actor.name, actor.id, actor.role);
         return NextResponse.json(po);
       }
 
@@ -627,7 +658,9 @@ async function postProcurement(req: NextRequest) {
         if (!payload.poId) return missingField("poId");
         const grn = await ProcurementService.createGoodsReceipt({
           ...payload,
-          receivedBy: payload.receivedBy || actorName,
+          receivedBy: actor.name,
+          actorRole: actor.role,
+          actorId: actor.id,
         });
         return NextResponse.json(grn, { status: 201 });
       }
@@ -645,7 +678,7 @@ async function postProcurement(req: NextRequest) {
         if (!payload.invoiceNumber || !String(payload.invoiceNumber).trim()) {
           return missingField("invoiceNumber");
         }
-        const invoice = await ProcurementService.createSupplierInvoice(payload);
+        const invoice = await ProcurementService.createSupplierInvoice({ ...payload, actor: { name: actor.name, role: actor.role, id: actor.id } });
         return NextResponse.json(invoice, { status: 201 });
       }
 
@@ -653,13 +686,13 @@ async function postProcurement(req: NextRequest) {
         // Accept `id` (the field every sibling action uses) as well as `invoiceId`.
         const invoiceId = payload.id ?? payload.invoiceId;
         if (!invoiceId) return missingField("id");
-        const invoice = await ProcurementService.approveSupplierInvoice(invoiceId, actorName);
+        const invoice = await ProcurementService.approveSupplierInvoice(invoiceId, actor.name, actor.id, actor.role, payload.varianceApproved === true);
         return NextResponse.json(invoice);
       }
 
       case "record_payment": {
         if (!payload.supplierInvoiceId) return missingField("supplierInvoiceId");
-        const payment = await ProcurementService.recordSupplierPayment(payload, actorName);
+        const payment = await ProcurementService.recordSupplierPayment(payload, actor.name, actor.id, actor.role);
         return NextResponse.json(payment, { status: 201 });
       }
 
@@ -668,26 +701,42 @@ async function postProcurement(req: NextRequest) {
     }
   } catch (err: any) {
     console.error("Procurement API POST Error:", err);
-    const message = err.message || "Failed to execute procurement action";
-    // Business-rule rejections are client errors, not server faults:
-    // segregation-of-duties / permission-style blocks → 403, missing records →
-    // 404, validation and state-rule failures → 400. Anything else stays a 500.
-    // ("cannot" is matched case-SENSITIVELY on purpose: service messages use it
-    // mid-sentence, while JS TypeErrors start with capital "Cannot" and must
-    // remain 500s.)
+    const message = String(err?.message || "Failed to execute procurement action");
+    // Explicit business-error status from the service wins.
+    if (typeof err?.status === "number" && err.status >= 400 && err.status < 500) {
+      return NextResponse.json({ error: message }, { status: err.status });
+    }
+    // Prisma internals never leak: map known codes to clean client errors.
+    if (err?.code === "P2002") {
+      return NextResponse.json({ error: "This record already exists (duplicate number or name). Refresh and retry." }, { status: 409 });
+    }
+    if (err?.code === "P2025") {
+      return NextResponse.json({ error: "Record not found." }, { status: 404 });
+    }
+    if (typeof err?.code === "string" && /^P20\d\d$/.test(err.code)) {
+      return NextResponse.json({ error: "The request could not be completed. Check the entries and try again." }, { status: 400 });
+    }
+    if (/prisma|invocation|unique constraint|foreign key/i.test(message)) {
+      return NextResponse.json({ error: "The request could not be completed. Check the entries and try again." }, { status: 400 });
+    }
     let status = 500;
     if (/segregation of duties/i.test(message) || /forbidden|not allowed/i.test(message)) {
       status = 403;
     } else if (/not found/i.test(message)) {
       status = 404;
+    } else if (/already|refresh and retry|changed while/i.test(message)) {
+      status = 409;
     } else if (
-      /must be|is required|choose |at least one|already|no longer|over-receive|over receive|approved_for_payment|switched off|exceed|negative|fully paid/i.test(
+      /must be|is required|choose |at least one|no longer|over-receive|over receive|approved_for_payment|switched off|exceed|negative|fully paid|invalid|at most|too large|does not belong|do not belong|duplicate/i.test(
         message
       ) ||
       /cannot/.test(message)
     ) {
       status = 400;
     }
-    return NextResponse.json({ error: message }, { status });
+    return NextResponse.json(
+      { error: status === 500 ? "Failed to execute procurement action. Please retry." : message },
+      { status }
+    );
   }
 }

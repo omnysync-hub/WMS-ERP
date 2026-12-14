@@ -5,8 +5,26 @@ import { prisma } from "@/lib/prisma";
 import { validateReceiptPhotos } from "@/lib/receiptUrl";
 import { pktDateString } from "@/lib/pktTime";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
+import { withClientIdempotency } from "@/lib/idempotency";
+import { readJsonBodyLimited } from "@/lib/requestBody";
 
 export async function POST(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  // Client-supplied idempotency (Jobs QA 2026-12-14): the mobile expense
+  // route already honoured Idempotency-Key; this desk route did not, so a
+  // retried submit created two claims. Same wrapper, job-scoped endpoint.
+  const { id } = await context.params;
+  // Authenticate before any replay (see POST /api/jobs).
+  const gate = await requireJobsPermission(req, "jobs.expense_claim");
+  if (gate.error) return gate.error;
+  return withClientIdempotency(req, `POST /api/jobs/${id}/expense`, gate.actor.id || null, () =>
+    postJobExpense(req, context)
+  );
+}
+
+async function postJobExpense(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
@@ -14,7 +32,9 @@ export async function POST(
   const gate = await requireJobsPermission(req, "jobs.expense_claim");
   if (gate.error) return gate.error;
   try {
-    const body = await req.json();
+    const parsed = await readJsonBodyLimited(req);
+    if (parsed.error) return parsed.error;
+    const body = parsed.body;
     const { technicianId, amount, note, receiptUrl, receiptUrls, category } = body;
     // Verified mobile technician: file strictly as self
     const isMobileTechnician =

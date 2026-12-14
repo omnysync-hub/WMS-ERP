@@ -153,14 +153,22 @@ export function normalizePayrollSettings(raw: unknown): PayrollSettings {
   // as well as the original boolean toggle. Stored objects from before
   // the formula existed carry only the boolean — off stays off, on
   // becomes Full (today's behaviour), never silently Custom.
+  //
+  // QA 2026-12-14 (P1): the Settings page stores BOTH fields — selecting
+  // Off patches only `absentDeductionEnabled: false` and leaves the last
+  // mode ("full"/"custom") in place so re-enabling restores the formula.
+  // The explicit boolean is therefore authoritative whenever present:
+  // enabled:false + mode:"full" is OFF (zero absent deduction), never
+  // silently ON. The mode spelling only implies enabled when no boolean
+  // was stored at all; mode:"off" always means off.
   const absentModeRaw = r.absentDeductionMode;
   const absentDeductionEnabled =
     absentModeRaw === "off"
       ? false
-      : absentModeRaw === "full" || absentModeRaw === "custom"
-        ? true
-        : typeof r.absentDeductionEnabled === "boolean"
-          ? r.absentDeductionEnabled
+      : typeof r.absentDeductionEnabled === "boolean"
+        ? r.absentDeductionEnabled
+        : absentModeRaw === "full" || absentModeRaw === "custom"
+          ? true
           : d.absentDeductionEnabled;
   return {
     absentDeductionEnabled,

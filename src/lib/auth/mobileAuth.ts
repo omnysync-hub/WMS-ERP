@@ -216,7 +216,12 @@ export function verifyMobileToken(
  * 2. Falls back to gateway-injected internal headers (x-employee-id / x-actor-role).
  * 3. Enforces database verification to ensure employee account is active and uses DB role as authoritative truth.
  */
-export async function resolveCaller(req: NextRequest): Promise<AuthenticatedCaller | null> {
+const inFlightCallerLookups = new Map<string, Promise<any>>();
+
+export async function resolveCaller(
+  req: NextRequest,
+  options?: { allowWebActor?: boolean }
+): Promise<AuthenticatedCaller | null> {
   const authHeader = req.headers.get("authorization") || "";
   let callerId: string | null = null;
   let callerRole: string | null = null;
@@ -252,19 +257,37 @@ export async function resolveCaller(req: NextRequest): Promise<AuthenticatedCall
     return null;
   }
 
-  // 3. Database lookup to confirm active status and resolve authoritative role
-  const callerEmp = await prisma.employee.findUnique({
-    where: { id: callerId },
-    select: {
-      id: true,
-      name: true,
-      role: true,
-      active: true,
-      mobileLoginActive: true,
-      mobileSessionId: true,
-      mobileSessionApp: true,
-    },
-  });
+  // 3. Database lookup to confirm active status and resolve authoritative role.
+  // In-flight coalescing (scaling fix 2026-12-14): middleware and the route
+  // handler both resolve the same caller, and a phone's parallel polls hit
+  // this lookup concurrently; identical in-flight lookups share one query.
+  // Not a TTL cache — the entry drops on settle, so deactivation / session
+  // rebinding still applies on the next request.
+  const callerEmp = await loadCallerEmployee(callerId);
+  async function loadCallerEmployee(id: string) {
+    const existing = inFlightCallerLookups.get(id);
+    if (existing) return existing;
+    const promise = prisma.employee.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        name: true,
+        role: true,
+        active: true,
+        mobileLoginActive: true,
+        mobileSessionId: true,
+        mobileSessionApp: true,
+      },
+    });
+    inFlightCallerLookups.set(id, promise);
+    try {
+      return await promise;
+    } finally {
+      if (inFlightCallerLookups.get(id) === promise) {
+        inFlightCallerLookups.delete(id);
+      }
+    }
+  }
 
   if (!callerEmp) {
     // Check if caller is an authorized ERP administrative persona by role
@@ -275,6 +298,36 @@ export async function resolveCaller(req: NextRequest): Promise<AuthenticatedCall
         role: callerRole,
         name: actorName,
         isAdminOrHr: true,
+      };
+    }
+    // QA 2026-12-14 (P3): a signed-in WEB user whose ErpUser id has no
+    // linked Employee row resolved to null here, so admin/HR gates
+    // answered 401 ("sign in") to authenticated manager/technician/etc.
+    // logins instead of 403. Callers whose next step is an isAdminOrHr /
+    // self check opt in with allowWebActor: the middleware-signed web
+    // actor is returned as-is (isAdminOrHr=false for non-admin/HR), and
+    // the caller's authorization check produces the correct 403. Mobile
+    // endpoints do not opt in and keep the strict employee resolution.
+    if (options?.allowWebActor && signedActor && callerRole && callerRole !== "anonymous") {
+      // A web login linked to an Employee record IS that employee for
+      // self checks (e.g. own mobile-login status).
+      const linked = await prisma.employee.findUnique({
+        where: { erpUserId: callerId },
+        select: { id: true, name: true, active: true },
+      }).catch(() => null);
+      if (linked?.active) {
+        return {
+          id: linked.id,
+          role: callerRole,
+          name: linked.name || actorName,
+          isAdminOrHr: ADMIN_HR_ROLES.includes(callerRole),
+        };
+      }
+      return {
+        id: callerId,
+        role: callerRole,
+        name: actorName,
+        isAdminOrHr: false,
       };
     }
     return null;

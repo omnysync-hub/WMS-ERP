@@ -15,7 +15,8 @@ import { NextResponse } from "next/server";
  * lowercase "cannot" mid-sentence, while JS TypeErrors start with capital
  * "Cannot" and must remain 500s. Capital-"Cannot" SERVICE messages are
  * recognised separately below, by domain verb ("Cannot complete/verify/
- * issue/…"), with the one runtime collision ("Cannot assign to read only
+ * issue/add/remove/… — "add" was missing, so add_service on a Cancelled
+ * job surfaced as a 500, Jobs QA 2026-12-14), with the one runtime collision ("Cannot assign to read only
  * property") explicitly excluded — runtime phrasings (read/set/convert/
  * create properties, access before initialization, …) never match.
  *
@@ -89,7 +90,7 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     // Capital-"Cannot" service blocks, by domain verb. Runtime errors
     // never use these verbs after "Cannot" (the single collision,
     // "Cannot assign to read only property", is excluded explicitly).
-    /^Cannot (complete|verify|start|pause|resume|reassign|change|issue|record|finalize|cancel|approve|reject|clear|disapprove)\b/.test(
+    /^Cannot (complete|verify|start|pause|resume|reassign|change|issue|record|finalize|cancel|approve|reject|clear|disapprove|add|remove)\b/.test(
       message
     ) ||
     /^Cannot assign (?!to read only property)/.test(message) ||

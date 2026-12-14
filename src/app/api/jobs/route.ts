@@ -1,11 +1,27 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
+import {
+  canSeeCustomerContact,
+  canSeeJobFinancials,
+  canSeeTechnicianPhone,
+  stripCustomerContact,
+} from "@/lib/auth/exposure";
 import { prisma } from "@/lib/prisma";
 import { JobsService } from "@/lib/services/JobsService";
 import { AuditService } from "@/lib/services/AuditService";
 import { createCareOfParty } from "@/lib/careOfLedger";
 import { generateJobNumber } from "@/lib/sequenceUtils";
+import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
+import { readJsonBodyLimited } from "@/lib/requestBody";
+import { isServiceProduct } from "@/lib/inventory/physicalStock";
+import {
+  jobLineError,
+  MAX_JOB_ITEMS,
+  MAX_JOB_REMARKS_LENGTH,
+  MAX_JOB_TEXT_LENGTH,
+  MAX_MANUAL_JOB_NUMBER_LENGTH,
+} from "@/lib/jobInputValidation";
 
 export async function GET(req: NextRequest) {
   try {
@@ -47,10 +63,13 @@ export async function GET(req: NextRequest) {
       where.inventoryRequests = { some: {} };
     }
     if (search) {
+      // Case-insensitive (Jobs QA 2026-12-14): a lowercase marker found
+      // nothing while the uppercase form found every job.
       const searchClause = [
-        { jobNumber: { contains: search } },
-        { remarks: { contains: search } },
-        { customer: { name: { contains: search } } },
+        { jobNumber: { contains: search, mode: "insensitive" } },
+        { manualJobNumber: { contains: search, mode: "insensitive" } },
+        { remarks: { contains: search, mode: "insensitive" } },
+        { customer: { name: { contains: search, mode: "insensitive" } } },
       ];
       if (where.OR) {
         where.AND = [{ OR: where.OR }, { OR: searchClause }];
@@ -225,96 +244,297 @@ export async function GET(req: NextRequest) {
     // reads either — job detail (GET /api/jobs/[id]) serves the photos, and
     // list screens use only the technician's id/name. Everything else the
     // directory, care-of, dispatch and search consumers read is kept.
-    const jobs = await prisma.job.findMany({
-      where,
-      select: {
-        id: true,
-        jobNumber: true,
-        customerId: true,
-        careOfPartyId: true,
-        manualJobNumber: true,
-        jobType: true,
-        remarks: true,
-        status: true,
-        assignedTechnicianId: true,
-        parentJobId: true,
-        reassignedFromJobId: true,
-        isFoc: true,
-        focReason: true,
-        focApprovedBy: true,
-        focApprovedAt: true,
-        focAmountReceived: true,
-        focPaymentReceivedAt: true,
-        focPaymentRef: true,
-        paymentCollectionMode: true,
-        discountAmount: true,
-        discountReason: true,
-        qualityFlag: true,
-        verifiedChecklist: true,
-        createdAt: true,
-        finalizedAt: true,
-        verifiedAt: true,
-        customer: true,
-        careOfParty: true,
-        assignedTechnician: {
-          select: {
-            id: true,
-            name: true,
-            phone: true,
-            designation: true,
-            department: true,
-            role: true,
-            status: true,
-            active: true,
+    //
+    // Scaling fix 2026-12-14: expenseClaims was `true`, which shipped every
+    // claim's receiptUrl + receiptUrls (base64 receipt photos, duplicated)
+    // on every list poll — measured 1.33 MB of the 1.46 MB list payload
+    // (76 claims) while no web list consumer reads a receipt field (the
+    // directory filters on claim status/note only; receipts live on job
+    // detail and /api/jobs/expenses). Nested collections are now explicit
+    // whitelists keeping every field list consumers read, so a future
+    // heavy column cannot silently re-bloat this payload.
+    //
+    // Pagination (backward-compatible): the response stays a bare array.
+    // ?limit= (default 500, max 1000) + ?cursor=<last job id> page through
+    // newest-first; X-Total-Count / X-Has-More / X-Next-Cursor headers
+    // carry the paging state for consumers that want it. Existing callers
+    // that pass nothing get the 500 most recent matching jobs — identical
+    // behaviour until the matching set grows past 500, at which point the
+    // header (not silent truncation) is the signal to page or filter.
+    const rawLimit = parseInt(searchParams.get("limit") || "500", 10);
+    const limit = Math.min(Math.max(Number.isFinite(rawLimit) ? rawLimit : 500, 1), 1000);
+    const cursor = searchParams.get("cursor");
+    const [page, totalCount] = await Promise.all([
+      prisma.job.findMany({
+        where,
+        select: {
+          id: true,
+          jobNumber: true,
+          customerId: true,
+          careOfPartyId: true,
+          manualJobNumber: true,
+          jobType: true,
+          remarks: true,
+          status: true,
+          assignedTechnicianId: true,
+          parentJobId: true,
+          reassignedFromJobId: true,
+          isFoc: true,
+          focReason: true,
+          focApprovedBy: true,
+          focApprovedAt: true,
+          focAmountReceived: true,
+          focPaymentReceivedAt: true,
+          focPaymentRef: true,
+          paymentCollectionMode: true,
+          discountAmount: true,
+          discountReason: true,
+          qualityFlag: true,
+          verifiedChecklist: true,
+          createdAt: true,
+          finalizedAt: true,
+          verifiedAt: true,
+          customer: {
+            select: {
+              id: true,
+              name: true,
+              phone: true,
+              email: true,
+              addressText: true,
+              lat: true,
+              lng: true,
+              createdAt: true,
+              taxExempt: true,
+              ntnNumber: true,
+              strnNumber: true,
+            },
+          },
+          careOfParty: {
+            select: {
+              id: true,
+              companyName: true,
+              personName: true,
+              phone: true,
+              ledgerAccountId: true,
+              createdAt: true,
+            },
+          },
+          assignedTechnician: {
+            select: {
+              id: true,
+              name: true,
+              phone: true,
+              designation: true,
+              department: true,
+              role: true,
+              status: true,
+              active: true,
+            },
+          },
+          parentJob: { select: { id: true, jobNumber: true, status: true } },
+          childJobs: { select: { id: true, jobNumber: true, status: true } },
+          assignments: {
+            where: { status: { not: "Removed" } },
+            select: {
+              id: true,
+              jobId: true,
+              technicianId: true,
+              role: true,
+              status: true,
+              assignedAt: true,
+              assignedBy: true,
+              acceptedAt: true,
+              notes: true,
+              technician: { select: { id: true, name: true, phone: true } },
+            },
+          },
+          items: true,
+          expenseClaims: {
+            // Every claim field EXCEPT receiptUrl/receiptUrls (base64
+            // photos — see above). Directory KPI filters read status/note;
+            // amounts stay so list totals remain exact.
+            select: {
+              id: true,
+              jobId: true,
+              technicianId: true,
+              amount: true,
+              note: true,
+              category: true,
+              allocationGroupId: true,
+              status: true,
+              paidAt: true,
+              paidAmount: true,
+              lateAdjustment: true,
+              approvedBy: true,
+              approvedAt: true,
+              voidedBy: true,
+              voidedAt: true,
+              voidReason: true,
+              accruedAt: true,
+              createdAt: true,
+              source: true,
+              sourceKey: true,
+              expenseDate: true,
+            },
+          },
+          // Discount workflow state (A2): without this the jobs directory and
+          // the KPI dashboard could only see the legacy "[Discount Requested:]"
+          // description markers, so requests filed through the real
+          // JobDiscountRequest workflow were invisible in the jobs list's
+          // Discounts filter and the Pending/Approved Discount KPI cards.
+          discountRequests: {
+            select: {
+              id: true,
+              status: true,
+              requestedAmount: true,
+              approvedAmount: true,
+              discountType: true,
+              discountValue: true,
+              createdAt: true,
+            },
+            orderBy: { createdAt: "desc" },
+          },
+          hisaabSettlements: {
+            select: {
+              id: true,
+              jobId: true,
+              technicianId: true,
+              amountExpected: true,
+              amountCollected: true,
+              isFull: true,
+              balanceDue: true,
+              nextVisitDate: true,
+              discountAmount: true,
+              settledBy: true,
+              settledAt: true,
+              amountReceivedByAccountant: true,
+              accountantReceivedBy: true,
+              accountantReceivedAt: true,
+              accountantNotes: true,
+              accountantDepositAccount: true,
+              status: true,
+            },
+            orderBy: { settledAt: "desc" },
+          },
+          inventoryRequests: {
+            select: {
+              id: true,
+              jobId: true,
+              technicianId: true,
+              item: true,
+              productId: true,
+              qtyRequested: true,
+              qtyIssued: true,
+              status: true,
+              createdAt: true,
+            },
+          },
+          stockReturns: {
+            select: {
+              id: true,
+              jobId: true,
+              technicianId: true,
+              item: true,
+              productId: true,
+              qtyReturned: true,
+              acknowledgedBy: true,
+              acknowledgedAt: true,
+              createdAt: true,
+            },
+          },
+          statusHistory: {
+            select: {
+              id: true,
+              jobId: true,
+              fromStatus: true,
+              toStatus: true,
+              changedBy: true,
+              changedAt: true,
+            },
+            orderBy: { changedAt: "desc" },
+            take: 1,
           },
         },
-        parentJob: { select: { id: true, jobNumber: true, status: true } },
-        childJobs: { select: { id: true, jobNumber: true, status: true } },
-        assignments: {
-          where: { status: { not: "Removed" } },
-          include: { technician: { select: { id: true, name: true, phone: true } } },
-        },
-        items: true,
-        expenseClaims: true,
-        // Discount workflow state (A2): without this the jobs directory and
-        // the KPI dashboard could only see the legacy "[Discount Requested:]"
-        // description markers, so requests filed through the real
-        // JobDiscountRequest workflow were invisible in the jobs list's
-        // Discounts filter and the Pending/Approved Discount KPI cards.
-        discountRequests: {
-          select: {
-            id: true,
-            status: true,
-            requestedAmount: true,
-            approvedAmount: true,
-            discountType: true,
-            discountValue: true,
-            createdAt: true,
-          },
-          orderBy: { createdAt: "desc" },
-        },
-        hisaabSettlements: {
-          orderBy: { settledAt: "desc" },
-        },
-        inventoryRequests: true,
-        stockReturns: true,
-        statusHistory: {
-          orderBy: { changedAt: "desc" },
-          take: 1,
-        },
-      },
-      orderBy: { createdAt: "desc" },
-    });
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        take: limit + 1,
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
+      }),
+      prisma.job.count({ where }),
+    ]);
+    const hasMore = page.length > limit;
+    const jobs = hasMore ? page.slice(0, limit) : page;
 
-    return NextResponse.json(jobs);
+
+    // QA 2026-12-14 (P1 sibling sweep): the directory list shipped every
+    // customer's phone/address/coordinates, technician phones and job
+    // money (discount/FOC/item rates/hisaab) to any view_directory role
+    // (Creator, storekeeper, purchasing...). Strip by permission; a
+    // technician's list is already scoped to their own jobs above, where
+    // contact + collection amounts are their working data.
+    const isTechnician = gate.actor.role === "technician";
+    const seeContact = isTechnician || canSeeCustomerContact(gate.actor);
+    const seePhone = isTechnician || canSeeTechnicianPhone(gate.actor);
+    const seeMoney = isTechnician || canSeeJobFinancials(gate.actor);
+    const visibleJobs = (!seeContact || !seePhone || !seeMoney)
+      ? jobs.map((j: any) => ({
+          ...j,
+          ...(seeMoney
+            ? {}
+            : { discountAmount: null, focAmountReceived: null, hisaabSettlements: [] }),
+          customer: seeContact ? j.customer : stripCustomerContact(j.customer),
+          careOfParty:
+            seeContact || !j.careOfParty ? j.careOfParty : { ...j.careOfParty, phone: null },
+          assignedTechnician: j.assignedTechnician
+            ? { ...j.assignedTechnician, phone: seePhone ? j.assignedTechnician.phone : "" }
+            : j.assignedTechnician,
+          assignments: (j.assignments || []).map((a: any) => ({
+            ...a,
+            technician: a.technician
+              ? { ...a.technician, phone: seePhone ? a.technician.phone : "" }
+              : a.technician,
+          })),
+          items: seeMoney
+            ? j.items
+            : (j.items || []).map((it: any) => ({ ...it, unitRate: null })),
+          expenseClaims: seeMoney ? j.expenseClaims : [],
+          discountRequests: seeMoney ? j.discountRequests : [],
+        }))
+      : jobs;
+    return NextResponse.json(visibleJobs, {
+      headers: {
+        "X-Total-Count": String(totalCount),
+        "X-Has-More": hasMore ? "true" : "false",
+        ...(hasMore ? { "X-Next-Cursor": jobs[jobs.length - 1].id } : {}),
+      },
+    });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
 
 export async function POST(req: NextRequest) {
+  // Client-supplied idempotency (Jobs QA 2026-12-14), same pattern as the
+  // other money/stock routes: a double-submit / retry carrying an
+  // Idempotency-Key replays the first response instead of creating a
+  // second job. No header = behaviour exactly as before.
+  const action = await peekBodyAction(req);
+  const isBatchAccept = action === "batch_accept" || action === "accept_jobs";
+  // Authenticate before any replay: a stored response must never be
+  // served to an unauthenticated caller who guesses a key.
+  const gate = await requireJobsPermission(
+    req,
+    isBatchAccept ? "jobs.accept" : "jobs.create_job"
+  );
+  if (gate.error) return gate.error;
+  const endpoint = isBatchAccept ? "POST /api/jobs:batch_accept" : "POST /api/jobs:create";
+  return withClientIdempotency(req, endpoint, gate.actor.id || null, () => postJobs(req));
+}
+
+async function postJobs(req: NextRequest) {
   try {
-    const body = await req.json();
+    const parsed = await readJsonBodyLimited(req);
+    if (parsed.error) return parsed.error;
+    const body = parsed.body;
 
     // Batch accept (mobile): { action: "batch_accept", jobIds: [], technicianId }
     if (body.action === "batch_accept" || body.action === "accept_jobs") {
@@ -370,16 +590,123 @@ export async function POST(req: NextRequest) {
     }
     const collectionMode = paymentCollectionMode === "office" ? "office" : "technician";
 
-    // Qty is mandatory on every job item: reject missing / non-numeric / <= 0
-    // quantities instead of silently defaulting them to 1.
+    // Text sanity (Jobs QA 2026-12-14): remarks had no cap (100k chars
+    // stored) and free-text fields were unbounded.
+    if (typeof jobType !== "string" || jobType.length > MAX_JOB_TEXT_LENGTH) {
+      return NextResponse.json(
+        { error: `Job type must be text of at most ${MAX_JOB_TEXT_LENGTH} characters.` },
+        { status: 400 }
+      );
+    }
+    if (remarks !== undefined && remarks !== null && typeof remarks !== "string") {
+      return NextResponse.json({ error: "Remarks must be text." }, { status: 400 });
+    }
+    if (typeof remarks === "string" && remarks.length > MAX_JOB_REMARKS_LENGTH) {
+      return NextResponse.json(
+        { error: `Remarks cannot exceed ${MAX_JOB_REMARKS_LENGTH.toLocaleString()} characters.` },
+        { status: 400 }
+      );
+    }
+    const manualNumber =
+      typeof manualJobNumber === "string" ? manualJobNumber.trim() : manualJobNumber;
+    if (
+      manualNumber !== undefined &&
+      manualNumber !== null &&
+      manualNumber !== "" &&
+      (typeof manualNumber !== "string" ||
+        manualNumber.length > MAX_MANUAL_JOB_NUMBER_LENGTH)
+    ) {
+      return NextResponse.json(
+        {
+          error: `Manual job number must be text of at most ${MAX_MANUAL_JOB_NUMBER_LENGTH} characters.`,
+        },
+        { status: 400 }
+      );
+    }
+
+    // Referenced rows must exist (Jobs QA 2026-12-14): a nonexistent
+    // customerId fell through to a Prisma FK 500 with internals leaked.
+    const customer = await prisma.customer.findUnique({
+      where: { id: String(customerId) },
+      select: { id: true },
+    });
+    if (!customer) {
+      return NextResponse.json(
+        { error: "Customer not found. Pick an existing customer and retry." },
+        { status: 404 }
+      );
+    }
+    if (careOfPartyId) {
+      const party = await prisma.careOfParty.findUnique({
+        where: { id: String(careOfPartyId) },
+        select: { id: true },
+      });
+      if (!party) {
+        return NextResponse.json(
+          { error: "Care-of party not found. Pick an existing party and retry." },
+          { status: 404 }
+        );
+      }
+    }
+
+    // Duplicate manual (external) job numbers are refused (Jobs QA
+    // 2026-12-14): two jobs silently carried the same manual reference.
+    // Checked case-insensitively on the trimmed value. (Mid-job reassign
+    // successors copy the number internally and are unaffected — this
+    // guard is on new creates only.)
+    if (typeof manualNumber === "string" && manualNumber) {
+      const duplicate = await prisma.job.findFirst({
+        where: { manualJobNumber: { equals: manualNumber, mode: "insensitive" } },
+        select: { jobNumber: true },
+      });
+      if (duplicate) {
+        return NextResponse.json(
+          {
+            error: `Manual job number '${manualNumber}' is already used by Job ${duplicate.jobNumber}. Use a different manual number.`,
+            code: "DUPLICATE_MANUAL_JOB_NUMBER",
+          },
+          { status: 409 }
+        );
+      }
+    }
+
+    // Qty AND rate are validated on every job item (Jobs QA 2026-12-14):
+    // a negative unitRate was accepted here (add_service already rejected
+    // it) and finalize would have posted negative revenue; qty/rate also
+    // had no sanity cap. Same shared rule as add_service / completion.
+    if (items !== undefined && items !== null && !Array.isArray(items)) {
+      return NextResponse.json({ error: "Job items must be a list." }, { status: 400 });
+    }
+    if (items && items.length > MAX_JOB_ITEMS) {
+      return NextResponse.json(
+        { error: `A job cannot have more than ${MAX_JOB_ITEMS} items.` },
+        { status: 400 }
+      );
+    }
     if (items && items.length > 0) {
       for (let i = 0; i < items.length; i++) {
-        const qty = Number(items[i]?.quantityPlanned);
-        if (!Number.isFinite(qty) || qty <= 0) {
+        const description = items[i]?.description;
+        if (typeof description !== "string" || !description.trim()) {
           return NextResponse.json(
-            { error: `Qty is required and must be greater than zero for job item ${i + 1}.` },
+            { error: `Description is required for job item ${i + 1}.` },
             { status: 400 }
           );
+        }
+        if (description.length > MAX_JOB_TEXT_LENGTH) {
+          return NextResponse.json(
+            {
+              error: `Description for job item ${i + 1} cannot exceed ${MAX_JOB_TEXT_LENGTH} characters.`,
+            },
+            { status: 400 }
+          );
+        }
+        const lineError = jobLineError(
+          items[i]?.quantityPlanned,
+          items[i]?.unitRate,
+          `job item ${i + 1}`
+        );
+        if (lineError) {
+          return NextResponse.json({ error: lineError }, { status: 400 });
         }
       }
     }
@@ -431,7 +758,7 @@ export async function POST(req: NextRequest) {
         jobNumber,
         customerId,
         careOfPartyId: effectiveCareOfId,
-        manualJobNumber: manualJobNumber || null,
+        manualJobNumber: manualNumber || null,
         isFoc: wantsFoc,
         focReason: wantsFoc ? focReasonText || null : null,
         focApprovedBy: wantsFoc ? createGate.actor.name || null : null,
@@ -500,10 +827,17 @@ export async function POST(req: NextRequest) {
             // be fulfilled.
             const linked = await prisma.product.findUnique({
               where: { id: it.productId },
-              select: { id: true },
+              select: { id: true, sku: true, unit: true },
             });
             if (!linked) {
               console.error(`Skipping inventory request for job ${job.jobNumber}: product '${it.productId}' not found.`);
+              continue;
+            }
+            // Tariff SERVICE lines (SRV-/SVC- catalogue rows, Jobs QA
+            // 2026-12-14) are labour, not warehouse stock: requesting one
+            // polluted the store queue and could trip the stock-clearance
+            // gate. Same service-product rule the inventory screens use.
+            if (isServiceProduct(linked)) {
               continue;
             }
             await prisma.inventoryRequest.create({
@@ -551,13 +885,21 @@ export async function POST(req: NextRequest) {
       include: {
         customer: true,
         items: true,
-        assignedTechnician: true,
-        assignments: { where: { status: { not: "Removed" } }, include: { technician: true } },
+        assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true } },
+        assignments: { where: { status: { not: "Removed" } }, include: { technician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true } } } },
       },
     });
 
     return NextResponse.json(fresh || job, { status: 201 });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    console.error("POST /api/jobs:", err);
+    const message = String(err?.message || "Request failed.");
+    if (/prisma|invocation/i.test(message)) {
+      return NextResponse.json(
+        { error: "The request could not be completed. Check the entries and try again." },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

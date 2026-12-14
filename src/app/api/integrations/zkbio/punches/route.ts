@@ -159,7 +159,7 @@ export async function POST(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
-    const caller = await resolveCaller(req);
+    const caller = await resolveCaller(req, { allowWebActor: true });
     if (!caller) {
       return NextResponse.json(
         { error: "Unauthorized: Missing or invalid authentication credentials." },

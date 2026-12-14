@@ -7,6 +7,7 @@ import {
   saveJobPhoto,
   sniffImageMime,
 } from "@/lib/jobPhotos";
+import { contentLengthTooLarge, MAX_PHOTO_UPLOAD_BYTES } from "@/lib/requestBody";
 
 /**
  * Proof-of-work photo upload (app audit P8, 2026-12-08).
@@ -22,6 +23,12 @@ import {
 export async function POST(req: NextRequest) {
   const gate = await requireJobsPermission(req, "jobs.complete");
   if (gate.error) return gate.error;
+
+  // Clean JSON 413 on every host (Jobs QA 2026-12-14): reject an oversized
+  // upload from its declared length before multipart parsing, instead of
+  // the host-dependent 500 HTML a direct Next.js hit used to return.
+  const tooLarge = contentLengthTooLarge(req, MAX_PHOTO_UPLOAD_BYTES);
+  if (tooLarge) return tooLarge;
 
   let form: FormData;
   try {
@@ -60,7 +67,7 @@ export async function POST(req: NextRequest) {
   }
 
   try {
-    const saved = await saveJobPhoto(buf, mime);
+    const saved = await saveJobPhoto(buf, mime, gate.actor.id || null);
     return NextResponse.json(
       { id: saved.id, url: saved.url, contentType: mime, size: buf.length },
       { status: 201 }

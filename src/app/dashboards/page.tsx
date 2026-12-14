@@ -60,7 +60,7 @@ function DashboardsContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const { activeRole } = useRole();
-  const isAdmin = activeRole === "admin";
+  const isAdmin = activeRole === "admin" || activeRole === "manager"; // QA 2026-12-14: manager dashboard access
   const tabParam = searchParams.get("tab") as TabKey | null;
 
   const [activeTab, setActiveTab] = useState<TabKey>("overview");

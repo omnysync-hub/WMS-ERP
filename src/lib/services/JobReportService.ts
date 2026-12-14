@@ -385,7 +385,7 @@ export class JobReportService {
         include: {
           customer: true,
           careOfParty: true,
-          assignedTechnician: true,
+          assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } },
           items: true,
           inventoryRequests: {
             orderBy: { createdAt: "desc" },

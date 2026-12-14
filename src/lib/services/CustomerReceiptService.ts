@@ -77,18 +77,24 @@ export class CustomerReceiptService {
       receivingAccount: Account;
       memo: string;
       postedBy: string;
+      postedByRole?: string;
       refId?: string | null;
       documentNumber?: string;
+      date?: Date;
+      idempotencyKey?: string | null;
     }
   ) {
     const amount = r2(params.amount);
     if (!(amount > 0)) throw new Error("Advance amount must be greater than zero.");
     const advAcc = await AccountMappingService.resolveAccount({ transactionType: "customer_advance_liability", prismaClient: tx });
     const journal = await AccountsPostingService.post({
+      ...(params.date ? { date: params.date } : {}),
       memo: params.memo,
       refType: "customer_advance",
       refId: params.refId || params.customerId,
       postedBy: params.postedBy,
+      actorRole: params.postedByRole,
+      idempotencyKey: params.idempotencyKey || null,
       lines: [
         { accountId: params.receivingAccount.id, debit: amount, credit: 0 },
         { accountId: advAcc.id, debit: 0, credit: amount, partyType: "customer", partyId: params.customerId },
@@ -103,6 +109,7 @@ export class CustomerReceiptService {
       debit: 0,
       credit: amount,
       notes: params.memo,
+      postingDate: params.date,
       tx,
     });
     return journal;
@@ -117,7 +124,7 @@ export class CustomerReceiptService {
    */
   static async receiveOnAccount(
     tx: Tx,
-    params: { customerId: string; amount: number; receivingAccount: Account; memo: string; postedBy: string; documentNumber: string }
+    params: { customerId: string; amount: number; receivingAccount: Account; memo: string; postedBy: string; postedByRole?: string; documentNumber: string; date?: Date; idempotencyKey?: string | null }
   ) {
     const amount = r2(params.amount);
     if (!(amount > 0)) throw new Error("Payment amount must be greater than zero.");
@@ -129,11 +136,15 @@ export class CustomerReceiptService {
       "SELECT pg_advisory_xact_lock(hashtext($1))",
       `customer_receipt:${params.customerId}`
     );
-    const last = await tx.customerLedgerEntry.findFirst({
+    // Owed = sum of the entries, NOT the last row's stored runningBalance
+    // (opening/reversal rows carry 0 and can sort last — the exact value
+    // SubLedgerService warns is untrustworthy; a payment after such a row
+    // was misrouted to advance). QA accounts-gl low list.
+    const totals = await tx.customerLedgerEntry.aggregate({
       where: { customerId: params.customerId },
-      orderBy: [{ postingDate: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+      _sum: { debit: true, credit: true },
     });
-    const owed = Math.max(0, r2(last?.runningBalance || 0));
+    const owed = Math.max(0, r2((totals._sum.debit || 0) - (totals._sum.credit || 0)));
     let toAr = r2(Math.min(amount, owed));
     const toAdvance = r2(amount - toAr);
     const arAcc = await AccountMappingService.resolveAccount({ transactionType: "customer_payment_receivable", prismaClient: tx });
@@ -153,10 +164,12 @@ export class CustomerReceiptService {
       if (outstanding <= 0.005) continue;
       const part = r2(Math.min(outstanding, toAr));
       const je = await AccountsPostingService.post({
+        ...(params.date ? { date: params.date } : {}),
         memo: `${params.memo} (against ${inv.invoiceNumber})`,
         refType: "customer_payment",
         refId: inv.id,
         postedBy: params.postedBy,
+        actorRole: params.postedByRole,
         lines: [
           { accountId: params.receivingAccount.id, debit: part, credit: 0 },
           { accountId: arAcc.id, debit: 0, credit: part, ...party },
@@ -174,10 +187,12 @@ export class CustomerReceiptService {
     // 2. Remaining balance owed that is not on an invoice.
     if (toAr > 0.005) {
       const je = await AccountsPostingService.post({
+        ...(params.date ? { date: params.date } : {}),
         memo: `${params.memo} (on account)`,
         refType: "customer_payment",
         refId: params.customerId,
         postedBy: params.postedBy,
+        actorRole: params.postedByRole,
         lines: [
           { accountId: params.receivingAccount.id, debit: toAr, credit: 0 },
           { accountId: arAcc.id, debit: 0, credit: toAr, ...party },
@@ -198,6 +213,7 @@ export class CustomerReceiptService {
         notes: settled.length
           ? `${params.memo} - settles ${settled.map((s) => `${s.invoiceNumber} (${s.amount})`).join(", ")}`
           : params.memo,
+        postingDate: params.date,
         tx,
       });
     }
@@ -209,10 +225,19 @@ export class CustomerReceiptService {
           receivingAccount: params.receivingAccount,
           memo: `${params.memo} (advance, nothing owed)`,
           postedBy: params.postedBy,
+          postedByRole: params.postedByRole,
+          date: params.date,
           documentNumber: `${params.documentNumber}-ADV`,
         })
       : null;
-    return { toAr: arTotal, toAdvance, settled, journalEntryId: firstJournalId || advance?.id || null };
+    return {
+      toAr: arTotal,
+      toAdvance,
+      settled,
+      journalEntryId: firstJournalId || advance?.id || null,
+      journal: advance || (firstJournalId ? await tx.journalEntry.findUnique({ where: { id: firstJournalId }, include: { lines: { include: { account: true } } } }) : null),
+      documentNumber: params.documentNumber,
+    };
   }
 
   /** Receipts (incl. advance adjustments and WHT) already settled against an invoice. */

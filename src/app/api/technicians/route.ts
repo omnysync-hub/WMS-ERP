@@ -2,6 +2,14 @@ import { formatPktTime, pktTodayStart } from "@/lib/pktTime";
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { requireOfficePermission, resolveJobsActor } from "@/lib/auth/erpActor";
+import {
+  canSeeCustomerContact,
+  canSeeTechnicianLocation,
+  canSeeTechnicianPhone,
+  stripCustomerContact,
+  stripEmployeeSecrets,
+} from "@/lib/auth/exposure";
+import { resolveWorkshopIdentity } from "@/lib/auth/workshopGate";
 import { prisma } from "@/lib/prisma";
 import {
   UnifiedAttendanceService,
@@ -32,10 +40,57 @@ export async function GET(req: NextRequest) {
             },
           ],
         },
-        include: {
+        // Select whitelist (scaling fix 2026-12-14): the bare include
+        // shipped the technician's full Employee row — faceEmbedding,
+        // mobilePasswordHash, salary/bank/CNIC fields — plus full Job
+        // rows incl. base64 completionPhotos, to the phone on every call.
+        // Profile fields the app displays are all kept.
+        select: {
+          id: true,
+          name: true,
+          phone: true,
+          email: true,
+          role: true,
+          department: true,
+          designation: true,
+          employmentType: true,
+          joinDate: true,
+          status: true,
+          active: true,
+          faceEnrolled: true,
+          mobileLoginActive: true,
+          appAccessMain: true,
+          appAccessBikes: true,
+          appAccessHvac: true,
+          mobileUsername: true,
+          lat: true,
+          lng: true,
+          lastPingAt: true,
+          lastPingAccuracy: true,
+          lastGoodFixAt: true,
+          createdAt: true,
           jobs: {
             where: { status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] } },
-            include: { customer: true },
+            select: {
+              id: true,
+              jobNumber: true,
+              jobType: true,
+              remarks: true,
+              status: true,
+              customerId: true,
+              assignedTechnicianId: true,
+              createdAt: true,
+              customer: {
+                select: {
+                  id: true,
+                  name: true,
+                  phone: true,
+                  addressText: true,
+                  lat: true,
+                  lng: true,
+                },
+              },
+            },
           },
           attendanceLogs: {
             where: { timestamp: { gte: startOfToday } },
@@ -45,21 +100,50 @@ export async function GET(req: NextRequest) {
           },
         },
       });
-      return NextResponse.json(technicians);
+      // Own record only — but never ship credential/face/salary fields,
+      // even to the employee themselves (QA 2026-12-14 sibling sweep).
+      return NextResponse.json(
+        technicians.map((t) => ({
+          ...stripEmployeeSecrets(t),
+          lat: t.lat ?? null,
+          lng: t.lng ?? null,
+          lastPingAt: t.lastPingAt ?? null,
+        }))
+      );
     } catch (err: any) {
       return NextResponse.json({ error: err.message }, { status: 500 });
     }
   }
 
+  // QA 2026-12-14 (P1): this gate used to accept jobs.view_directory,
+  // which nearly every role holds — Creator/cashier/purchasing all read
+  // 98 technicians' live lat/lng + phone. The roster now requires a
+  // permission that represents an actual need for it (create/assign a
+  // job, dispatch, HR roster, storekeeper queue, audit verify), and the
+  // location/phone fields are stripped below for everyone except
+  // dispatch/surveillance/HR(phone) — see src/lib/auth/exposure.ts.
   const gate = await requireOfficePermission(req, [
-    "jobs.view_directory",
     "jobs.create_job",
-    "jobs.create",
-    "jobs.assign",
+    "jobs.reassign_tech",
+    "jobs.manage",
+    "jobs.verify",
     "dispatch.view_map",
+    "dispatch.assign_job",
+    "dispatch.surveillance",
     "hrm.view_employees",
+    "inventory.storekeeper_queue",
   ]);
   if (gate.error) return gate.error;
+  // Supervisor/manager-designation staff (ERP role "technician" is already
+  // refused by requireOfficePermission; this covers office logins linked
+  // to a supervisor employee record) count as dispatch for location.
+  const workshopIdentity = await resolveWorkshopIdentity(gate.actor).catch(() => null);
+  const isWorkshopLead =
+    workshopIdentity?.isWorkshopStaff &&
+    (workshopIdentity.workshopRole === "supervisor" || workshopIdentity.workshopRole === "manager");
+  const seeLocation = canSeeTechnicianLocation(gate.actor) || isWorkshopLead;
+  const seePhone = canSeeTechnicianPhone(gate.actor) || isWorkshopLead;
+  const seeCustomerContact = canSeeCustomerContact(gate.actor);
   try {
 
     // The two reads are independent — run them in one parallel batch.
@@ -95,23 +179,61 @@ export async function GET(req: NextRequest) {
           lastGoodFixAt: true,
           jobs: {
             where: { status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] } },
-            include: { customer: true },
+            // Select whitelist (scaling fix 2026-12-14): `include:
+            // { customer: true }` also shipped every Job scalar — incl.
+            // the base64 completionPhotos — for every active job of every
+            // technician, though the formatter below reads only
+            // id/jobNumber/status/customer.name.
+            select: {
+              id: true,
+              jobNumber: true,
+              status: true,
+              customer: { select: { id: true, name: true } },
+            },
           },
         },
         orderBy: { name: "asc" },
       }),
       prisma.job.findMany({
         where: { status: "Created", assignedTechnicianId: null },
-        include: {
-          customer: true,
+        // Select whitelist (scaling fix 2026-12-14): full Job rows shipped
+        // completionPhotos/remarks to the dispatch map; consumers read
+        // id/jobNumber/jobType/status/createdAt + customer name/address/
+        // coordinates + the technician-name sources below.
+        select: {
+          id: true,
+          jobNumber: true,
+          jobType: true,
+          status: true,
+          remarks: true,
+          createdAt: true,
+          customerId: true,
+          assignedTechnicianId: true,
+          customer: {
+            select: {
+              id: true,
+              name: true,
+              phone: true,
+              addressText: true,
+              lat: true,
+              lng: true,
+            },
+          },
           // Same technician sources the jobs data resolves elsewhere:
           // the lead `assignedTechnician` relation plus active assignments.
           assignedTechnician: { select: { id: true, name: true } },
           assignments: {
             where: { status: { not: "Removed" } },
-            include: { technician: { select: { id: true, name: true } } },
+            select: {
+              id: true,
+              technicianId: true,
+              role: true,
+              status: true,
+              technician: { select: { id: true, name: true } },
+            },
           },
         },
+        orderBy: { createdAt: "desc" },
       }),
     ]);
 
@@ -139,6 +261,9 @@ export async function GET(req: NextRequest) {
         job.assignments?.find((a) => a.role === "primary") || job.assignments?.[0];
       return {
         ...job,
+        // Unassigned-job rows carry the full customer record; contact
+        // details only for roles that dispatch/contact customers.
+        customer: seeCustomerContact ? job.customer : stripCustomerContact(job.customer),
         assignedTechnicianName:
           job.assignedTechnician?.name || primaryAssignment?.technician?.name || null,
       };
@@ -189,25 +314,27 @@ export async function GET(req: NextRequest) {
       return {
         id: tech.id,
         name: tech.name,
-        phone: tech.phone,
-        email: tech.email,
+        phone: seePhone ? tech.phone : "",
+        email: seePhone ? tech.email : null,
         // Honest coordinates: null when no position was ever recorded —
         // never a fabricated fallback city. Consumers that plot pins
         // already skip null coordinates; the roster shows locationState.
-        lat: tech.lat ?? null,
-        lng: tech.lng ?? null,
-        lastPingAt: tech.lastPingAt,
+        lat: seeLocation ? tech.lat ?? null : null,
+        lng: seeLocation ? tech.lng ?? null : null,
+        lastPingAt: seeLocation ? tech.lastPingAt : null,
         // Live vs last-known (client complaint 2026-12-11: an offline
         // technician must stay visible at his last known position with
         // its time, not disappear or look live). "offline" = checked in
         // but silent beyond the freshness window; pin renders greyed.
-        locationState: locationStateFor(
-          tech.lat,
-          tech.lng,
-          tech.lastPingAt ? new Date(tech.lastPingAt).getTime() : null,
-          Date.now()
-        ),
-        lastPingAgeMinutes: tech.lastPingAt
+        locationState: seeLocation
+          ? locationStateFor(
+              tech.lat,
+              tech.lng,
+              tech.lastPingAt ? new Date(tech.lastPingAt).getTime() : null,
+              Date.now()
+            )
+          : "none",
+        lastPingAgeMinutes: seeLocation && tech.lastPingAt
           ? Math.max(
               0,
               Math.round((Date.now() - new Date(tech.lastPingAt).getTime()) / 60000)
@@ -216,8 +343,8 @@ export async function GET(req: NextRequest) {
         // Accuracy radius (m) of the fix behind lat/lng — the live map
         // draws it as the pin's accuracy circle and "±N m" label. Null when
         // the stored position predates accuracy tracking.
-        lastPingAccuracy: tech.lastPingAccuracy ?? null,
-        lastGoodFixAt: tech.lastGoodFixAt || null,
+        lastPingAccuracy: seeLocation ? tech.lastPingAccuracy ?? null : null,
+        lastGoodFixAt: seeLocation ? tech.lastGoodFixAt || null : null,
         currentStatus,
         isCheckedIn,
         checkInTime: firstCheckIn?.timestamp || null,

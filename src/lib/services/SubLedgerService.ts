@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { AccountMappingService } from "./AccountMappingService";
+import { fifoAging } from "@/lib/voucherValidation";
 
 export interface RecordCustomerEntryParams {
   customerId: string;
@@ -10,6 +11,7 @@ export interface RecordCustomerEntryParams {
   debit: number;
   credit: number;
   dueDate?: Date;
+  postingDate?: Date;
   notes?: string;
   tx?: any;
 }
@@ -24,6 +26,7 @@ export interface RecordVendorEntryParams {
   dueDate?: Date;
   whtWithheld?: number;
   cprNumber?: string;
+  postingDate?: Date;
   notes?: string;
   tx?: any;
 }
@@ -54,6 +57,7 @@ export class SubLedgerService {
       debit = 0,
       credit = 0,
       dueDate,
+      postingDate,
       notes,
       tx,
     } = params;
@@ -90,6 +94,7 @@ export class SubLedgerService {
         credit: Math.round(credit * 100) / 100,
         runningBalance,
         dueDate: dueDate || null,
+        ...(postingDate ? { postingDate } : {}),
         notes: notes || null,
       },
     });
@@ -110,6 +115,7 @@ export class SubLedgerService {
       dueDate,
       whtWithheld = 0,
       cprNumber,
+      postingDate,
       notes,
       tx,
     } = params;
@@ -148,6 +154,7 @@ export class SubLedgerService {
         dueDate: dueDate || null,
         whtWithheld: Math.round(whtWithheld * 100) / 100,
         cprNumber: cprNumber || null,
+        ...(postingDate ? { postingDate } : {}),
         notes: notes || null,
       },
     });
@@ -262,7 +269,7 @@ export class SubLedgerService {
     const customers = await prisma.customer.findMany({
       include: {
         customerLedgerEntries: {
-          orderBy: { postingDate: "asc" },
+          orderBy: [{ postingDate: "asc" }, { createdAt: "asc" }],
         },
       },
     });
@@ -273,50 +280,39 @@ export class SubLedgerService {
     let grandTotal60 = 0;
     let grandTotal90Plus = 0;
     let grandTotalAll = 0;
+    let grandTotalAdvances = 0;
 
     for (const cust of customers) {
-      // Balance from the entries themselves (sum of debits - credits up to the as-of
-      // date) — the same source the party ledgers and the GL drift check use. The stored
-      // runningBalance of the latest row is NOT trustworthy here (opening-balance and
-      // reversal rows carry 0 and can sort last), which made this schedule disagree
-      // with the party ledgers and report zero while customers still owed money.
       const entries = cust.customerLedgerEntries.filter(
         (e) => new Date(e.postingDate).getTime() <= asOfDate.getTime()
       );
       if (entries.length === 0) continue;
 
-      const latestBal = Math.round(entries.reduce((sum, e) => sum + e.debit - e.credit, 0) * 100) / 100;
-      if (latestBal <= 0) continue; // No outstanding balance
+      const balance = Math.round(entries.reduce((sum, e) => sum + e.debit - e.credit, 0) * 100) / 100;
+      // Credit balances are customer advances — they used to vanish from
+      // ageing entirely. Report them explicitly alongside outstanding.
+      const advanceBalance = balance < 0 ? Math.round(-balance * 100) / 100 : 0;
+      if (balance <= 0 && advanceBalance <= 0) continue;
 
-      let current = 0;
-      let days30 = 0;
-      let days60 = 0;
-      let days90Plus = 0;
-
-      // Group debit invoices by age
-      for (const e of entries) {
-        if (e.debit > 0) {
-          const ageDays = Math.floor((asOfDate.getTime() - new Date(e.postingDate).getTime()) / (1000 * 60 * 60 * 24));
-          if (ageDays <= 30) current += e.debit;
-          else if (ageDays <= 60) days30 += e.debit;
-          else if (ageDays <= 90) days60 += e.debit;
-          else days90Plus += e.debit;
-        }
-      }
-
-      // Scale to current outstanding balance
-      const totalDebits = current + days30 + days60 + days90Plus;
-      const ratio = totalDebits > 0 ? latestBal / totalDebits : 1;
+      // FIFO: credits settle the oldest debits first; the unsettled
+      // remainder ages from dueDate (else postingDate). No proportional
+      // scaling (QA accounts-gl D6).
+      const charges = entries
+        .filter((e) => e.debit > 0)
+        .map((e) => ({ amount: e.debit, date: new Date(e.postingDate), dueDate: e.dueDate ? new Date(e.dueDate) : null }));
+      const paymentsTotal = entries.reduce((sum, e) => sum + e.credit, 0);
+      const aging = fifoAging(charges, paymentsTotal, asOfDate);
 
       const row = {
         customerId: cust.id,
         customerName: cust.name,
         phone: cust.phone,
-        totalOutstanding: latestBal,
-        current: Math.round(current * ratio * 100) / 100,
-        days31To60: Math.round(days30 * ratio * 100) / 100,
-        days61To90: Math.round(days60 * ratio * 100) / 100,
-        days90Plus: Math.round(days90Plus * ratio * 100) / 100,
+        totalOutstanding: Math.max(0, balance),
+        advanceBalance,
+        current: aging.current,
+        days31To60: aging.days31To60,
+        days61To90: aging.days61To90,
+        days90Plus: aging.days90Plus,
       };
 
       grandTotalCurrent += row.current;
@@ -324,6 +320,7 @@ export class SubLedgerService {
       grandTotal60 += row.days61To90;
       grandTotal90Plus += row.days90Plus;
       grandTotalAll += row.totalOutstanding;
+      grandTotalAdvances += advanceBalance;
 
       agingRows.push(row);
     }
@@ -332,6 +329,7 @@ export class SubLedgerService {
       asOfDate,
       summary: {
         totalOutstanding: Math.round(grandTotalAll * 100) / 100,
+        totalAdvances: Math.round(grandTotalAdvances * 100) / 100,
         current: Math.round(grandTotalCurrent * 100) / 100,
         days31To60: Math.round(grandTotal30 * 100) / 100,
         days61To90: Math.round(grandTotal60 * 100) / 100,
@@ -348,7 +346,7 @@ export class SubLedgerService {
     const vendors = await prisma.vendor.findMany({
       include: {
         vendorLedgerEntries: {
-          orderBy: { postingDate: "asc" },
+          orderBy: [{ postingDate: "asc" }, { createdAt: "asc" }],
         },
       },
     });
@@ -359,46 +357,35 @@ export class SubLedgerService {
     let grandTotal60 = 0;
     let grandTotal90Plus = 0;
     let grandTotalAll = 0;
+    let grandTotalAdvances = 0;
 
     for (const v of vendors) {
-      // Same fix as the AR aging above: sum the entries (credits - debits) up to the
-      // as-of date instead of trusting the latest row's stored runningBalance.
       const entries = v.vendorLedgerEntries.filter(
         (e) => new Date(e.postingDate).getTime() <= asOfDate.getTime()
       );
       if (entries.length === 0) continue;
 
-      const latestBal = Math.round(entries.reduce((sum, e) => sum + e.credit - e.debit, 0) * 100) / 100;
-      if (latestBal <= 0) continue;
+      const balance = Math.round(entries.reduce((sum, e) => sum + e.credit - e.debit, 0) * 100) / 100;
+      const advanceBalance = balance < 0 ? Math.round(-balance * 100) / 100 : 0;
+      if (balance <= 0 && advanceBalance <= 0) continue;
 
-      let current = 0;
-      let days30 = 0;
-      let days60 = 0;
-      let days90Plus = 0;
-
-      for (const e of entries) {
-        if (e.credit > 0) {
-          const ageDays = Math.floor((asOfDate.getTime() - new Date(e.postingDate).getTime()) / (1000 * 60 * 60 * 24));
-          if (ageDays <= 30) current += e.credit;
-          else if (ageDays <= 60) days30 += e.credit;
-          else if (ageDays <= 90) days60 += e.credit;
-          else days90Plus += e.credit;
-        }
-      }
-
-      const totalCredits = current + days30 + days60 + days90Plus;
-      const ratio = totalCredits > 0 ? latestBal / totalCredits : 1;
+      const charges = entries
+        .filter((e) => e.credit > 0)
+        .map((e) => ({ amount: e.credit, date: new Date(e.postingDate), dueDate: e.dueDate ? new Date(e.dueDate) : null }));
+      const paymentsTotal = entries.reduce((sum, e) => sum + e.debit, 0);
+      const aging = fifoAging(charges, paymentsTotal, asOfDate);
 
       const row = {
         vendorId: v.id,
         vendorName: v.name,
         contactPerson: v.contactPerson,
         phone: v.phone,
-        totalOutstanding: latestBal,
-        current: Math.round(current * ratio * 100) / 100,
-        days31To60: Math.round(days30 * ratio * 100) / 100,
-        days61To90: Math.round(days60 * ratio * 100) / 100,
-        days90Plus: Math.round(days90Plus * ratio * 100) / 100,
+        totalOutstanding: Math.max(0, balance),
+        advanceBalance,
+        current: aging.current,
+        days31To60: aging.days31To60,
+        days61To90: aging.days61To90,
+        days90Plus: aging.days90Plus,
       };
 
       grandTotalCurrent += row.current;
@@ -406,6 +393,7 @@ export class SubLedgerService {
       grandTotal60 += row.days61To90;
       grandTotal90Plus += row.days90Plus;
       grandTotalAll += row.totalOutstanding;
+      grandTotalAdvances += advanceBalance;
 
       agingRows.push(row);
     }
@@ -414,6 +402,7 @@ export class SubLedgerService {
       asOfDate,
       summary: {
         totalOutstanding: Math.round(grandTotalAll * 100) / 100,
+        totalAdvances: Math.round(grandTotalAdvances * 100) / 100,
         current: Math.round(grandTotalCurrent * 100) / 100,
         days31To60: Math.round(grandTotal30 * 100) / 100,
         days61To90: Math.round(grandTotal60 * 100) / 100,

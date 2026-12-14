@@ -9,6 +9,7 @@ import { SubLedgerService } from "@/lib/services/SubLedgerService";
 import { TaxSettingsService } from "@/lib/tax/TaxSettingsService";
 import { computeTax, findRate } from "@/lib/tax/taxConfig";
 import { requirePermission } from "@/lib/auth/erpActor";
+import { canSeeCosts } from "@/lib/auth/exposure";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { pktDateString } from "@/lib/pktTime";
@@ -80,7 +81,12 @@ export async function GET(req: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        products: productsWithLedgerStock,
+        // Cost masking (QA 2026-12-14): POS holders without a costs
+        // permission (cashier/call_center) sell at unitPrice; the
+        // purchase cost is not counter data.
+        products: canSeeCosts(gate.actor)
+          ? productsWithLedgerStock
+          : productsWithLedgerStock.map((p) => ({ ...p, costPrice: null })),
         customers,
         activeSession,
         recentSales,

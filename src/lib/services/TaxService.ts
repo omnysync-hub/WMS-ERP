@@ -4,7 +4,6 @@ import { AccountMappingService } from "./AccountMappingService";
 import { SubLedgerService } from "./SubLedgerService";
 import { TaxSettingsService } from "../tax/TaxSettingsService";
 import { findRate } from "../tax/taxConfig";
-import { generateSupplierPaymentNumber } from "@/lib/sequenceUtils";
 
 export interface PostVendorPaymentParams {
   vendorId: string;
@@ -15,6 +14,9 @@ export interface PostVendorPaymentParams {
   memo?: string;
   postedBy?: string;
   supplierInvoiceId?: string; // optional: the specific bill this payment settles (for the ex-tax WHT base)
+  /** Client/business idempotency key; a replay returns the original payment. */
+  idempotencyKey?: string | null;
+  postedByRole?: string;
 }
 
 export class TaxService {
@@ -67,15 +69,52 @@ export class TaxService {
       memo,
       postedBy = "Accountant",
       supplierInvoiceId,
+      idempotencyKey,
+      postedByRole,
     } = params;
+    if (!Number.isFinite(grossAmount) || grossAmount <= 0) {
+      throw new Error("Vendor payment amount must be a positive finite number.");
+    }
+    if (Math.abs(grossAmount * 100 - Math.round(grossAmount * 100)) > 1e-6) {
+      throw new Error("Vendor payment amount must be exact to the paisa (two decimal places).");
+    }
 
     // Settings > Taxes: WHT can be switched off, and a default WHT rate covers suppliers with no own %.
     const { rates: taxRates, policy: taxPolicy } = await TaxSettingsService.load();
     const defaultWht = findRate(taxRates, taxPolicy.wht.defaultRateCode, paymentDate);
 
     return prisma.$transaction(async (tx) => {
+      // Serialize payments per vendor: the AP-balance guard below reads the
+      // sub-ledger, so two concurrent payments must not both pass it
+      // (mirrors the procurement path's CAS on the bill).
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `vendor_payment:${vendorId}`);
+      if (idempotencyKey) {
+        const prior = await tx.journalEntry.findUnique({
+          where: { idempotencyKey },
+          include: { lines: { include: { account: true } } },
+        });
+        if (prior) {
+          const priorSub = await tx.vendorLedgerEntry.findFirst({ where: { journalEntryId: prior.id } });
+          return {
+            success: true,
+            journal: prior,
+            subledger: priorSub,
+            taxCalculation: {
+              grossAmount: priorSub?.debit ?? grossAmount,
+              whtBaseAmount: priorSub?.debit ?? grossAmount,
+              whtRate: 0,
+              whtAmount: priorSub?.whtWithheld ?? 0,
+              netPayable: Math.round(((priorSub?.debit ?? grossAmount) - (priorSub?.whtWithheld ?? 0)) * 100) / 100,
+            },
+            idempotentReplay: true,
+          };
+        }
+      }
       const vendor = await tx.vendor.findUnique({ where: { id: vendorId } });
-      if (!vendor) throw new Error("Vendor not found");
+      if (!vendor) throw new Error("Vendor not found. Add the supplier first so the payment is recorded on their ledger.");
+      if (!Number.isFinite(vendor.whtRate) || vendor.whtRate < 0 || vendor.whtRate > 100) {
+        throw new Error(`Supplier ${vendor.name} has an invalid WHT rate (${vendor.whtRate}%). Fix it on the supplier record (0-100) before paying.`);
+      }
 
       const effectiveWhtRate = !taxPolicy.wht.deductOnSupplierPayments
         ? 0
@@ -132,6 +171,25 @@ export class TaxService {
           exTaxShare = shareOf(sumSubtotal, sumTotal) ?? 1;
         }
       }
+      // AP-balance guard (QA accounts-gl D2): an on-account payment may not
+      // exceed what this vendor is actually owed on the sub-ledger — the
+      // procurement path caps at the bill balance, this path had NO cap and
+      // drove AP debit for a vendor owed nothing. Bill-linked payments are
+      // already capped at the bill's remaining balance above.
+      if (!billToSettle) {
+        const agg = await tx.vendorLedgerEntry.aggregate({
+          where: { vendorId: vendor.id },
+          _sum: { debit: true, credit: true },
+        });
+        const owed = Math.round(((agg._sum.credit || 0) - (agg._sum.debit || 0)) * 100) / 100;
+        if (grossAmount > owed + 0.005) {
+          throw new Error(
+            owed <= 0
+              ? `Payment rejected: ${vendor.name} has no payable balance (PKR ${owed}). Record/approve the supplier bill first — an on-account payment cannot create a debit balance in Accounts Payable.`
+              : `Payment rejected: PKR ${grossAmount.toLocaleString()} exceeds the payable balance of PKR ${owed.toLocaleString()} owed to ${vendor.name}.`
+          );
+        }
+      }
       const whtBaseAmount = Math.round(grossAmount * exTaxShare * 100) / 100;
       const whtOnly = this.calculateWht(whtBaseAmount, effectiveWhtRate, vendor.whtExempt);
       const taxCalc = {
@@ -161,7 +219,9 @@ export class TaxService {
         });
       }
 
-      const lines = [{ accountId: apAccount.id, debit: taxCalc.grossAmount, credit: 0 }];
+      const lines: { accountId: string; debit: number; credit: number; partyType?: string; partyId?: string }[] = [
+        { accountId: apAccount.id, debit: taxCalc.grossAmount, credit: 0, partyType: "vendor", partyId: vendor.id },
+      ];
       if (taxCalc.whtAmount > 0 && whtAccount) {
         lines.push({ accountId: whtAccount.id, debit: 0, credit: taxCalc.whtAmount });
       }
@@ -169,9 +229,10 @@ export class TaxService {
         lines.push({ accountId: disbursingAccount.id, debit: 0, credit: taxCalc.netPayable });
       }
 
-      // Sequence-based document number: `PAY-${Date.now().slice(-6)}`
-      // repeated every ~17 minutes and collided across payments.
-      const docNumber = await generateSupplierPaymentNumber(tx);
+      // The SPAY document number is the journal's voucherNumber, assigned
+      // atomically in post() from the multi-source SPAY sequence. (The old
+      // code generated SPAY from SupplierPayment but never wrote such a
+      // row, so every accounts payment reused SPAY-YYYY-0001.)
       if (billToSettle) {
         const newPaidAmount = Math.round((billToSettle.paidAmount + grossAmount) * 100) / 100;
         const claimed = await tx.supplierInvoice.updateMany({
@@ -196,9 +257,12 @@ export class TaxService {
         refType: "vendor_payment_wht",
         refId: vendor.id,
         postedBy,
+        actorRole: postedByRole,
+        idempotencyKey: idempotencyKey || null,
         lines,
         tx,
       });
+      const docNumber = journal.voucherNumber || `SPAY-${journal.id.slice(0, 8).toUpperCase()}`;
       const subledger = await SubLedgerService.recordVendorEntry({
         vendorId: vendor.id,
         entryType: "payment",
@@ -209,6 +273,7 @@ export class TaxService {
         whtWithheld: taxCalc.whtAmount,
         cprNumber: cprNumber || undefined,
         notes: `Disbursed via ${disbursingAccount.name}. WHT withheld: PKR ${taxCalc.whtAmount}`,
+        postingDate: paymentDate,
         tx,
       });
 
@@ -231,18 +296,36 @@ export class TaxService {
   }
 
   static async createVendor(data: any) {
+    const name = typeof data?.name === "string" ? data.name.trim() : "";
+    if (!name) throw new Error("Supplier name is required.");
+    const whtRate = data.whtRate === undefined || data.whtRate === null || data.whtRate === "" ? 0 : Number(data.whtRate);
+    if (typeof data.whtRate === "boolean" || Array.isArray(data.whtRate) || !Number.isFinite(whtRate) || whtRate < 0 || whtRate > 100) {
+      throw new Error("WHT rate must be a percentage between 0 and 100.");
+    }
+    const paymentTermsDays =
+      data.paymentTermsDays === undefined || data.paymentTermsDays === null || data.paymentTermsDays === ""
+        ? 30
+        : Number(data.paymentTermsDays);
+    if (!Number.isInteger(paymentTermsDays) || paymentTermsDays < 0 || paymentTermsDays > 365) {
+      throw new Error("Payment terms must be a whole number of days between 0 and 365.");
+    }
+    const existing = await prisma.vendor.findFirst({
+      where: { name: { equals: name, mode: "insensitive" } },
+      select: { id: true },
+    });
+    if (existing) throw new Error(`Supplier '${name}' already exists.`);
     return await prisma.vendor.create({
       data: {
-        name: data.name,
+        name,
         contactPerson: data.contactPerson || null,
         phone: data.phone || null,
         email: data.email || null,
         addressText: data.addressText || null,
         ntnNumber: data.ntnNumber || null,
         strnNumber: data.strnNumber || null,
-        whtRate: Number(data.whtRate) || 0,
+        whtRate,
         whtExempt: Boolean(data.whtExempt),
-        paymentTermsDays: Number(data.paymentTermsDays) || 30,
+        paymentTermsDays,
       },
     });
   }

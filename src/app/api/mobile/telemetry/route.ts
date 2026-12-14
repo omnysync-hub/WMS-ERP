@@ -442,8 +442,13 @@ export async function POST(req: NextRequest) {
     const contactChanged =
       lastPingAtMs != null &&
       (prevLastPingAtMs == null || lastPingAtMs > prevLastPingAtMs);
-    if (positionChanged || contactChanged) {
-      employee = await prisma.employee.update({
+    // The position persist and the urgent-request read are independent —
+    // run them in one parallel batch instead of two sequential round-trips
+    // on every ping (500 technicians pinging every 15-45s). Ordering and
+    // stored values are unchanged; neither reads the other's result.
+    const persistPosition = async () => {
+      if (!(positionChanged || contactChanged)) return employee;
+      return prisma.employee.update({
         where: { id: employeeId },
         data: {
           ...(contactChanged ? { lastPingAt: new Date(lastPingAtMs as number) } : {}),
@@ -459,16 +464,19 @@ export async function POST(req: NextRequest) {
         },
         select: { id: true, name: true, lat: true, lng: true, lastPingAt: true },
       });
-    }
-
-    const urgentRequests = await prisma.mobileAppRequest.findMany({
-      where: {
-        recipientId: employeeId,
-        actionStatus: "pending",
-        priority: { in: ["urgent", "high"] },
-      },
-      take: 5,
-    });
+    };
+    const [persistedEmployee, urgentRequests] = await Promise.all([
+      persistPosition(),
+      prisma.mobileAppRequest.findMany({
+        where: {
+          recipientId: employeeId,
+          actionStatus: "pending",
+          priority: { in: ["urgent", "high"] },
+        },
+        take: 5,
+      }),
+    ]);
+    employee = persistedEmployee;
 
     return NextResponse.json({
       success: true,

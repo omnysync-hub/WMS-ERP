@@ -21,7 +21,9 @@ export async function GET(req: NextRequest) {
     const status = searchParams.get("status"); // pending, accepted, rejected, acknowledged
     const unreadOnly = searchParams.get("unreadOnly") === "true";
     const type = searchParams.get("type");
-    const limit = Number(searchParams.get("limit")) || 50;
+    // Cap the page (scaling fix 2026-12-14): an unbounded ?limit= could
+    // pull a technician's entire request history on every poll.
+    const limit = Math.min(Math.max(Number(searchParams.get("limit")) || 50, 1), 100);
 
     if (!technicianId) {
       return NextResponse.json(
@@ -42,18 +44,21 @@ export async function GET(req: NextRequest) {
     if (unreadOnly) where.deliveryStatus = { in: ["queued", "sent", "delivered"] };
     if (type) where.type = type;
 
-    const requests = await prisma.mobileAppRequest.findMany({
-      where,
-      orderBy: { createdAt: "desc" },
-      take: limit,
-    });
-
-    const unreadCount = await prisma.mobileAppRequest.count({
-      where: {
-        recipientId: technicianId,
-        deliveryStatus: { in: ["queued", "sent", "delivered"] },
-      },
-    });
+    // Independent reads in one parallel batch (was two sequential
+    // round-trips on every phone poll).
+    const [requests, unreadCount] = await Promise.all([
+      prisma.mobileAppRequest.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        take: limit,
+      }),
+      prisma.mobileAppRequest.count({
+        where: {
+          recipientId: technicianId,
+          deliveryStatus: { in: ["queued", "sent", "delivered"] },
+        },
+      }),
+    ]);
 
     return NextResponse.json({
       requests,

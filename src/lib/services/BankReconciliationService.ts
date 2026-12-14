@@ -1,6 +1,7 @@
+import { createHash } from "crypto";
 import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "./AccountsPostingService";
-import { AccountMappingService } from "./AccountMappingService";
+import { parseCsv, parseStatementDate, round2 } from "@/lib/voucherValidation";
 
 export interface ParsedStatementRow {
   statementDate: Date;
@@ -12,123 +13,208 @@ export interface ParsedStatementRow {
   runningBalance?: number;
 }
 
+/**
+ * Bank reconciliation (QA 2026-12-14 accounts-gl D1/D12).
+ * Rules now enforced:
+ * - The bank account must exist and be an active cash/bank posting ledger;
+ *   no silent fallback to the mapped operating bank.
+ * - Statement lines are stored under the canonical account id (legacy rows
+ *   keyed by account code are still read).
+ * - CSV is parsed RFC-4180 style (quoted commas), dates strictly, amounts
+ *   cent-exact, both-sides and zero rows rejected with row errors, and
+ *   re-importing the same file dedupes by content hash.
+ * - Manual/automatic matches require the same account and the same amount
+ *   on the same side; a journal line can be matched at most once
+ *   (also a DB unique index).
+ */
 export class BankReconciliationService {
+  /** Resolve + validate the bank account. Throws a 400-style message. */
+  static async resolveBankAccount(bankAccountId: string) {
+    const ref = String(bankAccountId || "").trim();
+    if (!ref) throw new Error("Bank account is required.");
+    const account =
+      (await prisma.account.findUnique({
+        where: { id: ref },
+        include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
+      })) ||
+      (await prisma.account.findUnique({
+        where: { code: ref },
+        include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
+      }));
+    if (!account) {
+      throw new Error(`Bank account '${ref}' not found. Choose a cash/bank account from the chart.`);
+    }
+    if (!AccountsPostingService.isCashBankAccount(account)) {
+      throw new Error(
+        `Account ${account.code} (${account.name}) is not an active cash or bank posting account, so it cannot be reconciled.`
+      );
+    }
+    return account;
+  }
+
+  /** Statement-line keys for an account: canonical id + legacy code rows. */
+  private static accountKeys(account: { id: string; code: string }): string[] {
+    return account.id === account.code ? [account.id] : [account.id, account.code];
+  }
+
   /**
    * Import CSV Bank Statement and create BankStatementLine records.
-   * Format supported: Date, Description, Ref/Cheque#, Debit (Deposit), Credit (Withdrawal), Balance.
+   * Format: Date, Description, Ref/Cheque#, Debit (Deposit), Credit (Withdrawal), Balance.
+   * Invalid rows are reported, not silently skipped/shifted; valid rows in
+   * the same file still import (atomically). Re-importing the same file
+   * imports 0 new rows (duplicatesSkipped counts them).
    */
   static async importCsvStatement(bankAccountId: string, csvContent: string) {
-    const lines = csvContent.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    if (lines.length <= 1) {
+    const account = await this.resolveBankAccount(bankAccountId);
+    const rows = parseCsv(csvContent);
+    if (rows.length <= 1) {
       throw new Error("CSV file contains no transaction rows.");
     }
 
-    const batchImportId = `BATCH-${Date.now().toString().slice(-6)}`;
-    const parsedRows: ParsedStatementRow[] = [];
+    const batchImportId = `BATCH-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+    const parsedRows: (ParsedStatementRow & { importHash: string })[] = [];
+    const rowErrors: string[] = [];
+    const occurrence = new Map<string, number>();
+
+    const parseAmount = (raw: string, label: string, rowNo: number): number | null => {
+      const text = String(raw || "").trim();
+      if (!text || text === "-" || text === "—") return 0;
+      const negative = /^\(.*\)$/.test(text) || text.startsWith("-");
+      const n = Number(text.replace(/[(),\s]/g, "").replace(/^(PKR|Rs\.?)/i, ""));
+      if (!Number.isFinite(n)) {
+        rowErrors.push(`Row ${rowNo}: ${label} '${raw}' is not a number.`);
+        return null;
+      }
+      if (negative && n !== 0) {
+        rowErrors.push(
+          `Row ${rowNo}: ${label} is negative (${raw}). Put withdrawals in the Credit column and deposits in Debit, both positive.`
+        );
+        return null;
+      }
+      if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) {
+        rowErrors.push(`Row ${rowNo}: ${label} '${raw}' has sub-cent precision.`);
+        return null;
+      }
+      return round2(n);
+    };
 
     // Skip header line (row 0)
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-
-      // Handle simple CSV splitting with comma
-      const parts = line.split(",").map((p) => p.trim().replace(/^["']|["']$/g, ""));
-      if (parts.length < 4) continue;
-
-      // Expected columns: Date (0), Description (1), Ref (2), Debit (3), Credit (4), Balance (5)
-      const dateStr = parts[0];
-      const desc = parts[1] || "Bank Transaction";
-      const ref = parts[2] || "";
-      const debitStr = parts[3] || "0";
-      const creditStr = parts[4] || "0";
-      const balStr = parts[5] || "";
-
-      const parsedDate = new Date(dateStr);
-      if (isNaN(parsedDate.getTime())) continue; // Skip invalid date row
-
-      const debit = parseFloat(debitStr.replace(/[^0-9.-]/g, "")) || 0;
-      const credit = parseFloat(creditStr.replace(/[^0-9.-]/g, "")) || 0;
-      const runningBalance = balStr ? parseFloat(balStr.replace(/[^0-9.-]/g, "")) : undefined;
-
+    for (let i = 1; i < rows.length; i++) {
+      const parts = rows[i];
+      const rowNo = i + 1;
+      if (parts.length < 4) {
+        rowErrors.push(`Row ${rowNo}: expected at least 4 columns (Date, Description, Ref, Debit, Credit, Balance).`);
+        continue;
+      }
+      const [dateStr, descRaw, ref, debitStr, creditStr, balStr] = parts;
+      const parsedDate = parseStatementDate(dateStr);
+      if (!parsedDate) {
+        rowErrors.push(`Row ${rowNo}: date '${dateStr}' is not a valid calendar date (use YYYY-MM-DD or DD/MM/YYYY).`);
+        continue;
+      }
+      const debit = parseAmount(debitStr, "Debit", rowNo);
+      const credit = parseAmount(creditStr || "0", "Credit", rowNo);
+      if (debit === null || credit === null) continue;
+      if (debit > 0 && credit > 0) {
+        rowErrors.push(`Row ${rowNo}: both Debit (${debit}) and Credit (${credit}) are filled. A statement line is either a deposit or a withdrawal.`);
+        continue;
+      }
+      if (debit === 0 && credit === 0) {
+        rowErrors.push(`Row ${rowNo}: both Debit and Credit are zero.`);
+        continue;
+      }
+      let runningBalance: number | undefined;
+      if (balStr && balStr.trim() !== "") {
+        const balText = balStr.trim();
+        const balNegative = /^\(.*\)$/.test(balText) || balText.startsWith("-");
+        const bal = Number(balText.replace(/[(),\s]/g, "").replace(/^(PKR|Rs\.?)/i, ""));
+        if (!Number.isFinite(bal)) {
+          rowErrors.push(`Row ${rowNo}: balance '${balStr}' is not a number.`);
+          continue;
+        }
+        runningBalance = round2(balNegative ? -bal : bal);
+      }
+      const description = (descRaw || "Bank Transaction").trim() || "Bank Transaction";
+      const referenceNumber = ref?.trim() || undefined;
+      // Dedupe identity: same account/date/description/ref/amounts/balance.
+      // The occurrence counter keeps legitimately identical lines WITHIN one
+      // file, while a re-import of the same file reproduces the same hashes.
+      const identity = [
+        account.id,
+        parsedDate.toISOString(),
+        description.toLowerCase(),
+        referenceNumber || "",
+        debit.toFixed(2),
+        credit.toFixed(2),
+        runningBalance === undefined ? "" : runningBalance.toFixed(2),
+      ].join("|");
+      const occ = occurrence.get(identity) || 0;
+      occurrence.set(identity, occ + 1);
+      const importHash = createHash("sha256").update(`${identity}|${occ}`).digest("hex");
       parsedRows.push({
         statementDate: parsedDate,
-        description: desc,
-        referenceNumber: ref || undefined,
-        debit: Math.abs(debit),
-        credit: Math.abs(credit),
-        runningBalance: isNaN(runningBalance || 0) ? undefined : runningBalance,
+        description,
+        referenceNumber,
+        debit,
+        credit,
+        runningBalance,
+        importHash,
       });
     }
 
     if (parsedRows.length === 0) {
-      throw new Error("No valid transaction rows could be parsed from the CSV file.");
+      throw new Error(
+        `No valid transaction rows could be parsed from the CSV file.${rowErrors.length ? ` ${rowErrors.slice(0, 5).join(" ")}` : ""}`
+      );
     }
 
-    // Insert statement lines
-    const createdLines = await Promise.all(
-      parsedRows.map((row) =>
-        prisma.bankStatementLine.create({
-          data: {
-            bankAccountId,
-            statementDate: row.statementDate,
-            description: row.description,
-            referenceNumber: row.referenceNumber || null,
-            debit: row.debit,
-            credit: row.credit,
-            runningBalance: row.runningBalance || null,
-            status: "unreconciled",
-            batchImportId,
-          },
-        })
-      )
-    );
+    const created = await prisma.$transaction(async (tx) => {
+      const result = await tx.bankStatementLine.createMany({
+        data: parsedRows.map((row) => ({
+          bankAccountId: account.id,
+          statementDate: row.statementDate,
+          description: row.description,
+          referenceNumber: row.referenceNumber || null,
+          debit: row.debit,
+          credit: row.credit,
+          runningBalance: row.runningBalance ?? null,
+          status: "unreconciled",
+          batchImportId,
+          importHash: row.importHash,
+        })),
+        skipDuplicates: true,
+      });
+      return result.count;
+    });
 
     return {
       success: true,
       batchImportId,
-      importedCount: createdLines.length,
-      lines: createdLines,
+      bankAccount: { id: account.id, code: account.code, name: account.name },
+      importedCount: created,
+      duplicatesSkipped: parsedRows.length - created,
+      rowErrors,
     };
   }
 
   /**
-   * Automatic Matching Engine:
-   * Compares un-reconciled BankStatementLines with Cashbook GL JournalLines for the target bank account.
-   * Matches when:
-   * 1. Amount matches exactly (Debit vs Debit, or Credit vs Credit).
-   * 2. Transaction date is within +/- 3 days window.
-   * 3. Reference number matches (if present in both).
+   * Automatic Matching Engine: amount + side + account must agree, date
+   * within +/- 3 days. A reference-number hit is a strong preference (the
+   * old check returned true either way); among amount candidates the
+   * reference match wins, then the closest date.
    */
   static async autoMatch(bankAccountId: string) {
-    // 1. Fetch un-reconciled bank statement lines
+    const account = await this.resolveBankAccount(bankAccountId);
+    const keys = this.accountKeys(account);
+
     const unreconciledStatementLines = await prisma.bankStatementLine.findMany({
-      where: {
-        bankAccountId,
-        status: "unreconciled",
-      },
-      orderBy: { statementDate: "asc" },
+      where: { bankAccountId: { in: keys }, status: "unreconciled" },
+      orderBy: [{ statementDate: "asc" }, { createdAt: "asc" }],
     });
 
-    // 2. Fetch target account details
-    let account = await prisma.account.findUnique({
-      where: { id: bankAccountId },
-    });
-    if (!account) {
-      account = await prisma.account.findUnique({
-        where: { code: bankAccountId },
-      });
-    }
-    if (!account) {
-      account = await AccountMappingService.resolveAccount({ transactionType: "bank_operating" });
-    }
-
-    // 3. Fetch all JournalLines for this account that are not yet matched
     const alreadyMatchedIds = (
       await prisma.bankStatementLine.findMany({
-        where: {
-          bankAccountId,
-          matchedJournalLineId: { not: null },
-        },
+        where: { matchedJournalLineId: { not: null } },
         select: { matchedJournalLineId: true },
       })
     )
@@ -139,13 +225,9 @@ export class BankReconciliationService {
       where: {
         accountId: account.id,
         id: { notIn: alreadyMatchedIds },
-        journalEntry: {
-          status: { in: ["posted", "reversal"] },
-        },
+        journalEntry: { status: { in: ["posted", "reversal"] } },
       },
-      include: {
-        journalEntry: true,
-      },
+      include: { journalEntry: true },
       orderBy: { journalEntry: { date: "asc" } },
     });
 
@@ -153,40 +235,33 @@ export class BankReconciliationService {
     const usedBookLineIds = new Set<string>();
 
     for (const stmtLine of unreconciledStatementLines) {
+      // Both-sides / zero legacy lines can never match cleanly.
+      if ((stmtLine.debit > 0) === (stmtLine.credit > 0)) continue;
       const stmtDate = new Date(stmtLine.statementDate).getTime();
+      const candidates = bookLines
+        .filter((b) => {
+          if (usedBookLineIds.has(b.id)) return false;
+          const isDebitMatch = stmtLine.debit > 0 && Math.abs(stmtLine.debit - b.debit) < 0.005 && b.credit === 0;
+          const isCreditMatch = stmtLine.credit > 0 && Math.abs(stmtLine.credit - b.credit) < 0.005 && b.debit === 0;
+          if (!isDebitMatch && !isCreditMatch) return false;
+          const diffDays = Math.abs(stmtDate - new Date(b.journalEntry.date).getTime()) / 86_400_000;
+          return diffDays <= 3;
+        })
+        .map((b) => {
+          const ref = stmtLine.referenceNumber?.trim();
+          const refHit =
+            !!ref &&
+            (b.journalEntry.memo.includes(ref) ||
+              (b.journalEntry.refId || "").includes(ref) ||
+              (b.journalEntry.voucherNumber || "") === ref);
+          const diffDays = Math.abs(stmtDate - new Date(b.journalEntry.date).getTime()) / 86_400_000;
+          return { b, refHit, diffDays };
+        })
+        .sort((x, y) => Number(y.refHit) - Number(x.refHit) || x.diffDays - y.diffDays);
 
-      // Find best candidate in book lines
-      const candidate = bookLines.find((b) => {
-        if (usedBookLineIds.has(b.id)) return false;
-
-        // In bank statement:
-        // Debit = Cash inflow (Customer payment deposited) -> matches Book Debit
-        // Credit = Cash outflow (Vendor check / bank fee) -> matches Book Credit
-        const isDebitMatch = stmtLine.debit > 0 && Math.abs(stmtLine.debit - b.debit) < 0.01;
-        const isCreditMatch = stmtLine.credit > 0 && Math.abs(stmtLine.credit - b.credit) < 0.01;
-
-        if (!isDebitMatch && !isCreditMatch) return false;
-
-        // Date window check (+/- 3 days)
-        const bookDate = new Date(b.journalEntry.date).getTime();
-        const diffDays = Math.abs(stmtDate - bookDate) / (1000 * 60 * 60 * 24);
-        if (diffDays > 3) return false;
-
-        // Optional Reference match: if reference number matches, strong match!
-        if (
-          stmtLine.referenceNumber &&
-          (b.journalEntry.memo.includes(stmtLine.referenceNumber) ||
-            b.journalEntry.refId?.includes(stmtLine.referenceNumber))
-        ) {
-          return true;
-        }
-
-        return true;
-      });
-
+      const candidate = candidates[0]?.b;
       if (candidate) {
         usedBookLineIds.add(candidate.id);
-
         await prisma.bankStatementLine.update({
           where: { id: stmtLine.id },
           data: {
@@ -196,7 +271,6 @@ export class BankReconciliationService {
             reconciledBy: "System Auto-Match",
           },
         });
-
         matchedCount++;
       }
     }
@@ -210,9 +284,53 @@ export class BankReconciliationService {
   }
 
   /**
-   * Manual matching of an un-reconciled statement line to a specific journal line.
+   * Manual matching: same account, same amount, same side, journal line
+   * not already matched, statement line still unreconciled. Anything else
+   * is rejected — reconciliation cannot be faked with an arbitrary pair.
    */
-  static async manualMatch(statementLineId: string, journalLineId: string, matchedBy: string) {
+  static async manualMatch(statementLineId: string, journalLineId: string, matchedBy: string, matchedByRole = "accountant") {
+    const stmt = await prisma.bankStatementLine.findUnique({ where: { id: statementLineId } });
+    if (!stmt) throw new Error("Statement line not found.");
+    if (stmt.status !== "unreconciled" || stmt.matchedJournalLineId) {
+      throw new Error("This statement line is already reconciled. Unmatch it first if it was matched in error.");
+    }
+    if ((stmt.debit > 0) === (stmt.credit > 0)) {
+      throw new Error("This statement line has both/neither debit and credit and cannot be matched. Correct the import first.");
+    }
+    const account = await this.resolveBankAccount(stmt.bankAccountId);
+
+    const journalLine = await prisma.journalLine.findUnique({
+      where: { id: journalLineId },
+      include: { journalEntry: true, account: true },
+    });
+    if (!journalLine) throw new Error("Journal line not found.");
+    if (journalLine.accountId !== account.id) {
+      throw new Error(
+        `Journal line is on account ${journalLine.account.code} (${journalLine.account.name}), but this statement is for ${account.code} (${account.name}). A statement line can only match a journal line on the same bank account.`
+      );
+    }
+    if (!["posted", "reversal"].includes(journalLine.journalEntry.status)) {
+      throw new Error(
+        `Journal entry is '${journalLine.journalEntry.status}'; only posted entries can be reconciled.`
+      );
+    }
+    const amountOk =
+      stmt.debit > 0
+        ? Math.abs(stmt.debit - journalLine.debit) < 0.005 && journalLine.credit === 0
+        : Math.abs(stmt.credit - journalLine.credit) < 0.005 && journalLine.debit === 0;
+    if (!amountOk) {
+      throw new Error(
+        `Amounts do not agree: statement line is ${stmt.debit > 0 ? `a deposit of PKR ${stmt.debit}` : `a withdrawal of PKR ${stmt.credit}`}, journal line is debit PKR ${journalLine.debit} / credit PKR ${journalLine.credit}. Match lines of the same amount and side, or post an adjusting journal first.`
+      );
+    }
+    const already = await prisma.bankStatementLine.findFirst({
+      where: { matchedJournalLineId: journalLineId, id: { not: statementLineId } },
+      select: { id: true },
+    });
+    if (already) {
+      throw new Error("This journal line is already matched to another statement line. Unmatch that line first.");
+    }
+
     const updated = await prisma.bankStatementLine.update({
       where: { id: statementLineId },
       data: {
@@ -228,19 +346,18 @@ export class BankReconciliationService {
         entity: "BankStatementLine",
         entityId: statementLineId,
         action: "RECONCILE",
-        afterValue: JSON.stringify({ journalLineId, matchedBy }),
+        afterValue: JSON.stringify({ journalLineId, matchedBy, accountCode: account.code }),
         userName: matchedBy,
-        userRole: "accountant",
+        userRole: matchedByRole,
       },
     });
 
     return updated;
   }
 
-  /**
-   * Un-match an existing reconciled statement line.
-   */
-  static async unmatch(statementLineId: string, unmatchedBy: string) {
+  static async unmatch(statementLineId: string, unmatchedBy: string, unmatchedByRole = "accountant") {
+    const stmt = await prisma.bankStatementLine.findUnique({ where: { id: statementLineId } });
+    if (!stmt) throw new Error("Statement line not found.");
     const updated = await prisma.bankStatementLine.update({
       where: { id: statementLineId },
       data: {
@@ -258,7 +375,7 @@ export class BankReconciliationService {
         action: "UNMATCH",
         afterValue: JSON.stringify({ status: "unreconciled", unmatchedBy }),
         userName: unmatchedBy,
-        userRole: "accountant",
+        userRole: unmatchedByRole,
       },
     });
 
@@ -266,96 +383,82 @@ export class BankReconciliationService {
   }
 
   /**
-   * Generate Bank Reconciliation Statement (BRS).
-   * Formula:
-   * Balance per Bank Statement
-   * + Deposits in Transit (Book receipts not yet in bank)
-   * - Unpresented Cheques (Book disbursements not yet cleared in bank)
-   * = Reconciled Book Balance
+   * Bank Reconciliation Statement (BRS).
+   * Balance per Bank Statement + Deposits in Transit - Unpresented Cheques
+   * = Reconciled Book Balance.
+   * Latest statement balance: newest statementDate, tie-broken by import
+   * order (createdAt/id) and ignoring lines without a running balance —
+   * the old date-only pick could land on a same-date null-balance line and
+   * report balancePerBank 0. Unmatched book lines exclude reversed
+   * originals; a reversal counts only when its original was matched (so a
+   * reversed-but-never-matched pair does not inflate both sides).
    */
   static async generateReconciliationStatement(bankAccountId: string) {
-    // 1. Account details
-    let account = await prisma.account.findUnique({
-      where: { id: bankAccountId },
-    });
-    if (!account) {
-      account = await prisma.account.findUnique({
-        where: { code: bankAccountId },
-      });
-    }
-    if (!account) {
-      account = await AccountMappingService.resolveAccount({ transactionType: "bank_operating" });
-    }
+    const account = await this.resolveBankAccount(bankAccountId);
+    const keys = this.accountKeys(account);
 
-    // 2. Latest Bank Statement Running Balance
     const latestStatementLine = await prisma.bankStatementLine.findFirst({
-      where: { bankAccountId },
-      orderBy: { statementDate: "desc" },
+      where: { bankAccountId: { in: keys }, runningBalance: { not: null } },
+      orderBy: [{ statementDate: "desc" }, { createdAt: "desc" }, { id: "desc" }],
     });
-
     const balancePerBank = latestStatementLine?.runningBalance ?? 0;
 
-    // 3. GL Book Balance from JournalLines
     const journalLines = await prisma.journalLine.findMany({
       where: {
         accountId: account.id,
         journalEntry: { status: { in: ["posted", "reversed", "reversal"] } },
       },
     });
+    const balancePerBooks = round2(journalLines.reduce((sum, l) => sum + (l.debit - l.credit), 0));
 
-    const balancePerBooks = Math.round(
-      journalLines.reduce((sum, l) => sum + (l.debit - l.credit), 0) * 100
-    ) / 100;
+    const matchedRows = await prisma.bankStatementLine.findMany({
+      where: { bankAccountId: { in: keys }, matchedJournalLineId: { not: null } },
+      select: { matchedJournalLineId: true },
+    });
+    const matchedLineIds = matchedRows.map((l) => l.matchedJournalLineId).filter(Boolean) as string[];
+    const matchedSet = new Set(matchedLineIds);
 
-    // 4. Find Unmatched Book Lines
-    const matchedLineIds = (
-      await prisma.bankStatementLine.findMany({
-        where: {
-          bankAccountId,
-          matchedJournalLineId: { not: null },
-        },
-        select: { matchedJournalLineId: true },
-      })
-    )
-      .map((l) => l.matchedJournalLineId)
-      .filter(Boolean) as string[];
-
-    const unmatchedBookLines = await prisma.journalLine.findMany({
+    const candidateBookLines = await prisma.journalLine.findMany({
       where: {
         accountId: account.id,
         id: { notIn: matchedLineIds },
         journalEntry: { status: { in: ["posted", "reversal"] } },
       },
       include: { journalEntry: true },
-      orderBy: { journalEntry: { date: "asc" } },
+      orderBy: [{ journalEntry: { date: "asc" } }, { id: "asc" }],
     });
 
-    // Deposits in transit: book debit (receipts) not yet cleared in bank
+    // A reversal line is a timing difference only if the original line it
+    // reverses was already matched to the statement; otherwise original +
+    // reversal cancel inside the books and neither belongs in the BRS.
+    const reversalOriginalIds = candidateBookLines
+      .filter((l) => l.journalEntry.status === "reversal" && l.journalEntry.reversalOfId)
+      .map((l) => l.journalEntry.reversalOfId as string);
+    const originalLines = reversalOriginalIds.length
+      ? await prisma.journalLine.findMany({
+          where: { journalEntryId: { in: reversalOriginalIds }, accountId: account.id },
+          select: { id: true, journalEntryId: true },
+        })
+      : [];
+    const matchedOriginalEntries = new Set(
+      originalLines.filter((l) => matchedSet.has(l.id)).map((l) => l.journalEntryId)
+    );
+    const unmatchedBookLines = candidateBookLines.filter(
+      (l) =>
+        l.journalEntry.status === "posted" ||
+        (l.journalEntry.reversalOfId && matchedOriginalEntries.has(l.journalEntry.reversalOfId))
+    );
+
     const depositsInTransitLines = unmatchedBookLines.filter((l) => l.debit > 0);
-    const depositsInTransit = Math.round(
-      depositsInTransitLines.reduce((sum, l) => sum + l.debit, 0) * 100
-    ) / 100;
-
-    // Unpresented cheques: book credit (payments) not yet cleared in bank
+    const depositsInTransit = round2(depositsInTransitLines.reduce((sum, l) => sum + l.debit, 0));
     const unpresentedChequesLines = unmatchedBookLines.filter((l) => l.credit > 0);
-    const unpresentedCheques = Math.round(
-      unpresentedChequesLines.reduce((sum, l) => sum + l.credit, 0) * 100
-    ) / 100;
-
-    // Adjusted Bank Balance
-    const adjustedBankBalance = Math.round(
-      (balancePerBank + depositsInTransit - unpresentedCheques) * 100
-    ) / 100;
-
-    const discrepancy = Math.round((adjustedBankBalance - balancePerBooks) * 100) / 100;
+    const unpresentedCheques = round2(unpresentedChequesLines.reduce((sum, l) => sum + l.credit, 0));
+    const adjustedBankBalance = round2(balancePerBank + depositsInTransit - unpresentedCheques);
+    const discrepancy = round2(adjustedBankBalance - balancePerBooks);
 
     return {
       success: true,
-      bankAccount: {
-        id: account.id,
-        code: account.code,
-        name: account.name,
-      },
+      bankAccount: { id: account.id, code: account.code, name: account.name },
       asOfDate: new Date(),
       statement: {
         balancePerBank,
@@ -366,7 +469,7 @@ export class BankReconciliationService {
         adjustedBankBalance,
         balancePerBooks,
         discrepancy,
-        isReconciled: Math.abs(discrepancy) <= 0.01,
+        isReconciled: discrepancy === 0,
       },
       unmatchedDeposits: depositsInTransitLines.map((l) => ({
         id: l.id,
@@ -374,6 +477,7 @@ export class BankReconciliationService {
         memo: l.journalEntry.memo,
         refType: l.journalEntry.refType,
         refId: l.journalEntry.refId,
+        voucherNumber: l.journalEntry.voucherNumber,
         amount: l.debit,
       })),
       unmatchedPayments: unpresentedChequesLines.map((l) => ({
@@ -382,6 +486,7 @@ export class BankReconciliationService {
         memo: l.journalEntry.memo,
         refType: l.journalEntry.refType,
         refId: l.journalEntry.refId,
+        voucherNumber: l.journalEntry.voucherNumber,
         amount: l.credit,
       })),
     };

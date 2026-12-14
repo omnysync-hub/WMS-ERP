@@ -1,7 +1,28 @@
 import { prisma } from "@/lib/prisma";
 import type { Prisma } from "@prisma/client";
 import { currentAccountCode } from "@/lib/constants/chartOfAccountsHierarchy";
-import { pktTodayStart } from "@/lib/pktTime";
+import { pktParts, pktTodayStart } from "@/lib/pktTime";
+import { MAX_VOUCHER_AMOUNT } from "@/lib/voucherValidation";
+import { generateVoucherNumber, type VoucherPrefix } from "@/lib/sequenceUtils";
+
+/** General-voucher series by refType (QA vouchers D3). Naming decision:
+ *  cash/bank receipts share CRV and cash/bank payments share CPV (the money
+ *  account on the voucher says which); vendor payments keep the existing
+ *  SPAY series; transfers CV; reversals RV; manual journals JV. System
+ *  postings (job revenue, payroll, GRN...) get no voucher number. */
+const VOUCHER_PREFIX_BY_REF_TYPE: Record<string, VoucherPrefix> = {
+  manual_journal: "JV",
+  cashbook_receipt: "CRV",
+  customer_payment: "CRV",
+  customer_advance: "CRV",
+  cashbook_payment: "CPV",
+  expense_voucher: "CPV",
+  tech_advance: "CPV",
+  commission_payment: "CPV",
+  cashbook_transfer: "CV",
+  vendor_payment_wht: "SPAY",
+  reversal: "RV",
+};
 
 /** Prisma client or interactive-transaction client. */
 export type DbClient = Prisma.TransactionClient | typeof prisma;
@@ -42,6 +63,10 @@ export interface PostEntryParams {
    * unique-constraint error instead of double-posting. Use e.g. `expense_clear:<claimId>`.
    */
   idempotencyKey?: string | null;
+  /** Real role of the actor, for the audit trail (was hardcoded "accountant"). */
+  actorRole?: string;
+  /** Explicit voucher series override; default derives from refType. */
+  voucherPrefix?: VoucherPrefix | null;
   /** When provided, the entry is written inside the caller's interactive transaction. */
   tx?: Prisma.TransactionClient;
 }
@@ -49,6 +74,7 @@ export interface PostEntryParams {
 export interface ReverseEntryParams {
   journalEntryId: string;
   reversedBy: string;
+  reversedByRole?: string;
   reason: string;
   /** When provided, the reversal is written inside the caller's interactive transaction. */
   tx?: Prisma.TransactionClient;
@@ -75,6 +101,8 @@ export class AccountsPostingService {
       bypassBalanceCheck = false,
       lines,
       idempotencyKey,
+      actorRole,
+      voucherPrefix,
       tx: outerTx,
     } = params;
     const db: DbClient = outerTx ?? prisma;
@@ -91,6 +119,18 @@ export class AccountsPostingService {
       }
       if (line.debit < 0 || line.credit < 0) {
         throw new Error("Posting rejected: Debit and Credit amounts cannot be negative.");
+      }
+      // Sub-cent amounts are rejected explicitly, never silently rounded:
+      // 10.005 used to store 10.01 and Dr 10.001 vs Cr 10.004 "balanced"
+      // at 10.00 (QA vouchers 1.2). Callers that compute splits must round
+      // to the paisa themselves (all internal services already do).
+      if (
+        Math.abs(line.debit * 100 - Math.round(line.debit * 100)) > 1e-6 ||
+        Math.abs(line.credit * 100 - Math.round(line.credit * 100)) > 1e-6
+      ) {
+        throw new Error(
+          "Posting rejected: amounts must be exact to the paisa (two decimal places); sub-cent amounts are not rounded."
+        );
       }
       const debitCents = Math.round(line.debit * 100);
       const creditCents = Math.round(line.credit * 100);
@@ -113,6 +153,19 @@ export class AccountsPostingService {
 
     const roundedDebit = totalDebitCents / 100;
     const roundedCredit = totalCreditCents / 100;
+
+    // Sane cap (QA accounts-gl D5): a PKR 1e12 manual journal posted by one
+    // accountant, and Float money loses paisa long before that. Opening
+    // balances and year-end close are system postings and exempt.
+    if (
+      refType !== "opening_balance" &&
+      refType !== "year_end_close" &&
+      totalDebitCents > MAX_VOUCHER_AMOUNT * 100
+    ) {
+      throw new Error(
+        `Posting rejected: voucher total PKR ${(totalDebitCents / 100).toLocaleString()} exceeds the maximum single-voucher amount of PKR ${MAX_VOUCHER_AMOUNT.toLocaleString()}. Split the voucher or ask an administrator to review it.`
+      );
+    }
 
     if (totalDebitCents !== totalCreditCents) {
       throw new Error(
@@ -138,13 +191,7 @@ export class AccountsPostingService {
       // an unordered findFirst could return the CLOSED duplicate and reject
       // a valid posting (a way Journal Vouchers "would not add"). The
       // latest-starting period is the most specific match and wins.
-      const activePeriod = await db.fiscalPeriod.findFirst({
-        where: {
-          startDate: { lte: date },
-          endDate: { gte: date },
-        },
-        orderBy: { startDate: "desc" },
-      });
+      const activePeriod = await AccountsPostingService.findPeriodForDate(db, date);
 
       if (activePeriod) {
         if (activePeriod.status === "closed" || activePeriod.status === "locked") {
@@ -220,8 +267,11 @@ export class AccountsPostingService {
 
     // 4. Atomically write journal entry and lines (Append-only)
     const write = async (tx: Prisma.TransactionClient) => {
+      const prefix = voucherPrefix === undefined ? VOUCHER_PREFIX_BY_REF_TYPE[refType] : voucherPrefix;
+      const voucherNumber = prefix ? await generateVoucherNumber(prefix, tx, date) : null;
       const entry = await tx.journalEntry.create({
         data: {
+          voucherNumber,
           date,
           memo,
           refType,
@@ -267,7 +317,7 @@ export class AccountsPostingService {
             status,
           }),
           userName: postedBy,
-          userRole: "accountant",
+          userRole: actorRole || "accountant",
         },
       });
 
@@ -297,7 +347,7 @@ export class AccountsPostingService {
    * Instead, an exact equal-and-opposite entry is generated referencing the original.
    */
   static async reverseEntry(params: ReverseEntryParams) {
-    const { journalEntryId, reversedBy, reason, tx: outerTx } = params;
+    const { journalEntryId, reversedBy, reversedByRole, reason, tx: outerTx } = params;
     const db: DbClient = outerTx ?? prisma;
 
     const originalEntry = await db.journalEntry.findUnique({
@@ -335,13 +385,7 @@ export class AccountsPostingService {
     // pick is deterministic — latest start wins, exactly as in post(); the
     // unordered findFirst here could pick a closed overlapping duplicate.
     const today = pktTodayStart();
-    const activePeriod = await db.fiscalPeriod.findFirst({
-      where: {
-        startDate: { lte: today },
-        endDate: { gte: today },
-      },
-      orderBy: { startDate: "desc" },
-    });
+    const activePeriod = await AccountsPostingService.findPeriodForDate(db, today);
 
     if (activePeriod && (activePeriod.status === "closed" || activePeriod.status === "locked")) {
       throw new Error(
@@ -362,6 +406,7 @@ export class AccountsPostingService {
       // 1. Create reversal journal voucher
       const reversalEntry = await tx.journalEntry.create({
         data: {
+          voucherNumber: await generateVoucherNumber("RV", tx, today),
           date: today,
           memo: `[REVERSAL] ${originalEntry.memo} (Reason: ${reason})`,
           refType: "reversal",
@@ -422,7 +467,7 @@ export class AccountsPostingService {
             reason,
           }),
           userName: reversedBy,
-          userRole: "accountant",
+          userRole: reversedByRole || "accountant",
         },
       });
 
@@ -434,7 +479,7 @@ export class AccountsPostingService {
   /** Mirror sub-ledger rows and update the source document when a journal entry is reversed. */
   private static async reverseDocumentEffects(
     tx: Prisma.TransactionClient,
-    original: { id: string; refType: string; refId: string | null },
+    original: { id: string; refType: string; refId: string | null; createdAt?: Date; lines?: { debit: number; credit: number }[] },
     reversalId: string,
     reason: string,
     when: Date
@@ -548,6 +593,83 @@ export class AccountsPostingService {
       let bal = 0;
       for (const row of rows) { bal = round(bal + row.credit - row.debit); await tx.vendorLedgerEntry.update({ where: { id: row.id }, data: { runningBalance: bal } }); }
     }
+
+    // Technician sub-ledger (QA vouchers D5): reversing a tech advance /
+    // technician expense voucher used to leave TechnicianLedger untouched,
+    // so the technician hisaab stayed overstated forever. Mirror every row
+    // the original entry created (linked by journalEntryId); legacy rows
+    // without the link are matched conservatively — same technician (tech
+    // advance refId), same amount, created within 5 minutes of the journal,
+    // and only when exactly one candidate exists.
+    let techRows = await tx.technicianLedgerEntry.findMany({
+      where: { journalEntryId: original.id },
+    });
+    if (techRows.length === 0 && (original.refType === "tech_advance" || original.refType === "expense_voucher")) {
+      const total = round((original.lines || []).reduce((sum, l) => sum + (l.debit || 0), 0));
+      if (total > 0 && original.createdAt) {
+        const from = new Date(original.createdAt.getTime() - 5 * 60_000);
+        const to = new Date(original.createdAt.getTime() + 5 * 60_000);
+        const candidates = await tx.technicianLedgerEntry.findMany({
+          where: {
+            type: original.refType === "tech_advance" ? "advance" : "expense_paid",
+            amount: total,
+            journalEntryId: null,
+            createdAt: { gte: from, lte: to },
+            ...(original.refType === "tech_advance" && original.refId
+              ? { technicianId: original.refId }
+              : {}),
+          },
+        });
+        if (candidates.length === 1) techRows = candidates;
+      }
+    }
+    const MIRROR_TYPE: Record<string, string> = {
+      advance: "advance_recovered",
+      hisaab_given: "hisaab_received",
+      expense_paid: "expense_owed",
+      expense_owed: "expense_paid",
+      hisaab_received: "hisaab_given",
+      advance_recovered: "advance",
+    };
+    for (const r of techRows) {
+      const mirrorType = MIRROR_TYPE[r.type];
+      if (!mirrorType) continue;
+      await tx.technicianLedgerEntry.create({
+        data: {
+          technicianId: r.technicianId,
+          type: mirrorType,
+          amount: r.amount,
+          refJobId: r.refJobId,
+          journalEntryId: reversalId,
+          notes: `${note} (mirrors ${r.type} ${r.id})`.slice(0, 250),
+        },
+      });
+    }
+  }
+
+  /**
+   * Fiscal period covering an instant, matched by PAKISTAN calendar month.
+   * Period bounds in the DB may be PKT month bounds (current seeding) or
+   * naive UTC month bounds (legacy seeding): a JV dated the 1st (PKT
+   * midnight = previous day 19:00Z) fell into the PREVIOUS month's period
+   * under instant comparison, 2026-07-01 found no period, and 2027-07-01
+   * landed in June (QA vouchers D1). Matching the PKT year/month of the
+   * entry date against the PKT year/month of each period's startDate is
+   * correct under both seedings. Latest start wins among duplicates.
+   */
+  static async findPeriodForDate(db: DbClient, date: Date) {
+    const { year, month } = pktParts(date);
+    const periods = await db.fiscalPeriod.findMany({ orderBy: { startDate: "desc" } });
+    const byMonth = periods.find((p) => {
+      const start = pktParts(p.startDate);
+      return start.year === year && start.month === month;
+    });
+    if (byMonth) return byMonth;
+    // Non-monthly/custom periods: fall back to instant containment.
+    return (
+      periods.find((p) => p.startDate.getTime() <= date.getTime() && p.endDate.getTime() >= date.getTime()) ||
+      null
+    );
   }
 
   /**

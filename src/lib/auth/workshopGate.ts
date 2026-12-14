@@ -37,7 +37,10 @@ const ROLE_RANK: Record<WorkshopRole, number> = {
 export function workshopRoleFor(role: string | undefined, designation?: string | null): WorkshopRole {
   const r = (role || "").toLowerCase();
   const d = (designation || "").toLowerCase();
-  if (r === "admin" || d.includes("manager")) return "manager";
+  // QA 2026-12-14 (P2): an ERP "manager" login computed to workshop
+  // "mechanic" (only admin/designation counted), so the manager could
+  // not create a workshop job despite the spec's supervisor/manager gate.
+  if (r === "admin" || r === "manager" || d.includes("manager")) return "manager";
   if (d.includes("supervisor")) return "supervisor";
   if (r === "storekeeper" || d.includes("store")) return "storekeeper";
   return "mechanic";
@@ -159,13 +162,26 @@ export async function workshopParticipantGate(actor: ErpActor): Promise<NextResp
 }
 
 /**
- * Gate the workshop reports endpoint: ERP admin / manager, or any actor
- * holding the jobs.reports permission.
+ * Gate the workshop reports endpoint (and meter-reading review, which
+ * shares it): ERP admin / manager / auditor, or a workshop participant
+ * holding jobs.reports. QA 2026-12-14 (P3): jobs.reports alone let
+ * cashier/accountant/call_center — who hold it for JOB reports — read
+ * workshop job-costing/material-flow reports and correct odometer
+ * readings that drive petrol expenses. Participant roles are the
+ * workshop module's own audience (dispatcher retains access;
+ * supervisor/technician pass if jobs.reports is granted, per spec
+ * interpretation #13).
  */
 export function workshopReportsGate(actor: ErpActor): NextResponse | null {
   const erpRole = (actor?.role || "").toLowerCase();
-  if (erpRole === "admin" || erpRole === "manager" || actorHasPermission(actor, "jobs.reports")) {
+  if (
+    erpRole === "admin" ||
+    erpRole === "manager" ||
+    erpRole === "auditor" ||
+    (actorHasPermission(actor, "jobs.reports") &&
+      WORKSHOP_PARTICIPANT_ERP_ROLES.includes(erpRole))
+  ) {
     return null;
   }
-  return denied(actor, "role admin or manager, or the jobs.reports permission");
+  return denied(actor, "role admin, manager or auditor, or a workshop participant role with the jobs.reports permission");
 }

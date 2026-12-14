@@ -26,11 +26,33 @@ export function pktEndOfDay(year: number, month: number, day: number) {
   return new Date(Date.UTC(year, month, day + 1) - PKT_OFFSET_MS - 1);
 }
 
-/** Parse "YYYY-MM-DD" (or any date string) as a PKT calendar day. Returns null if invalid. */
+/** True when y/m/d is a real calendar day (month 0-based). Rejects rollovers
+ *  such as 2026-02-30, 2026-13-01 and 2026-12-32, which Date.UTC would
+ *  silently roll into the next month (QA 2026-12-14, vouchers D1). */
+export function isValidCalendarDay(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 0 || month > 11 || day < 1 || day > 31) return false;
+  const d = new Date(Date.UTC(year, month, day));
+  return d.getUTCFullYear() === year && d.getUTCMonth() === month && d.getUTCDate() === day;
+}
+
+/**
+ * Parse a date string as a PKT calendar day. Returns null if invalid.
+ * "YYYY-MM-DD" (optionally followed by a time part) is validated as a real
+ * calendar day — no rollover. Other shapes fall back to Date parsing, but a
+ * leading YYYY-MM-DD component is still calendar-validated first.
+ */
 export function pktDayFromString(value: string) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value || "");
-  if (m) return { year: Number(m[1]), month: Number(m[2]) - 1, day: Number(m[3]) };
-  const d = new Date(value);
+  const text = String(value || "").trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ].*)?$/.exec(text);
+  if (m) {
+    const year = Number(m[1]);
+    const month = Number(m[2]) - 1;
+    const day = Number(m[3]);
+    return isValidCalendarDay(year, month, day) ? { year, month, day } : null;
+  }
+  if (/^\d{4}-\d{2}-\d{2}/.test(text)) return null;
+  const d = new Date(text);
   return Number.isNaN(d.getTime()) ? null : pktParts(d);
 }
 
@@ -56,6 +78,14 @@ export function pktDateString(date: Date = new Date()): string {
 export function pktDateTimeLocalToInstant(value: string): Date {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(value || "");
   if (!m) return new Date(value);
+  if (
+    !isValidCalendarDay(Number(m[1]), Number(m[2]) - 1, Number(m[3])) ||
+    Number(m[4]) > 23 ||
+    Number(m[5]) > 59 ||
+    Number(m[6] || 0) > 59
+  ) {
+    return new Date(NaN);
+  }
   return new Date(
     Date.UTC(
       Number(m[1]),

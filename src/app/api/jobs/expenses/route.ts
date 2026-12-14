@@ -326,7 +326,7 @@ export async function GET(req: NextRequest) {
         job: {
           include: {
             customer: true,
-            assignedTechnician: true,
+            assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } },
           },
         },
       },

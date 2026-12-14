@@ -11,6 +11,7 @@ import FixedAssetsTab from "@/components/accounts/FixedAssetsTab";
 import SubLedgerReconciliationTab from "@/components/accounts/SubLedgerReconciliationTab";
 import FocPaymentsTab from "@/components/accounts/FocPaymentsTab";
 import ReturnsTab from "@/components/accounts/ReturnsTab";
+import TemporaryVouchersTab from "@/components/accounts/TemporaryVouchersTab";
 import ReverseJournalEntryModal from "@/components/accounts/ReverseJournalEntryModal";
 import CoaManagerModal from "@/components/accounts/CoaManagerModal";
 import SideDrawer from "@/components/ui/SideDrawer";
@@ -121,6 +122,7 @@ export default function AccountsPage() {
     | "subledgers"
     | "foc"
     | "returns"
+    | "vouchers"
   >("ledgers");
   const activeTabHiddenForAccountant =
     activeRole === "accountant" && ACCOUNTANT_HIDDEN_TABS.includes(activeTab);
@@ -146,6 +148,7 @@ export default function AccountsPage() {
             "subledgers",
             "foc",
             "returns",
+            "vouchers",
           ].includes(tab)
         ) {
           setActiveTab(tab as any);
@@ -2884,6 +2887,7 @@ export default function AccountsPage() {
       {activeTab === "subledgers" && <SubLedgerReconciliationTab />}
       {activeTab === "foc" && <FocPaymentsTab />}
       {activeTab === "returns" && <ReturnsTab />}
+      {activeTab === "vouchers" && <TemporaryVouchersTab />}
 
       {/* ========================================================================= */}
       {/* DRAWER 1: CUSTOMER STATEMENT OF ACCOUNT */}

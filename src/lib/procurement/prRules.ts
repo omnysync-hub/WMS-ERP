@@ -152,8 +152,14 @@ export function validatePrAttachments(attachments: PrAttachment[]): string | nul
     if (!(PR_ATTACHMENT_TYPES as readonly string[]).includes(a.type)) {
       return `Attachment '${a.name}' must be a JPG, PNG, WebP, or PDF file.`;
     }
-    if (!DATA_URL_PATTERN.test(a.dataUrl || "")) {
+    const dataUrlMatch = DATA_URL_PATTERN.exec(a.dataUrl || "");
+    if (!dataUrlMatch) {
       return `Attachment '${a.name}' is not a valid uploaded file.`;
+    }
+    // Declared type must match the actual payload MIME (a PNG label on a PDF
+    // payload would mislead reviewers and downstream viewers).
+    if (dataUrlMatch[1] !== a.type) {
+      return `Attachment '${a.name}' type does not match its file content.`;
     }
     if (a.dataUrl.length > PR_ATTACHMENT_MAX_DATA_URL_LENGTH) {
       return `Attachment '${a.name}' is too large (max about 1.5 MB per file).`;

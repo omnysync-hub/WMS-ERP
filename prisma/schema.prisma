@@ -92,8 +92,17 @@ model JournalEntry {
   fiscalPeriodId   String?
   /// Optional business idempotency key (e.g. "expense_clear:<claimId>"). Unique when set; NULL for legacy rows.
   idempotencyKey   String?       @unique
+  /// Sequential general-voucher number (JV-/CRV-/CPV-/CV-/RV-/SPAY-YYYY-NNNN,
+  /// PKT year), assigned atomically at posting for general vouchers.
+  /// NULL for system postings and legacy rows. Additive 2026-12-14.
+  voucherNumber    String?       @unique
   lines            JournalLine[]
   createdAt        DateTime      @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([date(sort: Desc)], map: "idx_journalentry_date")
 }
 
 model JournalLine {
@@ -108,6 +117,12 @@ model JournalLine {
   partyId        String?
 
   @@index([partyType, partyId])
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([accountId], map: "idx_journalline_account")
+  @@index([journalEntryId], map: "idx_journalline_entry")
 }
 
 model Invoice {
@@ -133,6 +148,13 @@ model Invoice {
   /// Per-rate tax lines when services and goods are taxed separately
   /// ([{part, code, name, ratePercent, accountRole, base, tax}]); null = one rate (taxCode / taxRate).
   taxBreakdown   Json?
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([createdAt(sort: Desc)], map: "idx_invoice_created")
+  @@index([jobId], map: "idx_invoice_job")
+  @@index([status, createdAt], map: "idx_invoice_status_created")
 }
 
 model Quotation {
@@ -166,6 +188,11 @@ model Customer {
   taxExempt             Boolean               @default(false)
   ntnNumber             String?
   strnNumber            String?
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([createdAt(sort: Desc)], map: "idx_customer_created_at")
 }
 
 model CareOfParty {
@@ -242,6 +269,16 @@ model Job {
   assignments           JobAssignment[]
   discountRequests      JobDiscountRequest[]
   rateChangeRequests    JobRateChangeRequest[]
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([status, createdAt(sort: Desc)], map: "idx_job_status_created")
+  @@index([createdAt(sort: Desc)], map: "idx_job_created_at")
+  @@index([customerId], map: "idx_job_customer")
+  @@index([assignedTechnicianId], map: "idx_job_assigned_technician")
+  @@index([careOfPartyId], map: "idx_job_care_of_party")
+  @@index([parentJobId], map: "idx_job_parent")
 }
 
 /// Technician (mobile) discount request -> manager/accountant approval (jobs.approve_discount).
@@ -279,6 +316,11 @@ model JobItem {
   unitRate        Float
 
   rateChangeRequests JobRateChangeRequest[]
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([jobId], map: "idx_jobitem_job")
 }
 
 /// Technician-proposed rate change for one job service line (FIX-ALL #8,
@@ -320,6 +362,11 @@ model JobStatusHistory {
   changedBy  String
   changedAt  DateTime @default(now())
   metaJson   String? // JSON string
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([jobId, changedAt(sort: Desc)], map: "idx_jobstatushistory_job_changed")
 }
 
 model JobAssignment {
@@ -351,6 +398,12 @@ model InventoryRequest {
   qtyIssued    Float    @default(0)
   status       String   @default("pending") // pending, partially_issued, issued, rejected
   createdAt    DateTime @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([jobId], map: "idx_invreq_job")
+  @@index([status, createdAt(sort: Desc)], map: "idx_invreq_status_created")
 }
 
 model StockReturn {
@@ -365,6 +418,11 @@ model StockReturn {
   acknowledgedBy String?
   acknowledgedAt DateTime?
   createdAt      DateTime  @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([jobId], map: "idx_stockreturn_job")
 }
 
 model JobExpenseClaim {
@@ -426,6 +484,12 @@ model JobExpenseClaim {
   @@index([allocationGroupId])
   @@index([technicianId, createdAt])
   @@index([sourceKey])
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([jobId], map: "idx_claim_job")
+  @@index([status, createdAt], map: "idx_claim_status_created")
 }
 
 /// One instalment paid against a JobExpenseClaim (OBS-1 partial payments,
@@ -475,6 +539,11 @@ model HisaabSettlement {
   /// superseded = duplicate field report folded into another settlement (excluded from totals)
   status                     String    @default("posted")
   claimPayments              JobExpenseClaimPayment[]
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([jobId], map: "idx_hisaab_job")
 }
 
 // ==========================================
@@ -484,11 +553,20 @@ model HisaabSettlement {
 model TechnicianLedgerEntry {
   id           String   @id @default(uuid())
   technicianId String
-  type         String // advance, hisaab_given, expense_owed, expense_paid
+  type         String // advance, hisaab_given, expense_owed, expense_paid, advance_recovered
   amount       Float
   refJobId     String?
   notes        String?
+  /// Journal entry that created this row (general vouchers), so a reversal
+  /// can mirror exactly this row. NULL for legacy rows. Additive 2026-12-14.
+  journalEntryId String?
   createdAt    DateTime @default(now())
+
+  @@index([journalEntryId])
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([technicianId, createdAt], map: "idx_techledger_technician_created")
 }
 
 // ==========================================
@@ -527,6 +605,11 @@ model StockLedger {
   refId     String?
   notes     String?
   createdAt DateTime @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([productId, direction], map: "idx_stockledger_product_direction")
 }
 
 /// Branch stock transfer with a RECEIVING leg (FIX-ALL #2, 2026-12-01).
@@ -616,6 +699,11 @@ model PurchaseRequisition {
   rfqLinks        RfqRequisitionLink[]
   createdAt       DateTime                  @default(now())
   updatedAt       DateTime                  @default(now()) @updatedAt
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([status], map: "idx_pr_status")
 }
 
 model PurchaseRequisitionItem {
@@ -631,6 +719,11 @@ model PurchaseRequisitionItem {
   estimatedPrice    Float               @default(0)
   convertedQuantity Float               @default(0)
   boqItemId         String?
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([prId], map: "idx_pritem_pr")
 }
 
 model RequestForQuotation {
@@ -737,6 +830,13 @@ model PurchaseOrder {
   supplierInvoices     SupplierInvoice[]
   createdAt            DateTime             @default(now())
   updatedAt            DateTime             @default(now()) @updatedAt
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([status], map: "idx_po_status")
+  @@index([prId], map: "idx_po_pr")
+  @@index([vendorId], map: "idx_po_vendor")
 }
 
 model PurchaseOrderItem {
@@ -759,6 +859,12 @@ model PurchaseOrderItem {
   quantityInvoiced Float                 @default(0)
   grnItems         GoodsReceiptItem[]
   invoiceItems     SupplierInvoiceItem[]
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([poId], map: "idx_poitem_po")
+  @@index([productId], map: "idx_poitem_product")
 }
 
 model GoodsReceipt {
@@ -777,6 +883,11 @@ model GoodsReceipt {
   items               GoodsReceiptItem[]
   supplierInvoices    SupplierInvoice[]
   createdAt           DateTime           @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([poId], map: "idx_grn_po")
 }
 
 model GoodsReceiptItem {
@@ -837,6 +948,12 @@ model SupplierInvoice {
   items             SupplierInvoiceItem[]
   payments          SupplierPayment[]
   createdAt         DateTime              @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([poId], map: "idx_supplierinvoice_po")
+  @@index([vendorId], map: "idx_supplierinvoice_vendor")
 }
 
 model SupplierInvoiceItem {
@@ -998,6 +1115,11 @@ model CustomerLedgerEntry {
   isFullyCleared Boolean   @default(false)
   notes          String?
   createdAt      DateTime  @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([customerId], map: "idx_customerledger_customer")
 }
 
 model VendorLedgerEntry {
@@ -1031,11 +1153,19 @@ model BankStatementLine {
   credit               Float     @default(0) // Withdrawals from bank (Payments)
   runningBalance       Float?
   status               String    @default("unreconciled") // unreconciled, matched, manually_reconciled, unpresented
-  matchedJournalLineId String?
+  /// A journal line may be reconciled to at most ONE statement line.
+  matchedJournalLineId String?   @unique
   reconciledAt         DateTime?
   reconciledBy         String?
   batchImportId        String?
+  /// Content hash of the imported row (account+date+description+ref+amounts
+  /// +occurrence within file) so re-importing the same statement file is a
+  /// no-op instead of duplicating every line. Additive 2026-12-14.
+  importHash           String?
   createdAt            DateTime  @default(now())
+
+  @@unique([bankAccountId, importHash])
+  @@index([bankAccountId, status])
 }
 
 model FixedAsset {
@@ -1314,6 +1444,11 @@ model Employee {
   workshopJobCards       WorkshopJobCard[]
   bikeMeterReadings      BikeMeterReading[]
   createdAt              DateTime                     @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([role, active], map: "idx_employee_role_active")
 }
 
 model GeofenceZone {
@@ -1375,6 +1510,12 @@ model AttendanceLog {
   correctionRequests  AttendanceCorrectionRequest[] @relation("CorrectionOriginalLog")
   correctionOfRequest AttendanceCorrectionRequest?  @relation("CorrectionCreatedLog", fields: [correctionOfRequestId], references: [id])
   correctionOfRequestId String? @unique
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([employeeId, timestamp(sort: Desc)], map: "idx_attendance_emp_ts")
+  @@index([timestamp], map: "idx_attendance_timestamp")
 }
 
 // Attendance correction requests (2026-12-01, B3): an employee asks HR to
@@ -1433,6 +1574,11 @@ model DevicePunch {
   @@index([punchTime])
   @@index([employeeId, punchTime])
   @@index([empCode])
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([importedAt(sort: Desc)], map: "idx_devicepunch_imported_at")
 }
 
 // One-time HR mapping between a ZKBio emp_code and an ERP employee.
@@ -1465,6 +1611,12 @@ model EmployeeAdvance {
   approvedBy String
   notes      String?
   createdAt  DateTime @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([employeeId], map: "idx_advance_employee")
+  @@index([status], map: "idx_advance_status")
 }
 
 /// Staff fine (client ask 2026-12-10): a fixed PKR amount HR records
@@ -1552,6 +1704,12 @@ model Payslip {
   settledClaimIds   String[]   @default([]) // carried-forward JobExpenseClaim ids included in this payslip
   status            String     @default("generated") // generated, paid
   createdAt         DateTime   @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([employeeId], map: "idx_payslip_employee")
+  @@index([payrollRunId], map: "idx_payslip_run")
 }
 
 // ==========================================
@@ -1596,6 +1754,11 @@ model Project {
   expenses         ProjectExpense[]
   deliveryOrders   ProjectDeliveryOrder[]
   createdAt        DateTime           @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([customerId], map: "idx_project_customer")
 }
 
 model ProjectTeamMember {
@@ -1747,6 +1910,12 @@ model FeedbackCall {
   rating       Int?
   followUpDate DateTime?
   createdAt    DateTime  @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([jobId], map: "idx_feedback_job")
+  @@index([calledAt(sort: Desc)], map: "idx_feedback_called")
 }
 
 // ==========================================
@@ -1874,6 +2043,11 @@ model LeaveBalance {
   accrued     Float     @default(0)
   taken       Float     @default(0)
   balance     Float     @default(0) // accrued - taken
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([employeeId], map: "idx_leavebalance_employee")
 }
 
 model LeaveRequest {
@@ -2047,6 +2221,11 @@ model DevicePushToken {
   lastActiveAt DateTime @default(now())
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([employeeId], map: "idx_pushtoken_employee")
 }
 
 model MobileAppRequest {
@@ -2069,6 +2248,12 @@ model MobileAppRequest {
   readAt             DateTime?
   respondedAt        DateTime?
   createdAt          DateTime  @default(now())
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([recipientId, createdAt(sort: Desc)], map: "idx_apprequest_recipient_created")
+  @@index([recipientId, actionStatus], map: "idx_apprequest_recipient_status")
 }
 
 // ==========================================
@@ -2230,6 +2415,11 @@ model WorkshopJobCard {
   @@index([bikeRegNo])
   @@index([serialNumber])
   @@index([assignedStaffId])
+
+  // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
+  // already in production (or fixes/indexes.sql for the new ones), so
+  // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@index([customerId], map: "idx_workshopjob_customer")
 }
 
 model WorkshopMaterialRequisition {

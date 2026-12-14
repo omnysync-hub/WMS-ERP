@@ -23,7 +23,7 @@ export async function POST(
     const employeeId = params.id;
 
     // 1. Authenticate caller
-    const caller = await resolveCaller(req);
+    const caller = await resolveCaller(req, { allowWebActor: true });
     if (!caller) {
       return NextResponse.json(
         { error: "Unauthorized: Missing or invalid authentication credentials." },

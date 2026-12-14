@@ -1,4 +1,12 @@
-import { isJobPhotoRef } from "@/lib/jobPhotos";
+import { isJobPhotoRef, jobPhotoRefExists, readJobPhotoMeta } from "@/lib/jobPhotos";
+import {
+  isExternalPhotoUrl,
+  jobLineError,
+  jobPaymentError,
+  jobQuantityError,
+  MAX_JOB_PAYMENT,
+  MAX_JOB_UNIT_RATE,
+} from "@/lib/jobInputValidation";
 import { isServiceItem } from "@/lib/utils";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
@@ -176,13 +184,27 @@ export class JobsService {
 
     const employees = await prisma.employee.findMany({
       where: { id: { in: ids } },
-      select: { id: true },
+      select: { id: true, name: true, active: true, status: true },
     });
 
     const found = new Set(employees.map((e) => e.id));
     const missing = ids.filter((id) => !found.has(id));
     if (missing.length > 0) {
       throw new Error(`Cannot assign job: technician not found (${missing.join(", ")}).`);
+    }
+    // Inactive employees cannot take new work (Jobs QA 2026-12-14): an
+    // active=false technician was assignable and got the dispatch push.
+    // Presence/absence is still NOT checked (see above) — only the HR
+    // active flag and terminal employment statuses block assignment.
+    const inactive = employees.filter(
+      (e) => e.active === false || /^(inactive|terminated)$/i.test(String(e.status || ""))
+    );
+    if (inactive.length > 0) {
+      throw new Error(
+        `Cannot assign job: technician is inactive (${inactive
+          .map((e) => e.name || e.id)
+          .join(", ")}). Reactivate the employee in HR before assigning work.`
+      );
     }
   }
 
@@ -800,9 +822,8 @@ export class JobsService {
     if (!item) throw new Error("Item not found on this job.");
 
     const quantity = Number(quantityActual);
-    if (!Number.isFinite(quantity) || quantity < 0) {
-      throw new Error("Used quantity must be a valid non-negative number.");
-    }
+    const qtyError = jobQuantityError(quantity, "Used quantity", { allowZero: true });
+    if (qtyError) throw new Error(qtyError);
 
     const updated = await prisma.jobItem.update({
       where: { id: itemId },
@@ -842,7 +863,9 @@ export class JobsService {
     for (const entry of items) {
       const targetId = entry.id || entry.itemId;
       if (!targetId) continue;
-      const quantity = Math.max(0, Number(entry.quantityActual) || 0);
+      const quantity = Number(entry.quantityActual);
+      const qtyError = jobQuantityError(quantity, "Used quantity", { allowZero: true });
+      if (qtyError) throw new Error(qtyError);
       const existing = job.items.find((row) => row.id === targetId);
       if (existing) {
         const updated = await prisma.jobItem.update({
@@ -986,18 +1009,24 @@ export class JobsService {
           `Cannot complete: Missing actual quantity for item '${item.description}'. Actual quantities are strictly required.`
         );
       }
-      if (!Number.isFinite(quantity) || quantity < 0) {
-        throw new Error(
-          `Cannot complete: Actual quantity for item '${item.description}' must be a valid non-negative number.`
-        );
+      const actualQtyError = jobQuantityError(
+        quantity,
+        `Actual quantity for item '${item.description}'`,
+        { allowZero: true }
+      );
+      if (actualQtyError) {
+        throw new Error(`Cannot complete: ${actualQtyError}`);
       }
       effectiveActuals.set(item.id, quantity);
     }
 
     if (completionDetails?.paymentAmount !== undefined && completionDetails.paymentAmount !== null) {
-      const paymentAmount = Number(completionDetails.paymentAmount);
-      if (!Number.isFinite(paymentAmount) || paymentAmount < 0) {
-        throw new Error("Cannot complete: Collected payment amount must be a valid non-negative number.");
+      const paymentError = jobPaymentError(
+        completionDetails.paymentAmount,
+        "Collected payment amount"
+      );
+      if (paymentError) {
+        throw new Error(`Cannot complete: ${paymentError}`);
       }
     }
 
@@ -1022,20 +1051,45 @@ export class JobsService {
       }
     }
 
-    // Proof-of-work photos are mandatory (server-side; mobile no longer offers "Finish without")
-    // Cap + keep only image-ish strings (data:, http(s), or an uploaded-photo
-    // ref issued by POST /api/mobile/photos — app audit P8) - avoid blowing the row with junk
-    const photos = (completionDetails?.photos ?? [])
+    // Proof-of-work photos are mandatory (server-side; mobile no longer offers "Finish without").
+    // Own uploads only (Jobs QA 2026-12-14): an arbitrary external https URL
+    // was accepted as proof, so a job could complete with a stock photo from
+    // the internet. Accepted: uploaded-photo refs issued by
+    // POST /api/mobile/photos (verified to exist, and — when the uploader is
+    // recorded and the completing technician is known — to be their own),
+    // plus legacy inline data:image payloads from older app builds (the
+    // photo itself, captured on device, not an external reference).
+    const rawPhotos = completionDetails?.photos ?? [];
+    if (rawPhotos.some((p) => isExternalPhotoUrl(p))) {
+      throw new Error(
+        "Cannot complete: proof photos must be uploaded from the app. External photo URLs are not accepted."
+      );
+    }
+    const photos = rawPhotos
       .filter(
         (p) =>
-          typeof p === "string" &&
-          (/^(data:image\/|https?:\/\/)/i.test(p) || isJobPhotoRef(p))
+          typeof p === "string" && (/^data:image\//i.test(p) || isJobPhotoRef(p))
       )
       .slice(0, 4);
     if (photos.length === 0) {
       throw new Error(
-        "Cannot complete: at least one proof-of-work photo is required (uploaded photo, data:image/... or https URL)."
+        "Cannot complete: at least one proof-of-work photo is required (uploaded photo or data:image/...)."
       );
+    }
+    for (const photo of photos) {
+      if (!isJobPhotoRef(photo)) continue;
+      if (!(await jobPhotoRefExists(photo))) {
+        throw new Error(
+          "Cannot complete: an uploaded proof photo could not be found. Re-upload the photo and retry."
+        );
+      }
+      const meta = await readJobPhotoMeta(photo.slice("/api/mobile/photos/".length));
+      const completingTechId = completionDetails?.technicianEmployeeId;
+      if (meta?.ownerId && completingTechId && meta.ownerId !== completingTechId) {
+        throw new Error(
+          "Cannot complete: a proof photo uploaded by another technician cannot be used on this job. Upload your own photo and retry."
+        );
+      }
     }
     if (photos.some((photo) => photo.startsWith("data:image/") && photo.length > 2_700_000)) {
       throw new Error("Cannot complete: each proof photo must be smaller than 2 MB.");
@@ -1106,11 +1160,25 @@ export class JobsService {
       if (collected > 0) {
         const techId =
           completionDetails?.technicianEmployeeId || job.assignedTechnicianId || "";
-        if (techId) {
+        {
           const items = await tx.jobItem.findMany({ where: { jobId } });
           // Amount due = lines - discount (+ sales tax when Settings > Taxes charges it on jobs)
           const t = JobsService.computeJobTotals({ items, discountAmount: job.discountAmount });
           const expected = (await TaxSettingsService.forJob(job, t.gross, t.discount, tx)).total;
+
+          // Overpayment guard (Jobs QA 2026-12-14): collecting far more than
+          // the amount due was recorded with the excess invisible in hisaab
+          // (expected 1,000 / collected 99,999 / balanceDue 0). There is no
+          // excess/credit representation to park it in, so reject here —
+          // inside the transaction, so the completion rolls back whole —
+          // and let the office record any genuine extra (tip / advance for
+          // another job) through Accounts instead.
+          if (collected > expected + 0.005) {
+            throw new Error(
+              `Cannot complete: collected payment PKR ${collected.toLocaleString()} exceeds the amount due PKR ${expected.toLocaleString()} on this job. Collect the amount due, or have the office record the excess separately.`
+            );
+          }
+          if (techId) {
 
           await tx.hisaabSettlement.create({
             data: {
@@ -1124,6 +1192,7 @@ export class JobsService {
               status: "field_reported",
             },
           });
+          }
         }
       }
     }, TX_OPTS);
@@ -1587,6 +1656,9 @@ export class JobsService {
   ) {
     const amount = Math.round((Number(input.amount) || 0) * 100) / 100;
     if (!Number.isFinite(amount) || amount <= 0) throw new Error("Payment amount must be greater than zero.");
+    if (amount > MAX_JOB_PAYMENT) {
+      throw new Error(`Payment amount exceeds the maximum of PKR ${MAX_JOB_PAYMENT.toLocaleString()}. Check the amount and retry.`);
+    }
     const job = await prisma.job.findUnique({ where: { id: jobId }, include: { careOfParty: true, customer: true } });
     if (!job) throw new Error("Job not found");
     if (!job.isFoc) throw new Error("This is not an FOC job. Use the normal customer receipt instead.");
@@ -1996,6 +2068,9 @@ export class JobsService {
     if (!cleanNote) throw new Error("A note explaining the proposed rate is required.");
     const rate = Number(proposedRate);
     if (!Number.isFinite(rate) || rate < 0) throw new Error("Proposed rate must be a valid amount (0 or more).");
+    if (rate > MAX_JOB_UNIT_RATE) {
+      throw new Error(`Proposed rate exceeds the maximum of PKR ${MAX_JOB_UNIT_RATE.toLocaleString()}. Check the rate and retry.`);
+    }
 
     const job = await prisma.job.findUnique({ where: { id: jobId }, include: { items: true } });
     if (!job) throw new Error("Job not found");
@@ -3759,7 +3834,8 @@ export class JobsService {
     if (!product) throw new Error("Product not found in warehouse inventory");
 
     const qty = Number(quantity);
-    if (!qty || qty <= 0) throw new Error("Quantity must be greater than zero");
+    const issueQtyError = jobQuantityError(qty, "Quantity");
+    if (issueQtyError) throw new Error(issueQtyError);
 
     // Early availability check on the LEDGER balance (source of truth,
     // FIX-ALL #1); the authoritative claim happens inside the transaction
@@ -4063,6 +4139,8 @@ export class JobsService {
     if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
       throw new Error("Quantity must be a positive number.");
     }
+    const lineError = jobLineError(parsedQty, rate, "service");
+    if (lineError) throw new Error(lineError);
     const qty = parsedQty;
 
     const newItem = await prisma.jobItem.create({
@@ -4276,7 +4354,8 @@ export class JobsService {
     }
 
     const qty = Number(qtyReturned);
-    if (!qty || qty <= 0) throw new Error("Quantity returned must be greater than zero");
+    const returnQtyError = jobQuantityError(qty, "Quantity returned");
+    if (returnQtyError) throw new Error(returnQtyError);
 
     const product = await InventoryService.resolveReturnProduct(prisma, {
       productId: opts?.productId,
@@ -4439,8 +4518,11 @@ export class JobsService {
     }
 
     const qty = Number(qtyMisplaced);
-    if (!Number.isFinite(qty) || qty <= 0) {
-      throw new Error("Quantity misplaced must be a positive number.");
+    const misplacedQtyError = jobQuantityError(qty, "Quantity misplaced");
+    if (misplacedQtyError) throw new Error(misplacedQtyError);
+    if (cashCollection) {
+      const cashError = jobPaymentError(cashCollection.amount, "Cash amount");
+      if (cashError) throw new Error(cashError);
     }
     // Only physical stock can be misplaced (client rule 2026-12-02, item 3):
     // the ERP picker already filters service lines out, but the API accepted
@@ -4691,6 +4773,25 @@ export class JobsService {
       throw new Error(
         `Invoice '${invoiceNum}' is already assigned to another Job. Duplicate invoice numbers across different jobs are not permitted.`
       );
+    }
+
+    // Manual lines are validated BEFORE anything is wiped (Jobs QA
+    // 2026-12-14 sibling sweep): a negative rate / quantity here rewrote the
+    // billed items and posted negative revenue, the same hole the create
+    // path had. Discount likewise cannot be negative or absurd.
+    if (Array.isArray(manualItems) && manualItems.length > 0) {
+      for (let i = 0; i < manualItems.length; i++) {
+        const lineError = jobLineError(
+          manualItems[i]?.quantity,
+          manualItems[i]?.unitRate,
+          `invoice item ${i + 1}`
+        );
+        if (lineError) throw new Error(lineError);
+      }
+    }
+    if (discountAmount !== undefined && discountAmount !== null) {
+      const discountError = jobPaymentError(discountAmount, "Discount amount");
+      if (discountError) throw new Error(discountError);
     }
 
     // Everything below is ONE transaction: the manual-item wipe, the

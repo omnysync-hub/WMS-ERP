@@ -60,21 +60,21 @@ export async function generateJobNumber(): Promise<string> {
   return generateCode("JOB", "job", "jobNumber", 4);
 }
 
-export async function generatePoNumber(): Promise<string> {
-  return generateCode("PO", "purchaseOrder", "poNumber", 4);
+export async function generatePoNumber(db: Db = prisma): Promise<string> {
+  return generateCode("PO", "purchaseOrder", "poNumber", 4, db);
 }
 
-export async function generatePrNumber(): Promise<string> {
-  return generateCode("PR", "purchaseRequisition", "prNumber", 4);
+export async function generatePrNumber(db: Db = prisma): Promise<string> {
+  return generateCode("PR", "purchaseRequisition", "prNumber", 4, db);
 }
 
 /** Purchase requisitions raised from a project BOQ keep their own PR-PRJ- series. */
-export async function generateProjectPrNumber(): Promise<string> {
-  return generateCode("PR-PRJ", "purchaseRequisition", "prNumber", 4);
+export async function generateProjectPrNumber(db: Db = prisma): Promise<string> {
+  return generateCode("PR-PRJ", "purchaseRequisition", "prNumber", 4, db);
 }
 
-export async function generateRfqNumber(): Promise<string> {
-  return generateCode("RFQ", "requestForQuotation", "rfqNumber", 4);
+export async function generateRfqNumber(db: Db = prisma): Promise<string> {
+  return generateCode("RFQ", "requestForQuotation", "rfqNumber", 4, db);
 }
 
 export async function generateGrnNumber(db: Db = prisma): Promise<string> {
@@ -87,7 +87,9 @@ export async function generateSupplierInvoiceNumber(db: Db = prisma): Promise<st
 }
 
 export async function generateSupplierPaymentNumber(db: Db = prisma): Promise<string> {
-  return generateCode("SPAY", "supplierPayment", "paymentNumber", 4, db);
+  // Multi-source: accounts-path payments carry SPAY on the vendor ledger /
+  // journal voucherNumber without a SupplierPayment row (QA vouchers D3).
+  return generateSupplierPaymentNumberMulti(db);
 }
 
 /** Branch stock transfer number (StockTransfer.transferNumber, TRF-YYYY-NNNN). */
@@ -100,4 +102,74 @@ export async function generateProjectCode(): Promise<string> {
   // "projectCode" here made every project creation fail with a Prisma
   // validation error (found by the 2026-11-17 role-check battery).
   return generateCode("PRJ", "project", "projectNumber", 4);
+}
+
+/**
+ * Multi-source sequence: the next PREFIX-YYYY-NNNN considering EVERY table
+ * that can carry the number. SPAY is the cautionary tale (QA vouchers D3):
+ * the accounts vendor-payment path generated SPAY from SupplierPayment but
+ * never created a SupplierPayment row, so every payment reused
+ * SPAY-2026-0001. Scanning all carriers + the advisory lock fixes it
+ * whichever path posts next.
+ */
+async function generateCodeMultiSource(
+  prefix: string,
+  sources: { model: string; field: string }[],
+  db: Db,
+  forDate: Date = new Date()
+): Promise<string> {
+  const year = pktParts(forDate).year; // PKT calendar year of the voucher
+  const yearPrefix = `${prefix}-${year}-`;
+  if (db !== prisma) {
+    await (db as any).$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `seq:${prefix}`);
+  }
+  const re = new RegExp(`^${prefix.replace(/[-]/g, "\\-")}-${year}-(\\d+)$`);
+  let seq = 1;
+  for (const { model, field } of sources) {
+    const rows: any[] = await (db as any)[model].findMany({
+      where: { [field]: { startsWith: yearPrefix } },
+      select: { [field]: true },
+    });
+    for (const r of rows) {
+      const m = String(r[field] || "").match(re);
+      if (m) seq = Math.max(seq, parseInt(m[1], 10) + 1);
+    }
+  }
+  return `${yearPrefix}${String(seq).padStart(4, "0")}`;
+}
+
+/** Supplier payment number, unique across procurement + accounts paths. */
+export async function generateSupplierPaymentNumberMulti(db: Db, forDate: Date = new Date()): Promise<string> {
+  return generateCodeMultiSource(
+    "SPAY",
+    [
+      { model: "supplierPayment", field: "paymentNumber" },
+      { model: "vendorLedgerEntry", field: "documentNumber" },
+      { model: "journalEntry", field: "voucherNumber" },
+    ],
+    db,
+    forDate
+  );
+}
+
+/** General-voucher series stored on JournalEntry.voucherNumber. */
+export type VoucherPrefix = "JV" | "CRV" | "CPV" | "CV" | "RV" | "SPAY";
+
+export async function generateVoucherNumber(
+  prefix: VoucherPrefix,
+  db: Db,
+  forDate: Date = new Date()
+): Promise<string> {
+  if (prefix === "SPAY") return generateSupplierPaymentNumberMulti(db, forDate);
+  return generateCodeMultiSource(prefix, [{ model: "journalEntry", field: "voucherNumber" }], db, forDate);
+}
+
+/** Customer receipt document number (REC-YYYY-NNNN), replacing REC-<epoch>. */
+export async function generateCustomerReceiptNumber(db: Db, forDate: Date = new Date()): Promise<string> {
+  return generateCodeMultiSource(
+    "REC",
+    [{ model: "customerLedgerEntry", field: "documentNumber" }],
+    db,
+    forDate
+  );
 }

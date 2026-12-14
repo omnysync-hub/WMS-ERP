@@ -613,6 +613,18 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         module: "accounts",
       },
       {
+        key: "accounts.vouchers",
+        label: "Create Temporary Vouchers",
+        description: "Allow creating temporary (pending-approval) vouchers that have no ledger effect until posted by an auditor/accountant/manager (cashier step of the role spec)",
+        module: "accounts",
+      },
+      {
+        key: "accounts.post_voucher",
+        label: "Post / Reject Temporary Vouchers",
+        description: "Allow posting a temporary voucher into the live journal (with cash/bank overdraw re-check) or rejecting it with a reason (auditor step of the role spec)",
+        module: "accounts",
+      },
+      {
         key: "accounts.approve_vouchers",
         label: "Confirm Expense Vouchers (Auditor)",
         description: "Allow the final auditor confirmation of technician expense disbursement vouchers after the accountant has paid them, including sending a voucher back (reverses the payment)",
@@ -787,7 +799,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
 
     
     // Procurement
-    "procurement.view_pr": false,
+    // PR visibility restored (QA 2026-12-14): the 2026-11-24 spec addendum
+    // records accountant/auditor/manager holding view_pr directly; only
+    // purchasing is PR-blind. View only — create/submit/approve stay off.
+    "procurement.view_pr": true,
     "procurement.create_pr": false,
     "procurement.approve_po": false,
     "procurement.grn": false,
@@ -820,6 +835,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     // Item 11 segregation of duties: the accountant PAYS expense vouchers;
     // confirming them is the auditor's step, never the payer's own.
     "accounts.approve_vouchers": false,
+    // Temporary vouchers (role spec): accountant may create and post.
+    "accounts.vouchers": true,
+    "accounts.post_voucher": true,
     // HRM
     "hrm.view_employees": true,
     "hrm.manage_employees": false,
@@ -1061,6 +1079,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "accounts.pos": true,
     "accounts.cashier_register": true,
     "accounts.financial_reports": false,
+    // Temporary vouchers (role spec): cashier creates, auditor posts.
+    // No direct journal posting (accounts.post_entries stays off).
+    "accounts.vouchers": true,
+    "accounts.post_voucher": false,
     // HRM
     "hrm.view_employees": false,
     "hrm.manage_employees": false,
@@ -1248,11 +1270,19 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "procurement.invoice.match": false,
     "procurement.invoice.approve": true,
     "procurement.payment.record": false,
-    "procurement.vendor.manage": false,
+    // Manager = all operational rights (role spec interpretation #4;
+    // QA 2026-12-14 blind spots): vendors, employee directory and
+    // attendance were 403 for the role that approves PR/PO/payroll.
+    // User/role administration and employee enrolment stay admin/HR.
+    "procurement.vendor.manage": true,
     "procurement.costs.view": true,
     "procurement.reports.view": true,
+    "hrm.view_employees": true,
+    "hrm.attendance": true,
     "accounts.general_ledger": true,
     "accounts.post_entries": true,
+    "accounts.vouchers": true,
+    "accounts.post_voucher": true,
     "accounts.financial_reports": true,
     "audit.view_logs": true,
     "pos.refund": true,
@@ -1300,7 +1330,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "procurement.vendor.manage": false,
     "procurement.costs.view": true,
     "procurement.reports.view": true,
-    "procurement.view_pr": false,
+    "procurement.view_pr": true,
     "settings.manage_users": false,
     "settings.manage_roles": false,
     // Destructive audit actions stay admin-only even though the auditor spreads all keys.
@@ -1329,6 +1359,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "inventory.opening_stock": false,
     "projects.approve_change_order": false,
     "accounts.post_entries": false,
+    // Temporary vouchers (role spec): posting/rejecting them is the
+    // auditor's one financial write; creating them is the cashier's.
+    "accounts.vouchers": false,
+    "accounts.post_voucher": true,
     "accounts.chart_of_accounts": false,
     "accounts.pos": false,
     "accounts.cashier_register": false,

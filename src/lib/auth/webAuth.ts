@@ -249,15 +249,64 @@ export function clearErpSessionCookie(response: NextResponse, request?: NextRequ
   });
 }
 
+// In-flight coalescing (scaling fix 2026-12-14): a single page load fires
+// many parallel API calls with the same session cookie, and middleware
+// previously ran the full session+user+employee DB lookup for every one.
+// Concurrent lookups for the same token now share one query. This is NOT
+// a TTL cache: the entry is dropped the moment the query settles, so
+// revocation / suspension / permission-override changes still apply on
+// the very next request — the only sharing window is requests already
+// in flight at the same instant, which would have read the same row.
+const inFlightSessionChecks = new Map<
+  string,
+  ReturnType<typeof loadErpSession>
+>();
+
 export async function authenticateErpRequest(request: NextRequest) {
   const token = request.cookies.get(ERP_SESSION_COOKIE)?.value;
   if (!token) return null;
+  const hash = tokenHash(token);
+  const existing = inFlightSessionChecks.get(hash);
+  if (existing) return existing;
+  const promise = loadErpSession(token, hash);
+  inFlightSessionChecks.set(hash, promise);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightSessionChecks.get(hash) === promise) {
+      inFlightSessionChecks.delete(hash);
+    }
+  }
+}
 
+async function loadErpSession(token: string, hash: string) {
   const session = await prisma.erpSession.findUnique({
-    where: { tokenHash: tokenHash(token) },
-    include: {
+    where: { tokenHash: hash },
+    select: {
+      id: true,
+      expiresAt: true,
+      revokedAt: true,
       user: {
-        include: {
+        // Only the fields publicErpUser + the checks below read; the old
+        // include also loaded passwordHash and lockout bookkeeping on
+        // every request.
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          username: true,
+          role: true,
+          designation: true,
+          department: true,
+          status: true,
+          avatar: true,
+          badgeColor: true,
+          permissionOverrides: true,
+          mustChangePassword: true,
+          createdAt: true,
+          lastLoginAt: true,
+          isDemo: true,
+          phone: true,
           employee: {
             select: {
               id: true,

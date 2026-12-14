@@ -5,12 +5,50 @@ import { resolveErpActorFromRequest } from "@/lib/auth/erpActor";
 import { pktTodayStart, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 
+// In-flight coalescing (scaling fix 2026-12-14): this endpoint runs ~25
+// parallel queries and contains money / attendance / job-state figures, so
+// it must NEVER be TTL-cached. But N admins (or one dashboard polling
+// while a slow computation is still running) firing the same range at the
+// same moment should share ONE computation instead of stampeding the pool
+// N times. A coalesced caller gets figures as of the moment the shared
+// computation started — exactly what its own request would have produced
+// had it started then; nothing is served stale after completion because
+// the entry is dropped as soon as the promise settles. The response
+// contains no per-user fields (admin-only, verified), so sharing across
+// admin callers is safe. Actor check happens inside, before any data read,
+// and a 403 result is never shared with a different caller because the
+// key includes the actor role.
+const inFlightStats = new Map<string, Promise<NextResponse>>();
+
 export async function GET(req: NextRequest) {
+  const actor = resolveErpActorFromRequest(req);
+  const range = new URL(req.url).searchParams.get("range") || "this_month";
+  const key = `${actor.role}:${range}`;
+  const existing = inFlightStats.get(key);
+  if (existing) {
+    const shared = await existing;
+    // Clone: a NextResponse body can only be consumed once.
+    return shared.clone();
+  }
+  const promise = computeDashboardStats(req);
+  inFlightStats.set(key, promise);
+  try {
+    return await promise;
+  } finally {
+    if (inFlightStats.get(key) === promise) inFlightStats.delete(key);
+  }
+}
+
+async function computeDashboardStats(req: NextRequest) {
   try {
     const actor = resolveErpActorFromRequest(req);
-    if (actor.role !== "admin") {
+    // QA 2026-12-14 (P2 manager blind spot): the manager approves
+    // PR/PO/payroll and holds financial_reports, but the dashboard was
+    // admin-only. Manager = all operational rights (role spec), so the
+    // dashboard opens to admin + manager; other roles stay out.
+    if (actor.role !== "admin" && actor.role !== "manager") {
       return NextResponse.json(
-        { error: "Forbidden: Dashboards are restricted strictly to Administrators.", code: "FORBIDDEN" },
+        { error: "Forbidden: Dashboards are restricted to Administrators and Managers.", code: "FORBIDDEN" },
         { status: 403 }
       );
     }
@@ -124,9 +162,12 @@ export async function GET(req: NextRequest) {
           },
         },
       }),
-      prisma.employee.findMany({
+      // Headcount by department only — aggregate in the DB instead of
+      // shipping every active employee row to count them here.
+      prisma.employee.groupBy({
+        by: ["department"],
         where: { active: true },
-        select: { department: true },
+        _count: { _all: true },
       }),
       prisma.invoice.findMany({
         where: dateFilter ? { createdAt: dateFilter } : {},
@@ -136,7 +177,15 @@ export async function GET(req: NextRequest) {
       prisma.journalEntry.findMany({
         take: 8,
         orderBy: { createdAt: "desc" },
-        include: { lines: { include: { account: true } } },
+        // Only id/date/memo/refType + line debits are read below; the old
+        // include also shipped every line's full Account row.
+        select: {
+          id: true,
+          date: true,
+          memo: true,
+          refType: true,
+          lines: { select: { debit: true } },
+        },
       }),
       prisma.product.findMany({
         select: {
@@ -177,13 +226,17 @@ export async function GET(req: NextRequest) {
       prisma.leaveRequest.count({
         where: { status: "pending" },
       }),
-      prisma.employeeAdvance.findMany({
+      prisma.employeeAdvance.aggregate({
         where: { status: "approved" },
-        select: { amount: true },
+        _sum: { amount: true },
       }),
       prisma.feedbackCall.findMany({
         where: dateFilter ? { calledAt: dateFilter } : {},
-        include: {
+        select: {
+          id: true,
+          outcome: true,
+          remarks: true,
+          calledAt: true,
           job: {
             select: {
               jobNumber: true,
@@ -195,30 +248,143 @@ export async function GET(req: NextRequest) {
         orderBy: { calledAt: "desc" },
       }),
       prisma.project.findMany({
-        include: { customer: { select: { name: true } } },
+        select: {
+          id: true,
+          name: true,
+          contractValue: true,
+          status: true,
+          customer: { select: { name: true } },
+        },
       }),
-      prisma.technicianLedgerEntry.findMany({
-        select: { technicianId: true, type: true, amount: true },
+      // Per-technician/type totals aggregated in the DB; the old findMany
+      // shipped the entire ledger history on every dashboard hit.
+      prisma.technicianLedgerEntry.groupBy({
+        by: ["technicianId", "type"],
+        _sum: { amount: true },
       }),
       prisma.workshopJobCard.findMany({
-        include: {
-          customer: true,
-          assignedEmployee: true,
-          requisitions: { include: { product: true } },
-          scrapItems: true,
-          toolIssues: { include: { tool: true } },
-          statusLogs: { orderBy: { changedAt: "desc" } },
+        // Select whitelist (scaling fix 2026-12-14): the old deep include
+        // shipped the full Customer + assigned Employee (incl.
+        // faceEmbedding) + every requisition's Product + scrap/tool-issue
+        // relations for every job card ever, on every dashboard hit. The
+        // dashboard reads the scalars below + requisition rows + status
+        // log notes; all of those are kept verbatim.
+        select: {
+          id: true,
+          jobNumber: true,
+          workshopType: true,
+          status: true,
+          bikeRegNo: true,
+          chassisNumber: true,
+          engineNumber: true,
+          currentKm: true,
+          bikeMakeModel: true,
+          unitType: true,
+          brandModel: true,
+          serialNumber: true,
+          customerSite: true,
+          compressorSpec: true,
+          refrigerantType: true,
+          customerId: true,
+          customerName: true,
+          customerPhone: true,
+          complaint: true,
+          receivedAt: true,
+          supervisorName: true,
+          supervisorId: true,
+          assignedStaffId: true,
+          assignedStaffName: true,
+          assignedStaffRole: true,
+          assignedAt: true,
+          inspectionFindings: true,
+          workRequired: true,
+          estimatedHours: true,
+          estimatedCost: true,
+          diagnosedAt: true,
+          diagnosedBy: true,
+          approvalStatus: true,
+          managerApprovedAt: true,
+          managerApprovedBy: true,
+          testingPressurePsi: true,
+          testingLeakTest: true,
+          testingRunTestAmps: true,
+          testingNotes: true,
+          testedAt: true,
+          testedBy: true,
+          workDoneSummary: true,
+          completedAt: true,
+          completedBy: true,
+          closedAt: true,
+          closedBy: true,
+          closeNotes: true,
+          deliveryStatus: true,
+          deliveredAt: true,
+          deliveredTo: true,
+          totalMaterialCost: true,
+          totalLabourCost: true,
+          totalJobCost: true,
+          createdAt: true,
+          updatedAt: true,
+          requisitions: {
+            select: {
+              id: true,
+              itemCode: true,
+              description: true,
+              unit: true,
+              requestedQty: true,
+              issuedQty: true,
+              returnedQty: true,
+              unitCost: true,
+              totalCost: true,
+              status: true,
+            },
+          },
+          statusLogs: {
+            select: {
+              id: true,
+              fromStatus: true,
+              toStatus: true,
+              changedBy: true,
+              changedAt: true,
+              notes: true,
+            },
+            orderBy: { changedAt: "desc" },
+          },
         },
         orderBy: { createdAt: "desc" },
       }),
       prisma.workshopTool.findMany({
-        include: {
-          issues: { where: { status: "issued" } },
+        select: {
+          id: true,
+          toolCode: true,
+          name: true,
+          category: true,
+          workshopType: true,
+          totalQuantity: true,
+          availableQuantity: true,
+          location: true,
+          condition: true,
+          issues: {
+            where: { status: "issued" },
+            select: { id: true, staffName: true, status: true },
+          },
         },
         orderBy: { toolCode: "asc" },
       }),
       prisma.workshopScrapItem.findMany({
-        include: { jobCard: true },
+        select: {
+          id: true,
+          jobCardId: true,
+          workshopType: true,
+          itemDescription: true,
+          quantity: true,
+          unit: true,
+          customerKept: true,
+          status: true,
+          disposalValue: true,
+          createdAt: true,
+          jobCard: { select: { id: true, jobNumber: true } },
+        },
         orderBy: { createdAt: "desc" },
       }),
       // Month-over-month + trend revenue inputs: INVOICES are the canonical
@@ -361,13 +527,15 @@ export async function GET(req: NextRequest) {
       ).length;
       const techDisputed = techJobs.filter((j: any) => j.qualityFlag === "disputed").length;
 
-      // Net Hisaab balance
-      const entries = ledgerEntries.filter((e: any) => e.technicianId === tech.id);
+      // Net Hisaab balance (ledgerEntries is now DB-aggregated by
+      // technician+type; sign rules unchanged, totals identical).
       let balance = 0;
-      for (const e of entries) {
-        if (e.type === "advance" || e.type === "hisaab_given") balance += e.amount;
-        else if (e.type === "expense_owed") balance -= e.amount;
-        else if (e.type === "expense_paid") balance += e.amount;
+      for (const e of ledgerEntries) {
+        if (e.technicianId !== tech.id) continue;
+        const amount = e._sum?.amount || 0;
+        if (e.type === "advance" || e.type === "hisaab_given") balance += amount;
+        else if (e.type === "expense_owed") balance -= amount;
+        else if (e.type === "expense_paid") balance += amount;
       }
 
       // Check attendance
@@ -481,7 +649,7 @@ export async function GET(req: NextRequest) {
     const pendingReturns = pendingReturnsCount;
 
     // 5. HRM & WORKFORCE METRICS
-    const totalStaff = allEmployees.length;
+    const totalStaff = (allEmployees || []).reduce((s: number, g: any) => s + (g._count?._all || 0), 0);
     // Present today = UNIQUE employees with a passing attendance result today,
     // the same definition HrmService uses for HRM Attendance (not raw log rows,
     // which double-count check-outs / repeat punches and include failures).
@@ -490,12 +658,12 @@ export async function GET(req: NextRequest) {
     ).size;
     const attendancePct = totalStaff > 0 ? (presentTodayCount / totalStaff) * 100 : 0;
     const pendingLeaves = pendingLeaveCount;
-    const totalAdvancesAmount = advances.reduce((s: number, a: any) => s + (a.amount || 0), 0);
+    const totalAdvancesAmount = advances?._sum?.amount || 0;
 
     const deptCounts: Record<string, number> = {};
-    for (const emp of allEmployees) {
-      const dept = emp.department || "Operations";
-      deptCounts[dept] = (deptCounts[dept] || 0) + 1;
+    for (const g of allEmployees || []) {
+      const dept = g.department || "Operations";
+      deptCounts[dept] = (deptCounts[dept] || 0) + (g._count?._all || 0);
     }
 
     // 6. CUSTOMER CARE & FEEDBACK METRICS

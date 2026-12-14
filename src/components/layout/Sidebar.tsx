@@ -449,6 +449,7 @@ export default function Sidebar({
     { label: "Sub-Ledger Drift & Aging", tab: "subledgers", icon: ArrowLeftRight },
     { label: "FOC Company Payments", tab: "foc", icon: Building },
     { label: "Returns (Credit / Debit Notes)", tab: "returns", icon: ArrowLeftRight },
+    { label: "Temporary Vouchers", tab: "vouchers", icon: Receipt },
   ];
 
   // Owner rule: the accountant's Accounts view excludes these four tabs entirely.
@@ -604,7 +605,7 @@ export default function Sidebar({
           {/* ================================================================= */}
           {/* 1. DEDICATED DASHBOARDS SECTION                                    */}
           {/* ================================================================= */}
-          {isAdmin && (
+          {(isAdmin || activeRole === "manager") && (
             <div>
               <div
                 onClick={() => {
