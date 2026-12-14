@@ -56,11 +56,18 @@ const IDEMPOTENT_VOUCHER_ACTIONS = new Set([
 ]);
 
 /** Business-rule error -> 400; anything else -> sanitized 500 (no Prisma /
- *  JSON-parse internals leaked to the client, QA vouchers D9). */
+ *  JSON-parse internals leaked to the client, QA vouchers D9).
+ *  Prefix list swept 2026-12-14 (verification D-1) against every throw
+ *  reachable from this route — bank-rec "This journal line is already
+ *  matched…" 500'd because only "The " was listed; the same sweep found
+ *  fiscal-period, tax/WHT, customer-receipt, suggestion-agent, COA and
+ *  JobsService discount/receipt/handover messages that would 500 too.
+ *  When a service reachable from here gains a throw, keep its first word
+ *  in this list or it surfaces as the sanitized 500. */
 function accountsErrorResponse(err: any, context: string) {
   const msg = String(err?.message || "Request failed.");
   const isBusiness =
-    /^(Posting|Reversal|Payment|Vendor|Supplier|Customer|Bank|Statement|Journal|Account|Expense|Commission|Technician|Invalid|Missing|Choose|The |A |An |No |Cannot |cannot |must |Insufficient|already|exceeds|not found|rejected|duplicate|already exists)/i.test(
+    /^(Posting|Reversal|Payment|Vendor|Supplier|Customer|Bank|Statement|Journal|Account|Expense|Commission|Technician|Invalid|Missing|Choose|The |This |That |A |An |No |Cannot |cannot |must |Insufficient|already|exceeds|not found|rejected|duplicate|already exists|Receiving|Parent|COA|Suggestion|Unable|CSV|Amounts|Advance|Fiscal|Period|Permanently|Gross|WHT|Bill|Job|Item|Discount|Amount|Settlement|Receipt|Recording|Invoice)/i.test(
       msg
     ) && !/prisma|invocation|unique constraint/i.test(msg);
   if (isBusiness) return NextResponse.json({ error: msg }, { status: 400 });
