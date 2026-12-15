@@ -6,6 +6,7 @@ import { formatPktDateTime, pktDateString } from "@/lib/pktTime";
 import { notify } from "@/lib/notify";
 import { Plus, Trash2, AlertCircle, Loader2, Clock } from "lucide-react";
 import DateField from "@/components/ui/DateField";
+import TimeField from "@/components/ui/TimeField";
 
 /**
  * Manual attendance (client ask 2026-12-10). HR records check-in/out for
@@ -149,8 +150,7 @@ export default function ManualAttendancePanel() {
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Check-in *</label>
-            <input
-              type="time"
+            <TimeField
               value={checkInTime}
               onChange={(e) => setCheckInTime(e.target.value)}
               className={`${inputCls} font-mono`}
@@ -158,8 +158,7 @@ export default function ManualAttendancePanel() {
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Check-out (optional)</label>
-            <input
-              type="time"
+            <TimeField
               value={checkOutTime}
               onChange={(e) => setCheckOutTime(e.target.value)}
               className={`${inputCls} font-mono`}

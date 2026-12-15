@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback, useMemo } from "react";
+import MonthField from "@/components/ui/MonthField";
 import { CalendarDays, Printer, RefreshCw, Search, AlertCircle, FileSpreadsheet, FileText } from "lucide-react";
 import { pktDateString } from "@/lib/pktTime";
 import RegisterSheet, {
@@ -80,8 +81,7 @@ export default function MonthlyAttendanceRegister() {
         <div className="flex items-center gap-2">
           <CalendarDays className="w-4 h-4 text-zinc-500" />
           <label className="text-xs font-bold text-zinc-600">Month</label>
-          <input
-            type="month"
+          <MonthField
             value={month}
             onChange={(e) => e.target.value && setMonth(e.target.value)}
             className="border border-zinc-300 rounded-lg px-2 py-1.5 text-sm"

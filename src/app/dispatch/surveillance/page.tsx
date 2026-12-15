@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState, useRef, useCallback } from "react";
+import DateTimeField from "@/components/ui/DateTimeField";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
 import SurveillanceMap from "@/components/maps/SurveillanceMap";
@@ -674,15 +675,13 @@ export default function SurveillanceDashboardPage() {
         <div className="pt-3 border-t border-zinc-100 flex flex-wrap items-center gap-3 text-xs text-zinc-600">
           <Calendar className="w-4 h-4 text-zinc-400" />
           <span>From</span>
-          <input
-            type="datetime-local"
+          <DateTimeField
             value={startDate}
             onChange={(e) => setStartDate(e.target.value)}
             className="px-2.5 py-1 bg-zinc-50 border border-zinc-200 rounded-lg text-xs"
           />
           <span>to</span>
-          <input
-            type="datetime-local"
+          <DateTimeField
             value={endDate}
             onChange={(e) => setEndDate(e.target.value)}
             className="px-2.5 py-1 bg-zinc-50 border border-zinc-200 rounded-lg text-xs"

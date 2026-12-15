@@ -8,6 +8,7 @@ import StatusBadge from "@/components/ui/StatusBadge";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { pktDateString, pktDateTimeLocalToInstant, PKT_OFFSET_MS } from "@/lib/pktTime";
 import DateField from "@/components/ui/DateField";
+import DateTimeField from "@/components/ui/DateTimeField";
 
 /** "YYYY-MM-DDTHH:mm" of an instant as Pakistan wall-clock — the value shape
  *  a datetime-local input expects, in the timezone this app runs on.
@@ -437,8 +438,7 @@ export default function CandidateDetailPage() {
             <form onSubmit={handleScheduleInterview} className="space-y-3">
               <div>
                 <label className="font-semibold text-[#18181B] block mb-1">Interview Date & Time *</label>
-                <input
-                  type="datetime-local"
+                <DateTimeField
                   required
                   value={interviewDate}
                   onChange={(e) => setInterviewDate(e.target.value)}

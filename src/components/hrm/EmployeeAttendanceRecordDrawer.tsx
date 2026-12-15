@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import MonthField from "@/components/ui/MonthField";
 import SideDrawer from "@/components/ui/SideDrawer";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import {
@@ -274,8 +275,7 @@ export default function EmployeeAttendanceRecordDrawer({
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
               Month
             </label>
-            <input
-              type="month"
+            <MonthField
               value={month}
               onChange={(e) => setMonth(e.target.value)}
               className="w-full px-3 py-2 border border-[#E4E4E7] rounded-lg text-xs font-mono bg-white"
