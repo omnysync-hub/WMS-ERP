@@ -3291,7 +3291,7 @@ export default function AccountsPage() {
           className="fixed inset-0 z-50 flex items-center justify-end bg-black/40 backdrop-blur-xs animate-in fade-in"
           role="dialog"
         >
-          <div className="bg-white w-full max-w-2xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
+          <div className="bg-white w-full max-w-4xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
             <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
               <div>
                 <h3 className="text-sm font-bold text-[#18181B]">Customer Statement of Account</h3>
@@ -3400,7 +3400,7 @@ export default function AccountsPage() {
           className="fixed inset-0 z-50 flex items-center justify-end bg-black/40 backdrop-blur-xs animate-in fade-in"
           role="dialog"
         >
-          <div className="bg-white w-full max-w-2xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
+          <div className="bg-white w-full max-w-4xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
             <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
               <div>
                 <div className="flex items-center gap-2">
@@ -3545,7 +3545,7 @@ export default function AccountsPage() {
           className="fixed inset-0 z-50 flex items-center justify-end bg-black/40 backdrop-blur-xs animate-in fade-in"
           role="dialog"
         >
-          <div className="bg-white w-full max-w-3xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
+          <div className="bg-white w-full max-w-5xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
             <div className="flex items-center justify-between gap-3 pb-3 border-b border-[#E4E4E7]">
               <div className="min-w-0">
                 <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
@@ -3649,7 +3649,15 @@ export default function AccountsPage() {
             </div>
 
             <div className="overflow-x-auto border border-[#E4E4E7] rounded-xl">
-              <table className="w-full min-w-[760px] text-left text-xs border-collapse">
+              <table className="w-full min-w-[640px] table-fixed text-left text-xs border-collapse">
+                <colgroup>
+                  <col className="w-[96px]" />
+                  <col className="w-[120px]" />
+                  <col />
+                  <col className="w-[120px]" />
+                  <col className="w-[120px]" />
+                  <col className="w-[130px]" />
+                </colgroup>
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] bg-[#F4F4F5]">
                     <th className="p-2.5">Date</th>
@@ -3684,7 +3692,7 @@ export default function AccountsPage() {
                           <td className="p-2.5 font-mono text-[11px] font-bold text-[#18181B] whitespace-nowrap">
                             {line.voucherNumber || refTypeLabel(line.refType)}
                           </td>
-                          <td className="p-2.5 font-medium text-[#18181B]">
+                          <td className="p-2.5 font-medium text-[#18181B]" title={line.memo}>
                             <span className="break-words">{line.memo}</span>
                             {badge && (
                               <span className={`ml-2 px-1.5 py-0.5 rounded-full text-[10px] font-bold border capitalize ${badge.cls}`}>
