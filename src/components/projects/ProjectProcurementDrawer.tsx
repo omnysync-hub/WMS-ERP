@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
@@ -272,13 +273,12 @@ export default function ProjectProcurementDrawer({
             <label className="text-xs font-semibold text-[#52525B] block mb-1">
               Site Delivery Required Date
             </label>
-            <input
-              type="date"
+            <DateInput
+              
               required
               value={dateRequired}
               onChange={(e) => setDateRequired(e.target.value)}
-              className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-medium"
-            />
+              className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-medium" />
           </div>
         </div>
 

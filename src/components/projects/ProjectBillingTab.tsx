@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import { formatCurrency, formatDate } from "@/lib/utils";
@@ -457,12 +458,11 @@ export default function ProjectBillingTab({
                 <label className="text-xs font-semibold text-[#52525B] block mb-1">
                   Target Certification Date
                 </label>
-                <input
-                  type="date"
+                <DateInput
+                  
                   value={targetDate}
                   onChange={(e) => setTargetDate(e.target.value)}
-                  className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]"
-                />
+                  className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]" />
               </div>
 
               <div>

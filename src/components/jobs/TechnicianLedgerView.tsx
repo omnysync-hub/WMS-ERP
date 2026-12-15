@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState } from "react";
 import { Loader2, Scale, AlertTriangle, CheckCircle2 } from "lucide-react";
@@ -62,21 +63,19 @@ export default function TechnicianLedgerView({ technicianId }: { technicianId: s
       <div className="flex flex-wrap items-end gap-3">
         <div>
           <label className="text-[11px] font-bold text-[#52525B] block mb-1 uppercase tracking-wide">From</label>
-          <input
-            type="date"
+          <DateInput
+            
             value={from}
             onChange={(e) => setFrom(e.target.value)}
-            className="bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs focus:border-[#0D7A5F] focus:outline-none"
-          />
+            className="bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs focus:border-[#0D7A5F] focus:outline-none" />
         </div>
         <div>
           <label className="text-[11px] font-bold text-[#52525B] block mb-1 uppercase tracking-wide">To</label>
-          <input
-            type="date"
+          <DateInput
+            
             value={to}
             onChange={(e) => setTo(e.target.value)}
-            className="bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs focus:border-[#0D7A5F] focus:outline-none"
-          />
+            className="bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs focus:border-[#0D7A5F] focus:outline-none" />
         </div>
         {(from || to) && (
           <button

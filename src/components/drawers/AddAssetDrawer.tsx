@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
@@ -153,12 +154,11 @@ export default function AddAssetDrawer({
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
               Purchase Date
             </label>
-            <input
-              type="date"
+            <DateInput
+              
               value={purchaseDate}
               onChange={(e) => setPurchaseDate(e.target.value)}
-              className="w-full h-9 px-3 text-xs font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none"
-            />
+              className="w-full h-9 px-3 text-xs font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none" />
           </div>
         </div>
 

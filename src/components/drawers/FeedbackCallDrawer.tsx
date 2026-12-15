@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
@@ -230,13 +231,12 @@ export default function FeedbackCallDrawer({
             <label className="font-semibold text-[#1A1D1F] block mb-1">
               Follow-Up Callback Date *
             </label>
-            <input
-              type="date"
+            <DateInput
+              
               required
               value={followUpDate}
               onChange={(e) => setFollowUpDate(e.target.value)}
-              className="w-full bg-[#F4F4F5] p-2 rounded-lg border border-[#E4E4E7] focus:bg-white focus:border-[#0D7A5F] focus:outline-none"
-            />
+              className="w-full bg-[#F4F4F5] p-2 rounded-lg border border-[#E4E4E7] focus:bg-white focus:border-[#0D7A5F] focus:outline-none" />
           </div>
         )}
       </form>

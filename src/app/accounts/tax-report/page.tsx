@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
@@ -51,8 +52,8 @@ export default function TaxReportPage() {
             <p className="text-xs text-[#71717A]">Output tax vs input tax, and withholding tax, for a period (from the general ledger).</p>
           </div>
         </div>
-        <label className="text-xs">From<input type="date" value={from} onChange={(e) => setFrom(e.target.value)} className="block h-8 px-2 border rounded-lg" /></label>
-        <label className="text-xs">To<input type="date" value={to} onChange={(e) => setTo(e.target.value)} className="block h-8 px-2 border rounded-lg" /></label>
+        <label className="text-xs">From<DateInput  value={from} onChange={(e) => setFrom(e.target.value)} className="block h-8 px-2 border rounded-lg" /></label>
+        <label className="text-xs">To<DateInput  value={to} onChange={(e) => setTo(e.target.value)} className="block h-8 px-2 border rounded-lg" /></label>
         <button type="button" onClick={load} disabled={loading} className="h-8 px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-bold inline-flex items-center gap-1.5">
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Run
         </button>

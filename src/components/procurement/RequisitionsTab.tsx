@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -1426,13 +1427,12 @@ export default function RequisitionsTab({
               <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                 Date Required *
               </label>
-              <input
-                type="date"
+              <DateInput
+                
                 required
                 value={dateRequired}
                 onChange={(e) => setDateRequired(e.target.value)}
-                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
-              />
+                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
             </div>
 
             <div>
@@ -1802,12 +1802,11 @@ export default function RequisitionsTab({
               <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                 Agreed Delivery Date
               </label>
-              <input
-                type="date"
+              <DateInput
+                
                 value={convertDeliveryDate}
                 onChange={(e) => setConvertDeliveryDate(e.target.value)}
-                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
-              />
+                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
             </div>
           </div>
 

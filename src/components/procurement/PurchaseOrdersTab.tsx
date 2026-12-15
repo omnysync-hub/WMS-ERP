@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -918,13 +919,12 @@ export default function PurchaseOrdersTab({
                   <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                     Expected Delivery Date *
                   </label>
-                  <input
-                    type="date"
+                  <DateInput
+                    
                     required
                     value={expectedDeliveryDate}
                     onChange={(e) => setExpectedDeliveryDate(e.target.value)}
-                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
-                  />
+                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
                 </div>
 
                 <div>

@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
@@ -179,25 +180,23 @@ export default function LeaveRequestDrawer({
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
               Start Date *
             </label>
-            <input
-              type="date"
+            <DateInput
+              
               required
               value={startDate}
               onChange={(e) => setStartDate(e.target.value)}
-              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono"
-            />
+              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono" />
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
               End Date *
             </label>
-            <input
-              type="date"
+            <DateInput
+              
               required
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
-              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono"
-            />
+              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono" />
           </div>
         </div>
 

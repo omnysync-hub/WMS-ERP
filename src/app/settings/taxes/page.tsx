@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -260,7 +261,7 @@ export default function TaxSettingsPage() {
                         <option value="both">Both</option>
                       </select>
                     </td>
-                    <td className="pr-2 w-32"><input className={field} disabled={disabled} type="date" value={r.effectiveFrom || ""} onChange={(e) => updateRate(i, { effectiveFrom: e.target.value || null })} /></td>
+                    <td className="pr-2 w-32"><DateInput className={field} disabled={disabled}  value={r.effectiveFrom || ""} onChange={(e) => updateRate(i, { effectiveFrom: e.target.value || null })} /></td>
                     <td className="pr-2 min-w-[190px]">
                       <select className={field} disabled={disabled} value={r.accountRole || ""} onChange={(e) => updateRate(i, { accountRole: e.target.value as any })}>
                         {TAX_ACCOUNT_ROLES.map((x) => <option key={x.value} value={x.value}>{x.label}</option>)}

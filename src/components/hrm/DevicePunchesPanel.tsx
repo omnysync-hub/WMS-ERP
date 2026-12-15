@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useCallback, useEffect, useState } from "react";
 import { AlertCircle, Fingerprint, Link2, RefreshCw } from "lucide-react";
@@ -359,20 +360,18 @@ export default function DevicePunchesPanel() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="date"
+            <DateInput
+              
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
               className="h-8 px-2 rounded-lg border border-[#D4D4D8] bg-white text-xs text-[#18181B]"
-              aria-label="From date"
-            />
-            <input
-              type="date"
+              aria-label="From date" />
+            <DateInput
+              
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
               className="h-8 px-2 rounded-lg border border-[#D4D4D8] bg-white text-xs text-[#18181B]"
-              aria-label="To date"
-            />
+              aria-label="To date" />
             <label className="inline-flex items-center gap-1.5 text-xs font-medium text-[#18181B]">
               <input
                 type="checkbox"

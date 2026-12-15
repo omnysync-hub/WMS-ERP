@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState } from "react";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
@@ -113,29 +114,26 @@ export default function FinancialStatementsTab() {
           {activeStatement === "trial_balance" || activeStatement === "balance_sheet" ? (
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[#71717A] font-medium">As of Date:</span>
-              <input
-                type="date"
+              <DateInput
+                
                 value={asOfDate}
                 onChange={(e) => setAsOfDate(e.target.value)}
-                className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
-              />
+                className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]" />
             </div>
           ) : (
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[#71717A] font-medium">Period:</span>
-              <input
-                type="date"
+              <DateInput
+                
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
-                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none"
-              />
+                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none" />
               <span className="text-[#A1A1AA]">to</span>
-              <input
-                type="date"
+              <DateInput
+                
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
-                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none"
-              />
+                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none" />
             </div>
           )}
 

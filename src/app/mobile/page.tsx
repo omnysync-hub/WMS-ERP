@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState, useEffect } from "react";
 import StatusBadge from "@/components/ui/StatusBadge";
@@ -4139,23 +4140,21 @@ export default function MobileCompanionPage() {
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="font-semibold text-zinc-800 text-xs block mb-1">Start Date *</label>
-                  <input
-                    type="date"
+                  <DateInput
+                    
                     required
                     value={mobileLeaveStart}
                     onChange={(e) => setMobileLeaveStart(e.target.value)}
-                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900"
-                  />
+                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900" />
                 </div>
                 <div>
                   <label className="font-semibold text-zinc-800 text-xs block mb-1">End Date *</label>
-                  <input
-                    type="date"
+                  <DateInput
+                    
                     required
                     value={mobileLeaveEnd}
                     onChange={(e) => setMobileLeaveEnd(e.target.value)}
-                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900"
-                  />
+                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900" />
                 </div>
               </div>
 

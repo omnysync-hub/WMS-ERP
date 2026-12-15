@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import MapboxAddressInput from "@/components/maps/MapboxAddressInput";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -709,13 +710,12 @@ export default function CompanyOnboardingTab() {
                 </label>
                 <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
                   Date
-                  <input
+                  <DateInput
                     required
-                    type="date"
+                    
                     className={fieldClass}
                     value={holidayDate}
-                    onChange={(event) => setHolidayDate(event.target.value)}
-                  />
+                    onChange={(event) => setHolidayDate(event.target.value)} />
                 </label>
               </div>
 

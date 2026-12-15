@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useCallback, useEffect, useState } from "react";
 import PageHeader from "@/components/layout/PageHeader";
@@ -271,12 +272,11 @@ export default function BikeMeterReadingsPage() {
       <div className="flex flex-wrap items-end gap-3">
         <label className="flex flex-col gap-1 text-sm">
           <span className="text-zinc-500">Date</span>
-          <input
-            type="date"
+          <DateInput
+            
             value={date}
             onChange={(e) => setDate(e.target.value)}
-            className="border border-zinc-300 rounded px-3 py-2 bg-white"
-          />
+            className="border border-zinc-300 rounded px-3 py-2 bg-white" />
         </label>
         <label className="flex flex-col gap-1 text-sm">
           <span className="text-zinc-500">Bike reg no (optional)</span>

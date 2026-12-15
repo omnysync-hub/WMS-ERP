@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -847,13 +848,12 @@ export default function GoodsReceiptTab({
               <label className="block text-xs font-medium text-zinc-700 mb-1">
                 Receipt Date <span className="text-rose-500">*</span>
               </label>
-              <input
-                type="date"
+              <DateInput
+                
                 required
                 value={receivedDate}
                 onChange={(e) => setReceivedDate(e.target.value)}
-                className="w-full bg-white border border-zinc-300 rounded-lg px-3 py-2 text-xs text-zinc-900 focus:border-[#0D7A5F] focus:ring-1 focus:ring-[#0D7A5F] outline-none shadow-2xs transition"
-              />
+                className="w-full bg-white border border-zinc-300 rounded-lg px-3 py-2 text-xs text-zinc-900 focus:border-[#0D7A5F] focus:ring-1 focus:ring-[#0D7A5F] outline-none shadow-2xs transition" />
             </div>
 
             <div>

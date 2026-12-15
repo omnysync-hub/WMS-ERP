@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState } from "react";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
@@ -362,12 +363,11 @@ export default function FixedAssetsTab() {
                 </div>
                 <div>
                   <label className="font-semibold text-[#18181B] block mb-1">In-Service Date:</label>
-                  <input
-                    type="date"
+                  <DateInput
+                    
                     value={inServiceDate}
                     onChange={(e) => setInServiceDate(e.target.value)}
-                    className="w-full h-9 px-3 bg-white border border-[#E4E4E7] rounded-xl text-xs focus:outline-none"
-                  />
+                    className="w-full h-9 px-3 bg-white border border-[#E4E4E7] rounded-xl text-xs focus:outline-none" />
                 </div>
               </div>
 

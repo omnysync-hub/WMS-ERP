@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
@@ -375,21 +376,19 @@ export default function JobReportsView({ onBackToDirectory }: JobReportsViewProp
             </div>
             <div className="flex items-center gap-2 text-xs">
               <label className="text-[#71717A]">From:</label>
-              <input
-                type="date"
+              <DateInput
+                
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
-                className="bg-white border border-[#D4D4D8] rounded-md px-2 py-1 text-xs text-[#18181B] font-mono focus:outline-hidden focus:ring-1 focus:ring-[#0D7A5F]"
-              />
+                className="bg-white border border-[#D4D4D8] rounded-md px-2 py-1 text-xs text-[#18181B] font-mono focus:outline-hidden focus:ring-1 focus:ring-[#0D7A5F]" />
             </div>
             <div className="flex items-center gap-2 text-xs">
               <label className="text-[#71717A]">To:</label>
-              <input
-                type="date"
+              <DateInput
+                
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
-                className="bg-white border border-[#D4D4D8] rounded-md px-2 py-1 text-xs text-[#18181B] font-mono focus:outline-hidden focus:ring-1 focus:ring-[#0D7A5F]"
-              />
+                className="bg-white border border-[#D4D4D8] rounded-md px-2 py-1 text-xs text-[#18181B] font-mono focus:outline-hidden focus:ring-1 focus:ring-[#0D7A5F]" />
             </div>
             <button
               type="button"

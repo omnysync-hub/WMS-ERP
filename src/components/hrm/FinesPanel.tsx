@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState, useCallback } from "react";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -148,12 +149,11 @@ export default function FinesPanel() {
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Fine date *</label>
-            <input
-              type="date"
+            <DateInput
+              
               value={fineDate}
               onChange={(e) => setFineDate(e.target.value)}
-              className={`${inputCls} font-mono`}
-            />
+              className={`${inputCls} font-mono`} />
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Reason *</label>

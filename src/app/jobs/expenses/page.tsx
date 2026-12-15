@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { Fragment, useState, useEffect } from "react";
 import Link from "next/link";
@@ -990,8 +991,8 @@ export default function TechnicianExpensesPage() {
           </button>
 
           {/* Custom Date Input */}
-          <input
-            type="date" lang="en-GB"
+          <DateInput
+             
             value={dateParam}
             onChange={(e) => {
               if (e.target.value) {
@@ -999,8 +1000,7 @@ export default function TechnicianExpensesPage() {
                 setDateParam(e.target.value);
               }
             }}
-            className="px-2.5 py-1 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] font-mono text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
-          />
+            className="px-2.5 py-1 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] font-mono text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none" />
 
           <button
             type="button"

@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import React, { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
@@ -521,13 +522,12 @@ export default function CandidateDetailPage() {
                 </div>
                 <div>
                   <label className="font-semibold text-[#18181B] block mb-1">Target Start Date *</label>
-                  <input
-                    type="date"
+                  <DateInput
+                    
                     required
                     value={offerStartDate}
                     onChange={(e) => setOfferStartDate(e.target.value)}
-                    className="w-full h-9 px-3 font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg"
-                  />
+                    className="w-full h-9 px-3 font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg" />
                 </div>
               </div>
 

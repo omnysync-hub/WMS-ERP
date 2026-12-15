@@ -1,4 +1,5 @@
 "use client";
+import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -317,12 +318,11 @@ export default function BankReconciliationTab() {
           <div className="flex items-center gap-2 text-xs">
             <Calendar className="w-4 h-4 text-[#71717A]" />
             <span className="font-medium text-[#71717A]">Statement Date:</span>
-            <input
-              type="date"
+            <DateInput
+              
               value={statementDate}
               onChange={(e) => setStatementDate(e.target.value)}
-              className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none"
-            />
+              className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none" />
           </div>
 
           <div className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-semibold">
