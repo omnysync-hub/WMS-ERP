@@ -12,6 +12,7 @@ import SubLedgerReconciliationTab from "@/components/accounts/SubLedgerReconcili
 import FocPaymentsTab from "@/components/accounts/FocPaymentsTab";
 import ReturnsTab from "@/components/accounts/ReturnsTab";
 import TemporaryVouchersTab from "@/components/accounts/TemporaryVouchersTab";
+import AccountSelect from "@/components/accounts/AccountSelect";
 import ReverseJournalEntryModal from "@/components/accounts/ReverseJournalEntryModal";
 import CoaManagerModal from "@/components/accounts/CoaManagerModal";
 import SideDrawer from "@/components/ui/SideDrawer";
@@ -434,7 +435,10 @@ export default function AccountsPage() {
             for (const acc of [...prev, ...configuredCash]) if (acc?.code) byCode.set(acc.code, acc);
             return [...byCode.values()].sort((a, b) => String(a.code).localeCompare(String(b.code)));
           });
-          const defaultCode = (data.financialAccounts || []).find((item: any) => item.isDefault)?.ledgerAccount?.code || configuredCash[0].code;
+          const defaultCode =
+            configuredCash.find((a: any) => a.code === "11101")?.code ||
+            (data.financialAccounts || []).find((item: any) => item.isDefault)?.ledgerAccount?.code ||
+            configuredCash[0].code;
           setCashFormAccount(defaultCode);
           setCashFormTransferTo(configuredCash.find((item: any) => item.code !== defaultCode)?.code || defaultCode);
           setNewExpenseDisbursing(defaultCode);
@@ -470,11 +474,21 @@ export default function AccountsPage() {
   // Cash/bank list for the payment pickers: the loaded list when present, otherwise the
   // chart's Cash & Bank group leaves — a picker must never render empty just because
   // the cashbook tab has not been visited yet.
-  const effectiveCashAccounts = cashAccounts.length
-    ? cashAccounts
-    : chartLeafAccounts
-        .filter((a: any) => cashGroupId && a.parentId === cashGroupId)
-        .map((a: any) => ({ id: a.id, code: a.code, name: a.name }));
+  // Union of configured financial accounts AND every chart Cash & Bank
+  // leaf: preferring the configured list hid the main drawer (11101/11102/
+  // 11103) from the expense payment-source picker.
+  const effectiveCashAccounts = Array.from(
+    new Map(
+      [
+        ...cashAccounts,
+        ...chartLeafAccounts
+          .filter((a: any) => cashGroupId && a.parentId === cashGroupId)
+          .map((a: any) => ({ id: a.id, code: a.code, name: a.name })),
+      ]
+        .filter((a: any) => a?.code)
+        .map((a: any) => [a.code, a])
+    ).values()
+  ).sort((a: any, b: any) => String(a.code).localeCompare(String(b.code)));
 
   // Contra / allocation picker for cashbook entries: any active leaf except the cash/bank
   // accounts themselves (those are picked in the Cash / Bank Account select).
@@ -484,11 +498,31 @@ export default function AccountsPage() {
   const configuredExpenseOptions = (accountingConfig?.expenseCategories || [])
     .filter((item: any) => item.account)
     .map((item: any) => ({ code: item.account.code, label: `${item.account.code} — ${item.name}` }));
-  const expenseAccountOptions = configuredExpenseOptions.length
-    ? configuredExpenseOptions
-    : chartLeafAccounts
-        .filter((a: any) => a.type === "expense" || a.type === "contra_expense")
-        .map((a: any) => ({ code: a.code, label: `${a.code} — ${a.name}` }));
+  // Configured categories first, then every other chart expense ledger —
+  // configured-only hid rent/utilities/salaries from the voucher form.
+  const expenseAccountOptions = Array.from(
+    new Map(
+      [
+        ...configuredExpenseOptions,
+        ...chartLeafAccounts
+          .filter((a: any) => (a.type === "expense" || a.type === "contra_expense") && !a.isControl)
+          .map((a: any) => ({ code: a.code, label: `${a.code} — ${a.name}` })),
+      ].map((o: any) => [o.code, o])
+    ).values()
+  );
+
+  const defaultContraFor = (type: "receipt" | "payment" | "transfer") => {
+    const pool = contraAccountOptions.filter((a: any) =>
+      type === "payment" ? a.type === "expense" : a.type === "revenue"
+    );
+    return (pool[0] || contraAccountOptions[0])?.code || cashFormContra;
+  };
+  const openCashForm = (type: "receipt" | "payment" | "transfer") => {
+    setCashFormType(type);
+    if (type !== "transfer") setCashFormContra(defaultContraFor(type));
+    if (effectiveCashAccounts.some((a: any) => a.code === "11101")) setCashFormAccount("11101");
+    setShowRecordCashModal(true);
+  };
 
   // Keep the contra + expense selections valid as the chart loads.
   useEffect(() => {
@@ -973,7 +1007,18 @@ export default function AccountsPage() {
       ]);
       setActionSuccessMsg(`Journal voucher ${jVoucher || ""} posted successfully to General Ledger.`);
       notify.success(`Journal voucher ${jVoucher || ""} posted successfully to General Ledger.`);
-      loadData();
+      // Show the just-posted voucher at the top immediately: clear any
+      // filters that would hide it and prepend the server's entry, then
+      // refresh from the API (newest voucher date first).
+      setJournalSearch("");
+      setJournalStatus("");
+      setJournalFrom("");
+      setJournalTo("");
+      if (jData.journal) {
+        setJournalEntries((prev) => [jData.journal, ...prev.filter((e: any) => e.id !== jData.journal.id)]);
+        setJournalTotal((n) => n + 1);
+      }
+      setTimeout(() => loadData(), 50);
     } catch (err: any) {
       setActionErrorMsg(err.message);
       notify.error(err.message);
@@ -1397,7 +1442,7 @@ export default function AccountsPage() {
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                       <th className="py-2.5 px-4">Customer Name</th>
@@ -1486,7 +1531,7 @@ export default function AccountsPage() {
                 </div>
 
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs border-collapse">
+                  <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                     <thead>
                       <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                         <th className="py-2.5 px-4">Company / Partner Name</th>
@@ -1594,7 +1639,7 @@ export default function AccountsPage() {
               </div>
 
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                       <th className="py-2.5 px-4">Supplier / Vendor</th>
@@ -1694,7 +1739,7 @@ export default function AccountsPage() {
               </div>
             ) : (
               <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                   <thead className="sticky top-0 z-10">
                     <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
                       <th className="py-2.5 px-3">Work Order</th>
@@ -1963,7 +2008,7 @@ export default function AccountsPage() {
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                     <th className="py-2.5 px-4">Receipt #</th>
@@ -2052,10 +2097,7 @@ export default function AccountsPage() {
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setCashFormType("receipt");
-                      setShowRecordCashModal(true);
-                    }}
+                    onClick={() => openCashForm("receipt")}
                     className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-[#0D7A5F] border border-emerald-200 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition shadow-2xs"
                   >
                     <ArrowDownLeft className="w-3.5 h-3.5 text-emerald-700" />
@@ -2063,10 +2105,7 @@ export default function AccountsPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setCashFormType("payment");
-                      setShowRecordCashModal(true);
-                    }}
+                    onClick={() => openCashForm("payment")}
                     className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition shadow-2xs"
                   >
                     <ArrowUpRight className="w-3.5 h-3.5 text-rose-700" />
@@ -2074,10 +2113,7 @@ export default function AccountsPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setCashFormType("transfer");
-                      setShowRecordCashModal(true);
-                    }}
+                    onClick={() => openCashForm("transfer")}
                     className="px-3 py-1.5 bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#18181B] border border-[#D4D4D8] rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition shadow-2xs"
                   >
                     <ArrowLeftRight className="w-3.5 h-3.5 text-[#52525B]" />
@@ -2449,7 +2485,7 @@ export default function AccountsPage() {
             </div>
 
             {/* Abnormal Negative Balances Alert Banner */}
-            {coaTree.some((r: any) => r.balance < 0) && (
+            {accounts.some((a: any) => a.level >= 4 && a.balance < 0) && (
               <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between gap-4 animate-in fade-in">
                 <div className="flex items-center gap-3">
                   <div className="w-8 h-8 rounded-lg bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
@@ -2460,7 +2496,17 @@ export default function AccountsPage() {
                       Unfunded Ledger Balances Detected
                     </h4>
                     <p className="text-[11px] text-amber-800 mt-0.5">
-                      Some accounts have an unusual (negative) balance. This usually means opening balances were not entered, or a payment was posted before its bill or deposit.
+                      These posting accounts have an unusual (negative) balance — usually opening balances were not entered, or a payment was posted before its bill or deposit:{" "}
+                      <strong>
+                        {accounts
+                          .filter((a: any) => a.level >= 4 && a.balance < 0)
+                          .slice(0, 6)
+                          .map((a: any) => `${a.code} ${a.name} (${formatCurrency(a.balance)})`)
+                          .join(" · ")}
+                        {accounts.filter((a: any) => a.level >= 4 && a.balance < 0).length > 6
+                          ? ` · +${accounts.filter((a: any) => a.level >= 4 && a.balance < 0).length - 6} more`
+                          : ""}
+                      </strong>
                     </p>
                   </div>
                 </div>
@@ -2738,7 +2784,7 @@ export default function AccountsPage() {
           {coaViewMode === "table" && (
             <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                   <thead>
                     <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                       <th className="py-2.5 px-4">Account Code</th>
@@ -2921,11 +2967,11 @@ export default function AccountsPage() {
               <option value="draft">Draft</option>
             </select>
             <label className="flex items-center gap-1 text-[#71717A]">From
-              <input type="date" value={journalFrom} onChange={(e) => { setJournalFrom(e.target.value); setJournalLimit(100); }}
+              <input type="date" lang="en-GB" value={journalFrom} onChange={(e) => { setJournalFrom(e.target.value); setJournalLimit(100); }}
                 className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED]" />
             </label>
             <label className="flex items-center gap-1 text-[#71717A]">To
-              <input type="date" value={journalTo} onChange={(e) => { setJournalTo(e.target.value); setJournalLimit(100); }}
+              <input type="date" lang="en-GB" value={journalTo} onChange={(e) => { setJournalTo(e.target.value); setJournalLimit(100); }}
                 className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED]" />
             </label>
             {(journalSearch || journalStatus || journalFrom || journalTo) && (
@@ -3204,7 +3250,7 @@ export default function AccountsPage() {
             </div>
 
             <div className="overflow-x-auto border border-[#E4E4E7] rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] bg-[#F4F4F5]">
                     <th className="p-2.5">Date</th>
@@ -3312,7 +3358,7 @@ export default function AccountsPage() {
             </div>
 
             <div className="overflow-x-auto border border-[#E4E4E7] rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] bg-[#F4F4F5]">
                     <th className="p-2.5">Date</th>
@@ -3436,7 +3482,7 @@ export default function AccountsPage() {
             </div>
 
             <div className="overflow-x-auto border border-[#E4E4E7] rounded-xl">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full min-w-[680px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] bg-[#F4F4F5]">
                     <th className="p-2.5">Date</th>
@@ -3547,20 +3593,13 @@ export default function AccountsPage() {
               <label className="text-xs font-semibold text-[#18181B] block mb-1">
                 Expense Account (Debit)
               </label>
-              <select
+              <AccountSelect
+                options={expenseAccountOptions.map((opt: any) => ({ value: opt.code, label: opt.label }))}
                 value={newExpenseAccount}
-                onChange={(e) => setNewExpenseAccount(e.target.value)}
-                className="w-full bg-[#F4F4F5] p-2.5 rounded-xl border border-[#EDEDED] text-xs font-semibold focus:bg-white focus:border-[#0D7A5F] focus:outline-none text-[#18181B]"
-              >
-                {expenseAccountOptions.length === 0 && (
-                  <option value="">Loading accounts…</option>
-                )}
-                {expenseAccountOptions.map((opt: any) => (
-                  <option key={opt.code} value={opt.code}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+                onChange={setNewExpenseAccount}
+                required
+                className="bg-[#F4F4F5] p-2.5 rounded-xl border border-[#EDEDED] text-xs font-semibold focus:bg-white focus:border-[#0D7A5F] focus:outline-none text-[#18181B]"
+              />
               {configuredExpenseOptions.length === 0 && (
                 <p className="text-[10px] text-[#71717A] mt-1">
                   No expense categories configured in Accounting Onboarding — showing the
@@ -4009,7 +4048,7 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {showManualJournalModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-6 space-y-4 shadow-2xl border border-[#E4E4E7] text-xs max-h-[90vh] overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-2xl w-full p-4 sm:p-6 space-y-4 shadow-2xl border border-[#E4E4E7] text-xs max-h-[90vh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
               <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
                 <Scale className="w-4 h-4 text-[#0D7A5F]" />
@@ -4064,23 +4103,19 @@ export default function AccountsPage() {
                 <div className="space-y-2">
                   {manualLines.map((line, idx) => (
                     <div key={idx} className="flex flex-col sm:flex-row gap-2 sm:items-center">
-                      <select
+                      <AccountSelect
+                        options={accounts
+                          .filter((a) => a.level >= 4 && a.isActive !== false && !a.isControl)
+                          .map((a) => ({ value: a.id, label: `${a.code} — ${a.name} (${a.type})` }))}
                         value={line.accountId}
-                        onChange={(e) => {
+                        onChange={(v) => {
                           const updated = [...manualLines];
-                          updated[idx].accountId = e.target.value;
+                          updated[idx].accountId = v;
                           setManualLines(updated);
                         }}
-                        className="flex-1 bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs font-semibold"
                         required
-                      >
-                        <option value="">{accounts.length ? "Select Account..." : "Loading accounts…"}</option>
-                        {accounts.filter((a) => a.level >= 4 && a.isActive !== false && !a.isControl).map((a) => (
-                          <option key={a.id} value={a.id}>
-                            {a.code} — {a.name} ({a.type})
-                          </option>
-                        ))}
-                      </select>
+                        className="bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs font-semibold"
+                      />
                       <input
                         type="number"
                         min="0"
@@ -4093,7 +4128,7 @@ export default function AccountsPage() {
                           if (e.target.value) updated[idx].credit = "";
                           setManualLines(updated);
                         }}
-                        className="w-24 bg-white p-2 rounded-lg border border-[#D4D4D8] font-mono text-xs"
+                        className="w-full sm:w-28 shrink-0 bg-white p-2 rounded-lg border border-[#D4D4D8] font-mono text-xs"
                       />
                       <input
                         type="number"
@@ -4107,7 +4142,7 @@ export default function AccountsPage() {
                           if (e.target.value) updated[idx].debit = "";
                           setManualLines(updated);
                         }}
-                        className="w-24 bg-white p-2 rounded-lg border border-[#D4D4D8] font-mono text-xs"
+                        className="w-full sm:w-28 shrink-0 bg-white p-2 rounded-lg border border-[#D4D4D8] font-mono text-xs"
                       />
                       {manualLines.length > 2 && (
                         <button
@@ -4127,7 +4162,7 @@ export default function AccountsPage() {
                   const deb = manualLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
                   const cred = manualLines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
                   const diff = Math.abs(deb - cred);
-                  const isBalanced = diff < 0.01;
+                  const isBalanced = deb > 0 && diff < 0.01;
 
                   return (
                     <div
@@ -4139,7 +4174,7 @@ export default function AccountsPage() {
                     >
                       <span>Total Debit: {formatCurrency(deb)}</span>
                       <span>Total Credit: {formatCurrency(cred)}</span>
-                      <span>{isBalanced ? "✓ Parity Balanced" : `⚠️ Difference: ${formatCurrency(diff)}`}</span>
+                      <span>{deb === 0 && cred === 0 ? "Enter debit and credit lines — totals must match" : isBalanced ? "✓ Balanced — ready to post" : `Difference: ${formatCurrency(diff)} — not balanced yet`}</span>
                     </div>
                   );
                 })()}
@@ -4580,7 +4615,7 @@ export default function AccountsPage() {
             <div className="grid grid-cols-3 gap-2 p-1 bg-[#F4F4F5] rounded-xl">
               <button
                 type="button"
-                onClick={() => setCashFormType("receipt")}
+                onClick={() => { setCashFormType("receipt"); setCashFormContra(defaultContraFor("receipt")); }}
                 className={cn(
                   "py-2 rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition",
                   cashFormType === "receipt"
@@ -4593,7 +4628,7 @@ export default function AccountsPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setCashFormType("payment")}
+                onClick={() => { setCashFormType("payment"); setCashFormContra(defaultContraFor("payment")); }}
                 className={cn(
                   "py-2 rounded-lg font-bold text-xs flex items-center justify-center gap-1.5 transition",
                   cashFormType === "payment"
@@ -4630,7 +4665,7 @@ export default function AccountsPage() {
                   onChange={(e) => setCashFormAccount(e.target.value)}
                   className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#EDEDED] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-medium text-[#18181B]"
                 >
-                  {cashAccounts.map((account: any) => <option key={account.id || account.code} value={account.code}>{account.code} — {account.name}</option>)}
+                  {effectiveCashAccounts.map((account: any) => <option key={account.id || account.code} value={account.code}>{account.code} — {account.name}</option>)}
                 </select>
               </div>
 
@@ -4645,7 +4680,7 @@ export default function AccountsPage() {
                     onChange={(e) => setCashFormTransferTo(e.target.value)}
                     className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#EDEDED] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-medium text-[#18181B]"
                   >
-                    {cashAccounts.map((account: any) => <option key={account.id || account.code} value={account.code}>{account.code} — {account.name}</option>)}
+                    {effectiveCashAccounts.map((account: any) => <option key={account.id || account.code} value={account.code}>{account.code} — {account.name}</option>)}
                   </select>
                   <p className="text-[10px] text-[#71717A] mt-1">
                     Contra entry: will debit destination account and credit source account.
@@ -4656,20 +4691,13 @@ export default function AccountsPage() {
                   <label className="font-semibold text-[#18181B] block mb-1">
                     Contra General Ledger Account (Reason / Allocation) *
                   </label>
-                  <select
+                  <AccountSelect
+                    options={contraAccountOptions.map((acc: any) => ({ value: acc.code, label: `${acc.code} — ${acc.name}` }))}
                     value={cashFormContra}
-                    onChange={(e) => setCashFormContra(e.target.value)}
-                    className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#EDEDED] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-medium text-[#18181B]"
-                  >
-                    {contraAccountOptions.length === 0 && (
-                      <option value="">Loading chart of accounts…</option>
-                    )}
-                    {contraAccountOptions.map((acc: any) => (
-                      <option key={acc.id || acc.code} value={acc.code}>
-                        {acc.code} — {acc.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setCashFormContra}
+                    required
+                    className="bg-[#F4F4F5] p-2.5 rounded-lg border border-[#EDEDED] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-medium text-[#18181B]"
+                  />
                   <p className="text-[10px] text-[#71717A] mt-1">
                     Any active posting account from the chart of accounts
                     {cashFormType === "receipt" ? " (revenue, receivables, capital…)" : " (expenses, payables, drawings…)"}.

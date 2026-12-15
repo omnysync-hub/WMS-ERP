@@ -225,6 +225,7 @@ export default function TechnicianExpensesPage() {
   });
   const [queueTruncated, setQueueTruncated] = useState(false);
   const [queueLoading, setQueueLoading] = useState(true);
+  const [showAllTechChips, setShowAllTechChips] = useState(false);
   const [queueFilter, setQueueFilter] = useState("");
   const [selectedQueueIds, setSelectedQueueIds] = useState<string[]>([]);
   const [queueNotes, setQueueNotes] = useState("");
@@ -1000,6 +1001,17 @@ export default function TechnicianExpensesPage() {
         </div>
       )}
 
+      {/* One flow, two entry points — say it plainly so the queue and the
+          per-technician section don't read as two competing systems. */}
+      <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-950">
+        <strong>How to clear:</strong> use <strong>A · Pending Clearance Queue</strong> below to pay
+        many technicians at once (all dates), <strong>or</strong> use{" "}
+        <strong>B · Find technician</strong> further down to pay one technician. Both pay the{" "}
+        <em>same</em> claims — paying in one removes the claim from the other. Totals differ
+        because the cards follow the Date Scope ({isAllDates ? "All Dates" : dateParam}) while the
+        queue is always all-dates clearable; blocked/waiting amounts are labelled in the queue.
+      </div>
+
       {/* KPI Financial Overview Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Card 1: Pending Disbursal — click to open the pending
@@ -1023,7 +1035,7 @@ export default function TechnicianExpensesPage() {
         >
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-amber-900 uppercase tracking-wider">
-              Pending Disbursal
+              Pending Disbursal · {isAllDates ? "All dates" : dateParam}
             </span>
             <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center border border-amber-200">
               <Clock className="w-4 h-4" />
@@ -1065,7 +1077,7 @@ export default function TechnicianExpensesPage() {
         <div className="p-4 rounded-xl bg-white border border-[#E4E4E7] shadow-xs space-y-1 relative overflow-hidden">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider">
-              Total Field Claims
+              Total Field Claims · {isAllDates ? "All dates" : dateParam}
             </span>
             <div className="w-7 h-7 rounded-lg bg-zinc-50 text-[#71717A] flex items-center justify-center border border-zinc-200">
               <Receipt className="w-4 h-4" />
@@ -1104,7 +1116,7 @@ export default function TechnicianExpensesPage() {
           <div>
             <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
               <Receipt className="w-4 h-4 text-amber-700" />
-              Pending Clearance Queue
+              A · Pending Clearance Queue (pay many at once)
               <span className="text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full">
                 {queueClaims.length} pending · {formatCurrency(queueClaims.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0))} remaining
               </span>
@@ -1393,7 +1405,7 @@ export default function TechnicianExpensesPage() {
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 sm:p-5 shadow-xs space-y-3">
         <div>
           <h3 className="text-sm font-bold text-[#18181B]">
-            <span className="text-[#0D7A5F]">1</span> Find technician
+            <span className="text-[#0D7A5F]">B · 1</span> Find technician (pay one technician)
           </h3>
           <p className="text-[11px] text-[#71717A] mt-0.5">
             Search by name or phone. The technician&apos;s jobs and claims open below — tick claims
@@ -1412,9 +1424,14 @@ export default function TechnicianExpensesPage() {
         </div>
         {(data?.technicians || []).some((t) => t.hasPending) && (
           <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[11px] font-semibold text-[#71717A]">Pending:</span>
+            <span className="text-[11px] font-semibold text-[#71717A]">
+              Pending ({(data?.technicians || []).filter((t) => t.hasPending).length} technicians
+              {searchQuery.trim() ? " — filtered by your search" : " — search above, or pick:"}):
+            </span>
             {(data?.technicians || [])
               .filter((t) => t.hasPending)
+              .filter((t) => !searchQuery.trim() || t.name.toLowerCase().includes(searchQuery.trim().toLowerCase()))
+              .slice(0, showAllTechChips || searchQuery.trim() ? undefined : 12)
               .map((t) => (
                 <button
                   key={t.id}
@@ -1437,6 +1454,18 @@ export default function TechnicianExpensesPage() {
                   {t.name} · {formatCurrency(t.totalPending)}
                 </button>
               ))}
+            {!searchQuery.trim() &&
+              (data?.technicians || []).filter((t) => t.hasPending).length > 12 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllTechChips((v) => !v)}
+                  className="px-2.5 py-1 rounded-full bg-white hover:bg-zinc-100 border border-zinc-300 text-[11px] font-bold text-zinc-700 transition"
+                >
+                  {showAllTechChips
+                    ? "Show fewer"
+                    : `Show all ${(data?.technicians || []).filter((t) => t.hasPending).length} technicians`}
+                </button>
+              )}
           </div>
         )}
       </div>
@@ -1512,7 +1541,7 @@ export default function TechnicianExpensesPage() {
 
           {/* Custom Date Input */}
           <input
-            type="date"
+            type="date" lang="en-GB"
             value={dateParam}
             onChange={(e) => {
               if (e.target.value) {
@@ -2278,8 +2307,8 @@ export default function TechnicianExpensesPage() {
                 )}
                 {cashBankAccounts.map((acc) => (
                   <option key={acc.code} value={acc.code}>
-                    {acc.name}
-                    {typeof acc.balance === "number" ? ` (Bal: ${formatCurrency(acc.balance)})` : ""}
+                    {acc.code} — {acc.name}
+                    {typeof acc.balance === "number" ? ` · Bal ${formatCurrency(acc.balance)}` : ""}
                     {acc.isDefault ? " (Default)" : ""}
                   </option>
                 ))}

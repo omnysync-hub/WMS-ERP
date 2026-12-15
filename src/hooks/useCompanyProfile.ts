@@ -56,6 +56,8 @@ export function useCompanyProfile() {
     if (cachedProfile) {
       setProfile(cachedProfile);
       setIsLoading(false);
+    } else if (typeof window !== "undefined" && window.location.pathname.startsWith("/login")) {
+      setIsLoading(false);
     } else {
       requestCompanyProfile()
         .then((next) => {

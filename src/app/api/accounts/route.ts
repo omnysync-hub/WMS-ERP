@@ -1940,7 +1940,11 @@ export async function GET(req: NextRequest) {
             id: cl.id,
             entryId: je.id,
             date: je.date,
-            voucherRef: je.voucherNumber || je.refId || `JV-${je.id.slice(0, 8).toUpperCase()}`,
+            voucherRef:
+              je.voucherNumber ||
+              (je.refId && !/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(je.refId)
+                ? je.refId
+                : `${String(je.refType || "entry").replaceAll("_", " ")} · ${je.id.slice(0, 8).toUpperCase()}`),
             voucherNumber: je.voucherNumber,
             status: je.status,
             postedBy: je.postedBy,

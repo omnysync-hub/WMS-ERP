@@ -137,8 +137,8 @@ export default function FocPaymentsTab() {
       )}
 
       {(data?.byCompany || []).length > 0 && (
-        <div className="bg-white rounded-xl border border-[#E4E4E7] overflow-hidden">
-          <table className="w-full text-left">
+        <div className="bg-white rounded-xl border border-[#E4E4E7] overflow-x-auto">
+          <table className="w-full min-w-[560px] text-left">
             <thead className="bg-zinc-50 text-[10px] uppercase text-zinc-500">
               <tr>
                 <th className="p-2">Company</th>
@@ -161,8 +161,8 @@ export default function FocPaymentsTab() {
         </div>
       )}
 
-      <div className="bg-white rounded-xl border border-[#E4E4E7] overflow-hidden">
-        <table className="w-full text-left">
+      <div className="bg-white rounded-xl border border-[#E4E4E7] overflow-x-auto">
+        <table className="w-full min-w-[760px] text-left">
           <thead className="bg-zinc-50 text-[10px] uppercase text-zinc-500">
             <tr>
               <th className="p-2">Job</th>

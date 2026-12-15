@@ -192,7 +192,8 @@ export default function Topbar({
           persistBellSeen();
           const unreadCount =
             typeof data.unreadCount === "number" ? data.unreadCount : unreadItems.length;
-          if (unreadCount > 0) {
+          if (unreadCount > 0 && !sessionStorage.getItem("wms_baseline_toast_bell")) {
+            sessionStorage.setItem("wms_baseline_toast_bell", "1");
             notify.notification(
               "Field Activity & Alerts",
               `${unreadCount} unread update(s) waiting in the bell.`,

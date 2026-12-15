@@ -5,6 +5,7 @@ import { useRole } from "@/contexts/RoleContext";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
 import toast from "@/lib/toast";
+import AccountSelect from "@/components/accounts/AccountSelect";
 
 /**
  * Temporary Vouchers (client role spec, restored QA 2026-12-14):
@@ -154,22 +155,17 @@ export default function TemporaryVouchersTab() {
           <h4 className="text-xs font-bold uppercase tracking-wide text-zinc-700">New Temporary Voucher</h4>
           <div className="grid gap-3 md:grid-cols-[1fr_180px]">
             <input className={inputCls} placeholder="Memo (e.g. Office expense — stationery)" value={memo} onChange={(e) => setMemo(e.target.value)} />
-            <input className={inputCls} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+            <input className={inputCls} type="date" lang="en-GB" value={date} onChange={(e) => setDate(e.target.value)} />
           </div>
           {lines.map((line, i) => (
             <div key={i} className="grid gap-3 md:grid-cols-[1fr_160px_160px_36px]">
-              <select
-                className={inputCls}
+              <AccountSelect
+                options={accounts.map((a) => ({ value: a.code, label: `${a.code} — ${a.name}` }))}
                 value={line.accountCode}
-                onChange={(e) => setLines(lines.map((l, j) => (j === i ? { ...l, accountCode: e.target.value } : l)))}
-              >
-                <option value="">{accounts.length ? "Select account…" : loading ? "Loading accounts…" : "No posting accounts available"}</option>
-                {accounts.map((a) => (
-                  <option key={a.id} value={a.code}>
-                    {a.code} — {a.name}
-                  </option>
-                ))}
-              </select>
+                onChange={(v) => setLines(lines.map((l, j) => (j === i ? { ...l, accountCode: v } : l)))}
+                placeholder={accounts.length ? "Select account…" : loading ? "Loading accounts…" : "No posting accounts available"}
+                className={inputCls}
+              />
               <input className={inputCls} type="number" min="0" step="0.01" placeholder="Debit" value={line.debit}
                 onChange={(e) => setLines(lines.map((l, j) => (j === i ? { ...l, debit: e.target.value } : l)))} />
               <input className={inputCls} type="number" min="0" step="0.01" placeholder="Credit" value={line.credit}
@@ -191,7 +187,7 @@ export default function TemporaryVouchersTab() {
             </button>
             <span className={`text-xs font-semibold ${balanced ? "text-emerald-700" : "text-rose-600"}`}>
               Debit {formatCurrency(totalDebit)} · Credit {formatCurrency(totalCredit)}
-              {balanced ? " · Balanced" : " · Not balanced"}
+              {balanced ? " · Balanced — ready to create" : totalDebit === 0 && totalCredit === 0 ? " · Enter debit and credit lines" : " · Not balanced yet"}
             </span>
             <button type="button" disabled={busy || !balanced} onClick={createVoucher}
               className="rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white disabled:opacity-40">

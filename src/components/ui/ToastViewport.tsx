@@ -147,10 +147,12 @@ export default function ToastViewport() {
       };
 
       setToasts((current) => {
-        // Prevent duplicate toasts with identical id or message within 1 second
-        const filtered = current.filter((t) => t.id !== id);
-        // Keep maximum of 5 concurrent toasts
-        return [...filtered.slice(-4), newToast];
+        // Dedupe identical title+message, cap at 2 visible: a 3-5 high
+        // stack covered primary actions (and ~40% of a phone screen).
+        const filtered = current.filter(
+          (t) => t.id !== id && !(t.title === newToast.title && t.message === newToast.message)
+        );
+        return [...filtered.slice(-1), newToast];
       });
 
       // Progress bar animation loop

@@ -202,7 +202,7 @@ export default function FinancialStatementsTab() {
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
+            <table className="w-full min-w-[640px] text-left text-xs border-collapse">
               <thead>
                 <tr className="border-b border-[#E4E4E7] bg-[#F4F4F5] text-[11px] font-semibold text-[#71717A]">
                   <th className="py-3 px-4 w-28 font-mono">Code</th>
@@ -488,7 +488,7 @@ export default function FinancialStatementsTab() {
             <div className="space-y-2">
               <div className="flex justify-between items-center bg-[#F4F4F5] p-2.5 rounded-lg font-bold text-xs text-[#18181B]">
                 <span>2. Cost of Goods & Services Sold (COGS)</span>
-                <span className="font-mono text-rose-700">({formatCurrency(incomeStatementData.cogs.total)})</span>
+                <span className="font-mono text-rose-700">{incomeStatementData.cogs.total >= 0 ? `(${formatCurrency(incomeStatementData.cogs.total)})` : formatCurrency(incomeStatementData.cogs.total)}</span>
               </div>
               <div className="divide-y divide-[#E4E4E7] pl-4">
                 {incomeStatementData.cogs.accounts.map((acc: any) => (
@@ -520,7 +520,7 @@ export default function FinancialStatementsTab() {
             <div className="space-y-2">
               <div className="flex justify-between items-center bg-[#F4F4F5] p-2.5 rounded-lg font-bold text-xs text-[#18181B]">
                 <span>3. Operating Expenses (OPEX)</span>
-                <span className="font-mono text-rose-700">({formatCurrency(incomeStatementData.operatingExpenses.total)})</span>
+                <span className="font-mono text-rose-700">{incomeStatementData.operatingExpenses.total >= 0 ? `(${formatCurrency(incomeStatementData.operatingExpenses.total)})` : formatCurrency(incomeStatementData.operatingExpenses.total)}</span>
               </div>
               <div className="divide-y divide-[#E4E4E7] pl-4">
                 {incomeStatementData.operatingExpenses.accounts.map((acc: any) => (

@@ -149,9 +149,11 @@ export async function GET(req: NextRequest) {
       // pending queue: sync today + yesterday (late punches / readings)
       // before reading the queue so the accountant sees them. The service
       // never throws.
-      await AutoExpenseService.syncAutoExpensesForTodayAndYesterday();
-      // Same for auto commission on jobs completed/edited in that window.
-      await AutoExpenseService.syncCommissionForRecentJobs();
+      await Promise.all([
+        AutoExpenseService.syncAutoExpensesForTodayAndYesterday(),
+        // Same for auto commission on jobs completed/edited in that window.
+        AutoExpenseService.syncCommissionForRecentJobs(),
+      ]);
       const QUEUE_CAP = 500;
       const technicianFilter = searchParams.get("technicianId") || undefined;
       const rows = await prisma.jobExpenseClaim.findMany({
@@ -211,8 +213,15 @@ export async function GET(req: NextRequest) {
         string,
         { blocked: boolean; outstanding: Array<{ description: string; qty: number }> }
       >();
-      for (const jid of [...new Set(pageRows.map((c) => c.jobId).filter(Boolean))] as string[]) {
-        clearanceByJob.set(jid, await JobsService.getJobStockClearance(jid));
+      // Parallel (chunked): sequential per-job checks made the queue
+      // spinner sit for seconds at ~100 pending claims.
+      const queueJobIds = [...new Set(pageRows.map((c) => c.jobId).filter(Boolean))] as string[];
+      for (let i = 0; i < queueJobIds.length; i += 10) {
+        await Promise.all(
+          queueJobIds.slice(i, i + 10).map(async (jid) => {
+            clearanceByJob.set(jid, await JobsService.getJobStockClearance(jid));
+          })
+        );
       }
 
       const allClaims = pageRows.map((c) => {
@@ -340,8 +349,13 @@ export async function GET(req: NextRequest) {
       string,
       { blocked: boolean; outstanding: Array<{ description: string; qty: number }> }
     >();
-    for (const jid of [...new Set(claims.map((c) => c.jobId).filter(Boolean))] as string[]) {
-      clearanceByJob.set(jid, await JobsService.getJobStockClearance(jid));
+    const claimJobIds = [...new Set(claims.map((c) => c.jobId).filter(Boolean))] as string[];
+    for (let i = 0; i < claimJobIds.length; i += 10) {
+      await Promise.all(
+        claimJobIds.slice(i, i + 10).map(async (jid) => {
+          clearanceByJob.set(jid, await JobsService.getJobStockClearance(jid));
+        })
+      );
     }
 
     // Find jobs handled by each technician on this date (or currently active)

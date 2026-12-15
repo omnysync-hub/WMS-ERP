@@ -18,6 +18,11 @@ let batchTimeout: NodeJS.Timeout | null = null;
 
 export async function flushTelemetryQueue() {
   if (clickQueue.length === 0) return;
+  // No session on the login page — posting telemetry there only 401s.
+  if (typeof window !== "undefined" && window.location.pathname.startsWith("/login")) {
+    clickQueue = [];
+    return;
+  }
   const toSend = [...clickQueue];
   clickQueue = [];
 

@@ -275,7 +275,14 @@ export class FinancialReportingService {
       item.balance += signedLineBalance(acc.type, line.debit, line.credit);
     }
 
-    const accountsList = Array.from(accountMap.values());
+    // `amount` is the class contribution the P&L UI renders per line; it
+    // was missing, so every line showed PKR 0 while totals (computed from
+    // balance) were non-zero — lines must foot to their section total.
+    const accountsList = Array.from(accountMap.values()).map((a) => ({
+      ...a,
+      balance: Math.round(a.balance * 100) / 100,
+      amount: Math.round(classContribution(a.type, a.balance) * 100) / 100,
+    }));
 
     const revenueAccounts = accountsList.filter((a) => accountClass(a.type) === "revenue");
     // Cost of sales = everything under the "50" group (materials + direct job costs incl. technician wages).

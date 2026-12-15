@@ -154,7 +154,8 @@ export default function RealtimeRequestWatcher() {
       if (lastDiscountCountRef.current === null) {
         lastDiscountCountRef.current = count;
         baselinedRef.current.discounts = true;
-        if (count > 0) {
+        if (count > 0 && !sessionStorage.getItem("wms_baseline_toast_discounts")) {
+          sessionStorage.setItem("wms_baseline_toast_discounts", "1");
           notify.notification(
             "Discount Requests Waiting",
             `${count} discount request(s) already awaiting your approval.`,
@@ -231,7 +232,8 @@ export default function RealtimeRequestWatcher() {
         baselinedRef.current.discounts = true;
         lastDiscountCountRef.current = pending.length;
         remember(pending.map((p) => p.seenId));
-        if (pending.length > 0) {
+        if (pending.length > 0 && !sessionStorage.getItem("wms_baseline_toast_discounts")) {
+          sessionStorage.setItem("wms_baseline_toast_discounts", "1");
           notify.notification(
             "Discount Requests Waiting",
             `${pending.length} discount request(s) already awaiting your approval.`,

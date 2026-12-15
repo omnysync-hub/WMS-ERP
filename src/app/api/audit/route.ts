@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "@/lib/services/AuditService";
-import { requirePermission } from "@/lib/auth/erpActor";
+import { requirePermission, resolveErpActorFromRequest } from "@/lib/auth/erpActor";
 
 export async function GET(req: NextRequest) {
   try {
@@ -99,13 +99,21 @@ export async function POST(req: NextRequest) {
     // Destructive audit actions carry their OWN permissions (admin-only by default).
     // audit.view_logs is a read grant held by accountant/manager/auditor and must
     // never authorize executing a rollback or wiping the activity log.
-    const requiredKey =
-      action === "rollback"
-        ? "audit.rollback"
-        : action === "clear_activities"
-          ? "audit.clear"
-          : "audit.view_logs";
-    const gate = requirePermission(req, requiredKey);
+    // log_activity is fire-and-forget telemetry from every signed-in role;
+    // gating it on audit.view_logs made every navigation/click by other
+    // roles fail in the console. Destructive actions keep their own keys.
+    const gate =
+      action === "log_activity"
+        ? (() => {
+            const actor = resolveErpActorFromRequest(req);
+            return !actor.role || actor.role === "anonymous"
+              ? { actor, error: NextResponse.json({ error: "Unauthorized" }, { status: 401 }) }
+              : { actor };
+          })()
+        : requirePermission(
+            req,
+            action === "rollback" ? "audit.rollback" : action === "clear_activities" ? "audit.clear" : "audit.view_logs"
+          );
     if (gate.error) return gate.error;
 
     switch (action) {
