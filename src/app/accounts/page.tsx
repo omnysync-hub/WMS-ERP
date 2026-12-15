@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
@@ -17,7 +17,8 @@ import CoaManagerModal from "@/components/accounts/CoaManagerModal";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import { useRole } from "@/contexts/RoleContext";
-import { cn, formatCurrency, formatDateTime } from "@/lib/utils";
+import { cn, formatCurrency, formatDateTime, numberToWords } from "@/lib/utils";
+import { printDocument } from "@/lib/printUtils";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { pktDateString, pktParts, pktStartOfDay, pktTodayStart } from "@/lib/pktTime";
 import { notify } from "@/lib/notify";
@@ -86,13 +87,34 @@ let chartRequestInFlight: Promise<any> | null = null;
 function fetchChartShared(): Promise<any> {
   if (!chartRequestInFlight) {
     chartRequestInFlight = fetch("/api/accounts?view=chart")
-      .then((res) => res.json())
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Failed to load the chart of accounts");
+        return data;
+      })
       .finally(() => {
         chartRequestInFlight = null;
       });
   }
   return chartRequestInFlight;
 }
+
+const REF_TYPE_LABELS: Record<string, string> = {
+  manual_journal: "Journal Voucher",
+  temporary_voucher: "Temporary Voucher",
+  cashbook_receipt: "Cash Receipt",
+  cashbook_payment: "Cash Payment",
+  cashbook_transfer: "Contra / Transfer",
+  customer_payment: "Customer Receipt",
+  customer_advance: "Customer Advance",
+  expense_voucher: "Expense Voucher",
+  tech_advance: "Technician Advance",
+  vendor_payment: "Supplier Payment",
+  vendor_payment_wht: "Supplier Payment (WHT)",
+  reversal: "Reversal Voucher",
+  commission_payment: "Commission Payment",
+};
+const refTypeLabel = (t: string) => REF_TYPE_LABELS[t] || String(t || "").replaceAll("_", " ");
 
 export default function AccountsPage() {
   const { currentPersona, activeUser, hasPermission, activeRole } = useRole();
@@ -102,6 +124,13 @@ export default function AccountsPage() {
   // cannot use are not rendered at all.
   const canPostEntries = hasPermission("accounts.post_entries");
   const canManageChart = hasPermission("accounts.chart_of_accounts");
+  const canFinancialReports = hasPermission("accounts.financial_reports");
+  const canTempVouchers =
+    hasPermission("accounts.vouchers") || hasPermission("accounts.post_voucher");
+  // Tabs whose API views require accounts.financial_reports (party ledgers,
+  // statements, bank rec, sub-ledger) or temp-voucher permission: rendering
+  // them for a cashier only produced a silent empty screen (403 swallowed).
+  const FINANCIAL_REPORT_TABS = ["ledgers", "reports", "bankrec", "subledgers"];
   // Owner rule: POS Register, Bank Reconciliation and Fixed Assets
   // are hidden entirely for the accountant role. No permission key separates
   // accountant from admin/manager for these tabs (accountant holds accounts.pos,
@@ -126,6 +155,9 @@ export default function AccountsPage() {
   >("ledgers");
   const activeTabHiddenForAccountant =
     activeRole === "accountant" && ACCOUNTANT_HIDDEN_TABS.includes(activeTab);
+  const activeTabNoAccess =
+    (FINANCIAL_REPORT_TABS.includes(activeTab) && !canFinancialReports) ||
+    (activeTab === "vouchers" && !canTempVouchers);
 
   // Sync tab with URL query parameter (?tab=...)
   useEffect(() => {
@@ -303,6 +335,27 @@ export default function AccountsPage() {
 
   // General Journal & Manual Entry state
   const [journalEntries, setJournalEntries] = useState<any[]>([]);
+  const [journalTotal, setJournalTotal] = useState(0);
+  const [journalSearch, setJournalSearch] = useState("");
+  const [journalStatus, setJournalStatus] = useState("");
+  const [journalFrom, setJournalFrom] = useState("");
+  const [journalTo, setJournalTo] = useState("");
+  const [journalLimit, setJournalLimit] = useState(100);
+  const [printEntry, setPrintEntry] = useState<any>(null);
+  const [tabLoadError, setTabLoadError] = useState("");
+  const [tabLoading, setTabLoading] = useState(false);
+  const [expensesMeta, setExpensesMeta] = useState<any>(null);
+  const [expenseSearch, setExpenseSearch] = useState("");
+  const [posCappedAt, setPosCappedAt] = useState<number | null>(null);
+  const [submittingAction, setSubmittingAction] = useState("");
+  // One idempotency key per modal-open per action; rotated after success so
+  // a retry of the SAME submission replays, the next voucher is fresh.
+  const idempotencyKeysRef = useRef<Record<string, string>>({});
+  const idemKey = (action: string) =>
+    (idempotencyKeysRef.current[action] ||= crypto.randomUUID());
+  const rotateIdemKey = (action: string) => {
+    idempotencyKeysRef.current[action] = crypto.randomUUID();
+  };
   const [showManualJournalModal, setShowManualJournalModal] = useState(false);
   const [manualMemo, setManualMemo] = useState("");
   // Voucher date (client feedback 2026-12-02): the API has accepted an
@@ -401,7 +454,7 @@ export default function AccountsPage() {
         if (data.flat) setCoaFlat(data.flat);
         if (data.tree) setCoaTree(data.tree);
       })
-      .catch(() => null);
+      .catch((e: any) => setTabLoadError(e.message || "Failed to load the chart of accounts"));
   }, []);
 
   // ---- Chart-derived picker lists (the pickers follow the live COA, never frozen lists) ----
@@ -425,7 +478,7 @@ export default function AccountsPage() {
 
   // Contra / allocation picker for cashbook entries: any active leaf except the cash/bank
   // accounts themselves (those are picked in the Cash / Bank Account select).
-  const contraAccountOptions = chartLeafAccounts.filter((a: any) => !cashBankCodeSet.has(a.code));
+  const contraAccountOptions = chartLeafAccounts.filter((a: any) => !cashBankCodeSet.has(a.code) && !a.isControl);
   // Expense voucher debit picker: configured categories when onboarding provided them,
   // otherwise the chart's expense ledgers — the form must stay completable either way.
   const configuredExpenseOptions = (accountingConfig?.expenseCategories || [])
@@ -451,40 +504,40 @@ export default function AccountsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accountingConfig, accounts]);
 
-  // 1. DATA LOADER
+  // 1. DATA LOADER — every tab checks res.ok and surfaces failures in a
+  // banner with Retry; a 403/500/offline must never look like "no data".
   const loadData = useCallback(async () => {
+    setTabLoading(true);
+    setTabLoadError("");
+    const fetchJson = async (url: string) => {
+      const res = await fetch(url);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+      return { res, data };
+    };
     try {
       if (activeTab === "ledgers") {
-        const [partiesRes, hisaabRes] = await Promise.all([
-          fetch("/api/accounts?view=parties"),
+        const [{ data }, hisaabRes] = await Promise.all([
+          fetchJson("/api/accounts?view=parties"),
           fetch("/api/hisaab"),
         ]);
-        const data = await partiesRes.json();
-        if (data.success) {
-          setPartiesData({
-            customers: data.customers || [],
-            careOf: data.careOf || [],
-            technicians: data.technicians || [],
-            vendors: data.vendors || [],
-          });
-        }
-        try {
-          const hisaabData = await hisaabRes.json();
-          if (Array.isArray(hisaabData)) {
-            setPendingSettlements(hisaabData);
-          }
-        } catch (e) {
-          // ignore
-        }
+        setPartiesData({
+          customers: data.customers || [],
+          careOf: data.careOf || [],
+          technicians: data.technicians || [],
+          vendors: data.vendors || [],
+        });
+        const hisaabData = await hisaabRes.json().catch(() => null);
+        if (Array.isArray(hisaabData)) setPendingSettlements(hisaabData);
       } else if (activeTab === "expenses") {
-        const res = await fetch("/api/accounts?view=expenses");
-        const data = await res.json();
-        if (data.expenses) setExpenses(data.expenses);
+        const { data } = await fetchJson("/api/accounts?view=expenses");
+        setExpenses(data.expenses || []);
+        setExpensesMeta(data);
       } else if (activeTab === "pos") {
-        const res = await fetch("/api/accounts?view=pos_sales");
-        const data = await res.json();
-        if (data.sales) setPosSales(data.sales);
+        const { data } = await fetchJson("/api/accounts?view=pos_sales");
+        setPosSales(data.sales || []);
         if (data.stats) setPosStats(data.stats);
+        setPosCappedAt(data.cappedAt ?? null);
       } else if (activeTab === "chart") {
         const data = await fetchChartShared();
         if (data.tree) setCoaTree(data.tree);
@@ -493,45 +546,50 @@ export default function AccountsPage() {
         else if (Array.isArray(data)) setAccounts(data);
       } else if (activeTab === "cashbook") {
         setCashbookLoading(true);
-        const queryParams = new URLSearchParams({
-          view: "cashbook",
-          accountCode: cashbookFilterAccount,
-        });
-        if (cashbookPeriod === "today") {
-          // PKT start of today: the cashbook day is a Pakistan calendar day,
-          // whatever timezone the viewer's browser is set to.
-          queryParams.set("from", pktTodayStart().toISOString());
-        } else if (cashbookPeriod === "7d") {
-          // Rolling 7×24h window ending now — an instant offset, identical in
-          // every timezone, so no day boundary is involved.
-          const start = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-          queryParams.set("from", start.toISOString());
-        } else if (cashbookPeriod === "month") {
-          // PKT start of the 1st of the current Pakistan month.
-          const { year, month } = pktParts();
-          queryParams.set("from", pktStartOfDay(year, month, 1).toISOString());
-        }
-        const res = await fetch(`/api/accounts?${queryParams.toString()}`);
-        const data = await res.json();
-        if (data.entries) setCashbookEntries(data.entries);
-        if (data.summary) setCashbookSummary(data.summary);
-        if (data.cashAccounts) {
-          setCashAccounts((prev: any[]) => {
-            const byCode = new Map<string, any>();
-            for (const acc of [...prev, ...data.cashAccounts]) if (acc?.code) byCode.set(acc.code, acc);
-            return [...byCode.values()].sort((a, b) => String(a.code).localeCompare(String(b.code)));
+        try {
+          const queryParams = new URLSearchParams({
+            view: "cashbook",
+            accountCode: cashbookFilterAccount,
           });
+          if (cashbookPeriod === "today") {
+            queryParams.set("from", pktTodayStart().toISOString());
+          } else if (cashbookPeriod === "7d") {
+            const start = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+            queryParams.set("from", start.toISOString());
+          } else if (cashbookPeriod === "month") {
+            const { year, month } = pktParts();
+            queryParams.set("from", pktStartOfDay(year, month, 1).toISOString());
+          }
+          const { data } = await fetchJson(`/api/accounts?${queryParams.toString()}`);
+          setCashbookEntries(data.entries || []);
+          if (data.summary) setCashbookSummary(data.summary);
+          if (data.cashAccounts) {
+            setCashAccounts((prev: any[]) => {
+              const byCode = new Map<string, any>();
+              for (const acc of [...prev, ...data.cashAccounts]) if (acc?.code) byCode.set(acc.code, acc);
+              return [...byCode.values()].sort((a, b) => String(a.code).localeCompare(String(b.code)));
+            });
+          }
+        } finally {
+          // Spinner must clear even when the fetch throws.
+          setCashbookLoading(false);
         }
-        setCashbookLoading(false);
       } else if (activeTab === "journal") {
-        const res = await fetch("/api/accounts?view=journal");
-        const data = await res.json();
-        if (Array.isArray(data)) setJournalEntries(data);
+        const params = new URLSearchParams({ view: "journal", limit: String(journalLimit) });
+        if (journalSearch.trim()) params.set("search", journalSearch.trim());
+        if (journalStatus) params.set("status", journalStatus);
+        if (journalFrom) params.set("from", journalFrom);
+        if (journalTo) params.set("to", journalTo);
+        const { res, data } = await fetchJson(`/api/accounts?${params.toString()}`);
+        setJournalEntries(Array.isArray(data) ? data : []);
+        setJournalTotal(Number(res.headers.get("X-Total-Count") || (Array.isArray(data) ? data.length : 0)));
       }
     } catch (e: any) {
-      console.error("Failed to load accounts data", e);
+      setTabLoadError(e.message || "Failed to load accounts data");
+    } finally {
+      setTabLoading(false);
     }
-  }, [activeTab, cashbookFilterAccount, cashbookPeriod]);
+  }, [activeTab, cashbookFilterAccount, cashbookPeriod, journalLimit, journalSearch, journalStatus, journalFrom, journalTo]);
 
   useEffect(() => {
     loadData();
@@ -558,12 +616,12 @@ export default function AccountsPage() {
     setStatementLoading(true);
     try {
       const res = await fetch(`/api/accounts?view=party_ledger&partyType=customer&partyId=${cust.id}`);
-      const data = await res.json();
-      if (data.statement) {
-        setCustomerStatement(data.statement);
-      }
-    } catch (e) {
-      console.error("Customer statement fetch failed", e);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to load customer statement");
+      setCustomerStatement(data.statement || []);
+    } catch (e: any) {
+      setTabLoadError(e.message || "Failed to load customer statement");
+      notify.error(e.message || "Failed to load customer statement");
     } finally {
       setStatementLoading(false);
     }
@@ -575,12 +633,12 @@ export default function AccountsPage() {
     setCareOfStatementLoading(true);
     try {
       const res = await fetch(`/api/accounts?view=party_ledger&partyType=care_of&partyId=${co.id}`);
-      const data = await res.json();
-      if (data.statement) {
-        setCareOfStatement(data.statement);
-      }
-    } catch (e) {
-      console.error("Care-of statement fetch failed", e);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to load statement");
+      setCareOfStatement(data.statement || []);
+    } catch (e: any) {
+      setTabLoadError(e.message || "Failed to load statement");
+      notify.error(e.message || "Failed to load statement");
     } finally {
       setCareOfStatementLoading(false);
     }
@@ -592,12 +650,12 @@ export default function AccountsPage() {
     setDrilldownLoading(true);
     try {
       const res = await fetch(`/api/accounts?view=account_drilldown&accountId=${acc.id}`);
-      const data = await res.json();
-      if (data.lines) {
-        setAccountLedgerLines(data.lines);
-      }
-    } catch (e) {
-      console.error("Account drilldown fetch failed", e);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to load account ledger");
+      setAccountLedgerLines(data.lines || []);
+    } catch (e: any) {
+      setTabLoadError(e.message || "Failed to load account ledger");
+      notify.error(e.message || "Failed to load account ledger");
     } finally {
       setDrilldownLoading(false);
     }
@@ -623,11 +681,12 @@ export default function AccountsPage() {
   const handleRecordCustomerPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCustomer || !paymentAmount || Number(paymentAmount) <= 0) return;
-
+    if (submittingAction) return;
+    setSubmittingAction("record_customer_payment");
     try {
       const res = await fetch("/api/accounts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey("record_customer_payment") },
         body: JSON.stringify({
           action: "record_customer_payment",
           customerId: selectedCustomer.id,
@@ -639,18 +698,22 @@ export default function AccountsPage() {
         }),
       });
 
-      if (!res.ok) throw new Error((await res.json().catch(() => ({})))?.error || "Payment recording failed");
-
+      const payData = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payData?.error || "Payment recording failed");
+      rotateIdemKey("record_customer_payment");
+      const payVoucher = payData.journal?.journal?.voucherNumber || payData.journal?.voucherNumber;
       setShowPaymentModal(false);
       setPaymentAmount("");
       setPaymentNotes("");
-      setActionSuccessMsg(`Recorded payment of ${formatCurrency(Number(paymentAmount))} from ${selectedCustomer.name}.`);
-      notify.success(`Recorded payment of ${formatCurrency(Number(paymentAmount))} from ${selectedCustomer.name}.`);
+      setActionSuccessMsg(`Recorded payment of ${formatCurrency(Number(paymentAmount))} from ${selectedCustomer.name}${payVoucher ? ` — voucher ${payVoucher}` : ""}.`);
+      notify.success(`Recorded payment of ${formatCurrency(Number(paymentAmount))} from ${selectedCustomer.name}${payVoucher ? ` — voucher ${payVoucher}` : ""}.`);
       handleOpenCustomerStatement(selectedCustomer);
       loadData();
     } catch (err: any) {
       setActionErrorMsg(err.message);
       notify.error(err.message);
+    } finally {
+      setSubmittingAction("");
     }
   };
 
@@ -682,7 +745,7 @@ export default function AccountsPage() {
       setIsSubmittingJobPayment(true);
       const res = await fetch("/api/accounts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey("record_job_payment") },
         body: JSON.stringify({
           action: "record_job_payment",
           jobId: selectedJobForPayment.id || selectedJobForPayment.jobId,
@@ -696,6 +759,7 @@ export default function AccountsPage() {
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to record job payment");
+      rotateIdemKey("record_job_payment");
 
       setActionSuccessMsg(
         `Recorded payment of ${formatCurrency(Number(jobPaymentAmount))} on Job #${selectedJobForPayment.jobNumber}${selectedJobForPayment.isFoc ? " (FOC Company Settlement)" : ""}.`
@@ -755,7 +819,8 @@ export default function AccountsPage() {
   const handleRecordVendorPayment = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedVendor || !vendorPayAmount || Number(vendorPayAmount) <= 0) return;
-
+    if (submittingAction) return;
+    setSubmittingAction("vendor_payment");
     try {
       const isDbVendor = Boolean(selectedVendor.id);
       const actionName = isDbVendor ? "vendor_payment" : "record_vendor_payment";
@@ -777,7 +842,7 @@ export default function AccountsPage() {
 
       const res = await fetch("/api/accounts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey("vendor_payment") },
         body: JSON.stringify(payload),
       });
 
@@ -787,6 +852,8 @@ export default function AccountsPage() {
       }
 
       const result = await res.json();
+      rotateIdemKey("vendor_payment");
+      const vendorVoucher = result.journal?.voucherNumber;
       setShowVendorPayModal(false);
       setVendorPayAmount("");
       setVendorPayMemo("");
@@ -796,13 +863,15 @@ export default function AccountsPage() {
         ? ` (Net disbursed: ${formatCurrency(result.taxCalculation.netPayable)}, WHT: ${formatCurrency(result.taxCalculation.whtAmount)})`
         : "";
       setActionSuccessMsg(
-        `Disbursed supplier payment of ${formatCurrency(Number(vendorPayAmount))} to ${selectedVendor.name}${whtInfo}.`
+        `Disbursed supplier payment of ${formatCurrency(Number(vendorPayAmount))} to ${selectedVendor.name}${whtInfo}${vendorVoucher ? ` — voucher ${vendorVoucher}` : ""}.`
       );
-      notify.success(`Disbursed supplier payment of ${formatCurrency(Number(vendorPayAmount))} to ${selectedVendor.name}${whtInfo}.`);
+      notify.success(`Disbursed supplier payment of ${formatCurrency(Number(vendorPayAmount))} to ${selectedVendor.name}${whtInfo}${vendorVoucher ? ` — voucher ${vendorVoucher}` : ""}.`);
       loadData();
     } catch (err: any) {
       setActionErrorMsg(err.message);
       notify.error(err.message);
+    } finally {
+      setSubmittingAction("");
     }
   };
 
@@ -820,10 +889,12 @@ export default function AccountsPage() {
       return;
     }
 
+    if (submittingAction) return;
+    setSubmittingAction("add_expense");
     try {
       const res = await fetch("/api/accounts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey("add_expense") },
         body: JSON.stringify({
           action: "add_expense",
           payeeType: "company",
@@ -837,8 +908,10 @@ export default function AccountsPage() {
         }),
       });
 
-      if (!res.ok) throw new Error("Expense posting failed");
-
+      const expData = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(expData.error || "Expense posting failed");
+      rotateIdemKey("add_expense");
+      const expVoucher = expData.journal?.voucherNumber || expData.voucher?.voucherNumber;
       setShowAddExpenseModal(false);
       setNewExpenseAmount("");
       setNewExpenseMemo("");
@@ -846,12 +919,14 @@ export default function AccountsPage() {
       setNewExpensePayee("");
       setExpenseSubmitAttempted(false);
       setExpenseTouched({});
-      setActionSuccessMsg(`Expense voucher recorded and posted to General Ledger.`);
-      notify.success(`Expense voucher recorded and posted to General Ledger.`);
+      setActionSuccessMsg(`Expense voucher ${expVoucher || ""} recorded and posted to General Ledger.`);
+      notify.success(`Expense voucher ${expVoucher || ""} recorded and posted to General Ledger.`);
       loadData();
     } catch (err: any) {
       setActionErrorMsg(err.message);
       notify.error(err.message);
+    } finally {
+      setSubmittingAction("");
     }
   };
 
@@ -861,15 +936,21 @@ export default function AccountsPage() {
     const totalDebit = manualLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
     const totalCredit = manualLines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
 
+    if (totalDebit <= 0) {
+      notify.warning("Enter at least one debit and one credit line.");
+      return;
+    }
     if (Math.abs(totalDebit - totalCredit) > 0.01) {
       notify.warning(`Journal entry is unbalanced! Total Debit: ${formatCurrency(totalDebit)} vs Total Credit: ${formatCurrency(totalCredit)}`);
       return;
     }
 
+    if (submittingAction) return;
+    setSubmittingAction("manual_journal_entry");
     try {
       const res = await fetch("/api/accounts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey("manual_journal_entry") },
         body: JSON.stringify({
           action: "manual_journal_entry",
           memo: manualMemo || "Manual General Journal Adjustment",
@@ -879,11 +960,10 @@ export default function AccountsPage() {
         }),
       });
 
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "Posting failed");
-      }
-
+      const jData = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(jData.error || "Posting failed");
+      rotateIdemKey("manual_journal_entry");
+      const jVoucher = jData.journal?.voucherNumber;
       setShowManualJournalModal(false);
       setManualMemo("");
       setManualDate(pktDateString());
@@ -891,12 +971,14 @@ export default function AccountsPage() {
         { accountId: "", debit: "", credit: "" },
         { accountId: "", debit: "", credit: "" },
       ]);
-      setActionSuccessMsg("Manual balanced journal entry posted successfully to General Ledger.");
-      notify.success("Manual balanced journal entry posted successfully to General Ledger.");
+      setActionSuccessMsg(`Journal voucher ${jVoucher || ""} posted successfully to General Ledger.`);
+      notify.success(`Journal voucher ${jVoucher || ""} posted successfully to General Ledger.`);
       loadData();
     } catch (err: any) {
       setActionErrorMsg(err.message);
       notify.error(err.message);
+    } finally {
+      setSubmittingAction("");
     }
   };
 
@@ -1100,7 +1182,7 @@ export default function AccountsPage() {
       setCashFormSubmitting(true);
       const res = await fetch("/api/accounts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": idemKey("record_cash_transaction") },
         body: JSON.stringify({
           action: "record_cash_transaction",
           transactionType: cashFormType,
@@ -1115,13 +1197,14 @@ export default function AccountsPage() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to record cash transaction");
-
+      rotateIdemKey("record_cash_transaction");
+      const cashVoucher = data.journal?.voucherNumber;
       setActionSuccessMsg(
         `Successfully recorded Cashbook ${cashFormType.toUpperCase()} of ${formatCurrency(
           Number(cashFormAmount)
-        )}`
+        )}${cashVoucher ? ` — voucher ${cashVoucher}` : ""}`
       );
-      notify.success(`Successfully recorded Cashbook ${cashFormType.toUpperCase()} of ${formatCurrency(Number(cashFormAmount))}`);
+      notify.success(`Successfully recorded Cashbook ${cashFormType.toUpperCase()} of ${formatCurrency(Number(cashFormAmount))}${cashVoucher ? ` — voucher ${cashVoucher}` : ""}`);
       setShowRecordCashModal(false);
       setCashFormAmount("");
       setCashFormMemo("");
@@ -1224,10 +1307,27 @@ export default function AccountsPage() {
       )}
 
 
+      {tabLoadError && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-900 text-xs font-medium rounded-xl flex items-center justify-between gap-3 flex-wrap">
+          <span className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+            Could not load this section: {tabLoadError} — the figures below may be missing or out of date, this is not an empty ledger.
+          </span>
+          <button type="button" onClick={() => loadData()} className="px-3 py-1.5 bg-rose-700 text-white rounded-lg font-bold">
+            Retry
+          </button>
+        </div>
+      )}
+      {activeTabNoAccess && (
+        <div className="p-12 text-center bg-white rounded-xl border border-[#E4E4E7] text-xs text-[#71717A]">
+          Your role does not have access to this section. Ask an administrator if you need it.
+        </div>
+      )}
+
       {/* ========================================================================= */}
       {/* TAB 2: PARTY LEDGERS (Customers, Technicians, Vendors) */}
       {/* ========================================================================= */}
-      {activeTab === "ledgers" && (
+      {activeTab === "ledgers" && canFinancialReports && (
         <div className="space-y-5">
           {/* Party Sub-Navigation */}
           <div className="flex items-center justify-between gap-4 flex-wrap">
@@ -1313,8 +1413,8 @@ export default function AccountsPage() {
                     {partiesData.customers
                       .filter(
                         (c) =>
-                          c.name.toLowerCase().includes(partySearch.toLowerCase()) ||
-                          c.phone.includes(partySearch)
+                          (c.name || "").toLowerCase().includes(partySearch.toLowerCase()) ||
+                          (c.phone || "").includes(partySearch)
                       )
                       .map((cust) => (
                         <tr key={cust.id} className="hover:bg-[#FAFAFA] transition">
@@ -1507,7 +1607,7 @@ export default function AccountsPage() {
                   </thead>
                   <tbody className="divide-y divide-[#E4E4E7]">
                     {partiesData.vendors
-                      .filter((v) => v.name.toLowerCase().includes(partySearch.toLowerCase()))
+                      .filter((v) => (v.name || "").toLowerCase().includes(partySearch.toLowerCase()) || (v.phone || "").includes(partySearch))
                       .map((vnd, idx) => (
                         <tr key={idx} className="hover:bg-[#FAFAFA] transition">
                           <td className="py-3 px-4 font-bold text-[#18181B]">{vnd.name}</td>
@@ -1729,9 +1829,19 @@ export default function AccountsPage() {
             )}
           </div>
 
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <p className="text-[11px] text-[#71717A]">
+              Showing latest {expensesMeta?.cappedAtPerSource ?? 50} field claims
+              {expensesMeta ? ` of ${expensesMeta.totalFieldClaims}` : ""} and latest {expensesMeta?.cappedAtPerSource ?? 50} journal expenses
+              {expensesMeta ? ` of ${expensesMeta.totalJournalExpenses}` : ""} — older vouchers: General Journal search by voucher number.
+            </p>
+            <input type="text" placeholder="Search voucher, payee, notes…" value={expenseSearch}
+              onChange={(e) => setExpenseSearch(e.target.value)}
+              className="bg-white px-3 py-1.5 text-xs rounded-lg border border-[#E4E4E7] w-full sm:w-64" />
+          </div>
           <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full min-w-[720px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                     <th className="py-2.5 px-4">Date</th>
@@ -1747,11 +1857,23 @@ export default function AccountsPage() {
                   {expenses.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-8 text-center text-[#71717A]">
-                        No expenses recorded yet.
+                        {tabLoading ? "Loading expenses…" : tabLoadError ? "Expenses could not be loaded — use Retry above." : "No expenses recorded yet."}
+                      </td>
+                    </tr>
+                  ) : expenses.filter((exp) => {
+                      const q = expenseSearch.trim().toLowerCase();
+                      return !q || [exp.voucherNumber, exp.payee, exp.notes, exp.category].some((v) => String(v || "").toLowerCase().includes(q));
+                    }).length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-[#71717A]">
+                        No expenses match “{expenseSearch}” in the loaded list. <button type="button" className="font-bold text-[#0D7A5F]" onClick={() => setExpenseSearch("")}>Clear search</button>
                       </td>
                     </tr>
                   ) : (
-                    expenses.map((exp) => (
+                    expenses.filter((exp) => {
+                      const q = expenseSearch.trim().toLowerCase();
+                      return !q || [exp.voucherNumber, exp.payee, exp.notes, exp.category].some((v) => String(v || "").toLowerCase().includes(q));
+                    }).map((exp) => (
                       <tr key={exp.id} className="hover:bg-[#FAFAFA] transition">
                         <td className="py-3 px-4 font-mono text-[#71717A] text-[11px]">
                           {formatDateTime(exp.date)}
@@ -1793,7 +1915,7 @@ export default function AccountsPage() {
               <span className="text-xl font-bold font-mono text-[#0D7A5F] block mt-1">
                 {formatCurrency(posStats.totalRevenue)}
               </span>
-              <span className="text-[10px] text-[#71717A]">{posStats.totalCount} counter transactions</span>
+              <span className="text-[10px] text-[#71717A]">{posStats.totalCount} counter transactions{posCappedAt ? ` — register below shows latest ${posCappedAt}` : ""}</span>
             </div>
             <div className="p-4 bg-white rounded-xl border border-[#E4E4E7] shadow-xs">
               <span className="text-xs font-semibold text-[#71717A] block">Cash on Hand Collected</span>
@@ -2062,7 +2184,7 @@ export default function AccountsPage() {
           {/* Cashbook Ledger Table */}
           <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
+              <table className="w-full min-w-[760px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[10px] font-bold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                     <th className="py-2.5 px-4">Date & Time</th>
@@ -2087,7 +2209,16 @@ export default function AccountsPage() {
                   ) : cashbookEntries.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-12 text-center text-xs text-[#71717A]">
-                        No cash transactions recorded for the selected period.
+                        {tabLoadError ? "Cashbook could not be loaded — use Retry above." : "No cash transactions recorded for the selected period."}
+                      </td>
+                    </tr>
+                  ) : cashbookSearch.trim() && !cashbookEntries.some((entry) => {
+                      const q = cashbookSearch.toLowerCase().trim();
+                      return entry.voucherRef?.toLowerCase().includes(q) || entry.memo?.toLowerCase().includes(q) || entry.contraAccount?.toLowerCase().includes(q) || entry.cashAccount?.name?.toLowerCase().includes(q);
+                    }) ? (
+                    <tr>
+                      <td colSpan={7} className="py-12 text-center text-xs text-[#71717A]">
+                        No cashbook entries match “{cashbookSearch}” in the selected account/period. <button type="button" className="font-bold text-[#0D7A5F]" onClick={() => setCashbookSearch("")}>Clear search</button>
                       </td>
                     </tr>
                   ) : (
@@ -2459,13 +2590,13 @@ export default function AccountsPage() {
                       const matchesSearch =
                         !coaSearch.trim() ||
                         node.code.toLowerCase().includes(coaSearch.toLowerCase().trim()) ||
-                        node.name.toLowerCase().includes(coaSearch.toLowerCase().trim());
+                        (node.name || "").toLowerCase().includes(coaSearch.toLowerCase().trim());
 
                       const hasMatchingDescendant = (n: any): boolean => {
                         if (!coaSearch.trim()) return true;
                         if (
                           n.code.toLowerCase().includes(coaSearch.toLowerCase().trim()) ||
-                          n.name.toLowerCase().includes(coaSearch.toLowerCase().trim())
+                          (n.name || "").toLowerCase().includes(coaSearch.toLowerCase().trim())
                         ) {
                           return true;
                         }
@@ -2640,7 +2771,7 @@ export default function AccountsPage() {
                             const query = coaSearch.toLowerCase().trim();
                             return (
                               acc.code.toLowerCase().includes(query) ||
-                              acc.name.toLowerCase().includes(query)
+                              (acc.name || "").toLowerCase().includes(query)
                             );
                           }
                           return true;
@@ -2775,9 +2906,44 @@ export default function AccountsPage() {
             )}
           </div>
 
+          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-3 flex flex-wrap items-center gap-2 text-xs">
+            <input type="text" placeholder="Search voucher no. (JV-/CPV-/TV-…), memo, ref…"
+              value={journalSearch} onChange={(e) => { setJournalSearch(e.target.value); setJournalLimit(100); }}
+              className="flex-1 min-w-[200px] bg-[#F4F4F5] px-3 py-1.5 rounded-lg border border-[#EDEDED] focus:bg-white" />
+            <select value={journalStatus} onChange={(e) => { setJournalStatus(e.target.value); setJournalLimit(100); }}
+              className="bg-[#F4F4F5] px-2.5 py-1.5 rounded-lg border border-[#EDEDED] font-semibold">
+              <option value="">All statuses</option>
+              <option value="posted">Posted</option>
+              <option value="reversed">Reversed</option>
+              <option value="reversal">Reversal</option>
+              <option value="pending_approval">Pending approval</option>
+              <option value="rejected">Rejected</option>
+              <option value="draft">Draft</option>
+            </select>
+            <label className="flex items-center gap-1 text-[#71717A]">From
+              <input type="date" value={journalFrom} onChange={(e) => { setJournalFrom(e.target.value); setJournalLimit(100); }}
+                className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED]" />
+            </label>
+            <label className="flex items-center gap-1 text-[#71717A]">To
+              <input type="date" value={journalTo} onChange={(e) => { setJournalTo(e.target.value); setJournalLimit(100); }}
+                className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED]" />
+            </label>
+            {(journalSearch || journalStatus || journalFrom || journalTo) && (
+              <button type="button" className="font-bold text-[#0D7A5F]"
+                onClick={() => { setJournalSearch(""); setJournalStatus(""); setJournalFrom(""); setJournalTo(""); setJournalLimit(100); }}>
+                Clear filters
+              </button>
+            )}
+            <span className="ml-auto text-[11px] text-[#71717A]">
+              Showing {journalEntries.length} of {journalTotal} entries
+            </span>
+          </div>
+
           <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden divide-y divide-[#E4E4E7]">
             {journalEntries.length === 0 ? (
-              <div className="p-12 text-center text-xs text-[#71717A]">No journal entries posted yet.</div>
+              <div className="p-12 text-center text-xs text-[#71717A]">
+                {tabLoading ? "Loading journal entries…" : tabLoadError ? "Journal could not be loaded — use Retry above." : journalSearch || journalStatus || journalFrom || journalTo ? "No journal entries match these filters." : "No journal entries posted yet."}
+              </div>
             ) : (
               journalEntries.map((je) => {
                 const totalDebit = je.lines?.reduce((s: number, l: any) => s + (l.debit || 0), 0) || 0;
@@ -2786,12 +2952,21 @@ export default function AccountsPage() {
 
                 return (
                   <div key={je.id} className="p-4 hover:bg-[#FAFAFA] transition space-y-2">
-                    <div className="flex items-center justify-between text-xs pb-2 border-b border-[#E4E4E7]">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-bold text-[#18181B]">{je.memo}</span>
-                        <span className="text-[10px] text-[#71717A] font-mono px-1.5 py-0.5 rounded bg-[#F4F4F5]">
-                          {je.refType}
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs pb-2 border-b border-[#E4E4E7]">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        {je.voucherNumber && (
+                          <span className="font-mono font-bold text-[11px] bg-[#18181B] text-white px-2 py-0.5 rounded">{je.voucherNumber}</span>
+                        )}
+                        <span className="font-bold text-[#18181B] break-words">{je.memo}</span>
+                        <span className="text-[10px] text-[#71717A] px-1.5 py-0.5 rounded bg-[#F4F4F5]">
+                          {refTypeLabel(je.refType)}
                         </span>
+                        {je.status === "pending_approval" && (
+                          <span className="text-[10px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">Pending approval — not in balances</span>
+                        )}
+                        {je.status === "rejected" && (
+                          <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200">Rejected</span>
+                        )}
                         {isBalanced && (
                           <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
                             ✓ Balanced
@@ -2808,18 +2983,24 @@ export default function AccountsPage() {
                           </span>
                         )}
                         {je.reversalOfId && (
-                          <span className="text-[10px] font-mono text-purple-700">
-                            Reverses #{je.reversalOfId.slice(0, 8).toUpperCase()}
-                          </span>
+                          <button type="button" className="text-[10px] font-mono font-bold text-purple-700 hover:underline"
+                            onClick={() => je.reversalOfVoucherNumber && setJournalSearch(je.reversalOfVoucherNumber)}>
+                            Reverses {je.reversalOfVoucherNumber || `#${je.reversalOfId.slice(0, 8).toUpperCase()}`}
+                          </button>
                         )}
                         {je.reversedById && (
-                          <span className="text-[10px] font-mono text-rose-700">
-                            Reversed by #{je.reversedById.slice(0, 8).toUpperCase()}
-                          </span>
+                          <button type="button" className="text-[10px] font-mono font-bold text-rose-700 hover:underline"
+                            onClick={() => je.reversedByVoucherNumber && setJournalSearch(je.reversedByVoucherNumber)}>
+                            Reversed by {je.reversedByVoucherNumber || `#${je.reversedById.slice(0, 8).toUpperCase()}`}
+                          </button>
                         )}
                       </div>
-                      <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-[11px] text-[#71717A] font-mono">{formatDateTime(je.date)}</span>
+                        <button type="button" onClick={() => setPrintEntry(je)}
+                          className="text-[10px] font-bold text-[#3F3F46] bg-[#F4F4F5] hover:bg-[#E4E4E7] px-2 py-0.5 rounded border border-[#E4E4E7]">
+                          Print voucher
+                        </button>
                         {canPostEntries && (!je.status || je.status === "posted") && (
                           <button
                             type="button"
@@ -2834,11 +3015,12 @@ export default function AccountsPage() {
 
                     <div className="space-y-1 text-xs">
                       {je.lines?.map((line: any) => (
-                        <div key={line.id} className="flex items-center justify-between text-[11px] py-0.5">
-                          <span className="text-[#52525B]">
+                        <div key={line.id} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-0.5 text-[11px] py-0.5">
+                          <span className="text-[#52525B] break-words">
                             {line.account?.code} — {line.account?.name}
+                            {line.partyType ? ` · ${line.partyType}` : ""}
                           </span>
-                          <div className="flex items-center gap-6 font-mono">
+                          <div className="flex items-center gap-4 sm:gap-6 font-mono">
                             <span className={line.debit > 0 ? "text-[#18181B] font-semibold" : "text-[#D4D4D8]"}>
                               Dr: {formatCurrency(line.debit)}
                             </span>
@@ -2857,6 +3039,79 @@ export default function AccountsPage() {
         </div>
       )}
 
+      {activeTab === "journal" && journalEntries.length < journalTotal && (
+        <div className="text-center">
+          <button type="button" disabled={tabLoading}
+            onClick={() => setJournalLimit((n) => Math.min(n + 100, 500))}
+            className="px-4 py-2 bg-white border border-[#E4E4E7] rounded-xl text-xs font-bold disabled:opacity-50">
+            {tabLoading ? "Loading…" : `Load more (${journalEntries.length} of ${journalTotal} shown)`}
+          </button>
+          {journalLimit >= 500 && <p className="text-[11px] text-[#71717A] mt-1">Showing first 500 — narrow with search/date filters for older entries.</p>}
+        </div>
+      )}
+
+      {/* Printable voucher (journal detail) */}
+      {printEntry && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4 overflow-y-auto" role="dialog">
+          <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl border border-[#E4E4E7] my-auto">
+            <div className="flex items-center justify-between p-4 border-b border-[#E4E4E7] no-print">
+              <h3 className="text-sm font-bold">Voucher {printEntry.voucherNumber || ""}</h3>
+              <div className="flex gap-2">
+                <button type="button"
+                  onClick={() => printDocument("printable-voucher", `Voucher_${printEntry.voucherNumber || printEntry.id}`)}
+                  className="px-4 py-2 bg-[#18181B] text-white rounded-xl text-xs font-bold">Print</button>
+                <button type="button" onClick={() => setPrintEntry(null)}
+                  className="px-3 py-2 bg-[#F4F4F5] rounded-xl text-xs font-bold">Close</button>
+              </div>
+            </div>
+            <div id="printable-voucher" className="printable-document p-6 text-xs text-[#18181B]">
+              <div className="flex items-start justify-between border-b-2 border-[#18181B] pb-3">
+                <div>
+                  <p className="text-base font-extrabold">{companySettings?.companyName || "Work Man Services"}</p>
+                  <p className="text-[#71717A]">{refTypeLabel(printEntry.refType)}</p>
+                </div>
+                <div className="text-right">
+                  <p className="font-mono font-extrabold text-sm">{printEntry.voucherNumber || "—"}</p>
+                  <p className="text-[#71717A]">Date: {formatDateTime(printEntry.date)} (PKT)</p>
+                  <p className="text-[#71717A] capitalize">Status: {String(printEntry.status || "posted").replaceAll("_", " ")}</p>
+                </div>
+              </div>
+              <p className="mt-3"><span className="font-bold">Memo:</span> {printEntry.memo}</p>
+              <p className="text-[#71717A]">Prepared by: {printEntry.postedBy || "—"}{printEntry.approvedBy ? ` · Approved/posted by: ${printEntry.approvedBy}` : ""}</p>
+              <table className="w-full mt-4 border-collapse">
+                <thead>
+                  <tr className="border-b border-[#18181B] text-left">
+                    <th className="py-2 pr-2">Account</th>
+                    <th className="py-2 pr-2 text-right">Debit (PKR)</th>
+                    <th className="py-2 text-right">Credit (PKR)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(printEntry.lines || []).map((line: any) => (
+                    <tr key={line.id} className="border-b border-[#E4E4E7]">
+                      <td className="py-2 pr-2">{line.account?.code} — {line.account?.name}{line.partyType ? ` (${line.partyType})` : ""}</td>
+                      <td className="py-2 pr-2 text-right font-mono">{line.debit > 0 ? formatCurrency(line.debit) : "—"}</td>
+                      <td className="py-2 text-right font-mono">{line.credit > 0 ? formatCurrency(line.credit) : "—"}</td>
+                    </tr>
+                  ))}
+                  <tr className="font-bold">
+                    <td className="py-2 pr-2">Total</td>
+                    <td className="py-2 pr-2 text-right font-mono">{formatCurrency((printEntry.lines || []).reduce((s: number, l: any) => s + (l.debit || 0), 0))}</td>
+                    <td className="py-2 text-right font-mono">{formatCurrency((printEntry.lines || []).reduce((s: number, l: any) => s + (l.credit || 0), 0))}</td>
+                  </tr>
+                </tbody>
+              </table>
+              <p className="mt-3"><span className="font-bold">Amount in words:</span> {numberToWords((printEntry.lines || []).reduce((s: number, l: any) => s + (l.debit || 0), 0))}</p>
+              <div className="grid grid-cols-3 gap-8 mt-12 text-center text-[#52525B]">
+                <div className="border-t border-[#18181B] pt-1">Prepared by</div>
+                <div className="border-t border-[#18181B] pt-1">Checked / Approved by</div>
+                <div className="border-t border-[#18181B] pt-1">Received by</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Accountant-hidden tabs (POS / Mapping / Bank Rec / Fixed Assets): if the
           accountant lands here via a stale ?tab= URL, show a notice instead of the
           section. */}
@@ -2869,12 +3124,12 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* ENTERPRISE TAB 8: FINANCIAL STATEMENTS */}
       {/* ========================================================================= */}
-      {activeTab === "reports" && <FinancialStatementsTab />}
+      {activeTab === "reports" && canFinancialReports && <FinancialStatementsTab />}
 
       {/* ========================================================================= */}
       {/* ENTERPRISE TAB 9: BANK RECONCILIATION */}
       {/* ========================================================================= */}
-      {activeTab === "bankrec" && !activeTabHiddenForAccountant && <BankReconciliationTab />}
+      {activeTab === "bankrec" && !activeTabHiddenForAccountant && canFinancialReports && <BankReconciliationTab />}
 
       {/* ========================================================================= */}
       {/* ENTERPRISE TAB 10: FIXED ASSETS & DEPRECIATION */}
@@ -2884,10 +3139,10 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* ENTERPRISE TAB 11: SUB-LEDGER DRIFT & AGING */}
       {/* ========================================================================= */}
-      {activeTab === "subledgers" && <SubLedgerReconciliationTab />}
+      {activeTab === "subledgers" && canFinancialReports && <SubLedgerReconciliationTab />}
       {activeTab === "foc" && <FocPaymentsTab />}
       {activeTab === "returns" && <ReturnsTab />}
-      {activeTab === "vouchers" && <TemporaryVouchersTab />}
+      {activeTab === "vouchers" && canTempVouchers && <TemporaryVouchersTab />}
 
       {/* ========================================================================= */}
       {/* DRAWER 1: CUSTOMER STATEMENT OF ACCOUNT */}
@@ -3256,10 +3511,11 @@ export default function AccountsPage() {
             <button
               type="submit"
               form="add-expense-form"
-              className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-xl text-xs font-bold shadow-xs transition inline-flex items-center gap-1.5"
+              disabled={submittingAction === "add_expense"}
+              className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-xl text-xs font-bold shadow-xs transition inline-flex items-center gap-1.5 disabled:opacity-50"
             >
               <Check className="w-3.5 h-3.5" />
-              Post Expense to General Ledger
+              {submittingAction === "add_expense" ? "Posting…" : "Post Expense to General Ledger"}
             </button>
           </div>
         }
@@ -3461,9 +3717,10 @@ export default function AccountsPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs"
+                  disabled={submittingAction === "record_customer_payment"}
+                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs disabled:opacity-50"
                 >
-                  Confirm & Generate Receipt
+                  {submittingAction === "record_customer_payment" ? "Posting…" : "Confirm & Generate Receipt"}
                 </button>
               </div>
             </form>
@@ -3736,9 +3993,10 @@ export default function AccountsPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs"
+                  disabled={submittingAction === "vendor_payment"}
+                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs disabled:opacity-50"
                 >
-                  Disburse & Deduct WHT
+                  {submittingAction === "vendor_payment" ? "Posting…" : "Disburse & Deduct WHT"}
                 </button>
               </div>
             </form>
@@ -3805,7 +4063,7 @@ export default function AccountsPage() {
 
                 <div className="space-y-2">
                   {manualLines.map((line, idx) => (
-                    <div key={idx} className="flex gap-2 items-center">
+                    <div key={idx} className="flex flex-col sm:flex-row gap-2 sm:items-center">
                       <select
                         value={line.accountId}
                         onChange={(e) => {
@@ -3816,8 +4074,8 @@ export default function AccountsPage() {
                         className="flex-1 bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs font-semibold"
                         required
                       >
-                        <option value="">Select Account...</option>
-                        {accounts.filter((a) => a.level === 4 && a.isActive !== false).map((a) => (
+                        <option value="">{accounts.length ? "Select Account..." : "Loading accounts…"}</option>
+                        {accounts.filter((a) => a.level >= 4 && a.isActive !== false && !a.isControl).map((a) => (
                           <option key={a.id} value={a.id}>
                             {a.code} — {a.name} ({a.type})
                           </option>
@@ -3897,9 +4155,10 @@ export default function AccountsPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs"
+                  disabled={submittingAction === "manual_journal_entry"}
+                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs disabled:opacity-50"
                 >
-                  Post Journal Voucher
+                  {submittingAction === "manual_journal_entry" ? "Posting…" : "Post Journal Voucher"}
                 </button>
               </div>
             </form>
@@ -4495,10 +4754,11 @@ export default function AccountsPage() {
           onClose={() => setReversingEntry(null)}
           onSuccess={(reversal) => {
             setReversingEntry(null);
+            const rvNumber = reversal.voucherNumber || `#${reversal.id.slice(0, 8).toUpperCase()}`;
             setActionSuccessMsg(
-              `Journal Entry reversed. Reversal voucher #${reversal.id.slice(0, 8).toUpperCase()} posted to General Ledger.`
+              `Journal Entry reversed. Reversal voucher ${rvNumber} posted to General Ledger.`
             );
-            notify.success(`Journal Entry reversed. Reversal voucher #${reversal.id.slice(0, 8).toUpperCase()} posted to General Ledger.`);
+            notify.success(`Journal Entry reversed. Reversal voucher ${rvNumber} posted to General Ledger.`);
             loadData();
           }}
         />

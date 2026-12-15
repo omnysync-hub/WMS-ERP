@@ -25,7 +25,7 @@ export default function ReverseJournalEntryModal({
   const handleReverse = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reason.trim()) {
-      alert("Please provide an audit reason for the reversal.");
+      setErrorMsg("Please provide an audit reason for the reversal.");
       return;
     }
 
@@ -34,7 +34,7 @@ export default function ReverseJournalEntryModal({
     try {
       const res = await fetch("/api/accounts", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "Idempotency-Key": `reverse:${entry.id}` },
         body: JSON.stringify({
           action: "reverse_entry",
           entryId: entry.id,
@@ -86,7 +86,7 @@ export default function ReverseJournalEntryModal({
             <span>
               To maintain a tamper-proof audit trail, posted journal entries cannot be edited or deleted.
               Submitting will post an exact equal-and-opposite reversing entry (swapping debits and credits)
-              permanently linked to voucher #{entry.id.slice(0, 8).toUpperCase()}.
+              permanently linked to voucher {entry.voucherNumber || `#${entry.id.slice(0, 8).toUpperCase()}`}.
             </span>
           </div>
 

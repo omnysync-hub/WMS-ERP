@@ -437,19 +437,19 @@ export default function Sidebar({
 
   // Dedicated Accounts & Ledgers Accordion Sub-Items
   const accountingSubItems = [
-    { label: "Party Ledgers (AR & AP)", tab: "ledgers", icon: Users },
+    { label: "Party Ledgers (AR & AP)", tab: "ledgers", icon: Users, perm: "accounts.financial_reports" },
     { label: "Expenses & Outflows", tab: "expenses", icon: TrendingDown },
     { label: "POS Sales Register", tab: "pos", icon: ShoppingBag },
     { label: "Cash & Bank Book", tab: "cashbook", icon: Wallet },
     { label: "Chart of Accounts (COA)", tab: "chart", icon: BookOpen },
     { label: "General Journal", tab: "journal", icon: Scale },
-    { label: "Financial Statements", tab: "reports", icon: FileText },
-    { label: "Bank Reconciliation", tab: "bankrec", icon: Building },
+    { label: "Financial Statements", tab: "reports", perm: "accounts.financial_reports", icon: FileText },
+    { label: "Bank Reconciliation", tab: "bankrec", perm: "accounts.financial_reports", icon: Building },
     { label: "Fixed Assets & Depr", tab: "fixedassets", icon: Layers },
-    { label: "Sub-Ledger Drift & Aging", tab: "subledgers", icon: ArrowLeftRight },
+    { label: "Sub-Ledger Drift & Aging", tab: "subledgers", perm: "accounts.financial_reports", icon: ArrowLeftRight },
     { label: "FOC Company Payments", tab: "foc", icon: Building },
     { label: "Returns (Credit / Debit Notes)", tab: "returns", icon: ArrowLeftRight },
-    { label: "Temporary Vouchers", tab: "vouchers", icon: Receipt },
+    { label: "Temporary Vouchers", tab: "vouchers", icon: Receipt, perm: "accounts.vouchers|accounts.post_voucher" },
   ];
 
   // Owner rule: the accountant's Accounts view excludes these four tabs entirely.
@@ -458,10 +458,13 @@ export default function Sidebar({
   // is an explicit role gate — mirrored by the section render guards in
   // src/app/accounts/page.tsx so a stale ?tab= URL cannot surface them either.
   const ACCOUNTANT_HIDDEN_ACCOUNT_TABS = ["pos", "bankrec", "fixedassets"];
-  const visibleAccountingSubItems =
-    activeRole === "accountant"
-      ? accountingSubItems.filter((sub) => !ACCOUNTANT_HIDDEN_ACCOUNT_TABS.includes(sub.tab))
-      : accountingSubItems;
+  const visibleAccountingSubItems = accountingSubItems.filter((sub: any) => {
+    if (activeRole === "accountant" && ACCOUNTANT_HIDDEN_ACCOUNT_TABS.includes(sub.tab)) return false;
+    // Hide tabs the API would 403 (cashier: financial reports / party
+    // ledgers / bank rec / sub-ledger) instead of dead-end empty screens.
+    if (sub.perm && !sub.perm.split("|").some((k: string) => hasPermission(k))) return false;
+    return true;
+  });
 
   const hasAccountsAccess =
     ["admin", "accountant", "cashier", "auditor"].includes(activeRole) ||

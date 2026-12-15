@@ -153,7 +153,7 @@ export async function generateSupplierPaymentNumberMulti(db: Db, forDate: Date =
 }
 
 /** General-voucher series stored on JournalEntry.voucherNumber. */
-export type VoucherPrefix = "JV" | "CRV" | "CPV" | "CV" | "RV" | "SPAY";
+export type VoucherPrefix = "JV" | "CRV" | "CPV" | "CV" | "RV" | "SPAY" | "TV";
 
 export async function generateVoucherNumber(
   prefix: VoucherPrefix,

@@ -24,7 +24,7 @@ import { requirePermission, resolveJobsActor, actorHasPermission } from "@/lib/a
 import { isJobCompleted } from "@/lib/jobStatus";
 import { pktDayFromString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { parseMoneyAmount, parseMoneySide, parseVoucherDate, parsePktDay } from "@/lib/voucherValidation";
-import { generateCustomerReceiptNumber } from "@/lib/sequenceUtils";
+import { generateCustomerReceiptNumber, generateVoucherNumber } from "@/lib/sequenceUtils";
 
 /** Views that expose company financial position. accounts.financial_reports
  *  gates them — it previously gated NOTHING, so a cashier (financial_reports
@@ -53,7 +53,25 @@ const IDEMPOTENT_VOUCHER_ACTIONS = new Set([
   "record_commission",
   "pay_commission",
   "bank_rec_import",
+  "record_job_payment",
+  "reverse_entry",
+  "create_voucher",
+  "post_voucher",
+  "reject_voucher",
 ]);
+
+/** Account-mapping roles whose accounts are sub-ledger control accounts:
+ *  direct journal/cash/temp-voucher lines to them are rejected (the
+ *  sub-ledger would drift), and pickers must not offer them. */
+const CONTROL_ACCOUNT_ROLES = [
+  "ar_control",
+  "ap_control",
+  "job_revenue_receivable",
+  "customer_payment_receivable",
+  "vendor_bill_payable",
+  "vendor_payment_payable",
+  "pos_sale_receivable",
+];
 
 /** Business-rule error -> 400; anything else -> sanitized 500 (no Prisma /
  *  JSON-parse internals leaked to the client, QA vouchers D9).
@@ -280,13 +298,29 @@ export async function GET(req: NextRequest) {
           { status: 403 }
         );
       }
+      const voucherStatus = searchParams.get("status") || "pending_approval";
+      if (!["pending_approval", "posted", "rejected", "all"].includes(voucherStatus)) {
+        return NextResponse.json({ error: `Unknown temporary-voucher status '${voucherStatus}'.` }, { status: 400 });
+      }
+      const voucherSearch = searchParams.get("search")?.trim();
       const vouchers = await prisma.journalEntry.findMany({
-        where: { refType: "temporary_voucher", status: "pending_approval" },
+        where: {
+          refType: "temporary_voucher",
+          ...(voucherStatus === "all" ? {} : { status: voucherStatus }),
+          ...(voucherSearch
+            ? {
+                OR: [
+                  { memo: { contains: voucherSearch, mode: "insensitive" as const } },
+                  { voucherNumber: { contains: voucherSearch, mode: "insensitive" as const } },
+                ],
+              }
+            : {}),
+        },
         include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
         orderBy: { createdAt: "desc" },
         take: 200,
       });
-      return NextResponse.json({ success: true, vouchers });
+      return NextResponse.json({ success: true, vouchers, cappedAt: 200 });
     }
 
     // 0.1 FINANCIAL STATEMENTS (Trial Balance, Balance Sheet, Income Statement, Cash Flow)
@@ -1504,9 +1538,23 @@ export async function GET(req: NextRequest) {
         }
       }
 
+      const [totalFieldClaims, totalJournalExpenses] = await Promise.all([
+        prisma.jobExpenseClaim.count(),
+        prisma.journalEntry.count({
+          where: {
+            status: { in: ["posted", "reversed", "reversal"] },
+            lines: { some: { accountId: { in: expenseAccIds }, debit: { gt: 0 } } },
+          },
+        }),
+      ]);
       return NextResponse.json({
         success: true,
         expenses: formattedExpenses.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()),
+        // Each source is capped at its latest 50 — say so instead of
+        // silently dropping older vouchers from the register.
+        cappedAtPerSource: 50,
+        totalFieldClaims,
+        totalJournalExpenses,
       });
     }
 
@@ -1526,11 +1574,14 @@ export async function GET(req: NextRequest) {
       const cashSales = sales.filter((sl) => sl.paymentMethod === "cash").reduce((s, sl) => s + sl.totalAmount, 0);
       const cardSales = sales.filter((sl) => sl.paymentMethod === "card").reduce((s, sl) => s + sl.totalAmount, 0);
 
+      const totalSalesCount = await prisma.posSale.count();
       return NextResponse.json({
         success: true,
         sales,
+        cappedAt: 50,
         stats: {
-          totalCount: sales.length,
+          totalCount: totalSalesCount,
+          shownCount: sales.length,
           totalRevenue,
           cashSales,
           cardSales,
@@ -1698,7 +1749,7 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: "Invalid journal date filter. Use YYYY-MM-DD." }, { status: 400 });
       }
       const statusParam = searchParams.get("status");
-      if (statusParam && !["posted", "reversed", "reversal", "pending_approval", "draft"].includes(statusParam)) {
+      if (statusParam && !["posted", "reversed", "reversal", "pending_approval", "draft", "rejected"].includes(statusParam)) {
         return NextResponse.json({ error: `Unknown journal status '${statusParam}'.` }, { status: 400 });
       }
       const searchParam = searchParams.get("search")?.trim();
@@ -1733,7 +1784,24 @@ export async function GET(req: NextRequest) {
         }),
         prisma.journalEntry.count({ where }),
       ]);
-      return NextResponse.json(entries, {
+      // Resolve reversal links to voucher numbers so the UI never has to
+      // show raw UUID fragments for cross-referencing.
+      const linkedIds = Array.from(
+        new Set(entries.flatMap((e) => [e.reversalOfId, e.reversedById]).filter(Boolean) as string[])
+      );
+      const linked = linkedIds.length
+        ? await prisma.journalEntry.findMany({
+            where: { id: { in: linkedIds } },
+            select: { id: true, voucherNumber: true },
+          })
+        : [];
+      const numberById = new Map(linked.map((e) => [e.id, e.voucherNumber]));
+      const withNumbers = entries.map((e) => ({
+        ...e,
+        reversalOfVoucherNumber: e.reversalOfId ? numberById.get(e.reversalOfId) || null : null,
+        reversedByVoucherNumber: e.reversedById ? numberById.get(e.reversedById) || null : null,
+      }));
+      return NextResponse.json(withNumbers, {
         headers: {
           "X-Total-Count": String(total),
           "X-Limit": String(limit),
@@ -1920,7 +1988,7 @@ export async function GET(req: NextRequest) {
     // instead of fetching every journal line into JS. signedLineBalance is
     // linear (debit - credit or credit - debit), so summing first gives
     // identical balances; entriesCount is the group count.
-    const [accounts, lineAggregates] = await Promise.all([
+    const [accounts, lineAggregates, controlMappings] = await Promise.all([
       prisma.account.findMany({
         orderBy: { code: "asc" },
       }),
@@ -1930,7 +1998,12 @@ export async function GET(req: NextRequest) {
         _sum: { debit: true, credit: true },
         _count: { _all: true },
       }),
+      prisma.accountMapping.findMany({
+        where: { transactionType: { in: CONTROL_ACCOUNT_ROLES } },
+        select: { accountId: true },
+      }),
     ]);
+    const controlAccountIds = new Set(controlMappings.map((m) => m.accountId));
     const aggregateByAccount = new Map(lineAggregates.map((g) => [g.accountId, g]));
 
     const accountsWithBalance = accounts.map((acc) => {
@@ -1945,6 +2018,8 @@ export async function GET(req: NextRequest) {
         parentId: acc.parentId,
         isSystem: acc.isSystem,
         isActive: acc.isActive,
+        // AR/AP control: pickers exclude these; direct lines are rejected.
+        isControl: controlAccountIds.has(acc.id),
         currency: acc.currency,
         description: acc.description,
         balance: Math.round(balance * 100) / 100,
@@ -1952,7 +2027,18 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    const tree = buildChartOfAccountsTree(accountsWithBalance);
+    // Optional chart filters (search/type/level) — honoured instead of
+    // silently ignored. Unfiltered requests keep the exact old shape.
+    const chartSearch = searchParams.get("search")?.trim().toLowerCase();
+    const chartType = searchParams.get("type")?.trim().toLowerCase();
+    const chartLevel = searchParams.get("level") ? parseInt(searchParams.get("level")!, 10) : null;
+    const filteredAccounts = accountsWithBalance.filter(
+      (a) =>
+        (!chartSearch || a.code.toLowerCase().includes(chartSearch) || a.name.toLowerCase().includes(chartSearch)) &&
+        (!chartType || a.type.toLowerCase() === chartType) &&
+        (chartLevel === null || a.level === chartLevel)
+    );
+    const tree = buildChartOfAccountsTree(filteredAccounts);
     const flat = flattenChartOfAccounts(tree);
 
     if (view === "chart") {
@@ -1960,11 +2046,11 @@ export async function GET(req: NextRequest) {
         success: true,
         tree,
         flat,
-        rawAccounts: accountsWithBalance,
+        rawAccounts: filteredAccounts,
       });
     }
 
-    return NextResponse.json(accountsWithBalance.filter((a) => a.level >= 4));
+    return NextResponse.json(filteredAccounts.filter((a) => a.level >= 4));
   } catch (err: any) {
     return accountsErrorResponse(err, "GET /api/accounts");
   }
@@ -1975,17 +2061,8 @@ export async function GET(req: NextRequest) {
  * Returns an error message when any of the given account ids is such a control account.
  */
 async function controlAccountMessage(accountIds: string[]): Promise<string | null> {
-  const roles = [
-    "ar_control",
-    "ap_control",
-    "job_revenue_receivable",
-    "customer_payment_receivable",
-    "vendor_bill_payable",
-    "vendor_payment_payable",
-    "pos_sale_receivable",
-  ];
   const mapped = await prisma.accountMapping.findMany({
-    where: { transactionType: { in: roles } },
+    where: { transactionType: { in: CONTROL_ACCOUNT_ROLES } },
     select: { accountId: true, account: { select: { code: true, name: true } } },
   });
   const hit = mapped.find((m) => accountIds.includes(m.accountId));
@@ -2866,14 +2943,12 @@ async function postAccounts(req: NextRequest) {
         if (!Array.isArray(lines) || lines.length < 2) {
           return NextResponse.json({ error: "At least two lines required for double-entry" }, { status: 400 });
         }
-        let voucherDate: Date | undefined;
-        if (payload.date) {
-          const parts = pktDayFromString(String(payload.date));
-          if (!parts) {
-            return NextResponse.json({ error: "Invalid voucher date. Use YYYY-MM-DD." }, { status: 400 });
-          }
-          voucherDate = pktStartOfDay(parts.year, parts.month, parts.day);
-        }
+        // Same date policy as every other voucher (no future, max 92-day
+        // backdate) — this path used to accept any calendar day, and the
+        // auditor then posted a future-dated entry.
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
+        const voucherDate = vDate.date;
         const resolved = await resolveJournalLines(lines as any[]);
         if ("error" in resolved) return NextResponse.json({ error: resolved.error }, { status: 400 });
         const controlMsg = await controlAccountMessage(resolved.resolvedLines.map((l: any) => String(l.accountId)));
@@ -2886,11 +2961,10 @@ async function postAccounts(req: NextRequest) {
             refType: "temporary_voucher",
             requiresApproval: true,
             approvalMode: "hold",
-            lines: resolved.resolvedLines.map((l: any) => ({
-              accountId: l.accountId,
-              debit: Number(l.debit) || 0,
-              credit: Number(l.credit) || 0,
-            })),
+            idempotencyKey: voucherIdempotencyKey("create_voucher", payload),
+            // Party attribution preserved (validated in resolveJournalLines;
+            // it used to be dropped here).
+            lines: resolved.resolvedLines,
           });
           await AuditService.logActivity({
             actorName,
@@ -2980,18 +3054,51 @@ async function postAccounts(req: NextRequest) {
             );
           }
         }
-        const posted = await prisma.journalEntry.update({
-          where: { id: voucher.id },
-          data: { status: "posted", approvedBy: actorName, approvedAt: new Date() },
-          include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
+        // Date policy re-check at post time: a voucher drafted before the
+        // create-side policy (or held past the backdate window) must not
+        // post future-dated / stale-dated into the books.
+        const voucherDay = pktParts(voucher.date);
+        const dateCheck = parseVoucherDate(
+          `${voucherDay.year}-${String(voucherDay.month + 1).padStart(2, "0")}-${String(voucherDay.day).padStart(2, "0")}`
+        );
+        if ("error" in dateCheck) {
+          return NextResponse.json(
+            { error: `This voucher cannot be posted: ${dateCheck.error} Reject it and ask the cashier to recreate it with a valid date.` },
+            { status: 400 }
+          );
+        }
+        // Assign the TV voucher number atomically with the status flip
+        // (posted temp vouchers used to carry voucherNumber=null and showed
+        // as JV-<uuid> in the cashbook). Claim via updateMany so two
+        // concurrent posts cannot both number/post it.
+        const posted = await prisma.$transaction(async (tx) => {
+          const voucherNumber =
+            voucher.voucherNumber || (await generateVoucherNumber("TV", tx, voucher.date));
+          const claimed = await tx.journalEntry.updateMany({
+            where: { id: voucher.id, status: "pending_approval" },
+            data: { status: "posted", approvedBy: actorName, approvedAt: new Date(), voucherNumber },
+          });
+          if (claimed.count === 0) {
+            throw new Error("Voucher was already posted or rejected concurrently.");
+          }
+          return tx.journalEntry.findUniqueOrThrow({
+            where: { id: voucher.id },
+            include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
+          });
+        }).catch((err: any) => {
+          if (String(err?.message || "").includes("concurrently")) return null;
+          throw err;
         });
+        if (!posted) {
+          return NextResponse.json({ error: "Voucher is no longer awaiting post." }, { status: 409 });
+        }
         await AuditService.logActivity({
           actorName,
           actorRole: gate.actor.role,
           category: "DATA_MUTATION",
-          action: `Posted temporary voucher: "${voucher.memo}" (created by ${voucher.postedBy})`,
+          action: `Posted temporary voucher ${posted.voucherNumber}: "${voucher.memo}" (created by ${voucher.postedBy})`,
           target: `JournalEntry:${voucher.id}`,
-          metadata: { createdBy: voucher.postedBy },
+          metadata: { createdBy: voucher.postedBy, voucherNumber: posted.voucherNumber },
         });
         return NextResponse.json({ success: true, voucher: posted });
       }

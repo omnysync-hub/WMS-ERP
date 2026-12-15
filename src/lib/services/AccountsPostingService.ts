@@ -567,11 +567,18 @@ export class AccountsPostingService {
     }
 
     // Party sub-ledgers: post the mirror image of every row the original entry created.
+    // Mirror rows must sort AFTER the rows they reverse: `when` is PKT
+    // midnight, while an original receipt row's postingDate defaults to the
+    // actual instant later that same PKT day — stamping the mirror at
+    // midnight sorted it BEFORE the original, shifting every running
+    // balance (advance receipt 60 + reversal read +60 / 0, not -60 / 0).
+    const mirrorDate = (rows: { postingDate: Date }[]) =>
+      new Date(Math.max(Date.now(), ...rows.map((r) => r.postingDate.getTime() + 1)));
     const custRows = await tx.customerLedgerEntry.findMany({ where: { journalEntryId: original.id } });
     const customers = new Set<string>();
     for (const r of custRows) {
       await tx.customerLedgerEntry.create({
-        data: { customerId: r.customerId, postingDate: when, entryType: "reversal", documentNumber: `REV-${r.documentNumber}`.slice(0, 80), journalEntryId: reversalId, debit: r.credit, credit: r.debit, runningBalance: 0, notes: note },
+        data: { customerId: r.customerId, postingDate: mirrorDate(custRows), entryType: "reversal", documentNumber: `REV-${r.documentNumber}`.slice(0, 80), journalEntryId: reversalId, debit: r.credit, credit: r.debit, runningBalance: 0, notes: note },
       });
       customers.add(r.customerId);
     }
@@ -584,7 +591,7 @@ export class AccountsPostingService {
     const vendors = new Set<string>();
     for (const r of vendRows) {
       await tx.vendorLedgerEntry.create({
-        data: { vendorId: r.vendorId, postingDate: when, entryType: "reversal", documentNumber: `REV-${r.documentNumber}`.slice(0, 80), journalEntryId: reversalId, debit: r.credit, credit: r.debit, runningBalance: 0, notes: note },
+        data: { vendorId: r.vendorId, postingDate: mirrorDate(vendRows), entryType: "reversal", documentNumber: `REV-${r.documentNumber}`.slice(0, 80), journalEntryId: reversalId, debit: r.credit, credit: r.debit, runningBalance: 0, notes: note },
       });
       vendors.add(r.vendorId);
     }
