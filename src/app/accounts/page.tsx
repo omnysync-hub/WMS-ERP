@@ -11,7 +11,6 @@ import FixedAssetsTab from "@/components/accounts/FixedAssetsTab";
 import SubLedgerReconciliationTab from "@/components/accounts/SubLedgerReconciliationTab";
 import FocPaymentsTab from "@/components/accounts/FocPaymentsTab";
 import ReturnsTab from "@/components/accounts/ReturnsTab";
-import TemporaryVouchersTab from "@/components/accounts/TemporaryVouchersTab";
 import AccountSelect from "@/components/accounts/AccountSelect";
 import CompanyLetterhead from "@/components/company/CompanyLetterhead";
 import ReverseJournalEntryModal from "@/components/accounts/ReverseJournalEntryModal";
@@ -104,7 +103,7 @@ function fetchChartShared(): Promise<any> {
 
 const REF_TYPE_LABELS: Record<string, string> = {
   manual_journal: "Journal Voucher",
-  temporary_voucher: "Temporary Voucher",
+  temporary_voucher: "Legacy Voucher",
   cashbook_receipt: "Cash Receipt",
   cashbook_payment: "Cash Payment",
   cashbook_transfer: "Contra / Transfer",
@@ -153,11 +152,9 @@ export default function AccountsPage() {
   const canPostEntries = hasPermission("accounts.post_entries");
   const canManageChart = hasPermission("accounts.chart_of_accounts");
   const canFinancialReports = hasPermission("accounts.financial_reports");
-  const canTempVouchers =
-    hasPermission("accounts.vouchers") || hasPermission("accounts.post_voucher");
   // Tabs whose API views require accounts.financial_reports (party ledgers,
-  // statements, bank rec, sub-ledger) or temp-voucher permission: rendering
-  // them for a cashier only produced a silent empty screen (403 swallowed).
+  // statements, bank rec, sub-ledger): rendering them for a cashier only
+  // produced a silent empty screen (403 swallowed).
   const FINANCIAL_REPORT_TABS = ["ledgers", "reports", "bankrec", "subledgers"];
   // Owner rule: POS Register, Bank Reconciliation and Fixed Assets
   // are hidden entirely for the accountant role. No permission key separates
@@ -179,13 +176,11 @@ export default function AccountsPage() {
     | "subledgers"
     | "foc"
     | "returns"
-    | "vouchers"
   >("ledgers");
   const activeTabHiddenForAccountant =
     activeRole === "accountant" && ACCOUNTANT_HIDDEN_TABS.includes(activeTab);
   const activeTabNoAccess =
-    (FINANCIAL_REPORT_TABS.includes(activeTab) && !canFinancialReports) ||
-    (activeTab === "vouchers" && !canTempVouchers);
+    FINANCIAL_REPORT_TABS.includes(activeTab) && !canFinancialReports;
 
   // Sync tab with URL query parameter (?tab=...)
   useEffect(() => {
@@ -208,7 +203,6 @@ export default function AccountsPage() {
             "subledgers",
             "foc",
             "returns",
-            "vouchers",
           ].includes(tab)
         ) {
           setActiveTab(tab as any);
@@ -414,10 +408,17 @@ export default function AccountsPage() {
   // but the form never exposed it — every voucher posted at the server's
   // current instant. Defaults to today (Asia/Karachi).
   const [manualDate, setManualDate] = useState(() => pktDateString());
-  const [manualLines, setManualLines] = useState<Array<{ accountId: string; debit: string; credit: string }>>([
-    { accountId: "", debit: "", credit: "" },
-    { accountId: "", debit: "", credit: "" },
+  const [manualLines, setManualLines] = useState<
+    Array<{ accountId: string; debit: string; credit: string; partyType: string; partyId: string }>
+  >([
+    { accountId: "", debit: "", credit: "", partyType: "", partyId: "" },
+    { accountId: "", debit: "", credit: "", partyType: "", partyId: "" },
   ]);
+  // Optional party attribution per general-voucher line (customer / vendor /
+  // technician / care-of), loaded lazily when the modal opens.
+  const [partyOptions, setPartyOptions] = useState<{
+    customers: any[]; vendors: any[]; technicians: any[]; careOf: any[];
+  }>({ customers: [], vendors: [], technicians: [], careOf: [] });
   // JV parity, hoisted so the parity bar and the Post button share it:
   // posting needs a balanced voucher with at least one debit AND one
   // credit line (a single-sided or empty voucher must never post).
@@ -1067,7 +1068,14 @@ export default function AccountsPage() {
           action: "manual_journal_entry",
           memo: manualMemo || "Manual General Journal Adjustment",
           date: manualDate || undefined,
-          lines: manualLines.filter((l) => l.accountId && (Number(l.debit) > 0 || Number(l.credit) > 0)),
+          lines: manualLines
+            .filter((l) => l.accountId && (Number(l.debit) > 0 || Number(l.credit) > 0))
+            .map((l) => ({
+              accountId: l.accountId,
+              debit: l.debit,
+              credit: l.credit,
+              ...(l.partyType && l.partyId ? { partyType: l.partyType, partyId: l.partyId } : {}),
+            })),
           actorName: currentActor,
         }),
       });
@@ -1080,8 +1088,8 @@ export default function AccountsPage() {
       setManualMemo("");
       setManualDate(pktDateString());
       setManualLines([
-        { accountId: "", debit: "", credit: "" },
-        { accountId: "", debit: "", credit: "" },
+        { accountId: "", debit: "", credit: "", partyType: "", partyId: "" },
+        { accountId: "", debit: "", credit: "", partyType: "", partyId: "" },
       ]);
       setActionSuccessMsg(`Journal voucher ${jVoucher || ""} posted successfully to General Ledger.`);
       notify.success(`Journal voucher ${jVoucher || ""} posted successfully to General Ledger.`);
@@ -3011,7 +3019,7 @@ export default function AccountsPage() {
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="text-sm font-bold text-[#18181B]">General Journal Entries Log</h3>
+              <h3 className="text-sm font-bold text-[#18181B]">General Voucher Entries Log</h3>
               <p className="text-xs text-[#71717A] mt-0.5">
                 Strictly enforced mathematical parity: sum(debit) == sum(credit) for every voucher.
               </p>
@@ -3022,10 +3030,23 @@ export default function AccountsPage() {
                 onClick={() => {
                   setManualDate(pktDateString());
                   setShowManualJournalModal(true);
+                  fetch("/api/accounts?view=party_options")
+                    .then((r) => r.json())
+                    .then((d) => {
+                      if (d && d.success) {
+                        setPartyOptions({
+                          customers: d.customers || [],
+                          vendors: d.vendors || [],
+                          technicians: d.technicians || [],
+                          careOf: d.careOf || [],
+                        });
+                      }
+                    })
+                    .catch(() => {});
                 }}
                 className="px-4 py-2 bg-[#18181B] hover:bg-black text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs"
               >
-                <Plus className="w-4 h-4" /> + New Journal Entry
+                <Plus className="w-4 h-4" /> + New General Voucher
               </button>
             )}
           </div>
@@ -3261,7 +3282,6 @@ export default function AccountsPage() {
       {activeTab === "subledgers" && canFinancialReports && <SubLedgerReconciliationTab />}
       {activeTab === "foc" && <FocPaymentsTab />}
       {activeTab === "returns" && <ReturnsTab />}
-      {activeTab === "vouchers" && canTempVouchers && <TemporaryVouchersTab />}
 
       {/* ========================================================================= */}
       {/* DRAWER 1: CUSTOMER STATEMENT OF ACCOUNT */}
@@ -4349,7 +4369,7 @@ export default function AccountsPage() {
             <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
               <h3 className="text-base font-bold text-[#18181B] flex items-center gap-2">
                 <Scale className="w-5 h-5 text-[#0D7A5F]" />
-                New Balanced Double-Entry Journal Voucher
+                New General Voucher (Balanced Double-Entry)
               </h3>
               <button onClick={() => setShowManualJournalModal(false)} className="text-[#71717A]">
                 ✕
@@ -4393,7 +4413,7 @@ export default function AccountsPage() {
                   <button
                     type="button"
                     onClick={() =>
-                      setManualLines([...manualLines, { accountId: "", debit: "", credit: "" }])
+                      setManualLines([...manualLines, { accountId: "", debit: "", credit: "", partyType: "", partyId: "" }])
                     }
                     className="text-[11px] font-bold text-[#0D7A5F] hover:underline"
                   >
@@ -4410,7 +4430,8 @@ export default function AccountsPage() {
 
                 <div className="space-y-2">
                   {manualLines.map((line, idx) => (
-                    <div key={idx} className="flex flex-col sm:flex-row gap-2 sm:items-center">
+                    <div key={idx} className="space-y-1.5">
+                    <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
                       <AccountSelect
                         options={accounts
                           .filter((a) => a.level >= 4 && a.isActive !== false && !a.isControl)
@@ -4464,6 +4485,50 @@ export default function AccountsPage() {
                         </button>
                       )}
                     </div>
+                    <div className="flex flex-col sm:flex-row gap-2 sm:items-center">
+                      <select
+                        value={line.partyType}
+                        onChange={(e) => {
+                          const updated = [...manualLines];
+                          updated[idx].partyType = e.target.value;
+                          updated[idx].partyId = "";
+                          setManualLines(updated);
+                        }}
+                        className="bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs text-[#71717A]"
+                        aria-label="Party type (optional)"
+                      >
+                        <option value="">Party (optional)…</option>
+                        <option value="customer">Customer</option>
+                        <option value="vendor">Vendor</option>
+                        <option value="technician">Technician</option>
+                        <option value="care_of">Care-of</option>
+                      </select>
+                      {line.partyType && (
+                        <select
+                          value={line.partyId}
+                          onChange={(e) => {
+                            const updated = [...manualLines];
+                            updated[idx].partyId = e.target.value;
+                            setManualLines(updated);
+                          }}
+                          className="flex-1 bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs"
+                          aria-label="Party"
+                        >
+                          <option value="">Select party…</option>
+                          {(line.partyType === "customer"
+                            ? partyOptions.customers
+                            : line.partyType === "vendor"
+                              ? partyOptions.vendors
+                              : line.partyType === "technician"
+                                ? partyOptions.technicians
+                                : partyOptions.careOf
+                          ).map((party: any) => (
+                            <option key={party.id} value={party.id}>{party.name}</option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    </div>
                   ))}
                 </div>
 
@@ -4507,7 +4572,7 @@ export default function AccountsPage() {
                   }
                   className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-sm shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {submittingAction === "manual_journal_entry" ? "Posting…" : "Post Journal Voucher"}
+                  {submittingAction === "manual_journal_entry" ? "Posting…" : "Post General Voucher"}
                 </button>
               </div>
             </form>

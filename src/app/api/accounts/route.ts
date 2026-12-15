@@ -24,7 +24,7 @@ import { requirePermission, resolveJobsActor, actorHasPermission } from "@/lib/a
 import { isJobCompleted } from "@/lib/jobStatus";
 import { pktDayFromString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { parseMoneyAmount, parseMoneySide, parseVoucherDate, parsePktDay } from "@/lib/voucherValidation";
-import { generateCustomerReceiptNumber, generateVoucherNumber } from "@/lib/sequenceUtils";
+import { generateCustomerReceiptNumber } from "@/lib/sequenceUtils";
 
 /** Views that expose company financial position. accounts.financial_reports
  *  gates them — it previously gated NOTHING, so a cashier (financial_reports
@@ -55,13 +55,10 @@ const IDEMPOTENT_VOUCHER_ACTIONS = new Set([
   "bank_rec_import",
   "record_job_payment",
   "reverse_entry",
-  "create_voucher",
-  "post_voucher",
-  "reject_voucher",
 ]);
 
 /** Account-mapping roles whose accounts are sub-ledger control accounts:
- *  direct journal/cash/temp-voucher lines to them are rejected (the
+ *  direct journal/cash voucher lines to them are rejected (the
  *  sub-ledger would drift), and pickers must not offer them. */
 const CONTROL_ACCOUNT_ROLES = [
   "ar_control",
@@ -120,6 +117,9 @@ const KNOWN_VIEWS = new Set([
   "invoices",
   "cashbook",
   "chart",
+  "party_options",
+  // Removed 2026-12-15 (owner order: only General Voucher). Kept in the
+  // known set so the handler below answers 410, not "unknown view".
   "vouchers",
 ]);
 
@@ -285,42 +285,36 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: true, suggestions });
     }
 
-    // 0.09 TEMPORARY VOUCHERS queue (role spec, restored QA 2026-12-14):
-    // cashier-created vouchers awaiting an auditor/accountant/manager
-    // post. Pending-approval entries have no ledger effect until posted.
+    // 0.09 TEMPORARY VOUCHERS — REMOVED 2026-12-15 (owner order: only
+    // General Voucher). The queue view answers 410; historical entries
+    // (none live at removal) remain readable in the journal log.
     if (view === "vouchers") {
-      if (
-        !actorHasPermission(resolved.actor, "accounts.vouchers") &&
-        !actorHasPermission(resolved.actor, "accounts.post_voucher")
-      ) {
-        return NextResponse.json(
-          { error: "Forbidden: temporary vouchers require 'accounts.vouchers' or 'accounts.post_voucher'.", code: "PERMISSION_DENIED" },
-          { status: 403 }
-        );
-      }
-      const voucherStatus = searchParams.get("status") || "pending_approval";
-      if (!["pending_approval", "posted", "rejected", "all"].includes(voucherStatus)) {
-        return NextResponse.json({ error: `Unknown temporary-voucher status '${voucherStatus}'.` }, { status: 400 });
-      }
-      const voucherSearch = searchParams.get("search")?.trim();
-      const vouchers = await prisma.journalEntry.findMany({
-        where: {
-          refType: "temporary_voucher",
-          ...(voucherStatus === "all" ? {} : { status: voucherStatus }),
-          ...(voucherSearch
-            ? {
-                OR: [
-                  { memo: { contains: voucherSearch, mode: "insensitive" as const } },
-                  { voucherNumber: { contains: voucherSearch, mode: "insensitive" as const } },
-                ],
-              }
-            : {}),
+      return NextResponse.json(
+        {
+          error: "Temporary vouchers have been removed. Use General Vouchers (manual_journal_entry) instead.",
+          code: "TEMPORARY_VOUCHERS_REMOVED",
         },
-        include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
-        orderBy: { createdAt: "desc" },
-        take: 200,
-      });
-      return NextResponse.json({ success: true, vouchers, cappedAt: 200 });
+        { status: 410 }
+      );
+    }
+
+    // 0.095 PARTY OPTIONS — lightweight id/name lists for the optional
+    // party picker on General Voucher lines.
+    if (view === "party_options") {
+      const [customers, vendors, technicians, careOf] = await Promise.all([
+        prisma.customer.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" }, take: 500 }),
+        prisma.vendor.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" }, take: 500 }),
+        prisma.employee.findMany({
+          where: { active: true },
+          select: { id: true, name: true },
+          orderBy: { name: "asc" },
+          take: 500,
+        }),
+        prisma.careOfParty
+          .findMany({ select: { id: true, companyName: true }, orderBy: { companyName: "asc" }, take: 500 })
+          .then((rows) => rows.map((r) => ({ id: r.id, name: r.companyName }))),
+      ]);
+      return NextResponse.json({ success: true, customers, vendors, technicians, careOf });
     }
 
     // 0.1 FINANCIAL STATEMENTS (Trial Balance, Balance Sheet, Income Statement, Cash Flow)
@@ -2348,18 +2342,28 @@ const ACCOUNTS_ACTION_PERMISSION: Record<string, string> = {
   // Discount decisions belong to the discount approvers, same key as the job discount flow
   approve_item_discount: "jobs.approve_discount",
   reject_item_discount: "jobs.approve_discount",
-  // Temporary vouchers (role spec): cashier creates, auditor posts.
-  create_voucher: "accounts.vouchers",
-  post_voucher: "accounts.post_voucher",
-  reject_voucher: "accounts.post_voucher",
 };
 
 // Client-supplied idempotency: every general-voucher action honours an
 // Idempotency-Key header — a replay returns the original response instead
 // of posting twice (timeout-retry safe). Payload idempotencyKey is also
 // honoured at the journal level inside each action.
+/** Temporary-voucher actions removed 2026-12-15 (owner order: only
+ *  General Voucher). Answered 410 before any permission/idempotency
+ *  handling so no role retains a back door. */
+const REMOVED_TEMP_VOUCHER_ACTIONS = new Set(["create_voucher", "post_voucher", "reject_voucher"]);
+
 export async function POST(req: NextRequest) {
   const action = await peekBodyAction(req);
+  if (action && REMOVED_TEMP_VOUCHER_ACTIONS.has(action)) {
+    return NextResponse.json(
+      {
+        error: "Temporary vouchers have been removed. Use General Vouchers (manual_journal_entry) instead.",
+        code: "TEMPORARY_VOUCHERS_REMOVED",
+      },
+      { status: 410 }
+    );
+  }
   if (action && IDEMPOTENT_VOUCHER_ACTIONS.has(action)) {
     return withClientIdempotency(req, `POST /api/accounts:${action}`, null, () => postAccounts(req));
   }
@@ -3047,178 +3051,11 @@ async function postAccounts(req: NextRequest) {
         return NextResponse.json({ success: true, journal, taxCalculation: paid.taxCalculation });
       }
 
-      // 7. MANUAL BALANCED JOURNAL ENTRY
-      // TEMPORARY VOUCHER — create (cashier step). Written as
-      // pending_approval ("hold"): no balance/report effect until an
-      // auditor/accountant/manager posts it. The posting service still
-      // runs its balanced-entry, period-lock and cash/bank funds checks
-      // at draft time, so a cashier cannot draft a cash-out voucher
-      // larger than the posted balance (role-spec residual, kept).
-      case "create_voucher": {
-        const { memo, lines, actorName = "Cashier" } = payload;
-        if (!Array.isArray(lines) || lines.length < 2) {
-          return NextResponse.json({ error: "At least two lines required for double-entry" }, { status: 400 });
-        }
-        // Same date policy as every other voucher (no future, max 92-day
-        // backdate) — this path used to accept any calendar day, and the
-        // auditor then posted a future-dated entry.
-        const vDate = voucherDateFromPayload(payload);
-        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
-        const voucherDate = vDate.date;
-        const resolved = await resolveJournalLines(lines as any[]);
-        if ("error" in resolved) return NextResponse.json({ error: resolved.error }, { status: 400 });
-        const controlMsg = await controlAccountMessage(resolved.resolvedLines.map((l: any) => String(l.accountId)));
-        if (controlMsg) return NextResponse.json({ error: controlMsg }, { status: 400 });
-        try {
-          const voucher = await AccountsPostingService.post({
-            ...(voucherDate ? { date: voucherDate } : {}),
-            memo: memo || "Temporary voucher",
-            postedBy: actorName,
-            refType: "temporary_voucher",
-            requiresApproval: true,
-            approvalMode: "hold",
-            idempotencyKey: voucherIdempotencyKey("create_voucher", payload),
-            // Party attribution preserved (validated in resolveJournalLines;
-            // it used to be dropped here).
-            lines: resolved.resolvedLines,
-          });
-          await AuditService.logActivity({
-            actorName,
-            actorRole: gate.actor.role,
-            category: "DATA_MUTATION",
-            action: `Created temporary voucher: "${voucher.memo}" (awaiting post)`,
-            target: `JournalEntry:${voucher.id}`,
-            metadata: { memo: voucher.memo, linesCount: lines.length },
-          });
-          return NextResponse.json({ success: true, voucher }, { status: 201 });
-        } catch (err: any) {
-          return NextResponse.json({ error: err.message || "Could not create voucher." }, { status: 400 });
-        }
-      }
-
-      // TEMPORARY VOUCHER — post (auditor step) / reject. Posting flips
-      // pending_approval -> posted after a cash/bank overdraw re-check
-      // against POSTED balances (funds may have moved since drafting).
-      // Maker-checker: the creator cannot post their own voucher, except
-      // admin/manager whose actions need no verification (spec interp. 4).
-      case "post_voucher":
-      case "reject_voucher": {
-        const voucherId = String(payload.voucherId || payload.entryId || payload.id || "");
-        if (!voucherId) {
-          return NextResponse.json({ error: "voucherId is required." }, { status: 400 });
-        }
-        const voucher = await prisma.journalEntry.findUnique({
-          where: { id: voucherId },
-          include: { lines: { include: { account: { include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } } } } } },
-        });
-        if (!voucher || voucher.refType !== "temporary_voucher") {
-          return NextResponse.json({ error: "Temporary voucher not found." }, { status: 404 });
-        }
-        if (voucher.status !== "pending_approval") {
-          return NextResponse.json(
-            { error: `Voucher is '${voucher.status}', not awaiting post.` },
-            { status: 409 }
-          );
-        }
-        const actorName = payload.actorName || gate.actor.name;
-        if (action === "reject_voucher") {
-          const reason = String(payload.reason || "").trim();
-          if (!reason) {
-            return NextResponse.json({ error: "A rejection reason is required." }, { status: 400 });
-          }
-          const rejected = await prisma.journalEntry.update({
-            where: { id: voucher.id },
-            data: { status: "rejected", approvedBy: actorName, approvedAt: new Date() },
-            include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
-          });
-          await AuditService.logActivity({
-            actorName,
-            actorRole: gate.actor.role,
-            category: "DATA_MUTATION",
-            action: `Rejected temporary voucher: "${voucher.memo}" — ${reason}`,
-            target: `JournalEntry:${voucher.id}`,
-            metadata: { reason },
-          });
-          return NextResponse.json({ success: true, voucher: rejected });
-        }
-        const role = (gate.actor.role || "").toLowerCase();
-        if (voucher.postedBy === actorName && role !== "admin" && role !== "manager") {
-          return NextResponse.json(
-            { error: "You created this voucher; another auditor/accountant must post it.", code: "PERMISSION_DENIED" },
-            { status: 403 }
-          );
-        }
-        // Overdraw re-check on the voucher's net effect per cash/bank account.
-        const netByAccount = new Map<string, number>();
-        for (const l of voucher.lines) {
-          netByAccount.set(l.accountId, Math.round(((netByAccount.get(l.accountId) || 0) + l.debit - l.credit) * 100) / 100);
-        }
-        for (const [accountId, net] of Array.from(netByAccount.entries())) {
-          if (net >= 0) continue;
-          const line = voucher.lines.find((l) => l.accountId === accountId);
-          const account = line?.account;
-          if (!account || account.code === "11105" || !AccountsPostingService.isCashBankAccount(account as any)) continue;
-          const bal = await prisma.journalLine.aggregate({
-            where: { accountId, journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
-            _sum: { debit: true, credit: true },
-          });
-          const available = Math.round(((bal._sum.debit || 0) - (bal._sum.credit || 0)) * 100) / 100;
-          if (available + net < -0.005) {
-            return NextResponse.json(
-              { error: `Insufficient funds in ${account.name} (${account.code}): available PKR ${available.toLocaleString()}, this voucher needs PKR ${Math.abs(net).toLocaleString()}.` },
-              { status: 400 }
-            );
-          }
-        }
-        // Date policy re-check at post time: a voucher drafted before the
-        // create-side policy (or held past the backdate window) must not
-        // post future-dated / stale-dated into the books.
-        const voucherDay = pktParts(voucher.date);
-        const dateCheck = parseVoucherDate(
-          `${voucherDay.year}-${String(voucherDay.month + 1).padStart(2, "0")}-${String(voucherDay.day).padStart(2, "0")}`
-        );
-        if ("error" in dateCheck) {
-          return NextResponse.json(
-            { error: `This voucher cannot be posted: ${dateCheck.error} Reject it and ask the cashier to recreate it with a valid date.` },
-            { status: 400 }
-          );
-        }
-        // Assign the TV voucher number atomically with the status flip
-        // (posted temp vouchers used to carry voucherNumber=null and showed
-        // as JV-<uuid> in the cashbook). Claim via updateMany so two
-        // concurrent posts cannot both number/post it.
-        const posted = await prisma.$transaction(async (tx) => {
-          const voucherNumber =
-            voucher.voucherNumber || (await generateVoucherNumber("TV", tx, voucher.date));
-          const claimed = await tx.journalEntry.updateMany({
-            where: { id: voucher.id, status: "pending_approval" },
-            data: { status: "posted", approvedBy: actorName, approvedAt: new Date(), voucherNumber },
-          });
-          if (claimed.count === 0) {
-            throw new Error("Voucher was already posted or rejected concurrently.");
-          }
-          return tx.journalEntry.findUniqueOrThrow({
-            where: { id: voucher.id },
-            include: { lines: { include: { account: { select: { id: true, code: true, name: true } } } } },
-          });
-        }).catch((err: any) => {
-          if (String(err?.message || "").includes("concurrently")) return null;
-          throw err;
-        });
-        if (!posted) {
-          return NextResponse.json({ error: "Voucher is no longer awaiting post." }, { status: 409 });
-        }
-        await AuditService.logActivity({
-          actorName,
-          actorRole: gate.actor.role,
-          category: "DATA_MUTATION",
-          action: `Posted temporary voucher ${posted.voucherNumber}: "${voucher.memo}" (created by ${voucher.postedBy})`,
-          target: `JournalEntry:${voucher.id}`,
-          metadata: { createdBy: voucher.postedBy, voucherNumber: posted.voucherNumber },
-        });
-        return NextResponse.json({ success: true, voucher: posted });
-      }
-
+      // 7. GENERAL VOUCHER — manual balanced journal entry. Carries every
+      // setting the removed temporary-voucher flow had: voucher-date
+      // policy, validated party attribution, JV numbering, searchable
+      // account picker (UI), idempotency, control-account guard, plus the
+      // approval-threshold rule below.
       case "manual_journal_entry": {
         const { memo, lines, actorName = "Finance & Accounts" } = payload;
         if (!lines || lines.length < 2) {

@@ -95,15 +95,15 @@ check(
 
 // ---- Permission defaults: vouchers, PR visibility, manager, statements ----
 const has = (role: string, key: string) => actorHasPermission(actor(role), key);
-check("cashier creates temporary vouchers", has("cashier", "accounts.vouchers"));
-check("cashier cannot post vouchers", !has("cashier", "accounts.post_voucher"));
+check("cashier has no temporary-voucher key (removed 2026-12-15)", !has("cashier", "accounts.vouchers"));
+check("cashier cannot post general vouchers", !has("cashier", "accounts.post_entries"));
 check("cashier no direct posting", !has("cashier", "accounts.post_entries"));
-check("auditor posts vouchers", has("auditor", "accounts.post_voucher"));
-check("auditor does not create vouchers", !has("auditor", "accounts.vouchers"));
+check("auditor has no temporary-voucher post key (removed)", !has("auditor", "accounts.post_voucher"));
+check("auditor cannot post general vouchers", !has("auditor", "accounts.post_entries"));
 check("auditor no direct posting", !has("auditor", "accounts.post_entries"));
-check("accountant creates+posts vouchers", has("accountant", "accounts.vouchers") && has("accountant", "accounts.post_voucher"));
-check("manager creates+posts vouchers", has("manager", "accounts.vouchers") && has("manager", "accounts.post_voucher"));
-check("creator no vouchers", !has("creator", "accounts.vouchers") && !has("creator", "accounts.post_voucher"));
+check("accountant posts general vouchers", has("accountant", "accounts.post_entries"));
+check("manager posts general vouchers", has("manager", "accounts.post_entries"));
+check("creator no vouchers", !has("creator", "accounts.post_entries"));
 
 check("auditor sees PRs", has("auditor", "procurement.view_pr"));
 check("accountant sees PRs", has("accountant", "procurement.view_pr"));
@@ -189,7 +189,7 @@ check("workshop reports: creator refused", workshopReportsGate(actor("creator"))
 
 // Sanity: every default role map only uses known keys is covered by tsc;
 // assert the two new keys exist in the catalogue via admin spread.
-check("admin has voucher keys", has("admin", "accounts.vouchers") && has("admin", "accounts.post_voucher"));
+check("admin posts general vouchers", has("admin", "accounts.post_entries"));
 check("role count unchanged", Object.keys(DEFAULT_ROLE_PERMISSIONS).length === 12);
 
 console.log(`\n${passed} passed, ${failed} failed`);

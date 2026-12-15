@@ -442,14 +442,13 @@ export default function Sidebar({
     { label: "POS Sales Register", tab: "pos", icon: ShoppingBag },
     { label: "Cash & Bank Book", tab: "cashbook", icon: Wallet },
     { label: "Chart of Accounts (COA)", tab: "chart", icon: BookOpen },
-    { label: "General Journal", tab: "journal", icon: Scale },
+    { label: "General Vouchers", tab: "journal", icon: Scale },
     { label: "Financial Statements", tab: "reports", perm: "accounts.financial_reports", icon: FileText },
     { label: "Bank Reconciliation", tab: "bankrec", perm: "accounts.financial_reports", icon: Building },
     { label: "Fixed Assets & Depr", tab: "fixedassets", icon: Layers },
     { label: "Sub-Ledger Drift & Aging", tab: "subledgers", perm: "accounts.financial_reports", icon: ArrowLeftRight },
     { label: "FOC Company Payments", tab: "foc", icon: Building },
     { label: "Returns (Credit / Debit Notes)", tab: "returns", icon: ArrowLeftRight },
-    { label: "Temporary Vouchers", tab: "vouchers", icon: Receipt, perm: "accounts.vouchers|accounts.post_voucher" },
   ];
 
   // Owner rule: the accountant's Accounts view excludes these four tabs entirely.
