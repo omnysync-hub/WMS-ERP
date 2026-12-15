@@ -138,7 +138,7 @@ export default function TechnicianExpensesPage() {
     }).format(new Date());
   });
 
-  const [isAllDates, setIsAllDates] = useState(false);
+  const [isAllDates, setIsAllDates] = useState(true);
   const [statusFilter, setStatusFilter] = useState<"all" | "pending" | "partial" | "cleared">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [loading, setLoading] = useState(true);
@@ -1112,9 +1112,20 @@ export default function TechnicianExpensesPage() {
             <p className="text-[11px] text-[#71717A] mt-0.5">
               Every clearable technician claim across all dates, oldest first — only completed/closed
               jobs (plus daily food/petrol) come for clearance. Tick, then pay — no per-claim windows.
+              <span className="block font-semibold text-[#0D7A5F] mt-0.5">
+                Clearable now: {formatCurrency(queueClaims.filter((c) => !c.stockBlocked).reduce((sum, c) => sum + (c.remainingAmount ?? c.amount), 0))}
+                {" "}({queueClaims.filter((c) => !c.stockBlocked).length} claim(s)) — tick the box next to a claim, then press Pay Selected.
+              </span>
+              {queueClaims.some((c) => c.stockBlocked) && (
+                <span className="block font-semibold text-rose-700 mt-0.5">
+                  Blocked: {formatCurrency(queueClaims.filter((c) => c.stockBlocked).reduce((sum, c) => sum + (c.remainingAmount ?? c.amount), 0))}
+                  {" "}cannot clear until the leftover stock on that job is returned to the storekeeper
+                  (or reported misplaced) — the blocked rows below name the stock.
+                </span>
+              )}
               {queueExcluded.total > 0 && (
                 <span className="block font-semibold text-zinc-600 mt-0.5">
-                  {formatCurrency(queueExcluded.total)} across {queueExcluded.count} claim(s) is on
+                  Waiting: {formatCurrency(queueExcluded.total)} across {queueExcluded.count} claim(s) is on
                   jobs not yet completed — it will appear here when those jobs complete.
                 </span>
               )}
@@ -2380,6 +2391,29 @@ export default function TechnicianExpensesPage() {
         )}
       </aside>
       </div>
+
+      {/* Sticky pay bar (<xl): the payment panel is below the technician
+          list on smaller screens, so keep the pay action reachable the
+          moment claims are ticked. */}
+      {canCollectPayment && panelClaims.length > 0 && !payConfirmOpen && (
+        <div className="fixed bottom-0 inset-x-0 z-40 xl:hidden bg-white border-t border-[#E4E4E7] shadow-[0_-4px_16px_rgba(0,0,0,0.08)] px-4 py-3 flex items-center gap-3">
+          <div className="text-xs min-w-0">
+            <span className="block font-bold text-zinc-900 truncate">
+              {panelClaims.length} claim(s) · {formatCurrency(panelTotal)}
+            </span>
+            <span className="block text-[#71717A] truncate">Pay to {panelTech?.name || "technician"}</span>
+          </div>
+          <button
+            type="button"
+            disabled={panelProcessing || panelPayNow <= 0}
+            onClick={() => setPayConfirmOpen(true)}
+            className="ml-auto shrink-0 px-4 py-2.5 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs inline-flex items-center gap-1.5"
+          >
+            <Banknote className="w-4 h-4" />
+            Pay {formatCurrency(panelPayNow)}
+          </button>
+        </div>
+      )}
 
       {/* PAYMENT PANEL CONFIRM MODAL */}
       {payConfirmOpen && panelClaims.length > 0 && (
