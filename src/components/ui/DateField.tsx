@@ -11,7 +11,8 @@
  * Typing is masked DD/MM/YYYY with validation; the calendar button opens
  * a month popover. "Today" is Pakistan time.
  */
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { CalendarDays, ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -79,6 +80,12 @@ export default function DateField({
   const [open, setOpen] = useState(false);
   const [invalid, setInvalid] = useState(false);
   const wrapRef = useRef<HTMLSpanElement>(null);
+  const popRef = useRef<HTMLSpanElement>(null);
+  // Calendar renders in a body portal with fixed positioning, clamped to the
+  // viewport and flipped above the field when space below is short. An
+  // absolutely-positioned popover inside a modal (overflow-y-auto) clipped
+  // its right edge / Sunday column (live-verified 2026-12-15).
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
 
   const todayIso = pktTodayIso();
   const [view, setView] = useState(() => {
@@ -98,7 +105,11 @@ export default function DateField({
     const base = isoParts(value) || isoParts(pktTodayIso())!;
     setView({ y: base.y, m: base.m });
     const onDoc = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+      const t = e.target as Node;
+      if (
+        wrapRef.current && !wrapRef.current.contains(t) &&
+        !(popRef.current && popRef.current.contains(t))
+      ) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
@@ -111,6 +122,34 @@ export default function DateField({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    const place = () => {
+      const wrap = wrapRef.current;
+      if (!wrap) return;
+      const rect = wrap.getBoundingClientRect();
+      const popW = Math.min(248, window.innerWidth - 16);
+      const popH = popRef.current?.offsetHeight || 300;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popW - 8));
+      const below = rect.bottom + 4;
+      const top =
+        below + popH > window.innerHeight - 8 && rect.top - popH - 4 >= 8
+          ? rect.top - popH - 4
+          : Math.max(8, Math.min(below, window.innerHeight - popH - 8));
+      setPos({ top, left });
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open, view]);
 
   const emit = (iso: string) => onChange?.({ target: { value: iso } });
 
@@ -210,8 +249,18 @@ export default function DateField({
       >
         <CalendarDays className="h-4 w-4" />
       </button>
-      {open && !disabled && (
-        <span className="absolute left-0 top-full z-[90] mt-1 block w-[248px] rounded-xl border border-[#E4E4E7] bg-white p-3 shadow-xl">
+      {open && !disabled && typeof document !== "undefined" && createPortal(
+        <span
+          ref={popRef}
+          style={{
+            position: "fixed",
+            top: pos?.top ?? -9999,
+            left: pos?.left ?? -9999,
+            width: "min(248px, calc(100vw - 16px))",
+            visibility: pos ? "visible" : "hidden",
+          }}
+          className="z-[120] block rounded-xl border border-[#E4E4E7] bg-white p-3 shadow-xl"
+        >
           <span className="mb-2 flex items-center justify-between">
             <button type="button" aria-label="Previous month" onClick={() => moveMonth(-1)} className="rounded p-1 hover:bg-[#F4F4F5]">
               <ChevronLeft className="h-4 w-4" />
@@ -269,7 +318,8 @@ export default function DateField({
               <span className="text-[10px] text-[#A1A1AA]">DD/MM/YYYY</span>
             )}
           </span>
-        </span>
+        </span>,
+        document.body
       )}
     </span>
   );

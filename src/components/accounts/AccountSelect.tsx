@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 /**
  * Searchable account picker (type code or name to filter). Replaces the
@@ -28,6 +29,11 @@ export default function AccountSelect({
   const [text, setText] = useState(selected?.label || "");
   const [open, setOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+  // Dropdown renders in a body portal, fixed + viewport-clamped (flips above
+  // when space below is short): absolute positioning inside overflow modals
+  // clipped popovers (DateField Sunday column, live 2026-12-15).
+  const [pos, setPos] = useState<{ top: number; left: number; width: number } | null>(null);
 
   useEffect(() => {
     setText(selected?.label || "");
@@ -36,7 +42,8 @@ export default function AccountSelect({
 
   useEffect(() => {
     const onDoc = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) {
+      const t = e.target as Node;
+      if (boxRef.current && !boxRef.current.contains(t) && !(popRef.current && popRef.current.contains(t))) {
         setOpen(false);
         setText(options.find((o) => o.value === value)?.label || "");
       }
@@ -44,6 +51,34 @@ export default function AccountSelect({
     document.addEventListener("mousedown", onDoc);
     return () => document.removeEventListener("mousedown", onDoc);
   }, [options, value]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    const place = () => {
+      const box = boxRef.current;
+      if (!box) return;
+      const rect = box.getBoundingClientRect();
+      const width = Math.min(Math.max(rect.width, 240), window.innerWidth - 16);
+      const popH = popRef.current?.offsetHeight || 224;
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+      const below = rect.bottom + 4;
+      const top =
+        below + popH > window.innerHeight - 8 && rect.top - popH - 4 >= 8
+          ? rect.top - popH - 4
+          : Math.max(8, Math.min(below, window.innerHeight - popH - 8));
+      setPos({ top, left, width });
+    };
+    place();
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => {
+      window.removeEventListener("resize", place);
+      window.removeEventListener("scroll", place, true);
+    };
+  }, [open]);
 
   const filtered = useMemo(() => {
     const q = text.trim().toLowerCase();
@@ -79,8 +114,18 @@ export default function AccountSelect({
         className={`w-full min-w-0 ${className}`}
         autoComplete="off"
       />
-      {open && (
-        <div className="absolute z-30 mt-1 max-h-56 w-full min-w-[240px] overflow-y-auto rounded-xl border border-[#E4E4E7] bg-white shadow-xl">
+      {open && typeof document !== "undefined" && createPortal(
+        <div
+          ref={popRef}
+          style={{
+            position: "fixed",
+            top: pos?.top ?? -9999,
+            left: pos?.left ?? -9999,
+            width: pos?.width ?? 240,
+            visibility: pos ? "visible" : "hidden",
+          }}
+          className="z-[120] max-h-56 overflow-y-auto rounded-xl border border-[#E4E4E7] bg-white shadow-xl"
+        >
           {filtered.length === 0 ? (
             <p className="p-2.5 text-xs text-[#71717A]">No account matches “{text}”.</p>
           ) : (
@@ -100,7 +145,8 @@ export default function AccountSelect({
               </button>
             ))
           )}
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   );
