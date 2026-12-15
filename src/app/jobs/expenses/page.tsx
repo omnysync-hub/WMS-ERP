@@ -16,22 +16,16 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
-  ArrowRight,
   ExternalLink,
-  DollarSign,
   AlertTriangle,
   ChevronDown,
   ChevronUp,
   Image as ImageIcon,
   Check,
   X,
-  CreditCard,
   Banknote,
-  Building,
   RefreshCw,
   Search,
-  Filter,
-  Eye,
   Lock,
 } from "lucide-react";
 import ImageLightboxModal from "@/components/modals/ImageLightboxModal";
@@ -160,27 +154,10 @@ export default function TechnicianExpensesPage() {
   // Expanded technician accordion state
   const [expandedTechIds, setExpandedTechIds] = useState<Record<string, boolean>>({});
 
-  // Clearance Modal State
-  const [clearanceModalOpen, setClearanceModalOpen] = useState(false);
-  const [clearanceTarget, setClearanceTarget] = useState<{
-    type: "technician" | "job" | "claim";
-    technicianId?: string;
-    technicianName?: string;
-    jobId?: string;
-    jobNumber?: string;
-    claimId?: string;
-    maxAmount: number;
-    noteLabel?: string;
-  } | null>(null);
-
-  const [clearanceMode, setClearanceMode] = useState<"full" | "partial">("full");
-  const [partialAmount, setPartialAmount] = useState<string>("");
   const [disbursingAccountCode, setDisbursingAccountCode] = useState<string>("11101");
   const [cashBankAccounts, setCashBankAccounts] = useState<
     Array<{ code: string; name: string; isDefault?: boolean; balance?: number }>
   >([]);
-  const [paymentNotes, setPaymentNotes] = useState<string>("");
-  const [isProcessing, setIsProcessing] = useState(false);
   const [successMsg, setSuccessMsg] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
 
@@ -189,51 +166,8 @@ export default function TechnicianExpensesPage() {
   const [lightboxImages, setLightboxImages] = useState<string[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState(0);
 
-  // ── Fast Clearance Queue (flat, pending-only, oldest first, all dates) ──────
-  // Built for peak-time: decide and pay without opening a single modal per claim.
-  interface QueueClaim {
-    id: string;
-    jobId: string;
-    jobNumber: string;
-    customerName: string;
-    technicianId: string;
-    technicianName: string;
-    amount: number;
-    note: string;
-    category: string;
-    source?: string | null;
-    createdAt: string;
-    hasReceipt: boolean;
-    receiptCount: number;
-    isJobCompleted: boolean;
-    // Leftover-stock block (client rule 2026-12-02): the claim's job still
-    // has unaccounted stock out with the technician — clearance is refused
-    // server-side until it is returned (or reported misplaced).
-    stockBlocked: boolean;
-    stockOutstanding: Array<{ description: string; qty: number }>;
-    jobStatus?: string;
-    isPartial: boolean;
-    status: string;
-    paidAmount: number;
-    remainingAmount: number;
-  }
   const canCollectPayment = hasPermission("jobs.collect_payment");
-  const [queueClaims, setQueueClaims] = useState<QueueClaim[]>([]);
-  const [queueExcluded, setQueueExcluded] = useState<{ count: number; total: number }>({
-    count: 0,
-    total: 0,
-  });
-  const [queueTruncated, setQueueTruncated] = useState(false);
-  const [queueLoading, setQueueLoading] = useState(true);
   const [showAllTechChips, setShowAllTechChips] = useState(false);
-  const [queueFilter, setQueueFilter] = useState("");
-  const [selectedQueueIds, setSelectedQueueIds] = useState<string[]>([]);
-  const [queueNotes, setQueueNotes] = useState("");
-  const [queueErrors, setQueueErrors] = useState<Record<string, string>>({});
-  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
-  const [bulkProcessing, setBulkProcessing] = useState(false);
-  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
-  const [bulkPartialAmount, setBulkPartialAmount] = useState("");
 
   // Item 10: add-expense-on-behalf — pick one of the technician's jobs,
   // then the shared QuickExpenseDrawer files the claim on that job.
@@ -261,6 +195,10 @@ export default function TechnicianExpensesPage() {
   const [payPartialAmount, setPayPartialAmount] = useState("");
   const [payMethod, setPayMethod] = useState("Cash");
   const [payReference, setPayReference] = useState("");
+  const [payDescription, setPayDescription] = useState("");
+  // One flow (client confirmed 2026-12-15): pick a technician first;
+  // selecting one isolates their card, clearing shows everyone again.
+  const [selectedTechId, setSelectedTechId] = useState("");
   const [payConfirmOpen, setPayConfirmOpen] = useState(false);
   const [panelProcessing, setPanelProcessing] = useState(false);
 
@@ -294,7 +232,7 @@ export default function TechnicianExpensesPage() {
       const json = await res.json();
       setAuditorVouchers(json.vouchers || []);
     } catch {
-      // keep the last good queue on screen
+      // keep the last good list on screen
     }
   }
 
@@ -327,127 +265,11 @@ export default function TechnicianExpensesPage() {
       );
       setTimeout(() => setSuccessMsg(""), 8000);
       fetchAuditorQueue();
-      fetchQueue();
       fetchExpenses();
     } catch (err: any) {
       alert(err.message);
     } finally {
       setAuditorBusyId("");
-    }
-  }
-
-  async function fetchQueue() {
-    try {
-      setQueueLoading(true);
-      const res = await fetch("/api/jobs/expenses?queue=1");
-      if (!res.ok) return;
-      const json = await res.json();
-      const rows: QueueClaim[] = json.queue || [];
-      setQueueClaims(rows);
-      setQueueExcluded({
-        count: Number(json.summary?.excludedJobIncompleteCount) || 0,
-        total: Number(json.summary?.excludedJobIncompleteTotal) || 0,
-      });
-      setQueueTruncated(Boolean(json.summary?.truncated));
-      setSelectedQueueIds((prev) =>
-        prev.filter((id) => rows.some((c) => c.id === id && !c.stockBlocked))
-      );
-    } catch {
-      // keep the last good queue on screen
-    } finally {
-      setQueueLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    fetchQueue();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Receipt photos are fetched on demand (never inlined in the queue payload).
-  async function fetchClaimReceipts(claimId: string): Promise<string[]> {
-    try {
-      const res = await fetch(`/api/jobs/expenses?receiptFor=${claimId}`);
-      if (!res.ok) return [];
-      const json = await res.json();
-      return (json.receiptUrls || []).filter(Boolean);
-    } catch {
-      return [];
-    }
-  }
-
-  async function ensureThumb(claimId: string) {
-    if (thumbUrls[claimId]) return;
-    const urls = await fetchClaimReceipts(claimId);
-    if (urls[0]) setThumbUrls((prev) => ({ ...prev, [claimId]: urls[0] }));
-  }
-
-  async function openQueueReceipt(claim: QueueClaim) {
-    const urls = await fetchClaimReceipts(claim.id);
-    if (urls.length > 0) openLightbox(urls);
-  }
-
-
-  async function executeBulkClearance(partialAmount?: number) {
-    if (selectedQueueIds.length === 0 || bulkProcessing) return;
-    try {
-      setBulkProcessing(true);
-      setQueueErrors({});
-      const res = await fetch("/api/jobs/expenses", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "clear_claims_bulk",
-          claimIds: selectedQueueIds,
-          disbursingAccountCode,
-          paymentNotes: queueNotes.trim(),
-          ...(partialAmount ? { amountToPay: partialAmount } : {}),
-        }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Bulk clearance failed");
-
-      const results: Array<{
-        claimId: string;
-        success: boolean;
-        paidNow?: number;
-        isPartial?: boolean;
-        error?: string;
-      }> = json.results || [];
-      const succeededIds = new Set(
-        results.filter((r) => r.success).map((r) => r.claimId)
-      );
-      const errors: Record<string, string> = {};
-      results
-        .filter((r) => !r.success)
-        .forEach((r) => {
-          errors[r.claimId] = r.error || "Failed";
-        });
-      setQueueErrors(errors);
-
-      // Instalment model (2026-12-02): a succeeded claim may be fully
-      // paid (leaves the queue) or Partially Paid (stays with a reduced
-      // remaining balance on the SAME row). Refetch both views so the
-      // numbers on screen are exactly the server's — no local rewriting.
-      if (succeededIds.size > 0) {
-        fetchQueue();
-        fetchExpenses();
-        fetchAuditorQueue();
-      }
-
-      setBulkConfirmOpen(false);
-      setBulkPartialAmount("");
-      setSuccessMsg(
-        `Bulk clearance: paid ${formatCurrency(json.totalPaid || 0)} across ${json.clearedCount} claim(s)` +
-          (json.failedCount
-            ? ` · ${json.failedCount} failed/skipped and kept in the queue.`
-            : ".")
-      );
-      setTimeout(() => setSuccessMsg(""), 8000);
-    } catch (err: any) {
-      alert(err.message);
-    } finally {
-      setBulkProcessing(false);
     }
   }
 
@@ -522,6 +344,10 @@ export default function TechnicianExpensesPage() {
           // keep the built-in defaults in the select
         }
       }
+      // 11105 Cash with Technicians is the field-collection clearing
+      // account, not a payout drawer/bank — never offer it as the
+      // account an expense payout is paid from on this page.
+      list = list.filter((a) => a.code !== "11105");
       if (cancelled || list.length === 0) return;
       setCashBankAccounts(list);
       setDisbursingAccountCode((current) => {
@@ -550,55 +376,6 @@ export default function TechnicianExpensesPage() {
 
   const toggleExpand = (techId: string) => {
     setExpandedTechIds((prev) => ({ ...prev, [techId]: !prev[techId] }));
-  };
-
-  const openClearTechnician = (tech: TechnicianSummary) => {
-    // Leftover-stock block (client rule 2026-12-02): claims of jobs with
-    // unaccounted stock are not payable in this sweep either — the server
-    // excludes them; the modal's ceiling excludes them too so the entered
-    // amount can never silently cover a blocked claim.
-    const blockedPending = (tech.claims || [])
-      .filter((c) => (c.status === "pending" || c.status === "partially_paid") && c.stockBlocked)
-      .reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
-    const clearablePending = Math.max(0, Math.round((tech.totalPending - blockedPending) * 100) / 100);
-    setClearanceTarget({
-      type: "technician",
-      technicianId: tech.id,
-      technicianName: tech.name,
-      maxAmount: clearablePending,
-      noteLabel:
-        `All clearable pending claims for ${tech.name} on ${isAllDates ? "all dates" : dateParam}` +
-        (blockedPending > 0
-          ? ` — excluding ${formatCurrency(blockedPending)} blocked by unreturned stock`
-          : "") +
-        ((tech.totalPendingJobIncomplete || 0) > 0
-          ? ` — ${formatCurrency(tech.totalPendingJobIncomplete || 0)} on jobs not yet completed clears when those jobs complete`
-          : ""),
-    });
-    setClearanceMode("full");
-    setPartialAmount(String(clearablePending));
-    setPaymentNotes("");
-    setClearanceModalOpen(true);
-  };
-
-  const openClearClaim = (claim: ClaimItem, techName: string) => {
-    setClearanceTarget({
-      type: "claim",
-      claimId: claim.id,
-      jobId: claim.jobId,
-      jobNumber: claim.jobNumber,
-      technicianName: techName,
-      maxAmount: claim.remainingAmount ?? Math.max(0, claim.amount - (claim.paidAmount || 0)),
-      noteLabel:
-        `${claim.category} (${claim.note}) on Job #${claim.jobNumber}` +
-        (claim.status === "partially_paid"
-          ? ` — partially paid: ${formatCurrency(claim.paidAmount || 0)} of ${formatCurrency(claim.amount)} already disbursed`
-          : ""),
-    });
-    setClearanceMode("full");
-    setPartialAmount(String(claim.remainingAmount ?? Math.max(0, claim.amount - (claim.paidAmount || 0))));
-    setPaymentNotes("");
-    setClearanceModalOpen(true);
   };
 
   const handleApproveLateClaim = async (claim: ClaimItem) => {
@@ -639,72 +416,6 @@ export default function TechnicianExpensesPage() {
     }
   };
 
-  const handleExecuteClearance = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!clearanceTarget) return;
-
-    try {
-      setIsProcessing(true);
-      setErrorMsg("");
-
-      const amountToPay =
-        clearanceMode === "partial" ? Number(partialAmount) : clearanceTarget.maxAmount;
-
-      if (!amountToPay || amountToPay <= 0 || amountToPay > clearanceTarget.maxAmount) {
-        alert("Please enter a valid disbursement amount.");
-        return;
-      }
-
-      let payload: any = {
-        disbursingAccountCode,
-        paymentNotes: paymentNotes.trim(),
-        amountToPay,
-      };
-
-      if (clearanceTarget.type === "technician") {
-        payload.action = "clear_technician";
-        payload.technicianId = clearanceTarget.technicianId;
-        payload.date = isAllDates ? "all" : dateParam;
-      } else if (clearanceTarget.type === "job") {
-        payload.action = "clear_job";
-        payload.jobId = clearanceTarget.jobId;
-      } else if (clearanceTarget.type === "claim") {
-        payload.action = "clear_claim";
-        payload.claimId = clearanceTarget.claimId;
-        payload.jobId = clearanceTarget.jobId;
-      }
-
-      const res = await fetch("/api/jobs/expenses", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "Clearance failed");
-      }
-
-      setClearanceModalOpen(false);
-      setSuccessMsg(
-        `Successfully disbursed ${formatCurrency(amountToPay)} to ${
-          clearanceTarget.technicianName || "technician"
-        } with balanced General Ledger posting.`
-      );
-      setTimeout(() => setSuccessMsg(""), 6000);
-
-      // Instalment model (2026-12-02): refetch both views so partially
-      // paid claims show their exact paid/remaining state.
-      fetchExpenses();
-      fetchQueue();
-      fetchAuditorQueue();
-    } catch (err: any) {
-      alert(err.message);
-    } finally {
-      setIsProcessing(false);
-    }
-  };
-
   const openLightbox = (urlOrUrls: string | string[], initialIndex = 0) => {
     const list = Array.isArray(urlOrUrls) ? urlOrUrls : [urlOrUrls];
     const valid = list.filter(Boolean);
@@ -737,50 +448,8 @@ export default function TechnicianExpensesPage() {
     );
   }
 
-  // Fast-queue derived values (visible = after the queue's own text filter)
-  const visibleQueue = queueClaims.filter((c) => {
-    if (!queueFilter.trim()) return true;
-    const q = queueFilter.toLowerCase();
-    return (
-      c.technicianName.toLowerCase().includes(q) ||
-      c.jobNumber.toLowerCase().includes(q) ||
-      c.customerName.toLowerCase().includes(q) ||
-      c.category.toLowerCase().includes(q) ||
-      c.note.toLowerCase().includes(q)
-    );
-  });
-  // Client rule 2026-12-12: the queue only contains clearance-eligible
-  // claims (completed/closed jobs + daily unallocated); the
-  // leftover-stock block disables a row within it.
-  const selectableVisible = visibleQueue.filter((c) => !c.stockBlocked);
-  const visibleQueueTotal = visibleQueue.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
-  const selectedQueueClaims = queueClaims.filter((c) => selectedQueueIds.includes(c.id));
-  const selectedQueueTotal = selectedQueueClaims.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0);
-  const allVisibleSelected =
-    selectableVisible.length > 0 &&
-    selectableVisible.every((c) => selectedQueueIds.includes(c.id));
-
-  // Commission separation in the queue (client feedback 2026-12-02): rows
-  // render in two groups — Expense Claims, then Commission — each with its
-  // own count/subtotal. One shared selection set; bulk clearance mechanics
-  // are unchanged. Order inside each group stays oldest-first.
-  const queueGroups = [
-    { key: "expenses", title: "Expense Claims", rows: visibleQueue.filter((c) => !isCommissionClaim(c)) },
-    { key: "commission", title: "Commission", rows: visibleQueue.filter((c) => isCommissionClaim(c)) },
-  ]
-    .filter((g) => g.rows.length > 0)
-    // Item 12 (2026-12-08 batch): group subtotals must sum the REMAINING
-    // payable amount like every other figure on this screen (queue total,
-    // KPI pending, per-technician due) — summing the full claim amount
-    // made the same screen disagree with itself on partially-paid claims.
-    .map((g) => ({ ...g, subtotal: g.rows.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0) }));
-
-  // Same split for one technician's itemized breakdown table. This table
-  // shows claim history (paid rows included) under a "Claim Amount"
-  // column, so its subtotal stays Σ claim amount — it agrees with the
-  // header's "Total Claimed" pill; the "Due Payout" pill carries the
-  // remaining-based figure.
-  // Claims grouped expense/commission (client feedback 2026-12-02), then
+  // One technician's claims, grouped expense/commission (client
+  // feedback 2026-12-02), then
   // under job headers (client layout 2026-12-12), filtered by the
   // technician card's tab: Pending & partial / Cleared / All.
   const techClaimGroups = (tech: TechnicianSummary) => {
@@ -846,6 +515,27 @@ export default function TechnicianExpensesPage() {
     });
   };
 
+  const selectedTech =
+    (data?.technicians || []).find((t) => t.id === selectedTechId) || null;
+
+  // Selecting a technician (chip or search match) isolates their card
+  // and opens it; ticked claims belong to one technician, so switching
+  // technician clears the tick selection.
+  const selectTechnician = (techId: string) => {
+    setSelectedTechId(techId);
+    setSearchQuery("");
+    setStatusFilter("all");
+    setExpandedTechIds((prev) => ({ ...prev, [techId]: true }));
+    if (panelSelection.techId !== techId) {
+      setPanelSelection({ techId, claimIds: [] });
+    }
+    setTimeout(() => {
+      document
+        .getElementById(`tech-card-${techId}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 50);
+  };
+
   const panelTech = (data?.technicians || []).find((t) => t.id === panelSelection.techId) || null;
   const panelClaims = panelTech
     ? panelTech.claims.filter(
@@ -862,7 +552,12 @@ export default function TechnicianExpensesPage() {
     if (panelClaims.length === 0 || panelProcessing || panelPayNow <= 0) return;
     try {
       setPanelProcessing(true);
-      const notes = [payMethod, payReference.trim()].filter(Boolean).join(" · ");
+      // Description first so the journal memo reads as the payment's
+      // purpose, then method/reference in brackets.
+      const methodRef = [payMethod, payReference.trim()].filter(Boolean).join(" · ");
+      const notes = payDescription.trim()
+        ? `${payDescription.trim()} [${methodRef}]`
+        : methodRef;
       const res = await fetch("/api/jobs/expenses", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -880,13 +575,13 @@ export default function TechnicianExpensesPage() {
       setPanelSelection({ techId: panelSelection.techId, claimIds: [] });
       setPayPartialAmount("");
       setPayReference("");
+      setPayDescription("");
       setSuccessMsg(
         `Paid ${formatCurrency(json.totalPaid || 0)} to ${panelTech?.name || "technician"} across ${json.clearedCount} claim(s) — voucher posted to the General Ledger and awaiting auditor confirmation below.` +
           (json.failedCount ? ` ${json.failedCount} claim(s) could not be paid and stay pending.` : "")
       );
       setTimeout(() => setSuccessMsg(""), 8000);
       fetchExpenses();
-      fetchQueue();
       fetchAuditorQueue();
     } catch (err: any) {
       alert(err.message);
@@ -895,22 +590,10 @@ export default function TechnicianExpensesPage() {
     }
   }
 
-  const toggleQueueClaim = (claimId: string, checked: boolean) => {
-    setSelectedQueueIds((prev) =>
-      checked ? [...new Set([...prev, claimId])] : prev.filter((id) => id !== claimId)
-    );
-  };
-  const toggleSelectAllVisible = (checked: boolean) => {
-    const visibleIds = selectableVisible.map((c) => c.id);
-    setSelectedQueueIds((prev) =>
-      checked
-        ? [...new Set([...prev, ...visibleIds])]
-        : prev.filter((id) => !visibleIds.includes(id))
-    );
-  };
-
   // Filter technicians based on search and status
   const filteredTechnicians = (data?.technicians || []).filter((tech) => {
+    // One flow: a selected technician's card is the only one shown.
+    if (selectedTechId && tech.id !== selectedTechId) return false;
     // Search query
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase();
@@ -936,6 +619,30 @@ export default function TechnicianExpensesPage() {
 
     return true;
   });
+
+  // Clickable search matches for the Find technician box (name/phone).
+  const searchMatches = searchQuery.trim()
+    ? (data?.technicians || [])
+        .filter((t) => {
+          const q = searchQuery.trim().toLowerCase();
+          return t.name.toLowerCase().includes(q) || t.phone.includes(q);
+        })
+        .slice(0, 8)
+    : [];
+
+  // Stock-blocked pending total (was labelled in the removed queue;
+  // kept visible on the Pending KPI card).
+  const stockBlockedPending = (data?.technicians || []).reduce(
+    (sum, t) =>
+      sum +
+      (t.claims || [])
+        .filter(
+          (c) =>
+            (c.status === "pending" || c.status === "partially_paid") && c.stockBlocked
+        )
+        .reduce((s2, c) => s2 + (c.remainingAmount ?? c.amount), 0),
+    0
+  );
 
   return (
     <div className="space-y-6 w-full max-w-[1600px] mx-auto p-4 sm:p-6">
@@ -1001,17 +708,6 @@ export default function TechnicianExpensesPage() {
         </div>
       )}
 
-      {/* One flow, two entry points — say it plainly so the queue and the
-          per-technician section don't read as two competing systems. */}
-      <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-950">
-        <strong>How to clear:</strong> use <strong>A · Pending Clearance Queue</strong> below to pay
-        many technicians at once (all dates), <strong>or</strong> use{" "}
-        <strong>B · Find technician</strong> further down to pay one technician. Both pay the{" "}
-        <em>same</em> claims — paying in one removes the claim from the other. Totals differ
-        because the cards follow the Date Scope ({isAllDates ? "All Dates" : dateParam}) while the
-        queue is always all-dates clearable; blocked/waiting amounts are labelled in the queue.
-      </div>
-
       {/* KPI Financial Overview Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Card 1: Pending Disbursal — click to open the pending
@@ -1025,6 +721,7 @@ export default function TechnicianExpensesPage() {
               if (t.hasPending) pending[t.id] = true;
             });
             setExpandedTechIds((prev) => ({ ...prev, ...pending }));
+            setSelectedTechId("");
             setStatusFilter("pending");
             document
               .getElementById("tech-breakdown")
@@ -1051,6 +748,11 @@ export default function TechnicianExpensesPage() {
             <p className="text-[11px] font-semibold text-zinc-600">
               + {formatCurrency(data?.summary.totalPendingJobIncomplete || 0)} on jobs not yet
               completed — clears when those jobs complete
+            </p>
+          )}
+          {stockBlockedPending > 0 && (
+            <p className="text-[11px] font-semibold text-rose-700">
+              {formatCurrency(stockBlockedPending)} blocked — leftover stock not returned
             </p>
           )}
         </button>
@@ -1110,306 +812,15 @@ export default function TechnicianExpensesPage() {
         </div>
       </div>
 
-      {/* ══════════ FAST CLEARANCE QUEUE (peak-time, one screen, bulk) ══════════ */}
-      <div className="bg-white rounded-xl border border-amber-200 shadow-xs overflow-hidden ring-1 ring-amber-100">
-        <div className="px-4 sm:px-5 py-3.5 bg-[#FFFBEB] border-b border-amber-200/80 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          <div>
-            <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
-              <Receipt className="w-4 h-4 text-amber-700" />
-              A · Pending Clearance Queue (pay many at once)
-              <span className="text-[10px] font-bold text-amber-900 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full">
-                {queueClaims.length} pending · {formatCurrency(queueClaims.reduce((s, c) => s + (c.remainingAmount ?? c.amount), 0))} remaining
-              </span>
-            </h3>
-            <p className="text-[11px] text-[#71717A] mt-0.5">
-              Every clearable technician claim across all dates, oldest first — only completed/closed
-              jobs (plus daily food/petrol) come for clearance. Tick, then pay — no per-claim windows.
-              <span className="block font-semibold text-[#0D7A5F] mt-0.5">
-                Clearable now: {formatCurrency(queueClaims.filter((c) => !c.stockBlocked).reduce((sum, c) => sum + (c.remainingAmount ?? c.amount), 0))}
-                {" "}({queueClaims.filter((c) => !c.stockBlocked).length} claim(s)) — tick the box next to a claim, then press Pay Selected.
-              </span>
-              {queueClaims.some((c) => c.stockBlocked) && (
-                <span className="block font-semibold text-rose-700 mt-0.5">
-                  Blocked: {formatCurrency(queueClaims.filter((c) => c.stockBlocked).reduce((sum, c) => sum + (c.remainingAmount ?? c.amount), 0))}
-                  {" "}cannot clear until the leftover stock on that job is returned to the storekeeper
-                  (or reported misplaced) — the blocked rows below name the stock.
-                </span>
-              )}
-              {queueExcluded.total > 0 && (
-                <span className="block font-semibold text-zinc-600 mt-0.5">
-                  Waiting: {formatCurrency(queueExcluded.total)} across {queueExcluded.count} claim(s) is on
-                  jobs not yet completed — it will appear here when those jobs complete.
-                </span>
-              )}
-              {queueTruncated && (
-                <span className="text-amber-800 font-semibold"> Showing the oldest 500 — clear some to reveal the rest.</span>
-              )}
-            </p>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={queueFilter}
-                onChange={(e) => setQueueFilter(e.target.value)}
-                placeholder="Filter queue: tech, job, category..."
-                className="pl-9 pr-3 py-1.5 rounded-lg border border-[#D4D4D8] bg-white text-xs focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none w-52"
-              />
-            </div>
-            <button
-              type="button"
-              onClick={fetchQueue}
-              disabled={queueLoading}
-              className="h-8 px-3 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition"
-            >
-              <RefreshCw className={cn("w-3.5 h-3.5 text-[#0D7A5F]", queueLoading && "animate-spin")} />
-              Refresh Queue
-            </button>
-          </div>
-        </div>
-
-        {/* Bulk action bar */}
-        <div className="px-4 sm:px-5 py-3 bg-white border-b border-[#E4E4E7] flex flex-col lg:flex-row lg:items-center gap-3">
-          <div className="text-xs text-[#52525B] font-medium flex items-center gap-3 flex-wrap">
-            <span>
-              Visible: <strong className="text-zinc-900">{visibleQueue.length}</strong> ·{" "}
-              <strong className="font-mono text-zinc-900">{formatCurrency(visibleQueueTotal)}</strong>
-            </span>
-            <span className="text-[#D4D4D8]">|</span>
-            <span>
-              Selected: <strong className="text-[#0D7A5F]">{selectedQueueClaims.length}</strong> ·{" "}
-              <strong className="font-mono text-[#0D7A5F]">{formatCurrency(selectedQueueTotal)}</strong>
-            </span>
-          </div>
-          <div className="flex items-center gap-2 flex-wrap lg:ml-auto">
-            <select
-              value={disbursingAccountCode}
-              onChange={(e) => setDisbursingAccountCode(e.target.value)}
-              className="bg-[#F4F4F5] px-2.5 py-2 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
-              title="Disbursing account for bulk payments"
-            >
-              {cashBankAccounts.length === 0 && (
-                <>
-                  <option value="11101">11101 — Cash on Hand</option>
-                  <option value="11102">11102 — Petty Cash</option>
-                  <option value="11103">11103 — Operating Bank</option>
-                </>
-              )}
-              {cashBankAccounts.map((acc) => (
-                <option key={acc.code} value={acc.code}>
-                  {acc.code} — {acc.name}
-                  {typeof acc.balance === "number" ? ` · Bal ${formatCurrency(acc.balance)}` : ""}
-                  {acc.isDefault ? " (Default)" : ""}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              value={queueNotes}
-              onChange={(e) => setQueueNotes(e.target.value)}
-              placeholder="Voucher ref / notes (optional)"
-              className="px-2.5 py-2 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none w-48"
-            />
-            {canCollectPayment ? (
-              <>
-                <button
-                  type="button"
-                  disabled={selectedQueueIds.length === 0 || bulkProcessing}
-                  onClick={() => setBulkConfirmOpen(true)}
-                  className="px-3.5 py-2 bg-white hover:bg-[#F4F4F5] disabled:opacity-40 text-zinc-800 border border-[#0D7A5F] rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
-                >
-                  <Check className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                  Clear Selected…
-                </button>
-                <button
-                  type="button"
-                  disabled={selectedQueueIds.length === 0 || bulkProcessing}
-                  onClick={() => executeBulkClearance()}
-                  className="px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-40 text-white rounded-lg text-xs font-bold transition shadow-xs inline-flex items-center gap-1.5"
-                >
-                  <Banknote className="w-3.5 h-3.5" />
-                  {bulkProcessing
-                    ? "Paying..."
-                    : `Pay Selected (${selectedQueueClaims.length}) · ${formatCurrency(selectedQueueTotal)}`}
-                </button>
-              </>
-            ) : (
-              <span className="text-[11px] text-[#71717A] italic">
-                Your role can view the queue but cannot disburse payments.
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Queue table */}
-        {queueLoading && queueClaims.length === 0 ? (
-          <div className="p-10 text-center text-xs text-[#71717A] flex items-center justify-center gap-2">
-            <div className="w-4 h-4 border-2 border-[#0D7A5F] border-t-transparent rounded-full animate-spin" />
-            Loading pending claims...
-          </div>
-        ) : visibleQueue.length === 0 ? (
-          <div className="p-10 text-center bg-white space-y-1.5">
-            <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
-            <p className="text-xs font-bold text-[#18181B]">
-              {queueClaims.length === 0 ? "No pending claims — all clear." : "No claims match the queue filter."}
-            </p>
-          </div>
-        ) : (
-          <div className="overflow-x-auto max-h-[560px] overflow-y-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead className="sticky top-0 z-10">
-                <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
-                  <th className="py-2.5 px-3 w-10">
-                    <input
-                      type="checkbox"
-                      checked={allVisibleSelected}
-                      onChange={(e) => toggleSelectAllVisible(e.target.checked)}
-                      className="w-4 h-4 rounded accent-[#0D7A5F]"
-                      title="Select all visible (clearable) claims"
-                    />
-                  </th>
-                  <th className="py-2.5 px-3">Logged</th>
-                  <th className="py-2.5 px-3">Technician</th>
-                  <th className="py-2.5 px-3">Work Order</th>
-                  <th className="py-2.5 px-3">Category</th>
-                  <th className="py-2.5 px-3">Description</th>
-                  <th className="py-2.5 px-3 text-center">Receipt</th>
-                  <th className="py-2.5 px-3 text-right">Amount</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E4E4E7]">
-                {queueGroups.map((g) => (
-                  <Fragment key={g.key}>
-                    <tr className="bg-[#F4F4F5]">
-                      <td colSpan={8} className="py-1.5 px-3 text-[11px] font-bold uppercase tracking-wider text-[#52525B] border-y border-[#E4E4E7]">
-                        {g.title} ({g.rows.length}) · {formatCurrency(g.subtotal)}
-                      </td>
-                    </tr>
-                    {g.rows.map((claim) => {
-                  const checked = selectedQueueIds.includes(claim.id);
-                  return (
-                    <tr
-                      key={claim.id}
-                      className={cn(
-                        "transition",
-                        checked ? "bg-emerald-50/60" : "hover:bg-[#FAFAFA]",
-                        // Stock-blocked claims must LOOK inactive upfront
-                        // (owner request 2026-12-04), not just refuse at pay time.
-                        claim.stockBlocked && "opacity-60 bg-rose-50/40"
-                      )}
-                    >
-                      <td className="py-2 px-3">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={claim.stockBlocked}
-                          onChange={(e) => toggleQueueClaim(claim.id, e.target.checked)}
-                          className="w-4 h-4 rounded accent-[#0D7A5F] disabled:opacity-30"
-                          title={
-                            claim.stockBlocked
-                              ? "Leftover stock not returned for this job — cannot clear"
-                              : "Select claim"
-                          }
-                        />
-                      </td>
-                      <td className="py-2 px-3 whitespace-nowrap text-[#52525B]">
-                        {formatDateTime(claim.createdAt)}
-                        {claim.status === "partially_paid" ? (
-                          <span className="block text-[10px] font-bold text-blue-700">Partially Paid</span>
-                        ) : claim.isPartial ? (
-                          <span className="block text-[10px] font-bold text-blue-700">Instalment remainder</span>
-                        ) : null}
-                      </td>
-                      <td className="py-2 px-3 font-semibold text-zinc-900 whitespace-nowrap">{claim.technicianName}</td>
-                      <td className="py-2 px-3">
-                        <Link href={`/jobs/${claim.jobId}`} target="_blank" className="font-mono font-bold text-[#0D7A5F] hover:underline">
-                          {claim.jobNumber}
-                        </Link>
-                        <span className="block text-[10px] text-zinc-500 truncate max-w-[150px]">{claim.customerName}</span>
-                        {claim.jobId && (
-                          <span className="inline-flex items-center gap-1 mt-0.5 text-[9px] font-bold text-zinc-700 bg-zinc-50 border border-zinc-200 px-1.5 py-0.5 rounded-full">
-                            {jobStageLabel(claim.jobStatus)}
-                          </span>
-                        )}
-                        {claim.stockBlocked && (
-                          <span
-                            className="inline-flex items-center gap-1 mt-0.5 text-[9px] font-bold text-rose-800 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded-full"
-                            title={`Clearance blocked — leftover stock not returned: ${claim.stockOutstanding
-                              .map((o) => `${o.description} (${o.qty})`)
-                              .join(", ")}`}
-                          >
-                            <Lock className="w-2.5 h-2.5" /> Stock not returned:{" "}
-                            {claim.stockOutstanding.map((o) => `${o.description} (${o.qty})`).join(", ")}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3">
-                        <span className="px-2 py-0.5 rounded bg-zinc-100 text-zinc-800 font-semibold text-[11px] border border-zinc-200">
-                          {claim.category}
-                        </span>
-                      </td>
-                      <td className="py-2 px-3 max-w-[300px]">
-                        <p className="font-medium text-zinc-900 leading-snug line-clamp-2">{claim.note}</p>
-                        {queueErrors[claim.id] && (
-                          <p className="text-[10px] font-semibold text-rose-700 mt-0.5 flex items-center gap-1">
-                            <AlertTriangle className="w-3 h-3 shrink-0" /> {queueErrors[claim.id]}
-                          </p>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-center">
-                        {claim.hasReceipt ? (
-                          <button
-                            type="button"
-                            onMouseEnter={() => ensureThumb(claim.id)}
-                            onFocus={() => ensureThumb(claim.id)}
-                            onClick={() => openQueueReceipt(claim)}
-                            className="inline-flex items-center justify-center w-10 h-10 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 overflow-hidden transition"
-                            title={`View receipt photo${claim.receiptCount > 1 ? `s (${claim.receiptCount})` : ""}`}
-                          >
-                            {thumbUrls[claim.id] ? (
-                              // eslint-disable-next-line @next/next/no-img-element
-                              <img src={thumbUrls[claim.id]} alt="Receipt" className="w-full h-full object-cover" />
-                            ) : (
-                              <ImageIcon className="w-4 h-4 text-emerald-700" />
-                            )}
-                          </button>
-                        ) : (
-                          <span className="text-[#A1A1AA] text-[10px] italic">None</span>
-                        )}
-                      </td>
-                      <td className="py-2 px-3 text-right font-mono font-bold text-zinc-900 text-sm whitespace-nowrap">
-                        {claim.status === "partially_paid" ? (
-                          <>
-                            {formatCurrency(claim.remainingAmount)}
-                            <span className="block text-[10px] font-semibold text-[#71717A]">
-                              of {formatCurrency(claim.amount)} · paid {formatCurrency(claim.paidAmount)}
-                            </span>
-                          </>
-                        ) : (
-                          formatCurrency(claim.amount)
-                        )}
-                      </td>
-                    </tr>
-                  );
-                    })}
-                  </Fragment>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
       {/* ══════════ 1 · FIND TECHNICIAN (client layout 2026-12-12) ══════════ */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 sm:p-5 shadow-xs space-y-3">
         <div>
           <h3 className="text-sm font-bold text-[#18181B]">
-            <span className="text-[#0D7A5F]">B · 1</span> Find technician (pay one technician)
+            <span className="text-[#0D7A5F]">1</span> Find technician
           </h3>
           <p className="text-[11px] text-[#71717A] mt-0.5">
-            Search by name or phone. The technician&apos;s jobs and claims open below — tick claims
-            and pay from the Payment panel.
+            Search by name or phone, or pick a pending technician. Their jobs and claims open
+            below — tick claims and pay from the Payment panel.
           </p>
         </div>
         <div className="relative max-w-md">
@@ -1422,6 +833,52 @@ export default function TechnicianExpensesPage() {
             className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
           />
         </div>
+        {searchMatches.length > 0 && (
+          <div className="max-w-md rounded-lg border border-[#E4E4E7] divide-y divide-[#F4F4F5] overflow-hidden">
+            {searchMatches.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => selectTechnician(t.id)}
+                className="w-full px-3 py-2 bg-white hover:bg-emerald-50 text-left text-xs flex items-center justify-between gap-2 transition"
+              >
+                <span className="font-bold text-zinc-900">
+                  {t.name}
+                  <span className="font-mono font-semibold text-[#71717A]"> · {t.phone}</span>
+                </span>
+                {t.hasPending && (
+                  <span className="font-mono font-bold text-amber-900">
+                    {formatCurrency(t.totalPending)} pending
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+        {selectedTechId && (
+          <div className="flex items-center gap-2 flex-wrap text-xs bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+            <span className="font-semibold text-emerald-950">
+              {selectedTech ? (
+                <>
+                  Showing <strong>{selectedTech.name}</strong>
+                  {selectedTech.hasPending
+                    ? ` · ${formatCurrency(selectedTech.totalPending)} pending`
+                    : " · nothing pending"}
+                </>
+              ) : (
+                "Selected technician has no claims in this date scope."
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSelectedTechId("")}
+              className="ml-auto px-2.5 py-1 rounded-full bg-white hover:bg-zinc-100 border border-zinc-300 text-[11px] font-bold text-zinc-700 transition inline-flex items-center gap-1"
+            >
+              <X className="w-3 h-3" />
+              Clear selection — show all technicians
+            </button>
+          </div>
+        )}
         {(data?.technicians || []).some((t) => t.hasPending) && (
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-[11px] font-semibold text-[#71717A]">
@@ -1436,20 +893,13 @@ export default function TechnicianExpensesPage() {
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => {
-                    setSearchQuery("");
-                    setStatusFilter("all");
-                    setExpandedTechIds((prev) => ({ ...prev, [t.id]: true }));
-                    if (panelSelection.techId !== t.id) {
-                      setPanelSelection({ techId: t.id, claimIds: [] });
-                    }
-                    setTimeout(() => {
-                      document
-                        .getElementById(`tech-card-${t.id}`)
-                        ?.scrollIntoView({ behavior: "smooth", block: "start" });
-                    }, 50);
-                  }}
-                  className="px-2.5 py-1 rounded-full bg-amber-50 hover:bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-900 transition"
+                  onClick={() => selectTechnician(t.id)}
+                  className={cn(
+                    "px-2.5 py-1 rounded-full border text-[11px] font-bold transition",
+                    selectedTechId === t.id
+                      ? "bg-[#0D7A5F] border-[#0D7A5F] text-white"
+                      : "bg-amber-50 hover:bg-amber-100 border-amber-300 text-amber-900"
+                  )}
                 >
                   {t.name} · {formatCurrency(t.totalPending)}
                 </button>
@@ -1647,7 +1097,14 @@ export default function TechnicianExpensesPage() {
             // the matching technicians' details automatically — "select a
             // technician and their details show below".
             const isExpanded =
-              Boolean(expandedTechIds[tech.id]) || Boolean(searchQuery.trim());
+              Boolean(expandedTechIds[tech.id]) ||
+              Boolean(searchQuery.trim()) ||
+              selectedTechId === tech.id;
+            const clearableClaims = tech.claims.filter(isPanelSelectable);
+            const clearableTotal = clearableClaims.reduce(
+              (sum, c) => sum + (c.remainingAmount ?? c.amount),
+              0
+            );
             const initials = tech.name
               .split(" ")
               .map((n) => n[0])
@@ -1764,11 +1221,32 @@ export default function TechnicianExpensesPage() {
                       {tech.hasPending && (
                         <button
                           type="button"
-                          onClick={() => openClearTechnician(tech)}
-                          className="px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5"
+                          disabled={clearableClaims.length === 0}
+                          onClick={() => {
+                            // One flow: tick every clearable pending claim
+                            // for this technician and go to the Payment
+                            // panel — no separate disburse window.
+                            setSelectedTechId(tech.id);
+                            setExpandedTechIds((prev) => ({ ...prev, [tech.id]: true }));
+                            setPanelSelection({
+                              techId: tech.id,
+                              claimIds: clearableClaims.map((c) => c.id),
+                            });
+                            setTimeout(() => {
+                              document
+                                .getElementById("payment-panel")
+                                ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                            }, 50);
+                          }}
+                          className="px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5"
+                          title={
+                            clearableClaims.length === 0
+                              ? "Nothing clearable yet — pending claims are blocked or waiting on job completion"
+                              : "Select all clearable pending claims and pay from the Payment panel"
+                          }
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Clear Expenses ({formatCurrency(tech.totalPending)})</span>
+                          <span>Clear Expenses ({formatCurrency(clearableTotal)})</span>
                         </button>
                       )}
 
@@ -2232,14 +1710,12 @@ export default function TechnicianExpensesPage() {
                                             Stock Not Returned
                                           </span>
                                         ) : (
-                                          <button
-                                            type="button"
-                                            onClick={() => openClearClaim(claim, tech.name)}
-                                            className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white transition shadow-2xs inline-flex items-center gap-1"
+                                          <span
+                                            className="text-[11px] font-semibold text-[#0D7A5F]"
+                                            title="Tick the claim, then pay from the Payment panel"
                                           >
-                                            <CheckCircle2 className="w-3 h-3" />
-                                            Clear Claim
-                                          </button>
+                                            Tick to pay
+                                          </span>
                                         )}
                                       </div>
                                     ) : (
@@ -2267,156 +1743,175 @@ export default function TechnicianExpensesPage() {
         )}
       </div>
 
-      {/* ══════════ 2 · PAYMENT PANEL ══════════ */}
-      <aside className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-3 xl:sticky xl:top-4">
+      {/* ══════════ 2 · PAYMENT PANEL ══════════
+          Always rendered with its fields visible (client confirmed
+          2026-12-15) — Pay enables once claims are ticked. */}
+      <aside
+        id="payment-panel"
+        className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-3 xl:sticky xl:top-4 scroll-mt-4"
+      >
         <h3 className="text-sm font-bold text-[#18181B]">
           <span className="text-[#0D7A5F]">2</span> Payment
         </h3>
-        {panelClaims.length === 0 ? (
-          <p className="text-xs text-[#71717A]">
-            Tick claims on the left. The total builds here.
-          </p>
-        ) : (
-          <>
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-[#52525B]">Selected claims</span>
-              <span className="font-bold text-zinc-900">
-                {panelClaims.length} · {formatCurrency(panelTotal)}
-              </span>
-            </div>
-            <div className="text-xs">
-              <span className="text-[#52525B] block">Pay to</span>
-              <span className="font-bold text-zinc-900">
-                {panelTech?.name}
-                {panelTech?.phone ? <span className="font-mono font-semibold text-[#71717A]"> · {panelTech.phone}</span> : null}
-              </span>
-            </div>
-            <div>
-              <label className="text-xs font-bold text-[#18181B] block mb-1">Pay from account</label>
-              <select
-                value={disbursingAccountCode}
-                onChange={(e) => setDisbursingAccountCode(e.target.value)}
-                className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
-              >
-                {cashBankAccounts.length === 0 && (
-                  <>
-                    <option value="11101">11101 — Cash on Hand</option>
-                    <option value="11102">11102 — Petty Cash</option>
-                    <option value="11103">11103 — Operating Bank</option>
-                  </>
-                )}
-                {cashBankAccounts.map((acc) => (
-                  <option key={acc.code} value={acc.code}>
-                    {acc.code} — {acc.name}
-                    {typeof acc.balance === "number" ? ` · Bal ${formatCurrency(acc.balance)}` : ""}
-                    {acc.isDefault ? " (Default)" : ""}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="text-xs font-bold text-[#18181B] block mb-1">Payment method</label>
-                <select
-                  value={payMethod}
-                  onChange={(e) => setPayMethod(e.target.value)}
-                  className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
-                >
-                  {["Cash", "Bank transfer", "JazzCash", "EasyPaisa"].map((m) => (
-                    <option key={m} value={m}>{m}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-xs font-bold text-[#18181B] block mb-1">Reference (optional)</label>
-                <input
-                  type="text"
-                  value={payReference}
-                  onChange={(e) => setPayReference(e.target.value)}
-                  placeholder="e.g. TXN-12345, cheque no."
-                  className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
-                />
-              </div>
-            </div>
-            <div>
-              <label className="text-xs font-bold text-[#18181B] block mb-1.5">Amount paying now (PKR)</label>
-              <div className="grid grid-cols-2 gap-2 mb-2">
-                <button
-                  type="button"
-                  onClick={() => setPayMode("full")}
-                  className={cn(
-                    "p-2 rounded-lg border text-xs font-bold transition",
-                    payMode === "full"
-                      ? "border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F]"
-                      : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
-                  )}
-                >
-                  Pay full
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPayMode("partial")}
-                  className={cn(
-                    "p-2 rounded-lg border text-xs font-bold transition",
-                    payMode === "partial"
-                      ? "border-amber-600 bg-amber-50 text-amber-900"
-                      : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
-                  )}
-                >
-                  Pay partial
-                </button>
-              </div>
-              {payMode === "partial" && (
-                <>
-                  <input
-                    type="number"
-                    min="1"
-                    max={panelTotal}
-                    value={payPartialAmount}
-                    onChange={(e) => setPayPartialAmount(e.target.value)}
-                    placeholder="Amount greater than 0"
-                    className="w-full bg-white p-2.5 rounded-lg border border-amber-300 font-mono font-bold text-xs focus:ring-2 focus:ring-amber-500 focus:outline-none"
-                  />
-                  {panelPayNow <= 0 && (
-                    <p className="text-[11px] font-semibold text-rose-700 mt-1">
-                      Enter an amount greater than 0
-                    </p>
-                  )}
-                </>
-              )}
-            </div>
-            <div className="p-3 bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg space-y-1 text-xs">
-              <div className="flex justify-between">
-                <span className="text-[#52525B]">Paying now</span>
-                <span className="font-mono font-black text-zinc-900">{formatCurrency(panelPayNow)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#52525B]">Balance after</span>
-                <span className="font-mono font-bold text-zinc-900">
-                  {formatCurrency(Math.max(0, panelTotal - panelPayNow))}
+        <div className="flex items-center justify-between text-xs">
+          <span className="text-[#52525B]">Selected claims</span>
+          <span className="font-bold text-zinc-900">
+            {panelClaims.length} · {formatCurrency(panelTotal)}
+          </span>
+        </div>
+        <div className="text-xs">
+          <span className="text-[#52525B] block">Pay to</span>
+          {panelTech || selectedTech ? (
+            <span className="font-bold text-zinc-900">
+              {(panelTech || selectedTech)?.name}
+              {(panelTech || selectedTech)?.phone ? (
+                <span className="font-mono font-semibold text-[#71717A]">
+                  {" "}· {(panelTech || selectedTech)?.phone}
                 </span>
-              </div>
-            </div>
-            <p className="text-[10px] text-[#71717A] leading-snug">
-              Posts one payment voucher per claim to the General Ledger and marks these claims
-              cleared (partial pays oldest first; the remainder stays pending).
-            </p>
-            {canCollectPayment ? (
-              <button
-                type="button"
-                disabled={panelProcessing || panelPayNow <= 0}
-                onClick={() => setPayConfirmOpen(true)}
-                className="w-full px-4 py-2.5 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center justify-center gap-1.5"
-              >
-                <Banknote className="w-4 h-4" />
-                Pay {formatCurrency(panelPayNow)}
-              </button>
-            ) : (
-              <p className="text-[11px] text-[#71717A] italic">
-                Your role can view claims but cannot disburse payments.
-              </p>
+              ) : null}
+            </span>
+          ) : (
+            <span className="font-semibold text-[#71717A]">
+              Select a technician above, then tick their claims.
+            </span>
+          )}
+        </div>
+        <div>
+          <label className="text-xs font-bold text-[#18181B] block mb-1">Pay from account</label>
+          <select
+            value={disbursingAccountCode}
+            onChange={(e) => setDisbursingAccountCode(e.target.value)}
+            className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+          >
+            {cashBankAccounts.length === 0 && (
+              <>
+                <option value="11101">11101 — Cash on Hand</option>
+                <option value="11102">11102 — Petty Cash</option>
+                <option value="11103">11103 — Operating Bank</option>
+              </>
             )}
-          </>
+            {cashBankAccounts.map((acc) => (
+              <option key={acc.code} value={acc.code}>
+                {acc.code} — {acc.name}
+                {typeof acc.balance === "number" ? ` · Bal ${formatCurrency(acc.balance)}` : ""}
+                {acc.isDefault ? " (Default)" : ""}
+              </option>
+            ))}
+          </select>
+        </div>
+        <div className="grid grid-cols-2 gap-2">
+          <div>
+            <label className="text-xs font-bold text-[#18181B] block mb-1">Payment method</label>
+            <select
+              value={payMethod}
+              onChange={(e) => setPayMethod(e.target.value)}
+              className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+            >
+              {["Cash", "Bank transfer", "JazzCash", "EasyPaisa"].map((m) => (
+                <option key={m} value={m}>{m}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="text-xs font-bold text-[#18181B] block mb-1">Reference (optional)</label>
+            <input
+              type="text"
+              value={payReference}
+              onChange={(e) => setPayReference(e.target.value)}
+              placeholder="e.g. TXN-12345, cheque no."
+              className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+            />
+          </div>
+        </div>
+        <div>
+          <label className="text-xs font-bold text-[#18181B] block mb-1">Description (optional)</label>
+          <textarea
+            value={payDescription}
+            onChange={(e) => setPayDescription(e.target.value)}
+            placeholder="What is this payment for? Shown on the voucher / journal memo."
+            rows={2}
+            className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none resize-y"
+          />
+        </div>
+        <div>
+          <label className="text-xs font-bold text-[#18181B] block mb-1.5">Amount paying now (PKR)</label>
+          <div className="grid grid-cols-2 gap-2 mb-2">
+            <button
+              type="button"
+              onClick={() => setPayMode("full")}
+              className={cn(
+                "p-2 rounded-lg border text-xs font-bold transition",
+                payMode === "full"
+                  ? "border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F]"
+                  : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
+              )}
+            >
+              Pay full
+            </button>
+            <button
+              type="button"
+              onClick={() => setPayMode("partial")}
+              className={cn(
+                "p-2 rounded-lg border text-xs font-bold transition",
+                payMode === "partial"
+                  ? "border-amber-600 bg-amber-50 text-amber-900"
+                  : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
+              )}
+            >
+              Pay partial
+            </button>
+          </div>
+          {payMode === "partial" && (
+            <>
+              <input
+                type="number"
+                min="1"
+                max={panelTotal}
+                value={payPartialAmount}
+                onChange={(e) => setPayPartialAmount(e.target.value)}
+                placeholder="Amount greater than 0"
+                className="w-full bg-white p-2.5 rounded-lg border border-amber-300 font-mono font-bold text-xs focus:ring-2 focus:ring-amber-500 focus:outline-none"
+              />
+              {panelClaims.length > 0 && panelPayNow <= 0 && (
+                <p className="text-[11px] font-semibold text-rose-700 mt-1">
+                  Enter an amount greater than 0
+                </p>
+              )}
+            </>
+          )}
+        </div>
+        <div className="p-3 bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg space-y-1 text-xs">
+          <div className="flex justify-between">
+            <span className="text-[#52525B]">Paying now</span>
+            <span className="font-mono font-black text-zinc-900">{formatCurrency(panelPayNow)}</span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-[#52525B]">Balance after</span>
+            <span className="font-mono font-bold text-zinc-900">
+              {formatCurrency(Math.max(0, panelTotal - panelPayNow))}
+            </span>
+          </div>
+        </div>
+        <p className="text-[10px] text-[#71717A] leading-snug">
+          Posts one payment voucher per claim to the General Ledger and marks these claims
+          cleared (partial pays oldest first; the remainder stays pending).
+        </p>
+        {canCollectPayment ? (
+          <button
+            type="button"
+            disabled={panelProcessing || panelClaims.length === 0 || panelPayNow <= 0}
+            onClick={() => setPayConfirmOpen(true)}
+            className="w-full px-4 py-2.5 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center justify-center gap-1.5"
+          >
+            <Banknote className="w-4 h-4" />
+            {panelClaims.length === 0
+              ? "Tick claims to pay"
+              : `Pay ${formatCurrency(panelPayNow)}`}
+          </button>
+        ) : (
+          <p className="text-[11px] text-[#71717A] italic">
+            Your role can view claims but cannot disburse payments.
+          </p>
         )}
       </aside>
       </div>
@@ -2478,6 +1973,7 @@ export default function TechnicianExpensesPage() {
                 ],
                 ["Method", payMethod],
                 ...(payReference.trim() ? [["Reference", payReference.trim()]] : []),
+                ...(payDescription.trim() ? [["Description", payDescription.trim()]] : []),
               ].map(([label, value]) => (
                 <div key={label} className="flex items-center justify-between py-2">
                   <span className="text-[#71717A] font-semibold">{label}</span>
@@ -2609,260 +2105,6 @@ export default function TechnicianExpensesPage() {
       )}
 
 
-      {/* ACCOUNTANT EXPENSE CLEARANCE MODAL (FULL & PARTIAL DISBURSEMENT) */}
-      {clearanceModalOpen && clearanceTarget && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="bg-white rounded-xl max-w-lg w-full p-6 space-y-4 shadow-xl border border-[#E4E4E7] text-xs max-h-[90vh] overflow-y-auto">
-            {/* Modal Header */}
-            <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
-              <div>
-                <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
-                  <Banknote className="w-4 h-4 text-[#0D7A5F]" />
-                  Disburse & Clear Technician Field Expenses
-                </h3>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  Reconcile expense payouts and post balanced double-entry General Ledger journals.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setClearanceModalOpen(false)}
-                className="text-[#71717A] hover:text-[#18181B] p-1 rounded-md hover:bg-[#F4F4F5]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Target Breakdown Banner */}
-            <div className="p-3.5 bg-emerald-50/60 border border-emerald-200/80 rounded-xl space-y-2">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-[10px] text-emerald-800 uppercase font-bold block">
-                    Recipient Technician:
-                  </span>
-                  <p className="font-bold text-emerald-950 text-sm mt-0.5">
-                    {clearanceTarget.technicianName}
-                  </p>
-                </div>
-                <div className="text-right">
-                  <span className="text-[10px] text-emerald-800 uppercase font-bold block">
-                    Total Due Balance:
-                  </span>
-                  <span className="font-mono text-xl font-black text-emerald-950">
-                    {formatCurrency(clearanceTarget.maxAmount)}
-                  </span>
-                </div>
-              </div>
-
-              {clearanceTarget.noteLabel && (
-                <p className="text-[11px] text-emerald-900 pt-1 border-t border-emerald-200/50">
-                  <strong>Scope:</strong> {clearanceTarget.noteLabel}
-                </p>
-              )}
-            </div>
-
-            <form onSubmit={handleExecuteClearance} className="space-y-4">
-              {/* Payment Source Account */}
-              <div>
-                <label className="font-bold text-[#18181B] block mb-1">
-                  Disbursing Source (Payment Account) *
-                </label>
-                <select
-                  value={disbursingAccountCode}
-                  onChange={(e) => setDisbursingAccountCode(e.target.value)}
-                  className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-semibold text-xs focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none"
-                >
-                  {cashBankAccounts.length === 0 && (
-                    <>
-                      <option value="11101">11101 — Cash on Hand / Main Drawer (Cash Box / Office Safe)</option>
-                      <option value="11102">11102 — Petty Cash – Expenses</option>
-                      <option value="11103">11103 — Operating Bank Account</option>
-                    </>
-                  )}
-                  {cashBankAccounts.map((acc) => (
-                    <option key={acc.code} value={acc.code}>
-                      {acc.code} — {acc.name}
-                      {typeof acc.balance === "number" ? ` · Bal ${formatCurrency(acc.balance)}` : ""}
-                      {acc.isDefault ? " (Default)" : ""}
-                    </option>
-                  ))}
-                </select>
-                {(() => {
-                  const selected = cashBankAccounts.find((a) => a.code === disbursingAccountCode);
-                  return selected && typeof selected.balance === "number" ? (
-                    <p className="text-[11px] text-[#52525B] mt-1">
-                      Current balance: <strong className="font-mono">{formatCurrency(selected.balance)}</strong>
-                    </p>
-                  ) : null;
-                })()}
-                <p className="text-[10px] text-[#71717A] mt-1 font-mono">
-                  GL Impact: Dr the expense account of each claim's category (fuel, meals, other job costs ...) | Cr {disbursingAccountCode}
-                </p>
-              </div>
-
-              {/* Clearance Mode: Full vs Partial */}
-              <div>
-                <label className="font-bold text-[#18181B] block mb-1.5">
-                  Clearance Settlement Type *
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setClearanceMode("full");
-                      setPartialAmount(String(clearanceTarget.maxAmount));
-                    }}
-                    className={cn(
-                      "p-2.5 rounded-xl border text-left transition font-semibold",
-                      clearanceMode === "full"
-                        ? "border-[#0D7A5F] bg-[#0D7A5F]/10 text-[#0D7A5F] ring-1 ring-[#0D7A5F]"
-                        : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
-                    )}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold">Clear Whole Amount</span>
-                      <span className="text-[10px] font-mono">100%</span>
-                    </div>
-                    <p className="text-[10px] text-[#71717A] mt-0.5">
-                      Pay full {formatCurrency(clearanceTarget.maxAmount)} now.
-                    </p>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setClearanceMode("partial");
-                      const half = Math.round(clearanceTarget.maxAmount / 2);
-                      setPartialAmount(String(half));
-                    }}
-                    className={cn(
-                      "p-2.5 rounded-xl border text-left transition font-semibold",
-                      clearanceMode === "partial"
-                        ? "border-amber-600 bg-amber-50 text-amber-900 ring-1 ring-amber-600"
-                        : "border-[#E4E4E7] bg-white text-[#71717A] hover:border-[#D4D4D8]"
-                    )}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold">Partial Clearance</span>
-                      <span className="text-[10px] font-bold text-amber-700">Instalment</span>
-                    </div>
-                    <p className="text-[10px] text-[#71717A] mt-0.5">
-                      Pay available cash; remainder stays pending.
-                    </p>
-                  </button>
-                </div>
-              </div>
-
-              {/* Partial Amount Input & Real-time Math */}
-              {clearanceMode === "partial" && (
-                <div className="p-3 bg-amber-50/70 border border-amber-200 rounded-xl space-y-2.5 animate-in fade-in duration-150">
-                  <div>
-                    <label className="text-[11px] font-bold text-amber-950 block mb-1">
-                      Amount to Disburse Now (PKR) *
-                    </label>
-                    <input
-                      type="number"
-                      min="1"
-                      max={clearanceTarget.maxAmount}
-                      value={partialAmount}
-                      onChange={(e) => setPartialAmount(e.target.value)}
-                      placeholder="e.g. 2000"
-                      className="w-full bg-white p-2 rounded-lg border border-amber-300 font-mono font-bold text-xs focus:ring-2 focus:ring-amber-500 focus:outline-none"
-                      required
-                    />
-                  </div>
-
-                  {/* Percentage shortcuts */}
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-[10px] text-amber-800 font-semibold">Quick Set:</span>
-                    {[0.25, 0.5, 0.75].map((pct) => (
-                      <button
-                        key={pct}
-                        type="button"
-                        onClick={() =>
-                          setPartialAmount(String(Math.round(clearanceTarget.maxAmount * pct)))
-                        }
-                        className="px-2 py-0.5 rounded bg-white hover:bg-amber-100 text-[10px] font-bold text-amber-900 border border-amber-300 transition"
-                      >
-                        {pct * 100}% ({formatCurrency(Math.round(clearanceTarget.maxAmount * pct))})
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Real-time Math Summary */}
-                  {Number(partialAmount) > 0 && (
-                    <div className="pt-2 border-t border-amber-200/80 flex items-center justify-between text-[11px]">
-                      <div>
-                        <span className="text-amber-800 block">Disbursing Now:</span>
-                        <strong className="font-mono font-bold text-emerald-800">
-                          {formatCurrency(Number(partialAmount))}
-                        </strong>
-                      </div>
-                      <div className="text-right">
-                        <span className="text-amber-800 block">Remaining Afterwards:</span>
-                        <strong className="font-mono font-bold text-rose-800">
-                          {formatCurrency(Math.max(0, clearanceTarget.maxAmount - Number(partialAmount)))}
-                        </strong>
-                      </div>
-                    </div>
-                  )}
-
-                  <p className="text-[10px] text-amber-800 italic leading-snug">
-                    ℹ️ The remaining unpaid balance of {formatCurrency(Math.max(0, clearanceTarget.maxAmount - (Number(partialAmount) || 0)))} will automatically stay as a pending expense on the job record so you can clear it whenever more cash is available.
-                  </p>
-                </div>
-              )}
-
-              {/* Reference / Notes */}
-              <div>
-                <label className="font-semibold text-[#18181B] block mb-1">
-                  Disbursement Reference / Voucher Notes (Optional)
-                </label>
-                <input
-                  type="text"
-                  value={paymentNotes}
-                  onChange={(e) => setPaymentNotes(e.target.value)}
-                  placeholder="e.g. Cash Voucher #402, Raast Transfer ID, or Cheque Number"
-                  className="w-full bg-[#F4F4F5] p-2 rounded-lg border border-[#D4D4D8] text-xs focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none"
-                />
-              </div>
-
-              {/* Modal Footer Actions */}
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
-                <button
-                  type="button"
-                  onClick={() => setClearanceModalOpen(false)}
-                  className="px-3.5 py-1.5 text-xs text-[#71717A] hover:text-[#18181B] font-medium rounded-lg hover:bg-[#F4F4F5]"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={
-                    isProcessing ||
-                    (clearanceMode === "partial" &&
-                      (!Number(partialAmount) ||
-                        Number(partialAmount) <= 0 ||
-                        Number(partialAmount) > clearanceTarget.maxAmount))
-                  }
-                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5"
-                >
-                  {isProcessing
-                    ? "Posting GL..."
-                    : clearanceMode === "partial"
-                    ? `Disburse Partial ${formatCurrency(Number(partialAmount) || 0)}`
-                    : `Disburse Full ${formatCurrency(clearanceTarget.maxAmount)}`}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
       {/* ADD EXPENSE ON BEHALF (item 10): pick the technician's job, then
           the shared QuickExpenseDrawer files the claim on that job. */}
       {addExpenseTarget && (
@@ -2937,127 +2179,8 @@ export default function TechnicianExpensesPage() {
             setQuickExpenseOpen(false);
             setAddExpenseTarget(null);
             fetchExpenses();
-            fetchQueue();
           }}
         />
-      )}
-
-      {/* BULK CLEARANCE CONFIRM MODAL (review + optional partial disbursement) */}
-      {bulkConfirmOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4 animate-in fade-in duration-150"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="bg-white rounded-xl max-w-lg w-full p-6 space-y-4 shadow-xl border border-[#E4E4E7] text-xs max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
-              <div>
-                <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
-                  <Banknote className="w-4 h-4 text-[#0D7A5F]" />
-                  Clear {selectedQueueClaims.length} Selected Claim{selectedQueueClaims.length === 1 ? "" : "s"}
-                </h3>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  One request pays every selected claim — each posts its own balanced GL journal, exactly like clearing them one by one.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setBulkConfirmOpen(false)}
-                className="text-[#71717A] hover:text-[#18181B] p-1 rounded-md hover:bg-[#F4F4F5]"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="p-3.5 bg-emerald-50/60 border border-emerald-200/80 rounded-xl space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] text-emerald-800 uppercase font-bold">Selected total</span>
-                <span className="font-mono text-lg font-black text-emerald-950">
-                  {formatCurrency(selectedQueueTotal)}
-                </span>
-              </div>
-              <div className="flex items-center justify-between text-[11px] text-emerald-900">
-                <span>Disbursing from</span>
-                <strong>
-                  {disbursingAccountCode} —{" "}
-                  {cashBankAccounts.find((a) => a.code === disbursingAccountCode)?.name || "Selected account"}
-                  {(() => {
-                    const bal = cashBankAccounts.find((a) => a.code === disbursingAccountCode)?.balance;
-                    return typeof bal === "number" ? ` · Bal ${formatCurrency(bal)}` : "";
-                  })()}
-                </strong>
-              </div>
-              {queueNotes.trim() && (
-                <div className="flex items-center justify-between text-[11px] text-emerald-900">
-                  <span>Voucher ref / notes</span>
-                  <strong>{queueNotes.trim()}</strong>
-                </div>
-              )}
-              <p className="text-[10px] text-emerald-800 pt-1 border-t border-emerald-200/50">
-                Technicians: {[...new Set(selectedQueueClaims.map((c) => c.technicianName))].join(", ") || "—"}
-              </p>
-            </div>
-
-            <div>
-              <label className="font-bold text-[#18181B] block mb-1">
-                Amount to Disburse Now (PKR) — blank pays the full selected total
-              </label>
-              <input
-                type="number"
-                min="1"
-                max={selectedQueueTotal}
-                value={bulkPartialAmount}
-                onChange={(e) => setBulkPartialAmount(e.target.value)}
-                placeholder={String(selectedQueueTotal)}
-                className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] font-mono font-bold text-xs focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none"
-              />
-              {Number(bulkPartialAmount) > 0 && Number(bulkPartialAmount) < selectedQueueTotal && (
-                <p className="text-[10px] text-amber-800 mt-1.5 leading-snug">
-                  Partial: funds are allocated oldest-first. Fully covered claims are paid; the claim at the
-                  boundary splits (paid part now, remainder stays pending); later claims stay untouched.
-                </p>
-              )}
-              {Number(bulkPartialAmount) > selectedQueueTotal && (
-                <p className="text-[10px] text-rose-700 font-semibold mt-1.5">
-                  Amount exceeds the selected total — it will be capped at {formatCurrency(selectedQueueTotal)}.
-                </p>
-              )}
-            </div>
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
-              <button
-                type="button"
-                onClick={() => setBulkConfirmOpen(false)}
-                className="px-3.5 py-1.5 text-xs text-[#71717A] hover:text-[#18181B] font-medium rounded-lg hover:bg-[#F4F4F5]"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                disabled={
-                  bulkProcessing ||
-                  selectedQueueIds.length === 0 ||
-                  (bulkPartialAmount !== "" &&
-                    (!Number(bulkPartialAmount) || Number(bulkPartialAmount) <= 0))
-                }
-                onClick={() =>
-                  executeBulkClearance(
-                    bulkPartialAmount !== "" ? Number(bulkPartialAmount) : undefined
-                  )
-                }
-                className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5"
-              >
-                {bulkProcessing
-                  ? "Posting GL..."
-                  : `Disburse ${formatCurrency(
-                      bulkPartialAmount !== ""
-                        ? Math.min(Number(bulkPartialAmount) || 0, selectedQueueTotal)
-                        : selectedQueueTotal
-                    )}`}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
 
       {/* Lightbox Modal for Receipt Images */}

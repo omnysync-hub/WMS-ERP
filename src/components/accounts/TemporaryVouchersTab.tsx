@@ -210,7 +210,7 @@ export default function TemporaryVouchersTab() {
           </select>
         </div>
         {vouchers.length >= 200 && (
-          <p className="mt-1 text-[11px] text-amber-700">Showing the latest 200 — older vouchers are in the General Journal (search TV-).</p>
+          <p className="mt-1 text-[11px] text-amber-700">Showing the latest 200 — narrow with the status filter above; older posted vouchers appear in the account ledger (Chart of Accounts → account).</p>
         )}
         {loading ? (
           <p className="mt-3 text-xs text-zinc-500">Loading…</p>

@@ -1590,33 +1590,62 @@ export async function GET(req: NextRequest) {
     }
 
     // 6. GENERAL LEDGER ACCOUNT DRILLDOWN (T-Account View)
+    // Optional from/to (YYYY-MM-DD, PKT calendar days): lines are limited to
+    // the inclusive window and the running balance starts from the signed
+    // opening balance of everything posted before `from` (cashbook pattern).
+    // No params = full history from 0, as before, plus the summary fields.
     if (view === "account_drilldown") {
+      const fromParam = searchParams.get("from")?.trim() || null;
+      const toParam = searchParams.get("to")?.trim() || null;
+      const fromParts = fromParam ? parsePktDay(fromParam) : null;
+      const toParts = toParam ? parsePktDay(toParam) : null;
+      if ((fromParam && !fromParts) || (toParam && !toParts)) {
+        return NextResponse.json(
+          { error: "Invalid ledger date filter. Use YYYY-MM-DD." },
+          { status: 400 }
+        );
+      }
+      const fromBound = fromParts ? pktStartOfDay(fromParts.year, fromParts.month, fromParts.day) : null;
+      const toBound = toParts ? pktEndOfDay(toParts.year, toParts.month, toParts.day) : null;
+      if (fromBound && toBound && fromBound > toBound) {
+        return NextResponse.json({ error: "Ledger 'from' must be on or before 'to'." }, { status: 400 });
+      }
+      // Same-day vouchers are all dated PKT midnight, so date alone ties:
+      // createdAt then entry id give the true posting order, without which
+      // intermediate running balances shuffle between same-day vouchers.
+      const drilldownLines = {
+        where: {
+          journalEntry: {
+            status: { in: ["posted", "reversed", "reversal"] },
+            ...(fromBound || toBound
+              ? {
+                  date: {
+                    ...(fromBound ? { gte: fromBound } : {}),
+                    ...(toBound ? { lte: toBound } : {}),
+                  },
+                }
+              : {}),
+          },
+        },
+        include: {
+          journalEntry: true,
+        },
+        orderBy: [
+          { journalEntry: { date: "asc" as const } },
+          { journalEntry: { createdAt: "asc" as const } },
+          { journalEntry: { id: "asc" as const } },
+        ],
+      };
       let acc;
       if (accountId) {
         acc = await prisma.account.findUnique({
           where: { id: accountId },
-          include: {
-            journalLines: {
-              where: { journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
-              include: {
-                journalEntry: true,
-              },
-              orderBy: { journalEntry: { date: "asc" } },
-            },
-          },
+          include: { journalLines: drilldownLines },
         });
       } else if (accountCode) {
         acc = await prisma.account.findUnique({
           where: { code: accountCode },
-          include: {
-            journalLines: {
-              where: { journalEntry: { status: { in: ["posted", "reversed", "reversal"] } } },
-              include: {
-                journalEntry: true,
-              },
-              orderBy: { journalEntry: { date: "asc" } },
-            },
-          },
+          include: { journalLines: drilldownLines },
         });
       }
 
@@ -1624,10 +1653,34 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: "Account not found" }, { status: 404 });
       }
 
-      let runningBalance = 0;
+      // Opening balance: signed (normal-balance direction) aggregate of
+      // every line dated before the window — same status set as the lines.
+      let openingBalance = 0;
+      if (fromBound) {
+        const openingAgg = await prisma.journalLine.aggregate({
+          where: {
+            accountId: acc.id,
+            journalEntry: {
+              status: { in: ["posted", "reversed", "reversal"] },
+              date: { lt: fromBound },
+            },
+          },
+          _sum: { debit: true, credit: true },
+        });
+        openingBalance =
+          Math.round(
+            signedLineBalance(acc.type, openingAgg._sum.debit ?? 0, openingAgg._sum.credit ?? 0) * 100
+          ) / 100;
+      }
+
+      let runningBalance = openingBalance;
+      let totalDebit = 0;
+      let totalCredit = 0;
       const isNormalDebit = isDebitNormal(acc.type);
 
       const lines = acc.journalLines.map((jl) => {
+        totalDebit += jl.debit;
+        totalCredit += jl.credit;
         if (isNormalDebit) {
           runningBalance += jl.debit - jl.credit;
         } else {
@@ -1650,6 +1703,30 @@ export async function GET(req: NextRequest) {
         };
       });
 
+      const closingBalance = Math.round(runningBalance * 100) / 100;
+      // account.totalBalance keeps its all-time meaning even for a bounded
+      // period: closing already covers everything up to `to` (or all
+      // history when `to` is absent), so only post-`to` movement is added.
+      let totalBalance = closingBalance;
+      if (toBound) {
+        const afterAgg = await prisma.journalLine.aggregate({
+          where: {
+            accountId: acc.id,
+            journalEntry: {
+              status: { in: ["posted", "reversed", "reversal"] },
+              date: { gt: toBound },
+            },
+          },
+          _sum: { debit: true, credit: true },
+        });
+        totalBalance =
+          Math.round(
+            (closingBalance +
+              signedLineBalance(acc.type, afterAgg._sum.debit ?? 0, afterAgg._sum.credit ?? 0)) *
+              100
+          ) / 100;
+      }
+
       return NextResponse.json({
         success: true,
         account: {
@@ -1658,8 +1735,13 @@ export async function GET(req: NextRequest) {
           name: acc.name,
           type: acc.type,
           description: acc.description,
-          totalBalance: Math.round(runningBalance * 100) / 100,
+          totalBalance,
         },
+        openingBalance,
+        totalDebit: Math.round(totalDebit * 100) / 100,
+        totalCredit: Math.round(totalCredit * 100) / 100,
+        closingBalance,
+        period: { from: fromParam, to: toParam },
         lines: lines.reverse(), // most recent on top
       });
     }
@@ -1753,8 +1835,33 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ error: `Unknown journal status '${statusParam}'.` }, { status: 400 });
       }
       const searchParam = searchParams.get("search")?.trim();
+      // General Journal = journal vouchers ONLY (client rule). Without an
+      // explicit refType the list used to flood with every system posting
+      // (expense_reimbursement, customer_payment, …) because the UI never
+      // passes refType. Default: manual_journal entries plus reversals OF
+      // manual journals (a reversed JV and its reversal both belong here;
+      // reversals of system postings do not). JournalEntry has no
+      // self-relation, so reversalOfId membership needs the id lookup.
+      // An explicit refType param is honoured exactly (lookup tool).
+      const refTypeParam = searchParams.get("refType");
+      let refTypeClause: any;
+      if (refTypeParam) {
+        refTypeClause = { refType: refTypeParam };
+      } else {
+        const manualJournals = await prisma.journalEntry.findMany({
+          where: { refType: "manual_journal" },
+          select: { id: true },
+        });
+        refTypeClause = {
+          OR: [
+            { refType: "manual_journal" },
+            { refType: "reversal", reversalOfId: { in: manualJournals.map((e) => e.id) } },
+          ],
+        };
+      }
+      // AND array: the refType OR and the search OR must compose, not
+      // overwrite each other as sibling OR keys would.
       const where: any = {
-        ...(searchParams.get("refType") ? { refType: searchParams.get("refType") } : {}),
         ...(statusParam ? { status: statusParam } : {}),
         ...(fromParts || toParts
           ? {
@@ -1764,15 +1871,20 @@ export async function GET(req: NextRequest) {
               },
             }
           : {}),
-        ...(searchParam
-          ? {
-              OR: [
-                { memo: { contains: searchParam, mode: "insensitive" } },
-                { voucherNumber: { contains: searchParam, mode: "insensitive" } },
-                { refId: { contains: searchParam, mode: "insensitive" } },
-              ],
-            }
-          : {}),
+        AND: [
+          refTypeClause,
+          ...(searchParam
+            ? [
+                {
+                  OR: [
+                    { memo: { contains: searchParam, mode: "insensitive" } },
+                    { voucherNumber: { contains: searchParam, mode: "insensitive" } },
+                    { refId: { contains: searchParam, mode: "insensitive" } },
+                  ],
+                },
+              ]
+            : []),
+        ],
       };
       const [entries, total] = await Promise.all([
         prisma.journalEntry.findMany({

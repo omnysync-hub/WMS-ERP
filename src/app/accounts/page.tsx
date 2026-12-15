@@ -13,12 +13,13 @@ import FocPaymentsTab from "@/components/accounts/FocPaymentsTab";
 import ReturnsTab from "@/components/accounts/ReturnsTab";
 import TemporaryVouchersTab from "@/components/accounts/TemporaryVouchersTab";
 import AccountSelect from "@/components/accounts/AccountSelect";
+import CompanyLetterhead from "@/components/company/CompanyLetterhead";
 import ReverseJournalEntryModal from "@/components/accounts/ReverseJournalEntryModal";
 import CoaManagerModal from "@/components/accounts/CoaManagerModal";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import { useRole } from "@/contexts/RoleContext";
-import { cn, formatCurrency, formatDateTime, numberToWords } from "@/lib/utils";
+import { cn, formatCurrency, formatDate, formatDateTime, numberToWords } from "@/lib/utils";
 import { printDocument } from "@/lib/printUtils";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { pktDateString, pktParts, pktStartOfDay, pktTodayStart } from "@/lib/pktTime";
@@ -65,6 +66,7 @@ import {
   Upload,
   Download,
   Edit2,
+  Printer,
 } from "lucide-react";
 
 // Expected customer collection for a hisaab-pending job, computed exactly as
@@ -116,6 +118,31 @@ const REF_TYPE_LABELS: Record<string, string> = {
   commission_payment: "Commission Payment",
 };
 const refTypeLabel = (t: string) => REF_TYPE_LABELS[t] || String(t || "").replaceAll("_", " ");
+
+// Ledger dates: vouchers dated at PKT midnight are date-only entries —
+// showing "12:00 AM" reads like a real timestamp, so drop the time part.
+function formatLedgerDate(value: string | Date | null | undefined): string {
+  if (!value) return "—";
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return "—";
+  const pktMs = d.getTime() + 5 * 60 * 60 * 1000; // Asia/Karachi = UTC+05:00
+  return pktMs % (24 * 60 * 60 * 1000) === 0 ? formatDate(d) : formatDateTime(d);
+}
+
+// Badge for non-posted ledger lines (reversed originals / reversal vouchers).
+function ledgerStatusBadge(
+  status: string | null | undefined
+): { label: string; cls: string } | null {
+  if (!status || status === "posted") return null;
+  if (status === "reversed")
+    return { label: "Reversed", cls: "text-rose-700 bg-rose-50 border-rose-200" };
+  if (status === "reversal")
+    return { label: "Reversal", cls: "text-purple-700 bg-purple-50 border-purple-200" };
+  return {
+    label: status.replaceAll("_", " "),
+    cls: "text-amber-800 bg-amber-50 border-amber-200",
+  };
+}
 
 export default function AccountsPage() {
   const { currentPersona, activeUser, hasPermission, activeRole } = useRole();
@@ -310,6 +337,29 @@ export default function AccountsPage() {
   const [selectedAccountDrilldown, setSelectedAccountDrilldown] = useState<any>(null);
   const [accountLedgerLines, setAccountLedgerLines] = useState<any[]>([]);
   const [drilldownLoading, setDrilldownLoading] = useState(false);
+  const [ledgerFrom, setLedgerFrom] = useState("");
+  const [ledgerTo, setLedgerTo] = useState("");
+  const [ledgerSummary, setLedgerSummary] = useState<any>(null);
+  const [showLedgerPrint, setShowLedgerPrint] = useState(false);
+  // Period summary from view=account_drilldown (opening/total/closing);
+  // totals fall back to the loaded lines if an older API omits them.
+  const ledgerOpeningBalance: number | null = ledgerSummary?.openingBalance ?? null;
+  const ledgerTotalDebit: number =
+    ledgerSummary?.totalDebit ??
+    accountLedgerLines.reduce((sum, l) => sum + (Number(l.debit) || 0), 0);
+  const ledgerTotalCredit: number =
+    ledgerSummary?.totalCredit ??
+    accountLedgerLines.reduce((sum, l) => sum + (Number(l.credit) || 0), 0);
+  const ledgerClosingBalance: number | null =
+    ledgerSummary?.closingBalance ?? selectedAccountDrilldown?.balance ?? null;
+  const ledgerPeriod: { from: string | null; to: string | null } =
+    ledgerSummary?.period ?? { from: null, to: null };
+  const ledgerPeriodLabel =
+    ledgerPeriod.from || ledgerPeriod.to
+      ? `${ledgerPeriod.from ? formatDate(ledgerPeriod.from) : "Inception"} to ${
+          ledgerPeriod.to ? formatDate(ledgerPeriod.to) : "Current date"
+        }`
+      : "All dates";
 
   // Cashbook State
   const [cashbookEntries, setCashbookEntries] = useState<any[]>([]);
@@ -368,6 +418,15 @@ export default function AccountsPage() {
     { accountId: "", debit: "", credit: "" },
     { accountId: "", debit: "", credit: "" },
   ]);
+  // JV parity, hoisted so the parity bar and the Post button share it:
+  // posting needs a balanced voucher with at least one debit AND one
+  // credit line (a single-sided or empty voucher must never post).
+  const manualTotalDebit = manualLines.reduce((sum, l) => sum + (Number(l.debit) || 0), 0);
+  const manualTotalCredit = manualLines.reduce((sum, l) => sum + (Number(l.credit) || 0), 0);
+  const manualDiff = Math.abs(manualTotalDebit - manualTotalCredit);
+  const manualHasDebitLine = manualLines.some((l) => Number(l.debit) > 0);
+  const manualHasCreditLine = manualLines.some((l) => Number(l.credit) > 0);
+  const manualBalanced = manualHasDebitLine && manualHasCreditLine && manualDiff < 0.01;
 
   // Settlements queue state
   const [pendingSettlements, setPendingSettlements] = useState<any[]>([]);
@@ -678,21 +737,40 @@ export default function AccountsPage() {
     }
   };
 
-  // Load account general ledger drilldown
-  const handleOpenAccountDrilldown = async (acc: any) => {
-    setSelectedAccountDrilldown(acc);
+  // Load account general ledger drilldown, optionally for a PKT period.
+  const fetchAccountDrilldown = async (acc: any, from = "", to = "") => {
     setDrilldownLoading(true);
     try {
-      const res = await fetch(`/api/accounts?view=account_drilldown&accountId=${acc.id}`);
+      const params = new URLSearchParams({ view: "account_drilldown", accountId: acc.id });
+      if (from) params.set("from", from);
+      if (to) params.set("to", to);
+      const res = await fetch(`/api/accounts?${params.toString()}`);
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || "Failed to load account ledger");
       setAccountLedgerLines(data.lines || []);
+      setLedgerSummary({
+        openingBalance: data.openingBalance ?? null,
+        totalDebit: data.totalDebit ?? null,
+        totalCredit: data.totalCredit ?? null,
+        closingBalance: data.closingBalance ?? null,
+        period: data.period ?? { from: from || null, to: to || null },
+      });
     } catch (e: any) {
       setTabLoadError(e.message || "Failed to load account ledger");
       notify.error(e.message || "Failed to load account ledger");
     } finally {
       setDrilldownLoading(false);
     }
+  };
+
+  const handleOpenAccountDrilldown = async (acc: any) => {
+    setSelectedAccountDrilldown(acc);
+    setLedgerFrom("");
+    setLedgerTo("");
+    setShowLedgerPrint(false);
+    setAccountLedgerLines([]);
+    setLedgerSummary(null);
+    await fetchAccountDrilldown(acc);
   };
 
   // Load technician specific ledger
@@ -1878,7 +1956,7 @@ export default function AccountsPage() {
             <p className="text-[11px] text-[#71717A]">
               Showing latest {expensesMeta?.cappedAtPerSource ?? 50} field claims
               {expensesMeta ? ` of ${expensesMeta.totalFieldClaims}` : ""} and latest {expensesMeta?.cappedAtPerSource ?? 50} journal expenses
-              {expensesMeta ? ` of ${expensesMeta.totalJournalExpenses}` : ""} — older vouchers: General Journal search by voucher number.
+              {expensesMeta ? ` of ${expensesMeta.totalJournalExpenses}` : ""} — search filters this register; for older entries open the expense account’s ledger from the Chart of Accounts.
             </p>
             <input type="text" placeholder="Search voucher, payee, notes…" value={expenseSearch}
               onChange={(e) => setExpenseSearch(e.target.value)}
@@ -2953,7 +3031,7 @@ export default function AccountsPage() {
           </div>
 
           <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-3 flex flex-wrap items-center gap-2 text-xs">
-            <input type="text" placeholder="Search voucher no. (JV-/CPV-/TV-…), memo, ref…"
+            <input type="text" placeholder="Search JV / RV voucher no., memo, ref…"
               value={journalSearch} onChange={(e) => { setJournalSearch(e.target.value); setJournalLimit(100); }}
               className="flex-1 min-w-[200px] bg-[#F4F4F5] px-3 py-1.5 rounded-lg border border-[#EDEDED] focus:bg-white" />
             <select value={journalStatus} onChange={(e) => { setJournalStatus(e.target.value); setJournalLimit(100); }}
@@ -2962,9 +3040,6 @@ export default function AccountsPage() {
               <option value="posted">Posted</option>
               <option value="reversed">Reversed</option>
               <option value="reversal">Reversal</option>
-              <option value="pending_approval">Pending approval</option>
-              <option value="rejected">Rejected</option>
-              <option value="draft">Draft</option>
             </select>
             <label className="flex items-center gap-1 text-[#71717A]">From
               <input type="date" lang="en-GB" value={journalFrom} onChange={(e) => { setJournalFrom(e.target.value); setJournalLimit(100); }}
@@ -3111,14 +3186,12 @@ export default function AccountsPage() {
               </div>
             </div>
             <div id="printable-voucher" className="printable-document p-6 text-xs text-[#18181B]">
-              <div className="flex items-start justify-between border-b-2 border-[#18181B] pb-3">
-                <div>
-                  <p className="text-base font-extrabold">{companySettings?.companyName || "Work Man Services"}</p>
-                  <p className="text-[#71717A]">{refTypeLabel(printEntry.refType)}</p>
-                </div>
-                <div className="text-right">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b-2 border-[#18181B] pb-4">
+                <CompanyLetterhead qualifier={refTypeLabel(printEntry.refType)} />
+                <div className="text-right shrink-0">
+                  <p className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">{refTypeLabel(printEntry.refType)}</p>
                   <p className="font-mono font-extrabold text-sm">{printEntry.voucherNumber || "—"}</p>
-                  <p className="text-[#71717A]">Date: {formatDateTime(printEntry.date)} (PKT)</p>
+                  <p className="text-[#71717A]">Date: {formatLedgerDate(printEntry.date)} (PKT)</p>
                   <p className="text-[#71717A] capitalize">Status: {String(printEntry.status || "posted").replaceAll("_", " ")}</p>
                 </div>
               </div>
@@ -3452,23 +3525,35 @@ export default function AccountsPage() {
           className="fixed inset-0 z-50 flex items-center justify-end bg-black/40 backdrop-blur-xs animate-in fade-in"
           role="dialog"
         >
-          <div className="bg-white w-full max-w-2xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
-            <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
-              <div>
+          <div className="bg-white w-full max-w-3xl h-full p-6 space-y-4 shadow-2xl border-l border-[#E4E4E7] overflow-y-auto text-xs">
+            <div className="flex items-center justify-between gap-3 pb-3 border-b border-[#E4E4E7]">
+              <div className="min-w-0">
                 <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
-                  <BookOpen className="w-4 h-4 text-[#0D7A5F]" />
-                  General Ledger Drilldown: {selectedAccountDrilldown.code} — {selectedAccountDrilldown.name}
+                  <BookOpen className="w-4 h-4 text-[#0D7A5F] shrink-0" />
+                  <span className="break-words">
+                    General Ledger Drilldown: {selectedAccountDrilldown.code} — {selectedAccountDrilldown.name}
+                  </span>
                 </h3>
                 <p className="text-xs text-[#71717A] uppercase font-mono mt-0.5">
                   Classification: {selectedAccountDrilldown.type}
                 </p>
               </div>
-              <button
-                onClick={() => setSelectedAccountDrilldown(null)}
-                className="text-[#71717A] hover:text-[#18181B] p-1 rounded-md"
-              >
-                ✕
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={drilldownLoading}
+                  onClick={() => setShowLedgerPrint(true)}
+                  className="px-3 py-1.5 bg-[#18181B] hover:bg-black text-white rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                >
+                  <Printer className="w-3.5 h-3.5" /> Print Ledger
+                </button>
+                <button
+                  onClick={() => setSelectedAccountDrilldown(null)}
+                  className="text-[#71717A] hover:text-[#18181B] p-1 rounded-md"
+                >
+                  ✕
+                </button>
+              </div>
             </div>
 
             <div className="p-4 bg-emerald-50/70 border border-emerald-200 rounded-xl flex items-center justify-between">
@@ -3481,16 +3566,78 @@ export default function AccountsPage() {
               </span>
             </div>
 
+            {/* Period filter: refetches the drilldown with from/to (PKT days) */}
+            <div className="flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1.5 text-[#71717A] font-semibold">From
+                <input type="date" lang="en-GB" value={ledgerFrom}
+                  onChange={(e) => setLedgerFrom(e.target.value)}
+                  className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED] text-[#18181B]" />
+              </label>
+              <label className="flex items-center gap-1.5 text-[#71717A] font-semibold">To
+                <input type="date" lang="en-GB" value={ledgerTo}
+                  onChange={(e) => setLedgerTo(e.target.value)}
+                  className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED] text-[#18181B]" />
+              </label>
+              <button
+                type="button"
+                disabled={drilldownLoading}
+                onClick={() => {
+                  if (ledgerFrom && ledgerTo && ledgerFrom > ledgerTo) {
+                    notify.warning("From date must be on or before the To date.");
+                    return;
+                  }
+                  void fetchAccountDrilldown(selectedAccountDrilldown, ledgerFrom, ledgerTo);
+                }}
+                className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-bold transition disabled:opacity-50"
+              >
+                {drilldownLoading ? "Loading…" : "Apply"}
+              </button>
+              {(ledgerFrom || ledgerTo || ledgerPeriod.from || ledgerPeriod.to) && (
+                <button
+                  type="button"
+                  disabled={drilldownLoading}
+                  onClick={() => {
+                    setLedgerFrom("");
+                    setLedgerTo("");
+                    void fetchAccountDrilldown(selectedAccountDrilldown);
+                  }}
+                  className="font-bold text-[#0D7A5F] disabled:opacity-50"
+                >
+                  Clear
+                </button>
+              )}
+              <span className="ml-auto text-[11px] text-[#71717A]">
+                Period: <strong className="text-[#18181B]">{ledgerPeriodLabel}</strong>
+              </span>
+            </div>
+
+            {/* Period summary */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {[
+                { label: "Opening Balance", value: ledgerOpeningBalance },
+                { label: "Total Debit", value: ledgerTotalDebit },
+                { label: "Total Credit", value: ledgerTotalCredit },
+                { label: "Closing Balance", value: ledgerClosingBalance },
+              ].map((cell) => (
+                <div key={cell.label} className="p-3 rounded-xl border border-[#E4E4E7] bg-[#FAFAFA]">
+                  <span className="text-[10px] font-mono uppercase text-[#71717A] font-bold block">{cell.label}</span>
+                  <div className="text-sm font-mono font-bold text-[#18181B] mt-1">
+                    {cell.value === null || cell.value === undefined ? "—" : formatCurrency(cell.value)}
+                  </div>
+                </div>
+              ))}
+            </div>
+
             <div className="overflow-x-auto border border-[#E4E4E7] rounded-xl">
-              <table className="w-full min-w-[680px] text-left text-xs border-collapse">
+              <table className="w-full min-w-[760px] text-left text-xs border-collapse">
                 <thead>
                   <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] bg-[#F4F4F5]">
                     <th className="p-2.5">Date</th>
-                    <th className="p-2.5">Memo / Particulars</th>
-                    <th className="p-2.5">Ref Type</th>
+                    <th className="p-2.5">Voucher</th>
+                    <th className="p-2.5">Description</th>
                     <th className="p-2.5 text-right">Debit</th>
                     <th className="p-2.5 text-right">Credit</th>
-                    <th className="p-2.5 text-right">Running Balance</th>
+                    <th className="p-2.5 text-right">Balance</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#E4E4E7]">
@@ -3503,29 +3650,179 @@ export default function AccountsPage() {
                   ) : accountLedgerLines.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="p-6 text-center text-[#71717A]">
-                        No transactions recorded for this account.
+                        {ledgerPeriod.from || ledgerPeriod.to
+                          ? "No transactions recorded for this account in this period."
+                          : "No transactions recorded for this account."}
                       </td>
                     </tr>
                   ) : (
-                    accountLedgerLines.map((line, idx) => (
-                      <tr key={idx} className="hover:bg-[#FAFAFA]">
-                        <td className="p-2.5 font-mono text-[11px] text-[#71717A]">{formatDateTime(line.date)}</td>
-                        <td className="p-2.5 font-medium text-[#18181B]">{line.memo}</td>
-                        <td className="p-2.5 font-mono text-[10px] text-[#71717A]">{line.refType}</td>
-                        <td className="p-2.5 text-right font-mono font-bold">
-                          {line.debit > 0 ? formatCurrency(line.debit) : "—"}
-                        </td>
-                        <td className="p-2.5 text-right font-mono font-bold text-emerald-700">
-                          {line.credit > 0 ? formatCurrency(line.credit) : "—"}
-                        </td>
-                        <td className="p-2.5 text-right font-mono font-bold text-[#18181B]">
-                          {formatCurrency(line.runningBalance)}
-                        </td>
-                      </tr>
-                    ))
+                    accountLedgerLines.map((line, idx) => {
+                      const badge = ledgerStatusBadge(line.status);
+                      return (
+                        <tr key={line.id ?? idx} className="hover:bg-[#FAFAFA]">
+                          <td className="p-2.5 font-mono text-[11px] text-[#71717A] whitespace-nowrap">{formatLedgerDate(line.date)}</td>
+                          <td className="p-2.5 font-mono text-[11px] font-bold text-[#18181B] whitespace-nowrap">
+                            {line.voucherNumber || refTypeLabel(line.refType)}
+                          </td>
+                          <td className="p-2.5 font-medium text-[#18181B]">
+                            <span className="break-words">{line.memo}</span>
+                            {badge && (
+                              <span className={`ml-2 px-1.5 py-0.5 rounded-full text-[10px] font-bold border capitalize ${badge.cls}`}>
+                                {badge.label}
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-2.5 text-right font-mono font-bold whitespace-nowrap">
+                            {line.debit > 0 ? formatCurrency(line.debit) : "—"}
+                          </td>
+                          <td className="p-2.5 text-right font-mono font-bold text-emerald-700 whitespace-nowrap">
+                            {line.credit > 0 ? formatCurrency(line.credit) : "—"}
+                          </td>
+                          <td className="p-2.5 text-right font-mono font-bold text-[#18181B] whitespace-nowrap">
+                            {line.runningBalance === null || line.runningBalance === undefined
+                              ? "—"
+                              : formatCurrency(line.runningBalance)}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Printable account ledger (from the drilldown drawer) */}
+      {selectedAccountDrilldown && showLedgerPrint && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4 overflow-y-auto" role="dialog">
+          <div className="bg-white w-full max-w-3xl rounded-2xl shadow-2xl border border-[#E4E4E7] my-auto">
+            <div className="flex items-center justify-between p-4 border-b border-[#E4E4E7] no-print">
+              <h3 className="text-sm font-bold">
+                Account Ledger — {selectedAccountDrilldown.code} — {selectedAccountDrilldown.name}
+              </h3>
+              <div className="flex gap-2 shrink-0">
+                <button type="button"
+                  onClick={() => printDocument("printable-account-ledger", `Account_Ledger_${selectedAccountDrilldown.code}`)}
+                  className="px-4 py-2 bg-[#18181B] text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5">
+                  <Printer className="w-3.5 h-3.5" /> Print
+                </button>
+                <button type="button" onClick={() => setShowLedgerPrint(false)}
+                  className="px-3 py-2 bg-[#F4F4F5] rounded-xl text-xs font-bold">Close</button>
+              </div>
+            </div>
+            <div id="printable-account-ledger" className="printable-document p-6 text-xs text-[#18181B]">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b-2 border-[#18181B] pb-4">
+                <CompanyLetterhead qualifier="Account Ledger" />
+                <div className="text-right shrink-0">
+                  <p className="text-lg font-black font-mono tracking-wider uppercase">Account Ledger</p>
+                  <p className="font-mono font-bold text-[#0D7A5F]">
+                    {selectedAccountDrilldown.code} — {selectedAccountDrilldown.name}
+                  </p>
+                  <p className="text-[10px] font-mono text-[#71717A] mt-1">
+                    Period: <strong className="text-[#18181B]">{ledgerPeriodLabel}</strong>
+                  </p>
+                  <p className="text-[10px] font-mono text-[#71717A]">
+                    Printed: <strong className="text-[#18181B]">{formatDate(new Date())}</strong> · Currency: <strong className="text-[#18181B]">PKR</strong>
+                  </p>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-zinc-300 rounded-xl mt-5">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-zinc-100/80 border-b border-zinc-300 text-[10px] font-mono uppercase text-zinc-700 tracking-wider">
+                      <th className="py-2.5 px-3 w-8 text-center">#</th>
+                      <th className="py-2.5 px-3">Date</th>
+                      <th className="py-2.5 px-3">Voucher</th>
+                      <th className="py-2.5 px-3">Description</th>
+                      <th className="py-2.5 px-3 text-right">Debit (PKR)</th>
+                      <th className="py-2.5 px-3 text-right">Credit (PKR)</th>
+                      <th className="py-2.5 px-3 text-right">Balance (PKR)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-zinc-200">
+                    <tr className="bg-zinc-50/60 font-medium">
+                      <td className="py-2 px-3 text-center font-mono text-zinc-400 text-[10px]">—</td>
+                      <td className="py-2 px-3 font-mono text-zinc-600 text-[11px] whitespace-nowrap">
+                        {ledgerPeriod.from ? formatDate(ledgerPeriod.from) : "—"}
+                      </td>
+                      <td className="py-2 px-3 font-mono font-bold text-zinc-700 text-[11px]">OPENING-BAL</td>
+                      <td className="py-2 px-3 text-zinc-600 italic">Opening Balance Brought Forward</td>
+                      <td className="py-2 px-3 text-right font-mono text-zinc-400">—</td>
+                      <td className="py-2 px-3 text-right font-mono text-zinc-400">—</td>
+                      <td className="py-2 px-3 text-right font-mono font-bold text-zinc-900 whitespace-nowrap">
+                        {ledgerOpeningBalance === null ? "—" : formatCurrency(ledgerOpeningBalance)}
+                      </td>
+                    </tr>
+                    {accountLedgerLines.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-zinc-500">
+                          No transactions recorded for this account in this period.
+                        </td>
+                      </tr>
+                    ) : (
+                      [...accountLedgerLines].reverse().map((line, idx) => {
+                        const badge = ledgerStatusBadge(line.status);
+                        return (
+                          <tr key={line.id ?? idx}>
+                            <td className="py-2.5 px-3 text-center font-mono text-zinc-500 text-[10px]">{idx + 1}</td>
+                            <td className="py-2.5 px-3 font-mono text-[11px] text-zinc-700 whitespace-nowrap">{formatLedgerDate(line.date)}</td>
+                            <td className="py-2.5 px-3 font-mono font-bold text-zinc-900 text-[11px] whitespace-nowrap">
+                              {line.voucherNumber || refTypeLabel(line.refType)}
+                            </td>
+                            <td className="py-2.5 px-3 font-medium text-zinc-900">
+                              <span className="break-words">{line.memo}</span>
+                              {badge && (
+                                <span className={`ml-2 px-1.5 py-0.5 rounded-full text-[10px] font-bold border capitalize ${badge.cls}`}>
+                                  {badge.label}
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-[11px] font-semibold whitespace-nowrap">
+                              {line.debit > 0 ? formatCurrency(line.debit) : <span className="text-zinc-400 font-normal">—</span>}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-[11px] font-semibold whitespace-nowrap">
+                              {line.credit > 0 ? formatCurrency(line.credit) : <span className="text-zinc-400 font-normal">—</span>}
+                            </td>
+                            <td className="py-2.5 px-3 text-right font-mono text-[11px] font-bold whitespace-nowrap">
+                              {line.runningBalance === null || line.runningBalance === undefined
+                                ? "—"
+                                : formatCurrency(line.runningBalance)}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                  <tfoot>
+                    <tr className="bg-zinc-100/90 font-bold border-t-2 border-b-4 border-double border-zinc-900 text-zinc-900">
+                      <td colSpan={4} className="py-3 px-3 text-right uppercase font-mono text-[11px] tracking-wider">
+                        Total Period Activity & Closing Balance:
+                      </td>
+                      <td className="py-3 px-3 text-right font-mono whitespace-nowrap">{formatCurrency(ledgerTotalDebit)}</td>
+                      <td className="py-3 px-3 text-right font-mono whitespace-nowrap">{formatCurrency(ledgerTotalCredit)}</td>
+                      <td className="py-3 px-3 text-right font-mono font-black whitespace-nowrap bg-zinc-200/50">
+                        {ledgerClosingBalance === null ? "—" : formatCurrency(ledgerClosingBalance)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+
+              {ledgerClosingBalance !== null && (
+                <p className="mt-4">
+                  <span className="font-bold">Closing Balance:</span>{" "}
+                  <span className="font-mono font-bold">{formatCurrency(ledgerClosingBalance)}</span>
+                  <span className="text-[#71717A]"> ({numberToWords(Math.abs(ledgerClosingBalance))})</span>
+                </p>
+              )}
+              <div className="grid grid-cols-3 gap-8 mt-12 text-center text-[#52525B]">
+                <div className="border-t border-[#18181B] pt-1">Prepared by</div>
+                <div className="border-t border-[#18181B] pt-1">Checked / Approved by</div>
+                <div className="border-t border-[#18181B] pt-1">Received by</div>
+              </div>
             </div>
           </div>
         </div>
@@ -4048,10 +4345,10 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {showManualJournalModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4">
-          <div className="bg-white rounded-2xl max-w-2xl w-full p-4 sm:p-6 space-y-4 shadow-2xl border border-[#E4E4E7] text-xs max-h-[90vh] overflow-y-auto overflow-x-hidden">
+          <div className="bg-white rounded-2xl max-w-4xl w-full p-4 sm:p-6 space-y-4 shadow-2xl border border-[#E4E4E7] text-sm max-h-[90vh] overflow-y-auto overflow-x-hidden">
             <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7]">
-              <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
-                <Scale className="w-4 h-4 text-[#0D7A5F]" />
+              <h3 className="text-base font-bold text-[#18181B] flex items-center gap-2">
+                <Scale className="w-5 h-5 text-[#0D7A5F]" />
                 New Balanced Double-Entry Journal Voucher
               </h3>
               <button onClick={() => setShowManualJournalModal(false)} className="text-[#71717A]">
@@ -4060,31 +4357,35 @@ export default function AccountsPage() {
             </div>
 
             <form onSubmit={handlePostManualJournal} className="space-y-4">
-              <div>
-                <label className="text-xs font-semibold text-[#71717A] block mb-1">Entry Memo / Purpose *</label>
-                <input
-                  type="text"
-                  placeholder="e.g. Year-end tool depreciation, accrued utility expense, bank charge adjustment"
-                  value={manualMemo}
-                  onChange={(e) => setManualMemo(e.target.value)}
-                  className="w-full bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs"
-                  required
-                />
-              </div>
+              <div className="grid gap-3 sm:grid-cols-[1fr_200px]">
+                <div>
+                  <label className="text-xs font-semibold text-[#71717A] block mb-1">Entry Memo / Purpose *</label>
+                  <input
+                    type="text"
+                    autoFocus
+                    placeholder="e.g. Year-end tool depreciation, accrued utility expense, bank charge adjustment"
+                    value={manualMemo}
+                    onChange={(e) => setManualMemo(e.target.value)}
+                    className="w-full bg-white p-2.5 rounded-lg border border-[#D4D4D8] text-sm"
+                    required
+                  />
+                </div>
 
-              <div>
-                <label className="text-xs font-semibold text-[#71717A] block mb-1">Voucher Date (PKT)</label>
-                <input
-                  type="date"
-                  value={manualDate}
-                  onChange={(e) => setManualDate(e.target.value)}
-                  className="w-full bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs"
-                  required
-                />
-                <p className="text-[11px] text-[#A1A1AA] mt-1">
-                  The voucher posts into the fiscal period containing this date — set it to the day the entry belongs to, not necessarily today.
-                </p>
+                <div>
+                  <label className="text-xs font-semibold text-[#71717A] block mb-1">Voucher Date (PKT)</label>
+                  <input
+                    type="date"
+                    lang="en-GB"
+                    value={manualDate}
+                    onChange={(e) => setManualDate(e.target.value)}
+                    className="w-full bg-white p-2.5 rounded-lg border border-[#D4D4D8] text-sm"
+                    required
+                  />
+                </div>
               </div>
+              <p className="text-[11px] text-[#A1A1AA] -mt-2">
+                The voucher posts into the fiscal period containing this date — set it to the day the entry belongs to, not necessarily today.
+              </p>
 
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
@@ -4098,6 +4399,13 @@ export default function AccountsPage() {
                   >
                     + Add Line
                   </button>
+                </div>
+
+                <div className="hidden sm:flex gap-2 px-0.5 text-[11px] font-bold uppercase tracking-wider text-[#71717A]">
+                  <span className="flex-1">Account</span>
+                  <span className="w-36 shrink-0 text-right">Debit (PKR)</span>
+                  <span className="w-36 shrink-0 text-right">Credit (PKR)</span>
+                  {manualLines.length > 2 && <span className="w-[22px] shrink-0" />}
                 </div>
 
                 <div className="space-y-2">
@@ -4114,13 +4422,14 @@ export default function AccountsPage() {
                           setManualLines(updated);
                         }}
                         required
-                        className="bg-white p-2 rounded-lg border border-[#D4D4D8] text-xs font-semibold"
+                        className="bg-white p-2.5 rounded-lg border border-[#D4D4D8] text-sm font-semibold"
                       />
                       <input
                         type="number"
                         min="0"
                         step="0.01"
-                        placeholder="Debit (PKR)"
+                        placeholder="0.00"
+                        aria-label="Debit (PKR)"
                         value={line.debit}
                         onChange={(e) => {
                           const updated = [...manualLines];
@@ -4128,13 +4437,14 @@ export default function AccountsPage() {
                           if (e.target.value) updated[idx].credit = "";
                           setManualLines(updated);
                         }}
-                        className="w-full sm:w-28 shrink-0 bg-white p-2 rounded-lg border border-[#D4D4D8] font-mono text-xs"
+                        className="w-full sm:w-36 shrink-0 bg-white p-2.5 rounded-lg border border-[#D4D4D8] font-mono text-sm text-right"
                       />
                       <input
                         type="number"
                         min="0"
                         step="0.01"
-                        placeholder="Credit (PKR)"
+                        placeholder="0.00"
+                        aria-label="Credit (PKR)"
                         value={line.credit}
                         onChange={(e) => {
                           const updated = [...manualLines];
@@ -4142,7 +4452,7 @@ export default function AccountsPage() {
                           if (e.target.value) updated[idx].debit = "";
                           setManualLines(updated);
                         }}
-                        className="w-full sm:w-28 shrink-0 bg-white p-2 rounded-lg border border-[#D4D4D8] font-mono text-xs"
+                        className="w-full sm:w-36 shrink-0 bg-white p-2.5 rounded-lg border border-[#D4D4D8] font-mono text-sm text-right"
                       />
                       {manualLines.length > 2 && (
                         <button
@@ -4157,27 +4467,26 @@ export default function AccountsPage() {
                   ))}
                 </div>
 
-                {/* Mathematical Parity Checker */}
-                {(() => {
-                  const deb = manualLines.reduce((s, l) => s + (Number(l.debit) || 0), 0);
-                  const cred = manualLines.reduce((s, l) => s + (Number(l.credit) || 0), 0);
-                  const diff = Math.abs(deb - cred);
-                  const isBalanced = deb > 0 && diff < 0.01;
-
-                  return (
-                    <div
-                      className={`p-3 rounded-xl border flex items-center justify-between text-xs font-mono font-bold ${
-                        isBalanced
-                          ? "bg-emerald-50 text-emerald-950 border-emerald-200"
-                          : "bg-rose-50 text-rose-950 border-rose-200"
-                      }`}
-                    >
-                      <span>Total Debit: {formatCurrency(deb)}</span>
-                      <span>Total Credit: {formatCurrency(cred)}</span>
-                      <span>{deb === 0 && cred === 0 ? "Enter debit and credit lines — totals must match" : isBalanced ? "✓ Balanced — ready to post" : `Difference: ${formatCurrency(diff)} — not balanced yet`}</span>
-                    </div>
-                  );
-                })()}
+                {/* Mathematical Parity Checker (values hoisted above) */}
+                <div
+                  className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-sm font-mono font-bold ${
+                    manualBalanced
+                      ? "bg-emerald-50 text-emerald-950 border-emerald-200"
+                      : "bg-rose-50 text-rose-950 border-rose-200"
+                  }`}
+                >
+                  <span>Total Debit: {formatCurrency(manualTotalDebit)}</span>
+                  <span>Total Credit: {formatCurrency(manualTotalCredit)}</span>
+                  <span>
+                    {manualTotalDebit === 0 && manualTotalCredit === 0
+                      ? "Enter debit and credit lines — totals must match"
+                      : manualBalanced
+                        ? "✓ Balanced — ready to post"
+                        : manualDiff < 0.01
+                          ? "Add at least one debit and one credit line"
+                          : `Difference: ${formatCurrency(manualDiff)} — not balanced yet`}
+                  </span>
+                </div>
               </div>
 
               <div className="flex justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
@@ -4190,8 +4499,13 @@ export default function AccountsPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={submittingAction === "manual_journal_entry"}
-                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-xs shadow-xs disabled:opacity-50"
+                  disabled={submittingAction === "manual_journal_entry" || !manualBalanced}
+                  title={
+                    manualBalanced
+                      ? undefined
+                      : "Totals must balance with at least one debit and one credit line"
+                  }
+                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg font-bold text-sm shadow-xs disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {submittingAction === "manual_journal_entry" ? "Posting…" : "Post Journal Voucher"}
                 </button>

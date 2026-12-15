@@ -174,7 +174,10 @@ async function computeDashboardStats(req: NextRequest) {
         select: { id: true, amount: true, status: true, createdAt: true, discountAmount: true },
       }),
       prisma.account.count(),
+      // Recent journal entries = journal vouchers only, same rule as the
+      // General Journal list (system postings flooded this before).
       prisma.journalEntry.findMany({
+        where: { refType: "manual_journal" },
         take: 8,
         orderBy: { createdAt: "desc" },
         // Only id/date/memo/refType + line debits are read below; the old
