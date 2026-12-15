@@ -437,7 +437,7 @@ export default function ProcurementApprovalsTab({
                           {po.poType} PO
                         </span>
                         <span className="text-[10px] text-[#71717A] font-mono">
-                          {new Date(po.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                          {new Date(po.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                         </span>
                       </div>
 

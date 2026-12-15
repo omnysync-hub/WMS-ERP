@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -7,6 +6,7 @@ import React, { useEffect, useState, useMemo } from "react";
 import { formatCurrency } from "@/lib/utils";
 import { pktParts } from "@/lib/pktTime";
 import { useRole } from "@/contexts/RoleContext";
+import DateField from "@/components/ui/DateField";
 
 /** Today as a PKT (Asia/Karachi) YYYY-MM-DD string — toISOString() is UTC and lags a day. */
 const pktTodayString = () => {
@@ -318,11 +318,11 @@ export default function BankReconciliationTab() {
           <div className="flex items-center gap-2 text-xs">
             <Calendar className="w-4 h-4 text-[#71717A]" />
             <span className="font-medium text-[#71717A]">Statement Date:</span>
-            <DateInput
-              
+            <DateField
               value={statementDate}
               onChange={(e) => setStatementDate(e.target.value)}
-              className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none" />
+              className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none"
+            />
           </div>
 
           <div className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg text-[11px] font-semibold">
@@ -569,7 +569,7 @@ export default function BankReconciliationTab() {
                             />
                           </td>
                           <td className="py-2.5 px-3 font-mono text-[11px] text-[#71717A] whitespace-nowrap">
-                            {new Date(line.statementDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                            {new Date(line.statementDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                           </td>
                           <td className="py-2.5 px-3">
                             <div className="font-semibold text-[#18181B]">{line.description}</div>
@@ -661,7 +661,7 @@ export default function BankReconciliationTab() {
                       {selectedStatementLine.description}
                     </h4>
                     <div className="flex flex-wrap items-center gap-3 text-xs text-[#71717A] mt-1 font-mono">
-                      <span>Date: {new Date(selectedStatementLine.statementDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}</span>
+                      <span>Date: {new Date(selectedStatementLine.statementDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}</span>
                       {selectedStatementLine.referenceNumber && (
                         <span>Ref: {selectedStatementLine.referenceNumber}</span>
                       )}
@@ -717,7 +717,7 @@ export default function BankReconciliationTab() {
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
                             <span className="font-mono text-[11px] text-[#71717A]">
-                              {new Date(candidate.date).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                              {new Date(candidate.date).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                             </span>
                             {isExact && (
                               <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-900 border border-emerald-300">
@@ -804,7 +804,7 @@ export default function BankReconciliationTab() {
                         >
                           <div>
                             <span className="font-mono text-[11px] text-[#71717A] block">
-                              {new Date(dep.date).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                              {new Date(dep.date).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                             </span>
                             <span className="text-[#18181B] font-medium">{dep.memo}</span>
                           </div>
@@ -849,7 +849,7 @@ export default function BankReconciliationTab() {
                         >
                           <div>
                             <span className="font-mono text-[11px] text-[#71717A] block">
-                              {new Date(pay.date).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                              {new Date(pay.date).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                             </span>
                             <span className="text-[#18181B] font-medium">{pay.memo}</span>
                           </div>
@@ -921,7 +921,7 @@ export default function BankReconciliationTab() {
                     return (
                       <tr key={line.id} className="hover:bg-[#FAFAFA]">
                         <td className="py-2.5 px-3 font-mono text-[11px] text-[#71717A] whitespace-nowrap">
-                          {new Date(line.statementDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                          {new Date(line.statementDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                         </td>
                         <td className="py-2.5 px-3">
                           <div className="font-semibold text-[#18181B]">{line.description}</div>
@@ -948,7 +948,7 @@ export default function BankReconciliationTab() {
                                 Date:{" "}
                                 {new Date(
                                   line.matchedJournalLine.journalEntry?.date || line.statementDate
-                                ).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                                ).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                                 {line.matchedJournalLine.journalEntry?.refId &&
                                   ` • Ref: ${line.matchedJournalLine.journalEntry.refId}`}
                               </div>

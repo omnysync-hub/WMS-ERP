@@ -1,11 +1,11 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState, useCallback } from "react";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import { formatPktDateTime, pktDateString } from "@/lib/pktTime";
 import { notify } from "@/lib/notify";
 import { Plus, Trash2, AlertCircle, Loader2, Clock } from "lucide-react";
+import DateField from "@/components/ui/DateField";
 
 /**
  * Manual attendance (client ask 2026-12-10). HR records check-in/out for
@@ -141,11 +141,11 @@ export default function ManualAttendancePanel() {
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Date *</label>
-            <DateInput
-              
+            <DateField
               value={date}
               onChange={(e) => setDate(e.target.value)}
-              className={`${inputCls} font-mono`} />
+              className={`${inputCls} font-mono`}
+            />
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Check-in *</label>

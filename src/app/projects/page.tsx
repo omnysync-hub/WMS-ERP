@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState, useMemo } from "react";
 import PageHeader from "@/components/layout/PageHeader";
@@ -62,6 +61,7 @@ import {
   Wallet,
   Send,
 } from "lucide-react";
+import DateField from "@/components/ui/DateField";
 
 interface Customer {
   id: string;
@@ -2589,21 +2589,21 @@ export default function ProjectsPage() {
               <label className="text-xs font-semibold text-[#52525B] block mb-1">
                 Start Date
               </label>
-              <DateInput
-                
+              <DateField
                 value={newProjectStartDate}
                 onChange={(e) => setNewProjectStartDate(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]"
+              />
             </div>
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">
                 Target Completion Date
               </label>
-              <DateInput
-                
+              <DateField
                 value={newProjectEndDate}
                 onChange={(e) => setNewProjectEndDate(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]"
+              />
             </div>
           </div>
 
@@ -2811,21 +2811,21 @@ export default function ProjectsPage() {
               <label className="text-xs font-semibold text-[#52525B] block mb-1">
                 Start Date
               </label>
-              <DateInput
-                
+              <DateField
                 value={editProjectStartDate}
                 onChange={(e) => setEditProjectStartDate(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]"
+              />
             </div>
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">
                 Completion Date
               </label>
-              <DateInput
-                
+              <DateField
                 value={editProjectEndDate}
                 onChange={(e) => setEditProjectEndDate(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]"
+              />
             </div>
           </div>
         </form>

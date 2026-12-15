@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
@@ -8,6 +7,7 @@ import PageHeader from "@/components/layout/PageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { pktDateString, pktDateTimeLocalToInstant, PKT_OFFSET_MS } from "@/lib/pktTime";
+import DateField from "@/components/ui/DateField";
 
 /** "YYYY-MM-DDTHH:mm" of an instant as Pakistan wall-clock — the value shape
  *  a datetime-local input expects, in the timezone this app runs on.
@@ -522,12 +522,12 @@ export default function CandidateDetailPage() {
                 </div>
                 <div>
                   <label className="font-semibold text-[#18181B] block mb-1">Target Start Date *</label>
-                  <DateInput
-                    
+                  <DateField
                     required
                     value={offerStartDate}
                     onChange={(e) => setOfferStartDate(e.target.value)}
-                    className="w-full h-9 px-3 font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg" />
+                    className="w-full h-9 px-3 font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg"
+                  />
                 </div>
               </div>
 

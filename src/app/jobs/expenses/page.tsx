@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { Fragment, useState, useEffect } from "react";
 import Link from "next/link";
@@ -31,6 +30,7 @@ import {
 } from "lucide-react";
 import ImageLightboxModal from "@/components/modals/ImageLightboxModal";
 import QuickExpenseDrawer from "@/components/drawers/QuickExpenseDrawer";
+import DateField from "@/components/ui/DateField";
 
 interface ClaimItem {
   id: string;
@@ -991,8 +991,7 @@ export default function TechnicianExpensesPage() {
           </button>
 
           {/* Custom Date Input */}
-          <DateInput
-             
+          <DateField
             value={dateParam}
             onChange={(e) => {
               if (e.target.value) {
@@ -1000,7 +999,8 @@ export default function TechnicianExpensesPage() {
                 setDateParam(e.target.value);
               }
             }}
-            className="px-2.5 py-1 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] font-mono text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none" />
+            className="px-2.5 py-1 rounded-lg border border-[#D4D4D8] bg-[#FAFAFA] font-mono text-xs focus:bg-white focus:ring-1 focus:ring-[#0D7A5F] focus:outline-none"
+          />
 
           <button
             type="button"

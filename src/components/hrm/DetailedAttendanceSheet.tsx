@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useState, useEffect, useCallback } from "react";
 import {
@@ -26,6 +25,7 @@ import {
 } from "lucide-react";
 import { formatDateTime } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
+import DateField from "@/components/ui/DateField";
 
 interface AttendanceRecord {
   employee: {
@@ -377,11 +377,11 @@ export default function DetailedAttendanceSheet() {
               </button>
               <div className="flex items-center gap-2 px-3">
                 <Calendar className="w-4 h-4 text-[#0D7A5F]" />
-                <DateInput
-                  
+                <DateField
                   value={selectedDate}
                   onChange={(e) => setSelectedDate(e.target.value)}
-                  className="bg-transparent font-bold text-xs text-zinc-900 border-none outline-none cursor-pointer" />
+                  className="bg-transparent font-bold text-xs text-zinc-900 border-none outline-none cursor-pointer"
+                />
               </div>
               <button
                 type="button"
@@ -435,19 +435,19 @@ export default function DetailedAttendanceSheet() {
             </a>
             {/* Item 14: range attendance report (per employee, per day) */}
             <div className="flex items-center gap-1.5 bg-[#F9FAFB] border border-zinc-200 rounded-lg px-2 py-1">
-              <DateInput
-                
+              <DateField
                 value={rangeFrom}
                 onChange={(e) => setRangeFrom(e.target.value)}
                 className="bg-transparent text-[11px] font-semibold text-zinc-800 border-none outline-none"
-                title="Report from" />
+                title="Report from"
+              />
               <span className="text-zinc-400 text-[11px]">→</span>
-              <DateInput
-                
+              <DateField
                 value={rangeTo}
                 onChange={(e) => setRangeTo(e.target.value)}
                 className="bg-transparent text-[11px] font-semibold text-zinc-800 border-none outline-none"
-                title="Report to" />
+                title="Report to"
+              />
               <select
                 value={rangeSource}
                 onChange={(e) => setRangeSource(e.target.value as "combined" | "geofence" | "machine")}

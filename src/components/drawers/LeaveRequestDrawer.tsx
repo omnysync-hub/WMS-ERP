@@ -1,11 +1,11 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import { pktDateString } from "@/lib/pktTime";
 import { Calendar, AlertCircle } from "lucide-react";
+import DateField from "@/components/ui/DateField";
 
 interface LeaveRequestDrawerProps {
   isOpen: boolean;
@@ -180,23 +180,23 @@ export default function LeaveRequestDrawer({
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
               Start Date *
             </label>
-            <DateInput
-              
+            <DateField
               required
               value={startDate}
               onChange={(e) => setStartDate(e.target.value)}
-              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono" />
+              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono"
+            />
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
               End Date *
             </label>
-            <DateInput
-              
+            <DateField
               required
               value={endDate}
               onChange={(e) => setEndDate(e.target.value)}
-              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono" />
+              className="w-full h-9 px-3 text-xs bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none font-mono"
+            />
           </div>
         </div>
 

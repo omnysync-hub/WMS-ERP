@@ -1,9 +1,9 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState } from "react";
 import { formatCurrency } from "@/lib/utils";
 import { pktParts } from "@/lib/pktTime";
+import DateField from "@/components/ui/DateField";
 
 /** Today as a PKT (Asia/Karachi) YYYY-MM-DD string — toISOString() is UTC and lags a day. */
 const pktTodayString = () => {
@@ -70,11 +70,11 @@ export default function SubLedgerReconciliationTab() {
           <div className="flex items-center gap-2 text-xs">
             <Calendar className="w-4 h-4 text-[#71717A]" />
             <span className="font-medium text-[#71717A]">As of Date:</span>
-            <DateInput
-              
+            <DateField
               value={asOfDate}
               onChange={(e) => setAsOfDate(e.target.value)}
-              className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none" />
+              className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none"
+            />
           </div>
 
           <button

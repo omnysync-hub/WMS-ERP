@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
@@ -7,6 +6,7 @@ import { useRole } from "@/contexts/RoleContext";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
 import toast from "@/lib/toast";
+import DateField from "@/components/ui/DateField";
 
 /**
  * FOC jobs (referred by external companies): awaiting vs received company payment, by company.
@@ -239,11 +239,11 @@ export default function FocPaymentsTab() {
               placeholder="Amount (PKR)"
               className="h-8 px-2 rounded border border-zinc-300 bg-white"
             />
-            <DateInput
-              
+            <DateField
               value={form.date}
               onChange={(e) => setForm({ ...form, date: e.target.value })}
-              className="h-8 px-2 rounded border border-zinc-300 bg-white" />
+              className="h-8 px-2 rounded border border-zinc-300 bg-white"
+            />
             <select
               value={form.method}
               onChange={(e) => setForm({ ...form, method: e.target.value })}

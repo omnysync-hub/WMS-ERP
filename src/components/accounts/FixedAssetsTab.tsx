@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState } from "react";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
@@ -18,6 +17,7 @@ import {
   TrendingDown,
   Wrench,
 } from "lucide-react";
+import DateField from "@/components/ui/DateField";
 
 export default function FixedAssetsTab() {
   const { currentPersona, activeUser, hasPermission } = useRole();
@@ -285,7 +285,7 @@ export default function FixedAssetsTab() {
                       <div className="text-[10px] text-[#71717A] capitalize">{asset.category}</div>
                     </td>
                     <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
-                      {new Date(asset.acquisitionDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                      {new Date(asset.acquisitionDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                     </td>
                     <td className="py-3 px-4 text-right font-mono font-bold text-[#18181B]">
                       {formatCurrency(asset.acquisitionCost)}
@@ -363,11 +363,11 @@ export default function FixedAssetsTab() {
                 </div>
                 <div>
                   <label className="font-semibold text-[#18181B] block mb-1">In-Service Date:</label>
-                  <DateInput
-                    
+                  <DateField
                     value={inServiceDate}
                     onChange={(e) => setInServiceDate(e.target.value)}
-                    className="w-full h-9 px-3 bg-white border border-[#E4E4E7] rounded-xl text-xs focus:outline-none" />
+                    className="w-full h-9 px-3 bg-white border border-[#E4E4E7] rounded-xl text-xs focus:outline-none"
+                  />
                 </div>
               </div>
 

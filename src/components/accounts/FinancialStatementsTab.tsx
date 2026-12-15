@@ -1,9 +1,9 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState } from "react";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { pktParts } from "@/lib/pktTime";
+import DateField from "@/components/ui/DateField";
 
 /** Today as a PKT (Asia/Karachi) YYYY-MM-DD string — toISOString() is UTC and lags a day. */
 const pktTodayString = () => {
@@ -114,26 +114,26 @@ export default function FinancialStatementsTab() {
           {activeStatement === "trial_balance" || activeStatement === "balance_sheet" ? (
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[#71717A] font-medium">As of Date:</span>
-              <DateInput
-                
+              <DateField
                 value={asOfDate}
                 onChange={(e) => setAsOfDate(e.target.value)}
-                className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]" />
+                className="h-8 px-2.5 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
+              />
             </div>
           ) : (
             <div className="flex items-center gap-2 text-xs">
               <span className="text-[#71717A] font-medium">Period:</span>
-              <DateInput
-                
+              <DateField
                 value={startDate}
                 onChange={(e) => setStartDate(e.target.value)}
-                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none" />
+                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none"
+              />
               <span className="text-[#A1A1AA]">to</span>
-              <DateInput
-                
+              <DateField
                 value={endDate}
                 onChange={(e) => setEndDate(e.target.value)}
-                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none" />
+                className="h-8 px-2 bg-white border border-[#E4E4E7] rounded-lg text-xs font-mono text-[#18181B] focus:outline-none"
+              />
             </div>
           )}
 
@@ -173,7 +173,7 @@ export default function FinancialStatementsTab() {
               </span>
               <h2 className="text-lg font-bold text-[#18181B]">Extended 4-Level Trial Balance</h2>
               <p className="text-xs text-[#71717A] mt-0.5 font-mono">
-                As of {new Date(trialBalanceData.asOfDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })} • Base Currency: PKR
+                As of {new Date(trialBalanceData.asOfDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })} • Base Currency: PKR
               </p>
             </div>
             <div className="text-right">
@@ -294,7 +294,7 @@ export default function FinancialStatementsTab() {
               </span>
               <h2 className="text-lg font-bold text-[#18181B]">Statement of Financial Position (Balance Sheet)</h2>
               <p className="text-xs text-[#71717A] mt-0.5 font-mono">
-                As of {new Date(balanceSheetData.asOfDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })} • Strict GAAP Principle: Assets = Liabilities + Equity
+                As of {new Date(balanceSheetData.asOfDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })} • Strict GAAP Principle: Assets = Liabilities + Equity
               </p>
             </div>
             <div>

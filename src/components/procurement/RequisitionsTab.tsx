@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -63,6 +62,7 @@ import {
 import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
 import toast from "@/lib/toast";
+import DateField from "@/components/ui/DateField";
 
 interface RequisitionsTabProps {
   prs: any[];
@@ -983,7 +983,7 @@ export default function RequisitionsTab({
                       </td>
 
                       <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
-                        {pr.dateRequired ? new Date(pr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" }) : "Flexible"}
+                        {pr.dateRequired ? new Date(pr.dateRequired).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" }) : "Flexible"}
                       </td>
 
                       <td className="py-3 px-3">
@@ -1214,8 +1214,8 @@ export default function RequisitionsTab({
               <label className="block text-[10px] font-mono text-[#71717A] mb-1">Date</label>
               <div className="font-mono text-xs text-[#18181B] py-1.5">
                 {editingPr
-                  ? new Date(editingPr.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })
-                  : new Date().toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                  ? new Date(editingPr.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })
+                  : new Date().toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
               </div>
             </div>
             <div>
@@ -1427,12 +1427,12 @@ export default function RequisitionsTab({
               <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                 Date Required *
               </label>
-              <DateInput
-                
+              <DateField
                 required
                 value={dateRequired}
                 onChange={(e) => setDateRequired(e.target.value)}
-                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
+                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
+              />
             </div>
 
             <div>
@@ -1802,11 +1802,11 @@ export default function RequisitionsTab({
               <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                 Agreed Delivery Date
               </label>
-              <DateInput
-                
+              <DateField
                 value={convertDeliveryDate}
                 onChange={(e) => setConvertDeliveryDate(e.target.value)}
-                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
+                className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
+              />
             </div>
           </div>
 
@@ -1928,7 +1928,7 @@ export default function RequisitionsTab({
               </span>
             </div>
           }
-          subtitle={`Raised by ${selectedPr.requestedBy} · ${formatDateTime(selectedPr.createdAt)}${selectedPr.dateRequired ? ` · Required by ${new Date(selectedPr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}` : ""}`}
+          subtitle={`Raised by ${selectedPr.requestedBy} · ${formatDateTime(selectedPr.createdAt)}${selectedPr.dateRequired ? ` · Required by ${new Date(selectedPr.dateRequired).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}` : ""}`}
           width="max-w-3xl"
           footer={
             <div className="flex flex-wrap items-center gap-2 w-full">
@@ -2007,7 +2007,7 @@ export default function RequisitionsTab({
               )}
               <a
                 href={`mailto:?subject=${encodeURIComponent(`Purchase Requisition ${selectedPr.prNumber}`)}&body=${encodeURIComponent(
-                  `Purchase Requisition ${selectedPr.prNumber}\nStatus: ${selectedPr.status}\nRequested by: ${selectedPr.requestedBy}\nTarget: ${selectedPr.site || "—"}\nRequired by: ${selectedPr.dateRequired ? new Date(selectedPr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" }) : "—"}\nItems:\n${(selectedPr.items || []).map((it: any) => `- ${it.description} × ${it.quantity} ${it.unit || ""}`).join("\n")}`
+                  `Purchase Requisition ${selectedPr.prNumber}\nStatus: ${selectedPr.status}\nRequested by: ${selectedPr.requestedBy}\nTarget: ${selectedPr.site || "—"}\nRequired by: ${selectedPr.dateRequired ? new Date(selectedPr.dateRequired).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" }) : "—"}\nItems:\n${(selectedPr.items || []).map((it: any) => `- ${it.description} × ${it.quantity} ${it.unit || ""}`).join("\n")}`
                 )}`}
                 className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
               >
@@ -2142,7 +2142,7 @@ export default function RequisitionsTab({
                       Required By:{" "}
                       <strong className="text-[#18181B] font-mono">
                         {selectedPr.dateRequired
-                          ? new Date(selectedPr.dateRequired).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })
+                          ? new Date(selectedPr.dateRequired).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })
                           : "—"}
                       </strong>
                     </div>

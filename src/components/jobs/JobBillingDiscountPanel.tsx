@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import { BadgePercent, Gift, Landmark, Check, X } from "lucide-react";
@@ -7,6 +6,7 @@ import { useRole } from "@/contexts/RoleContext";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
 import toast from "@/lib/toast";
+import DateField from "@/components/ui/DateField";
 
 /**
  * Job billing controls on the ERP job detail page:
@@ -279,11 +279,11 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
                 placeholder="Amount (PKR)"
                 className="h-8 px-2 rounded border border-zinc-300 bg-white"
               />
-              <DateInput
-                
+              <DateField
                 value={focPay.date}
                 onChange={(e) => setFocPay({ ...focPay, date: e.target.value })}
-                className="h-8 px-2 rounded border border-zinc-300 bg-white" />
+                className="h-8 px-2 rounded border border-zinc-300 bg-white"
+              />
               <select
                 value={focPay.method}
                 onChange={(e) => setFocPay({ ...focPay, method: e.target.value })}

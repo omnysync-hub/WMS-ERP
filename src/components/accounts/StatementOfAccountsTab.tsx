@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -23,6 +22,7 @@ import { formatCurrency, formatDate, formatDateTime, numberToWords } from "@/lib
 import { pktDateString } from "@/lib/pktTime";
 import { printDocument } from "@/lib/printUtils";
 import CompanyLetterhead from "@/components/company/CompanyLetterhead";
+import DateField from "@/components/ui/DateField";
 
 type PartyType = "customer" | "vendor" | "employee" | "care_of";
 type Aging = { current: number; days31To60: number; days61To90: number; days90Plus: number };
@@ -249,7 +249,7 @@ export default function StatementOfAccountsTab() {
           <label className="text-[10px] uppercase tracking-wider font-bold text-[#71717A] block mb-1.5">Cut-Off & Aging Date</label>
           <div className="flex items-center gap-2">
             <CalendarDays className="w-4 h-4 text-[#0D7A5F] shrink-0" />
-            <DateInput  value={asOfDate} onChange={(e) => setAsOfDate(e.target.value)} className="min-w-0 w-full text-xs font-semibold outline-none bg-transparent" />
+            <DateField value={asOfDate} onChange={(e) => setAsOfDate(e.target.value)} className="min-w-0 w-full text-xs font-semibold outline-none bg-transparent" />
           </div>
         </div>
       </div>
@@ -403,19 +403,19 @@ export default function StatementOfAccountsTab() {
                   </span>
                   <div className="flex items-center gap-1.5 bg-zinc-50 border border-zinc-200 px-2 py-1 rounded-lg">
                     <span className="text-[10px] font-mono text-zinc-500 uppercase">From</span>
-                    <DateInput
-                      
+                    <DateField
                       value={fromDate}
                       onChange={(e) => setFromDate(e.target.value)}
-                      className="text-xs font-medium bg-transparent outline-none text-zinc-800" />
+                      className="text-xs font-medium bg-transparent outline-none text-zinc-800"
+                    />
                   </div>
                   <div className="flex items-center gap-1.5 bg-zinc-50 border border-zinc-200 px-2 py-1 rounded-lg">
                     <span className="text-[10px] font-mono text-zinc-500 uppercase">To</span>
-                    <DateInput
-                      
+                    <DateField
                       value={toDate}
                       onChange={(e) => setToDate(e.target.value)}
-                      className="text-xs font-medium bg-transparent outline-none text-zinc-800" />
+                      className="text-xs font-medium bg-transparent outline-none text-zinc-800"
+                    />
                   </div>
                   {transactionTypes.length > 1 && (
                     <select

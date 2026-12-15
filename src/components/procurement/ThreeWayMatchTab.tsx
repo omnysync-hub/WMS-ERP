@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -36,6 +35,7 @@ import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
 import toast from "@/lib/toast";
 import { computeSupplierBillTotals } from "@/lib/procurement/billDiscount";
+import DateField from "@/components/ui/DateField";
 
 interface ThreeWayMatchTabProps {
   invoices: any[];
@@ -491,7 +491,7 @@ export default function ThreeWayMatchTab({
                     </td>
 
                     <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
-                      {new Date(inv.invoiceDate || inv.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                      {new Date(inv.invoiceDate || inv.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                     </td>
 
                     <td className="py-3 px-3 text-right font-mono font-bold text-[#18181B] text-sm">
@@ -719,7 +719,7 @@ export default function ThreeWayMatchTab({
                                     {g.grnNumber}
                                   </span>
                                   <span className="text-[10px] text-[#71717A]">
-                                    {g.items?.length || 0} item(s) • {new Date(g.receivedDate || g.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                                    {g.items?.length || 0} item(s) • {new Date(g.receivedDate || g.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                                   </span>
                                 </div>
                               </div>
@@ -740,23 +740,23 @@ export default function ThreeWayMatchTab({
                   <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                     Supplier Invoice Date *
                   </label>
-                  <DateInput
-                    
+                  <DateField
                     required
                     value={invoiceDate}
                     onChange={(e) => setInvoiceDate(e.target.value)}
-                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
+                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
+                  />
                 </div>
 
                 <div>
                   <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                     Payment Due Date
                   </label>
-                  <DateInput
-                    
+                  <DateField
                     value={dueDate}
                     onChange={(e) => setDueDate(e.target.value)}
-                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
+                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
+                  />
                 </div>
 
                 <div>

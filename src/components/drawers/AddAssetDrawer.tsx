@@ -1,11 +1,11 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import { Package, AlertCircle } from "lucide-react";
 import { pktDateString } from "@/lib/pktTime";
+import DateField from "@/components/ui/DateField";
 
 interface AddAssetDrawerProps {
   isOpen: boolean;
@@ -154,11 +154,11 @@ export default function AddAssetDrawer({
             <label className="block text-xs font-semibold text-[#18181B] mb-1">
               Purchase Date
             </label>
-            <DateInput
-              
+            <DateField
               value={purchaseDate}
               onChange={(e) => setPurchaseDate(e.target.value)}
-              className="w-full h-9 px-3 text-xs font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none" />
+              className="w-full h-9 px-3 text-xs font-mono bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-[#18181B] focus:bg-white focus:border-[#0D7A5F] focus:outline-none"
+            />
           </div>
         </div>
 

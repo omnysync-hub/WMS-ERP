@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
@@ -68,6 +67,7 @@ import {
   Edit2,
   Printer,
 } from "lucide-react";
+import DateField from "@/components/ui/DateField";
 
 // Expected customer collection for a hisaab-pending job, computed exactly as
 // handleOpenSettlement does: Σ (quantityActual ?? quantityPlanned) × unitRate,
@@ -3064,11 +3064,11 @@ export default function AccountsPage() {
               <option value="reversal">Reversal</option>
             </select>
             <label className="flex items-center gap-1 text-[#71717A]">From
-              <DateInput   value={journalFrom} onChange={(e) => { setJournalFrom(e.target.value); setJournalLimit(100); }}
+              <DateField value={journalFrom} onChange={(e) => { setJournalFrom(e.target.value); setJournalLimit(100); }}
                 className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED]" />
             </label>
             <label className="flex items-center gap-1 text-[#71717A]">To
-              <DateInput   value={journalTo} onChange={(e) => { setJournalTo(e.target.value); setJournalLimit(100); }}
+              <DateField value={journalTo} onChange={(e) => { setJournalTo(e.target.value); setJournalLimit(100); }}
                 className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED]" />
             </label>
             {(journalSearch || journalStatus || journalFrom || journalTo) && (
@@ -3590,12 +3590,12 @@ export default function AccountsPage() {
             {/* Period filter: refetches the drilldown with from/to (PKT days) */}
             <div className="flex flex-wrap items-center gap-2">
               <label className="flex items-center gap-1.5 text-[#71717A] font-semibold">From
-                <DateInput   value={ledgerFrom}
+                <DateField value={ledgerFrom}
                   onChange={(e) => setLedgerFrom(e.target.value)}
                   className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED] text-[#18181B]" />
               </label>
               <label className="flex items-center gap-1.5 text-[#71717A] font-semibold">To
-                <DateInput   value={ledgerTo}
+                <DateField value={ledgerTo}
                   onChange={(e) => setLedgerTo(e.target.value)}
                   className="bg-[#F4F4F5] px-2 py-1.5 rounded-lg border border-[#EDEDED] text-[#18181B]" />
               </label>
@@ -4402,13 +4402,12 @@ export default function AccountsPage() {
 
                 <div>
                   <label className="text-xs font-semibold text-[#71717A] block mb-1">Voucher Date (PKT)</label>
-                  <DateInput
-                    
-                    
+                  <DateField
                     value={manualDate}
                     onChange={(e) => setManualDate(e.target.value)}
                     className="w-full bg-white p-2.5 rounded-lg border border-[#D4D4D8] text-sm"
-                    required />
+                    required
+                  />
                 </div>
               </div>
               <p className="text-[11px] text-[#A1A1AA] -mt-2">

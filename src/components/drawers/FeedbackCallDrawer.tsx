@@ -1,10 +1,10 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { PhoneCall, Check, AlertTriangle, Clock } from "lucide-react";
 import JobDetailSection from "@/components/jobs/JobDetailSection";
+import DateField from "@/components/ui/DateField";
 
 interface FeedbackCallDrawerProps {
   isOpen: boolean;
@@ -231,12 +231,12 @@ export default function FeedbackCallDrawer({
             <label className="font-semibold text-[#1A1D1F] block mb-1">
               Follow-Up Callback Date *
             </label>
-            <DateInput
-              
+            <DateField
               required
               value={followUpDate}
               onChange={(e) => setFollowUpDate(e.target.value)}
-              className="w-full bg-[#F4F4F5] p-2 rounded-lg border border-[#E4E4E7] focus:bg-white focus:border-[#0D7A5F] focus:outline-none" />
+              className="w-full bg-[#F4F4F5] p-2 rounded-lg border border-[#E4E4E7] focus:bg-white focus:border-[#0D7A5F] focus:outline-none"
+            />
           </div>
         )}
       </form>

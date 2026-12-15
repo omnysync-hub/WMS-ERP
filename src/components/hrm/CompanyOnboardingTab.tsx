@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import MapboxAddressInput from "@/components/maps/MapboxAddressInput";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -25,6 +24,7 @@ import {
 import { cn } from "@/lib/utils";
 import { CompanyProfile, EMPTY_COMPANY_PROFILE, normalizeCompanyProfile } from "@/lib/companyProfile";
 import { invalidateCompanyProfile } from "@/hooks/useCompanyProfile";
+import DateField from "@/components/ui/DateField";
 
 interface LeaveTypeItem {
   id: string;
@@ -710,12 +710,12 @@ export default function CompanyOnboardingTab() {
                 </label>
                 <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
                   Date
-                  <DateInput
+                  <DateField
                     required
-                    
                     className={fieldClass}
                     value={holidayDate}
-                    onChange={(event) => setHolidayDate(event.target.value)} />
+                    onChange={(event) => setHolidayDate(event.target.value)}
+                  />
                 </label>
               </div>
 

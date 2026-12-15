@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -36,6 +35,7 @@ import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
 import CompanyLetterhead from "@/components/company/CompanyLetterhead";
 import toast from "@/lib/toast";
+import DateField from "@/components/ui/DateField";
 
 interface PurchaseOrdersTabProps {
   pos: any[];
@@ -608,7 +608,7 @@ export default function PurchaseOrdersTab({
                       </td>
 
                       <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
-                        {new Date(po.poDate || po.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                        {new Date(po.poDate || po.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                       </td>
 
                       <td className="py-3 px-3 font-mono text-[11px]">
@@ -622,7 +622,7 @@ export default function PurchaseOrdersTab({
                                 : "text-[#71717A]"
                             }
                           >
-                            {new Date(po.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                            {new Date(po.expectedDeliveryDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                           </span>
                         ) : (
                           <span className="text-[#A1A1AA]">—</span>
@@ -919,12 +919,12 @@ export default function PurchaseOrdersTab({
                   <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                     Expected Delivery Date *
                   </label>
-                  <DateInput
-                    
+                  <DateField
                     required
                     value={expectedDeliveryDate}
                     onChange={(e) => setExpectedDeliveryDate(e.target.value)}
-                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
+                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
+                  />
                 </div>
 
                 <div>
@@ -1227,7 +1227,7 @@ export default function PurchaseOrdersTab({
                     {printablePo.poNumber}
                   </div>
                   <div className="text-[10px] font-mono text-zinc-600 mt-1">
-                    Date: {new Date(printablePo.poDate || printablePo.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                    Date: {new Date(printablePo.poDate || printablePo.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                   </div>
                   <div className="text-[10px] font-mono text-zinc-600">
                     Type: <strong className="uppercase">{printablePo.poType}</strong>
@@ -1267,7 +1267,7 @@ export default function PurchaseOrdersTab({
                     <span className="font-semibold text-zinc-800">Expected Delivery:</span>{" "}
                     <span className="font-mono">
                       {printablePo.expectedDeliveryDate
-                        ? new Date(printablePo.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })
+                        ? new Date(printablePo.expectedDeliveryDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })
                         : "Immediate"}
                     </span>
                   </div>
@@ -1447,7 +1447,7 @@ export default function PurchaseOrdersTab({
                 <div>
                   <span className="block text-[10px] font-mono text-[#71717A]">Expected Delivery</span>
                   <span className="font-bold font-mono">
-                    {poToApprove.expectedDeliveryDate ? new Date(poToApprove.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" }) : "Immediate"}
+                    {poToApprove.expectedDeliveryDate ? new Date(poToApprove.expectedDeliveryDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" }) : "Immediate"}
                   </span>
                 </div>
                 <div>

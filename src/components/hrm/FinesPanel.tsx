@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useState, useCallback } from "react";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -8,6 +7,7 @@ import { formatCurrency } from "@/lib/utils";
 import { formatPktDate, pktDateString } from "@/lib/pktTime";
 import { notify } from "@/lib/notify";
 import { Plus, Trash2, AlertCircle, Loader2, Gavel } from "lucide-react";
+import DateField from "@/components/ui/DateField";
 
 /**
  * Staff fines (client ask 2026-12-10: "How to add fines").
@@ -149,11 +149,11 @@ export default function FinesPanel() {
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Fine date *</label>
-            <DateInput
-              
+            <DateField
               value={fineDate}
               onChange={(e) => setFineDate(e.target.value)}
-              className={`${inputCls} font-mono`} />
+              className={`${inputCls} font-mono`}
+            />
           </div>
           <div>
             <label className="block text-xs font-semibold text-[#18181B] mb-1">Reason *</label>

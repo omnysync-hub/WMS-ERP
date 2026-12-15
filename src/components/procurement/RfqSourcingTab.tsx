@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -27,6 +26,7 @@ import { formatCurrency, formatDateTime, cn } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
 import SideDrawer from "@/components/ui/SideDrawer";
 import SearchableSelect from "@/components/ui/SearchableSelect";
+import DateField from "@/components/ui/DateField";
 
 interface RfqSourcingTabProps {
   rfqs: any[];
@@ -446,7 +446,7 @@ export default function RfqSourcingTab({
                     </div>
                     <h4 className="text-xs font-bold text-[#18181B] mt-1">{rfq.title}</h4>
                     <div className="flex items-center gap-3 text-[11px] text-[#71717A] mt-0.5">
-                      <span>Bidding Due: {new Date(rfq.dueDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}</span>
+                      <span>Bidding Due: {new Date(rfq.dueDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}</span>
                       <span>•</span>
                       <span>{rfq.items?.length || 0} item(s)</span>
                       <span>•</span>
@@ -757,12 +757,12 @@ export default function RfqSourcingTab({
                   <label className="block text-[11px] font-mono text-[#71717A] mb-1">
                     Bidding Due Date *
                   </label>
-                  <DateInput
-                    
+                  <DateField
                     required
                     value={dueDate}
                     onChange={(e) => setDueDate(e.target.value)}
-                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none" />
+                    className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] focus:ring-1 focus:ring-[#0D7A5F] outline-none"
+                  />
                 </div>
               </div>
 

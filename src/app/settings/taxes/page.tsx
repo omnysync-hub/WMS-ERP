@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -17,6 +16,7 @@ import {
   type TaxRateConfig,
 } from "@/lib/tax/taxConfig";
 import { formatCurrency } from "@/lib/utils";
+import DateField from "@/components/ui/DateField";
 
 const field = "h-8 px-2 rounded-lg border border-[#D4D4D8] bg-white text-xs w-full";
 const newId = () => `tax-${Math.random().toString(36).slice(2, 9)}`;
@@ -261,7 +261,7 @@ export default function TaxSettingsPage() {
                         <option value="both">Both</option>
                       </select>
                     </td>
-                    <td className="pr-2 w-32"><DateInput className={field} disabled={disabled}  value={r.effectiveFrom || ""} onChange={(e) => updateRate(i, { effectiveFrom: e.target.value || null })} /></td>
+                    <td className="pr-2 w-32"><DateField className={field} disabled={disabled} value={r.effectiveFrom || ""} onChange={(e) => updateRate(i, { effectiveFrom: e.target.value || null })} /></td>
                     <td className="pr-2 min-w-[190px]">
                       <select className={field} disabled={disabled} value={r.accountRole || ""} onChange={(e) => updateRate(i, { accountRole: e.target.value as any })}>
                         {TAX_ACCOUNT_ROLES.map((x) => <option key={x.value} value={x.value}>{x.label}</option>)}

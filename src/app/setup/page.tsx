@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import MapboxAddressInput from "@/components/maps/MapboxAddressInput";
 import React, { useState, useEffect, useMemo } from "react";
@@ -30,6 +29,7 @@ import AccountMappingTab from "@/components/accounts/AccountMappingTab";
 import AccountingPoliciesStep from "@/components/setup/AccountingPoliciesStep";
 import TreasuryAndCareOfStep from "@/components/setup/TreasuryAndCareOfStep";
 import PartyOpeningBalancesStep from "@/components/setup/PartyOpeningBalancesStep";
+import DateField from "@/components/ui/DateField";
 
 type MappingCompleteness = {
   total: number;
@@ -794,11 +794,11 @@ export default function SetupWizardPage() {
               </div>
               <div className="flex items-center gap-2 text-xs">
                 <span className="font-semibold text-[#71717A]">Go-Live Date:</span>
-                <DateInput
-                  
+                <DateField
                   value={goLiveDate}
                   onChange={(e) => setGoLiveDate(e.target.value)}
-                  className="bg-[#F9FAFB] border border-[#D4D4D8] rounded-lg px-2.5 py-1.5 font-bold text-xs" />
+                  className="bg-[#F9FAFB] border border-[#D4D4D8] rounded-lg px-2.5 py-1.5 font-bold text-xs"
+                />
               </div>
             </div>
 

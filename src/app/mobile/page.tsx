@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import React, { useState, useEffect } from "react";
 import StatusBadge from "@/components/ui/StatusBadge";
@@ -52,6 +51,7 @@ import { realtimeSync } from "@/lib/realtimeSync";
 import { pktDateString } from "@/lib/pktTime";
 import { logActivity } from "@/lib/telemetry";
 import { parseJobRemarks } from "@/components/jobs/JobRemarksCard";
+import DateField from "@/components/ui/DateField";
 
 export default function MobileCompanionPage() {
   const [activeTab, setActiveTab] = useState<
@@ -4140,21 +4140,21 @@ export default function MobileCompanionPage() {
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="font-semibold text-zinc-800 text-xs block mb-1">Start Date *</label>
-                  <DateInput
-                    
+                  <DateField
                     required
                     value={mobileLeaveStart}
                     onChange={(e) => setMobileLeaveStart(e.target.value)}
-                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900" />
+                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900"
+                  />
                 </div>
                 <div>
                   <label className="font-semibold text-zinc-800 text-xs block mb-1">End Date *</label>
-                  <DateInput
-                    
+                  <DateField
                     required
                     value={mobileLeaveEnd}
                     onChange={(e) => setMobileLeaveEnd(e.target.value)}
-                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900" />
+                    className="w-full bg-zinc-50 p-2.5 rounded-xl border border-zinc-200 text-xs font-mono text-zinc-900"
+                  />
                 </div>
               </div>
 

@@ -1,5 +1,4 @@
 "use client";
-import DateInput from "@/components/ui/DateInput";
 
 import { notify } from "@/lib/notify";
 
@@ -36,6 +35,7 @@ import { printDocument } from "@/lib/printUtils";
 
 import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
+import DateField from "@/components/ui/DateField";
 
 interface GoodsReceiptTabProps {
   grns: any[];
@@ -495,7 +495,7 @@ export default function GoodsReceiptTab({
                             )}
                           </div>
                           <div className="text-[10px] text-[#A1A1AA] font-mono">
-                            {new Date(po.poDate || po.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })} •{" "}
+                            {new Date(po.poDate || po.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })} •{" "}
                             {items.length} line item(s)
                           </div>
                         </td>
@@ -517,7 +517,7 @@ export default function GoodsReceiptTab({
                           {po.expectedDeliveryDate ? (
                             <div>
                               <div className="text-[#18181B] font-medium">
-                                {new Date(po.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                                {new Date(po.expectedDeliveryDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                               </div>
                               {isOverdue ? (
                                 <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200">
@@ -657,7 +657,7 @@ export default function GoodsReceiptTab({
                           {grn.grnNumber}
                         </div>
                         <div className="text-[10px] text-[#A1A1AA] font-mono">
-                          {new Date(grn.receivedDate || grn.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                          {new Date(grn.receivedDate || grn.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                         </div>
                       </td>
 
@@ -848,12 +848,12 @@ export default function GoodsReceiptTab({
               <label className="block text-xs font-medium text-zinc-700 mb-1">
                 Receipt Date <span className="text-rose-500">*</span>
               </label>
-              <DateInput
-                
+              <DateField
                 required
                 value={receivedDate}
                 onChange={(e) => setReceivedDate(e.target.value)}
-                className="w-full bg-white border border-zinc-300 rounded-lg px-3 py-2 text-xs text-zinc-900 focus:border-[#0D7A5F] focus:ring-1 focus:ring-[#0D7A5F] outline-none shadow-2xs transition" />
+                className="w-full bg-white border border-zinc-300 rounded-lg px-3 py-2 text-xs text-zinc-900 focus:border-[#0D7A5F] focus:ring-1 focus:ring-[#0D7A5F] outline-none shadow-2xs transition"
+              />
             </div>
 
             <div>
@@ -1022,7 +1022,7 @@ export default function GoodsReceiptTab({
               <div>
                 <span className="block text-[10px] font-mono text-[#71717A]">Received Date</span>
                 <span className="font-semibold text-[#18181B]">
-                  {new Date(viewingGrn.receivedDate || viewingGrn.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                  {new Date(viewingGrn.receivedDate || viewingGrn.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                 </span>
               </div>
               <div>
@@ -1195,7 +1195,7 @@ export default function GoodsReceiptTab({
                     PO Date & Type
                   </span>
                   <span className="font-semibold text-[#18181B] block mt-0.5">
-                    {new Date(po.poDate || po.createdAt).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                    {new Date(po.poDate || po.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                   </span>
                   <span className="text-[10px] font-mono text-[#71717A] uppercase">
                     {po.poType || "Standard"}
@@ -1209,7 +1209,7 @@ export default function GoodsReceiptTab({
                   {po.expectedDeliveryDate ? (
                     <div>
                       <span className="font-semibold text-[#18181B] block mt-0.5">
-                        {new Date(po.expectedDeliveryDate).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                        {new Date(po.expectedDeliveryDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                       </span>
                       {isOverdue ? (
                         <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-600">
@@ -1433,7 +1433,7 @@ export default function GoodsReceiptTab({
                               <td className="py-2 px-3 text-zinc-600">
                                 {new Date(
                                   g.receivedDate || g.createdAt
-                                ).toLocaleDateString(undefined, { timeZone: "Asia/Karachi" })}
+                                ).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
                               </td>
                               <td className="py-2 px-3 text-zinc-800">{g.receivedBy}</td>
                               <td className="py-2 px-3 font-mono text-zinc-600">
