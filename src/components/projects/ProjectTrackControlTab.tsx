@@ -655,14 +655,14 @@ export default function ProjectTrackControlTab({
                     <div className="flex gap-2 shrink-0">
                       <button type="button" disabled={busy !== null} className={btnPrimary}
                         onClick={() => post("overrun_issue_decide",
-                          { issueId: issue.id, overrunIssueId: issue.id, decision: "approved", approve: true },
+                          { issueId: issue.id, overrunIssueId: issue.id, decision: "approve", approve: true },
                           "Overrun approved — work can proceed.")}>
                         <CheckCircle2 className="w-3.5 h-3.5" /> Approve to proceed
                       </button>
                       <button type="button" disabled={busy !== null}
                         className="h-8 px-2.5 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-xs font-semibold text-red-700 inline-flex items-center gap-1.5 transition disabled:opacity-50"
                         onClick={() => post("overrun_issue_decide",
-                          { issueId: issue.id, overrunIssueId: issue.id, decision: "rejected", approve: false },
+                          { issueId: issue.id, overrunIssueId: issue.id, decision: "reject", approve: false },
                           "Overrun rejected.")}>
                         <XCircle className="w-3.5 h-3.5" /> Reject
                       </button>
