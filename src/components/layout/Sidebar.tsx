@@ -51,9 +51,13 @@ import {
   Percent,
   Fingerprint,
   Phone,
+  GitBranch,
+  ListTodo,
+  CheckCircle2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
+import { PROJECT_SECTIONS } from "@/components/projects/projectSections";
 
 interface SidebarProps {
   onOpenMobileSim?: () => void;
@@ -79,6 +83,7 @@ export default function Sidebar({
   const isProcurementActive = pathname.startsWith("/procurement");
   const isHrmActive = pathname.startsWith("/hrm");
   const isSettingsActive = pathname.startsWith("/settings");
+  const isProjectsActive = pathname === "/projects" || pathname.startsWith("/projects/");
 
   // Single open menu state for strict accordion behavior (opening one collapses others)
   const [openMenu, setOpenMenu] = useState<string | null>(() => {
@@ -87,6 +92,7 @@ export default function Sidebar({
     if (isAccountsActive) return "accounts";
     if (isProcurementActive) return "procurement";
     if (isJobsActive) return "jobs";
+    if (isProjectsActive) return "projects";
     if (isDashboardsActive && activeRole === "admin") return "dashboards";
     return null;
   });
@@ -180,12 +186,14 @@ export default function Sidebar({
       setOpenMenu("procurement");
     } else if (isHrmActive) {
       setOpenMenu("hrm");
+    } else if (isProjectsActive) {
+      setOpenMenu("projects");
     } else if (isJobsActive) {
       setOpenMenu("jobs");
     } else if (isDashboardsActive && isAdmin) {
       setOpenMenu("dashboards");
     }
-  }, [pathname, isJobsActive, isDashboardsActive, isProcurementActive, isHrmActive, isAccountsActive, isSettingsActive, isAdmin, isHr]);
+  }, [pathname, isJobsActive, isDashboardsActive, isProcurementActive, isHrmActive, isAccountsActive, isSettingsActive, isProjectsActive, isAdmin, isHr]);
 
   const toggleMenu = (menuId: string) => {
     setOpenMenu((prev) => (prev === menuId ? null : menuId));
@@ -197,6 +205,7 @@ export default function Sidebar({
   const isProcurementOpen = openMenu === "procurement";
   const isHrmOpen = openMenu === "hrm";
   const isSettingsOpen = openMenu === "settings";
+  const isProjectsOpen = openMenu === "projects";
 
   useEffect(() => {
     try {
@@ -427,6 +436,22 @@ export default function Sidebar({
         if (item.perm) return item.perm.split("|").some((p: string) => hasPermission(p));
         return item.roles.includes(activeRole);
       });
+
+  // Projects & BOQ accordion sub-items — one page per section, grouped.
+  // Same permission gate as before (projects.view via operationsItems).
+  const projectSectionIcons: Record<string, any> = {
+    overview: FolderKanban, flow: GitBranch, boq: Layers,
+    "boq-revisions": FileText, variations: ArrowLeftRight, timeline: Calendar,
+    tasks: ListTodo, "daily-progress": TrendingUp, "material-requests": ShoppingCart,
+    "petty-cash": Wallet, expenses: Receipt, billing: CreditCard,
+    team: Users, documents: FileText, "track-control": ShieldAlert,
+    "cost-analysis": BarChart3, "completion-audit": CheckCircle2,
+  };
+  const projectSubItems = PROJECT_SECTIONS.map((sec) => ({
+    ...sec,
+    href: sec.slug === "overview" ? "/projects" : `/projects/${sec.slug}`,
+    icon: projectSectionIcons[sec.slug] || FolderKanban,
+  }));
 
   const preAccountsOperations = operationsItems.filter((item) =>
     ["/customers", "/projects", "/pos"].includes(item.href)
@@ -782,6 +807,92 @@ export default function Sidebar({
           )}
 
           {preAccountsOperations.map((item) => {
+            if (item.href === "/projects") {
+              const isPrimary = isModulePrimary(item.label);
+              let lastGroup = "";
+              return (
+                <div key={item.href}>
+                  <div
+                    onClick={() => {
+                      if (isCollapsed) {
+                        window.location.href = "/projects";
+                      } else {
+                        toggleMenu("projects");
+                      }
+                    }}
+                    title={isCollapsed ? "Projects & BOQ" : undefined}
+                    className={cn(
+                      "flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer group select-none",
+                      isProjectsActive
+                        ? "bg-[#27272A] text-white"
+                        : "text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-[#27272A]/40"
+                    )}
+                  >
+                    <div className="flex items-center gap-3">
+                      <FolderKanban
+                        className={cn(
+                          "w-4 h-4 shrink-0 transition",
+                          isProjectsActive ? "text-[#0D7A5F]" : "text-[#A1A1AA] group-hover:text-white"
+                        )}
+                      />
+                      {!isCollapsed && (
+                        <div className="flex items-center gap-2">
+                          <span>Projects &amp; BOQ</span>
+                          {isPrimary && activeRole !== "admin" && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {!isCollapsed && (
+                      <ChevronDown
+                        className={cn(
+                          "w-3.5 h-3.5 text-zinc-400 transition-transform duration-200",
+                          isProjectsOpen ? "rotate-0" : "-rotate-90"
+                        )}
+                      />
+                    )}
+                  </div>
+                  {isProjectsOpen && !isCollapsed && (
+                    <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
+                      {projectSubItems.map((sub) => {
+                        const SubIcon = sub.icon;
+                        const isSubActive =
+                          sub.slug === "overview" ? pathname === "/projects" : pathname === sub.href;
+                        const showGroup = sub.group !== lastGroup && sub.slug !== "overview";
+                        lastGroup = sub.group;
+                        return (
+                          <React.Fragment key={sub.slug}>
+                            {showGroup && (
+                              <div className="px-2.5 pt-2 pb-0.5 text-[9px] font-bold uppercase tracking-widest text-zinc-500">
+                                {sub.group}
+                              </div>
+                            )}
+                            <Link
+                              href={sub.href}
+                              className={cn(
+                                "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group w-full",
+                                isSubActive
+                                  ? "bg-[#27272A] text-emerald-400 font-bold"
+                                  : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+                              )}
+                            >
+                              <SubIcon
+                                className={cn(
+                                  "w-3.5 h-3.5 shrink-0 transition",
+                                  isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
+                                )}
+                              />
+                              <span className="truncate flex-1">{sub.label}</span>
+                            </Link>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            }
             const Icon = item.icon;
             const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
             const isPrimary = isModulePrimary(item.label);
