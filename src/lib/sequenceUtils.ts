@@ -116,7 +116,8 @@ async function generateCodeMultiSource(
   prefix: string,
   sources: { model: string; field: string }[],
   db: Db,
-  forDate: Date = new Date()
+  forDate: Date = new Date(),
+  persistent = false
 ): Promise<string> {
   const year = pktParts(forDate).year; // PKT calendar year of the voucher
   const yearPrefix = `${prefix}-${year}-`;
@@ -135,6 +136,32 @@ async function generateCodeMultiSource(
       if (m) seq = Math.max(seq, parseInt(m[1], 10) + 1);
     }
   }
+  if (persistent) {
+    // Deep-audit 2026-12-16 accounts D9: max(existing)+1 reissues a
+    // voucher number after the highest voucher is purged/restored away.
+    // A persistent counter (DocumentSequence) only moves forward: the
+    // next number is max(scanned max, counter) + 1, and the counter is
+    // advanced inside the same transaction (advisory lock above
+    // serialises concurrent issuers of this prefix). A rolled-back
+    // transaction also rolls the counter back, so a failed posting does
+    // not burn a number.
+    const key = `${prefix}-${year}`;
+    const rows: any[] = await (db as any).$queryRawUnsafe(
+      `SELECT "lastValue" FROM "DocumentSequence" WHERE "key" = $1`,
+      key
+    );
+    const stored = rows.length ? Number(rows[0].lastValue) || 0 : 0;
+    seq = Math.max(seq, stored + 1);
+    await (db as any).$executeRawUnsafe(
+      `INSERT INTO "DocumentSequence" ("id", "key", "lastValue", "updatedAt")
+       VALUES (gen_random_uuid()::text, $1, $2, CURRENT_TIMESTAMP)
+       ON CONFLICT ("key") DO UPDATE
+         SET "lastValue" = GREATEST("DocumentSequence"."lastValue", EXCLUDED."lastValue"),
+             "updatedAt" = CURRENT_TIMESTAMP`,
+      key,
+      seq
+    );
+  }
   return `${yearPrefix}${String(seq).padStart(4, "0")}`;
 }
 
@@ -148,7 +175,8 @@ export async function generateSupplierPaymentNumberMulti(db: Db, forDate: Date =
       { model: "journalEntry", field: "voucherNumber" },
     ],
     db,
-    forDate
+    forDate,
+    true
   );
 }
 
@@ -161,7 +189,7 @@ export async function generateVoucherNumber(
   forDate: Date = new Date()
 ): Promise<string> {
   if (prefix === "SPAY") return generateSupplierPaymentNumberMulti(db, forDate);
-  return generateCodeMultiSource(prefix, [{ model: "journalEntry", field: "voucherNumber" }], db, forDate);
+  return generateCodeMultiSource(prefix, [{ model: "journalEntry", field: "voucherNumber" }], db, forDate, true);
 }
 
 /** Customer receipt document number (REC-YYYY-NNNN), replacing REC-<epoch>. */
@@ -170,6 +198,7 @@ export async function generateCustomerReceiptNumber(db: Db, forDate: Date = new 
     "REC",
     [{ model: "customerLedgerEntry", field: "documentNumber" }],
     db,
-    forDate
+    forDate,
+    true
   );
 }

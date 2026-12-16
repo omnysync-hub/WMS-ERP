@@ -57,17 +57,15 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
-import { PROJECT_SECTIONS } from "@/components/projects/projectSections";
+import { PROJECT_SECTIONS, canSeeProjectSection } from "@/components/projects/projectSections";
 import { POS_SECTIONS } from "@/components/pos/posSections";
 
 interface SidebarProps {
-  onOpenMobileSim?: () => void;
   isCollapsed?: boolean;
   onToggleCollapse?: () => void;
 }
 
 export default function Sidebar({
-  onOpenMobileSim,
   isCollapsed: controlledCollapsed,
   onToggleCollapse,
 }: SidebarProps) {
@@ -452,7 +450,7 @@ export default function Sidebar({
     team: Users, documents: FileText, "track-control": ShieldAlert,
     "cost-analysis": BarChart3, "completion-audit": CheckCircle2,
   };
-  const projectSubItems = PROJECT_SECTIONS.map((sec) => ({
+  const projectSubItems = PROJECT_SECTIONS.filter((sec) => canSeeProjectSection(sec, hasPermission)).map((sec) => ({
     ...sec,
     href: sec.slug === "overview" ? "/projects" : `/projects/${sec.slug}`,
     icon: projectSectionIcons[sec.slug] || FolderKanban,
@@ -480,7 +478,7 @@ export default function Sidebar({
   ];
 
   const preAccountsOperations = operationsItems.filter((item) =>
-    ["/customers", "/projects", "/pos"].includes(item.href)
+    ["/customers", "/projects", "/pos", "/accounts/tax-report"].includes(item.href)
   );
 
   const inventoryOperations = operationsItems.filter((item) =>
@@ -605,7 +603,7 @@ export default function Sidebar({
       aria-label="Primary Navigation"
       className={cn(
         "bg-[#18181B] text-[#E4E4E7] h-full flex flex-col justify-between select-none shrink-0 transition-all duration-300",
-        isCollapsed ? "w-18" : "w-60"
+        isCollapsed ? "w-18" : "w-64"
       )}
     >
       {/* Brand Header & Active Role Indicator */}
@@ -720,7 +718,7 @@ export default function Sidebar({
                             isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                           )}
                         />
-                        <span className="truncate">{sub.label}</span>
+                        <span className="truncate" title={sub.label}>{sub.label}</span>
                       </Link>
                     );
                   })}
@@ -818,7 +816,7 @@ export default function Sidebar({
                             isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                           )}
                         />
-                        <span className="truncate flex-1">{sub.label}</span>
+                        <span className="truncate flex-1" title={sub.label}>{sub.label}</span>
                         {sub.href === "/jobs/verification" && verificationPendingCount > 0 && (
                           <span className="ml-auto text-[10px] font-bold font-mono bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded-full border border-emerald-500/30">
                             {verificationPendingCount}
@@ -838,7 +836,9 @@ export default function Sidebar({
               let lastGroup = "";
               return (
                 <div key={item.href}>
-                  <div
+                  <button
+                    type="button"
+                    aria-expanded={isProjectsOpen}
                     onClick={() => {
                       if (isCollapsed) {
                         window.location.href = "/projects";
@@ -848,7 +848,7 @@ export default function Sidebar({
                     }}
                     title={isCollapsed ? "Projects & BOQ" : undefined}
                     className={cn(
-                      "flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer group select-none",
+                      "flex w-full text-left items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer group select-none",
                       isProjectsActive
                         ? "bg-[#27272A] text-white"
                         : "text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-[#27272A]/40"
@@ -878,7 +878,7 @@ export default function Sidebar({
                         )}
                       />
                     )}
-                  </div>
+                  </button>
                   {isProjectsOpen && !isCollapsed && (
                     <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
                       {projectSubItems.map((sub) => {
@@ -909,7 +909,7 @@ export default function Sidebar({
                                   isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                                 )}
                               />
-                              <span className="truncate flex-1">{sub.label}</span>
+                              <span className="truncate flex-1" title={sub.label}>{sub.label}</span>
                             </Link>
                           </React.Fragment>
                         );
@@ -998,7 +998,7 @@ export default function Sidebar({
                                   isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                                 )}
                               />
-                              <span className="truncate flex-1">{sub.label}</span>
+                              <span className="truncate flex-1" title={sub.label}>{sub.label}</span>
                             </Link>
                           </React.Fragment>
                         );
@@ -1032,7 +1032,7 @@ export default function Sidebar({
                 />
                 {!isCollapsed && (
                   <div className="flex items-center justify-between flex-1 overflow-hidden">
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate" title={item.label}>{item.label}</span>
                     {isPrimary && activeRole !== "admin" && (
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
                     )}
@@ -1124,7 +1124,7 @@ export default function Sidebar({
                             isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                           )}
                         />
-                        <span className="truncate">{sub.label}</span>
+                        <span className="truncate" title={sub.label}>{sub.label}</span>
                       </Link>
                     );
                   })}
@@ -1227,7 +1227,7 @@ export default function Sidebar({
                               isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                             )}
                           />
-                          <span className="truncate">{sub.label}</span>
+                          <span className="truncate" title={sub.label}>{sub.label}</span>
                         </div>
                         {badge !== undefined && badge > 0 && (
                           <span
@@ -1274,7 +1274,7 @@ export default function Sidebar({
                 />
                 {!isCollapsed && (
                   <div className="flex items-center justify-between flex-1 overflow-hidden">
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate" title={item.label}>{item.label}</span>
                     {isPrimary && activeRole !== "admin" && (
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
                     )}
@@ -1349,7 +1349,7 @@ export default function Sidebar({
                             isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                           )}
                         />
-                        <span className="truncate">{sub.label}</span>
+                        <span className="truncate" title={sub.label}>{sub.label}</span>
                       </Link>
                     );
                   })}
@@ -1383,7 +1383,7 @@ export default function Sidebar({
                 />
                 {!isCollapsed && (
                   <div className="flex items-center justify-between flex-1 overflow-hidden">
-                    <span className="truncate">{item.label}</span>
+                    <span className="truncate" title={item.label}>{item.label}</span>
                     {isPrimary && activeRole !== "admin" && (
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
                     )}
@@ -1456,7 +1456,7 @@ export default function Sidebar({
                             isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
                           )}
                         />
-                        <span className="truncate">{sub.label}</span>
+                        <span className="truncate" title={sub.label}>{sub.label}</span>
                       </Link>
                     );
                   })}

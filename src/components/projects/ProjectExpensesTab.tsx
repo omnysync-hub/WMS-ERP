@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Wallet, Plus, ArrowDownCircle, ArrowUpCircle, Scale, CheckCircle2 } from "lucide-react";
+import { Wallet, Plus, Scale, CheckCircle2 } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 
@@ -67,10 +67,9 @@ export default function ProjectExpensesTab({
   onRefresh,
   showToast,
 }: ProjectExpensesTabProps) {
-  const { hasPermission } = useRole();
+  const { hasPermission, activeRole } = useRole();
   const canExpense = hasPermission("projects.expenses");
-  const canPetty = hasPermission("projects.petty_cash");
-  const canHisaab = hasPermission("projects.hisaab");
+  const canHisaab = hasPermission("projects.hisaab") && activeRole !== "cashier";
 
   const [busy, setBusy] = useState(false);
   const [hisaab, setHisaab] = useState<Record<string, any> | null>(null);
@@ -83,9 +82,6 @@ export default function ProjectExpensesTab({
   const [expNotes, setExpNotes] = useState("");
 
   // Petty cash form
-  const [pettyTitle, setPettyTitle] = useState("");
-  const [pettyAmount, setPettyAmount] = useState("");
-  const [pettyNotes, setPettyNotes] = useState("");
 
   const computedExpensesTotal = useMemo(
     () =>
@@ -174,27 +170,6 @@ export default function ProjectExpensesTab({
       setExpAmount("");
       setExpCategory("");
       setExpNotes("");
-    }
-  };
-
-  const handlePetty = async (action: "petty_topup" | "petty_spend") => {
-    if (!(Number(pettyAmount) > 0)) {
-      showToast("Enter a positive petty cash amount.", "error");
-      return;
-    }
-    const ok = await postAction(
-      action,
-      {
-        title: pettyTitle.trim() || (action === "petty_topup" ? "Petty cash top-up" : "Petty cash spend"),
-        amount: Number(pettyAmount),
-        notes: pettyNotes.trim() || undefined,
-      },
-      action === "petty_topup" ? "Petty cash topped up." : "Petty cash spend recorded."
-    );
-    if (ok) {
-      setPettyTitle("");
-      setPettyAmount("");
-      setPettyNotes("");
     }
   };
 
@@ -331,33 +306,14 @@ export default function ProjectExpensesTab({
               </p>
             )}
 
-            {/* Petty cash */}
-            {canPetty ? (
-              <div>
-                <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
-                  Petty Cash
-                </h4>
-                <div className="space-y-2">
-                  <input value={pettyTitle} onChange={(e) => setPettyTitle(e.target.value)} placeholder="Title (optional)" className={inputCls} />
-                  <div className="grid grid-cols-2 gap-2">
-                    <input type="number" min="0" value={pettyAmount} onChange={(e) => setPettyAmount(e.target.value)} placeholder="Amount" className={inputCls} />
-                    <input value={pettyNotes} onChange={(e) => setPettyNotes(e.target.value)} placeholder="Notes (optional)" className={inputCls} />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" onClick={() => handlePetty("petty_topup")} disabled={busy} className={btnPrimary}>
-                      <ArrowDownCircle className="w-3.5 h-3.5" /> Top Up
-                    </button>
-                    <button type="button" onClick={() => handlePetty("petty_spend")} disabled={busy} className={btnGhost}>
-                      <ArrowUpCircle className="w-3.5 h-3.5" /> Spend
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <p className="text-[11px] text-[#A1A1AA] italic">
-                You need the &quot;Manage Project Petty Cash&quot; permission for petty cash entries.
+            <div>
+              <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">Petty Cash</h4>
+              <p className="text-[11px] text-[#71717A]">
+                Petty cash is managed in <strong>Petty Cash Daily</strong> (issue day, entries with receipts,
+                close, PM approval, accounts clearing). Legacy top-up/spend here is disabled so the
+                hisaab always ties to petty days.
               </p>
-            )}
+            </div>
           </div>
         </div>
       </div>
@@ -400,7 +356,7 @@ export default function ProjectExpensesTab({
           {settled && (
             <p className="text-[11px] text-emerald-700 font-semibold mt-3 flex items-center gap-1.5">
               <CheckCircle2 className="w-3.5 h-3.5" /> This project&apos;s hisaab has been settled
-              with the cashier / accountant.
+              with accounts.
             </p>
           )}
         </div>

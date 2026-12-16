@@ -177,17 +177,15 @@ export default function DetailedAttendanceSheet() {
   }, [fetchSheet]);
 
   // Date stepper handlers
-  const handlePrevDay = () => {
-    const cur = new Date(selectedDate);
-    cur.setDate(cur.getDate() - 1);
-    setSelectedDate(cur.toISOString().split("T")[0]);
+  // Calendar-day stepping on the YYYY-MM-DD parts (UTC arithmetic only as a
+  // calculator) — viewer timezone must never shift the sheet's day.
+  const stepDay = (delta: number) => {
+    const [y, m, d] = selectedDate.split("-").map(Number);
+    if (!y || !m || !d) return;
+    setSelectedDate(new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10));
   };
-
-  const handleNextDay = () => {
-    const cur = new Date(selectedDate);
-    cur.setDate(cur.getDate() + 1);
-    setSelectedDate(cur.toISOString().split("T")[0]);
-  };
+  const handlePrevDay = () => stepDay(-1);
+  const handleNextDay = () => stepDay(1);
 
   const handleToday = () => {
     setSelectedDate(getTodayStr());

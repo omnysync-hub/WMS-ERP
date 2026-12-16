@@ -39,8 +39,9 @@ import { playAlertCue, speakAlert } from "@/lib/soundAlerts";
 const SEEN_KEY = "wms_seen_alert_ids";
 const MAX_SEEN = 500;
 const POLL_MS = 25_000;
-/** Alert toasts stay until dismissed (10 minutes is the viewport's cap behaviour). */
-const ALERT_TOAST_MS = 10 * 60_000;
+/** Alert toasts auto-expire: persistent ones covered modal action buttons
+ * (click audit D1). The queue/badge remains the durable signal. */
+const ALERT_TOAST_MS = 12_000;
 const MAX_INDIVIDUAL_TOASTS = 3;
 
 const DISCOUNT_QUEUE_LINK = "/accounts?tab=discounts";

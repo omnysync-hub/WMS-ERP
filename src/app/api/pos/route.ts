@@ -13,6 +13,8 @@ import { canSeeCosts } from "@/lib/auth/exposure";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { pktDateString } from "@/lib/pktTime";
+import { loadPosSettings } from "@/lib/pos/posFlow";
+import { actorHasPermission } from "@/lib/auth/erpActor";
 
 export async function GET(req: NextRequest) {
   try {
@@ -79,6 +81,7 @@ export async function GET(req: NextRequest) {
         take: 30,
       });
 
+      const canSeeSales = ["pos.sale", "pos.reports", "pos.recoveries", "pos.refund", "pos.approve"].some((x) => actorHasPermission(gate.actor, x));
       return NextResponse.json({
         success: true,
         // Cost masking (QA 2026-12-14): POS holders without a costs
@@ -89,11 +92,14 @@ export async function GET(req: NextRequest) {
           : productsWithLedgerStock.map((p) => ({ ...p, costPrice: null })),
         customers,
         activeSession,
-        recentSales,
+        recentSales: canSeeSales ? recentSales : [],
       });
     }
 
     if (action === "sales_history") {
+      if (!["pos.sale", "pos.reports", "pos.recoveries", "pos.refund", "pos.approve"].some((x) => actorHasPermission(gate.actor, x))) {
+        return NextResponse.json({ error: "Forbidden: sales history needs a POS sales/reports permission" }, { status: 403 });
+      }
       const page = parseInt(searchParams.get("page") || "1", 10);
       const limit = parseInt(searchParams.get("limit") || "50", 10);
       const query = searchParams.get("q") || "";
@@ -218,7 +224,7 @@ async function postPos(req: NextRequest) {
         // forDirectSale decides which stock account the COGS credit hits
         // (1210 direct-sale vs 1200 materials) — omitting it credited the
         // wrong account for every direct-sale product.
-        select: { id: true, name: true, unitPrice: true, costPrice: true, forDirectSale: true, minPrice: true } as any,
+        select: { id: true, name: true, unitPrice: true, costPrice: true, forDirectSale: true, minPrice: true, isSerialized: true } as any,
       });
       if (products.length !== normalizedQuantities.size) {
         return NextResponse.json({ error: "One or more cart products no longer exist" }, { status: 400 });
@@ -242,11 +248,8 @@ async function postPos(req: NextRequest) {
         if (!(item.unitPrice > 0)) {
           return NextResponse.json({ error: `"${prod?.name}" has no selling price (PKR 0 items cannot be sold). Set it in AC Hub Price List.` }, { status: 409 });
         }
-        if (prod?.minPrice > 0 && item.unitPrice < prod.minPrice) {
-          const { actorHasPermission } = await import("@/lib/auth/erpActor");
-          if (!actorHasPermission(gate.actor, "pos.approve")) {
-            return NextResponse.json({ error: `"${prod.name}" is below its minimum price PKR ${prod.minPrice} — Manager approval required.` }, { status: 409 });
-          }
+        if (prod?.isSerialized) {
+          return NextResponse.json({ error: `"${prod.name}" is a serialized unit — sell it through the AC Hub POS Flow so indoor/outdoor serials are assigned.` }, { status: 409 });
         }
       }
       let calculatedSubtotal = 0;
@@ -335,6 +338,37 @@ async function postPos(req: NextRequest) {
           });
         }
       }
+      // Legacy checkout gates (audit C3): same discount/below-min/reserved
+      // rules as the AC Hub. Discount above the salesman limit, or a net
+      // price below minimum, needs a Manager (pos.approve) at the counter.
+      const posSettings = await loadPosSettings();
+      const discountPercent = calculatedSubtotal > 0 ? Math.round((numDiscount / calculatedSubtotal) * 10000) / 100 : 0;
+      const isManager = actorHasPermission(gate.actor, "pos.approve");
+      if (discountPercent > posSettings.salesmanDiscountLimitPercent && !isManager) {
+        return NextResponse.json({ error: `Discount ${discountPercent}% is above the salesman limit ${posSettings.salesmanDiscountLimitPercent}% — Manager approval required (sell via AC Hub with a bound approval).` }, { status: 409 });
+      }
+      if (discountPercent > posSettings.managerDiscountLimitPercent) {
+        return NextResponse.json({ error: `Discount ${discountPercent}% is above the manager limit ${posSettings.managerDiscountLimitPercent}% — raise it as an AC Hub quotation for approval.` }, { status: 409 });
+      }
+      for (const item of normalizedItems) {
+        const prod: any = productById.get(item.productId);
+        const netUnit = item.unitPrice - item.discountAmount / item.quantity;
+        if (prod?.minPrice > 0 && netUnit < prod.minPrice - 0.001 && !isManager) {
+          return NextResponse.json({ error: `"${prod.name}" net price PKR ${Math.round(netUnit * 100) / 100} is below its minimum price PKR ${prod.minPrice} — Manager approval required.` }, { status: 409 });
+        }
+        // Reserved booking stock is not counter stock (audit D5).
+        const reservedItems = await (prisma as any).posBookingItem.findMany({
+          where: { productId: item.productId, booking: { status: { in: ["reserved", "partially_sold"] } } },
+          select: { reservedQty: true, soldQty: true },
+        });
+        const reserved = reservedItems.reduce((sum: number, i: any) => sum + Math.max(0, i.reservedQty - i.soldQty), 0);
+        if (reserved > 0) {
+          const bal = await InventoryService.ledgerBalance(prisma, item.productId);
+          if (bal - reserved < item.quantity - 1e-9) {
+            return NextResponse.json({ error: `Only ${Math.round((bal - reserved) * 100) / 100} of "${prod?.name}" is available at the counter (${reserved} reserved for bookings).` }, { status: 409 });
+          }
+        }
+      }
       // Tax is worked out here from Settings > Taxes (the client's figure is only a preview).
       const { rates: taxRates, policy: taxPolicy } = await TaxSettingsService.load();
       const posRate = taxPolicy.pos.rateCode
@@ -387,13 +421,13 @@ async function postPos(req: NextRequest) {
       }
 
       // Credit sales put the amount on a customer's account, so the customer must exist in the master.
-      let creditCustomer: { id: string; name: string } | null = null;
+      let creditCustomer: any = null;
       if (paymentMethod === "credit") {
         const phone = typeof customerPhone === "string" ? customerPhone.trim() : "";
         if (body.customerId) {
-          creditCustomer = await prisma.customer.findUnique({ where: { id: String(body.customerId) }, select: { id: true, name: true } });
+          creditCustomer = await prisma.customer.findUnique({ where: { id: String(body.customerId) } });
         } else if (phone) {
-          creditCustomer = await prisma.customer.findFirst({ where: { phone }, select: { id: true, name: true } });
+          creditCustomer = await prisma.customer.findFirst({ where: { phone } });
         }
         if (!creditCustomer) {
           return NextResponse.json(
@@ -401,6 +435,23 @@ async function postPos(req: NextRequest) {
             { status: 400 }
           );
         }
+        // Credit-limit / overdue gates, same as AC Hub (audit C3).
+        const outstanding = await (prisma as any).posSale.aggregate({ where: { customerId: creditCustomer.id, balanceDue: { gt: 0 }, status: "completed" }, _sum: { balanceDue: true } });
+        const exposure = Math.round(((outstanding._sum.balanceDue || 0) + computedTotal) * 100) / 100;
+        const creditOk = creditCustomer.creditApproved && creditCustomer.creditLimit > 0 && exposure <= creditCustomer.creditLimit + 0.01;
+        const overdue = posSettings.blockOverdueCredit
+          ? await (prisma as any).posSale.count({ where: { customerId: creditCustomer.id, balanceDue: { gt: 0 }, status: "completed", dueDate: { lt: new Date(Date.now() - posSettings.overdueBlockDays * 86400000) } } })
+          : 0;
+        if ((!creditOk || overdue > 0) && !isManager) {
+          return NextResponse.json(
+            { error: !creditCustomer.creditApproved ? "Customer is not an approved credit customer — Manager approval required." : overdue > 0 ? "Customer has overdue credit invoices — blocked until paid or Manager approves." : `Credit exposure PKR ${exposure} exceeds limit PKR ${creditCustomer.creditLimit} — Manager approval required.` },
+            { status: 409 }
+          );
+        }
+      }
+      if (paymentMethod !== "credit" && body.customerId) {
+        const exists = await prisma.customer.findUnique({ where: { id: String(body.customerId) }, select: { id: true } });
+        if (!exists) return NextResponse.json({ error: "Customer not found" }, { status: 404 });
       }
       let taxAccount: { id: string } | null = null;
       if (numTax > 0) {
@@ -493,9 +544,19 @@ async function postPos(req: NextRequest) {
                 : 0,
             changeGiven: paymentMethod === "cash" ? Math.max(0, (Number(amountTendered) || computedTotal) - computedTotal) : 0,
             paymentMethod,
-            customerName: typeof customerName === "string" ? customerName.trim() || "Walk-in Customer" : "Walk-in Customer",
-            customerPhone: typeof customerPhone === "string" ? customerPhone.trim() || null : null,
+            customerName: creditCustomer?.name || (typeof customerName === "string" ? customerName.trim() || "Walk-in Customer" : "Walk-in Customer"),
+            customerPhone: creditCustomer?.phone || (typeof customerPhone === "string" ? customerPhone.trim() || null : null),
+            customerId: creditCustomer?.id || (body.customerId ? String(body.customerId) : null),
             cashierName: gate.actor.name || "Counter Cashier",
+            salesmanName: gate.actor.name || null,
+            // Hub visibility (audit H7): balance/paid/due/delivery are set so
+            // legacy credit sales appear in recoveries ageing and exposure.
+            amountPaid: paymentMethod === "credit" ? 0 : computedTotal,
+            balanceDue: paymentMethod === "credit" ? computedTotal : 0,
+            dueDate: paymentMethod === "credit" ? new Date(Date.now() + (creditCustomer?.creditTermsDays || posSettings.defaultCreditTermsDays) * 86400000) : null,
+            deliveryStatus: "not_required",
+            fbrInvoiceNumber: null,
+            fbrStatus: posSettings.fbrMode === "integration" ? "pending_integration" : posSettings.fbrMode === "manual" ? "manual_pending" : "local",
             notes: typeof notes === "string" ? notes.trim() || null : null,
             status: "completed",
             items: {
@@ -604,25 +665,58 @@ async function postPos(req: NextRequest) {
           });
         }
 
+        // Sequential FBR number in local mode (audit H2), advisory-locked.
+        if (posSettings.fbrMode === "local") {
+          await (tx as any).$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `posseq:posSale:fbrInvoiceNumber:${posSettings.fbrPrefix || "FBR"}`);
+          const year = pktDateString().slice(0, 4);
+          const head = `${posSettings.fbrPrefix || "FBR"}-${year}-`;
+          const rows = await (tx as any).posSale.findMany({ where: { fbrInvoiceNumber: { startsWith: head } }, select: { fbrInvoiceNumber: true } });
+          let max = 0;
+          for (const r of rows) { const n = parseInt(String(r.fbrInvoiceNumber).slice(head.length), 10); if (Number.isFinite(n) && n > max) max = n; }
+          await (tx as any).posSale.update({ where: { id: createdSale.id }, data: { fbrInvoiceNumber: `${head}${String(max + 1).padStart(6, "0")}` } });
+        }
         const activeSession = await (tx as any).posRegisterSession.findFirst({
           where: { status: "open" },
           orderBy: { openedAt: "desc" },
         });
+        if (!activeSession) throw new Error("Register was closed while selling — reopen the shift and retry");
         if (activeSession) {
           const splitCash = paymentMethod === "split" ? Number(splitDetails?.cashAmount) || 0 : 0;
           const splitCard = paymentMethod === "split" ? Number(splitDetails?.cardAmount) || 0 : 0;
           const cashAmount = paymentMethod === "cash" ? computedTotal : splitCash;
           const cardAmount = paymentMethod === "card" || paymentMethod === "transfer" ? computedTotal : splitCard;
-          await (tx as any).posRegisterSession.update({
-            where: { id: activeSession.id },
+          const sessionUpd = await (tx as any).posRegisterSession.updateMany({
+            where: { id: activeSession.id, status: "open" },
             data: {
               totalSalesCount: { increment: 1 },
               totalSalesAmount: { increment: computedTotal },
-              cashSalesAmount: cashAmount > 0 ? { increment: cashAmount } : undefined,
-              cardSalesAmount: cardAmount > 0 ? { increment: cardAmount } : undefined,
+              cashSalesAmount: { increment: cashAmount },
+              cardSalesAmount: { increment: cardAmount },
+              cardTotal: { increment: paymentMethod === "card" ? computedTotal : splitCard },
+              bankTotal: { increment: paymentMethod === "transfer" ? computedTotal : 0 },
+              creditTotal: { increment: paymentMethod === "credit" ? computedTotal : 0 },
             },
           });
+          if (sessionUpd.count !== 1) throw new Error("Register was closed while selling — reopen the shift and retry");
           await (tx as any).posSale.update({ where: { id: createdSale.id }, data: { sessionId: activeSession.id } });
+          // Tender row so the hub/recoveries see this sale (audit H7).
+          if (paymentMethod !== "credit" && computedTotal > 0) {
+            const tenderRows = paymentMethod === "split"
+              ? [{ method: "cash", amount: splitCash }, { method: "card", amount: splitCard }].filter((r) => r.amount > 0)
+              : [{ method: paymentMethod === "transfer" ? "bank" : paymentMethod, amount: computedTotal }];
+            for (const row of tenderRows) {
+              await (tx as any).posPayment.create({
+                data: {
+                  paymentNumber: `PAY-${pktDateString().replace(/-/g, "")}-${crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`,
+                  saleId: createdSale.id, sessionId: activeSession.id,
+                  customerId: creditCustomer?.id || null, customerName: createdSale.customerName,
+                  salesmanName: gate.actor.name || null, kind: "sale",
+                  method: row.method, amount: row.amount, status: "received", receivedBy: gate.actor.name || null,
+                  journalEntryId: saleJournal?.id || null,
+                },
+              });
+            }
+          }
         }
 
         return { sale: createdSale };
@@ -660,8 +754,8 @@ async function postPos(req: NextRequest) {
       const actor = gate.actor.name || "Counter Cashier";
       const result = await prisma.$transaction(async (tx) => {
         const claimed = await (tx as any).posSale.updateMany({
-          where: { id: saleId, status: { not: "refunded" } },
-          data: { status: "refunded", notes: undefined },
+          where: { id: saleId, status: "completed" },
+          data: { status: "refunded", balanceDue: 0, amountPaid: 0 },
         });
         if (claimed.count !== 1) throw new Error("Sale not found or already refunded.");
         const sale = await (tx as any).posSale.findUnique({ where: { id: saleId }, include: { items: true } });
@@ -689,6 +783,8 @@ async function postPos(req: NextRequest) {
           reversalIds.push(rev.id);
         }
         for (const it of sale.items) {
+          // Service lines have no product/stock (audit H7 crash).
+          if (!it.productId) continue;
           await tx.product.update({ where: { id: it.productId }, data: { stockQuantity: { increment: it.quantity } } });
           await tx.stockLedger.create({
             data: {
@@ -700,6 +796,13 @@ async function postPos(req: NextRequest) {
               notes: `POS refund of Receipt #${sale.saleNumber}: ${reason}`,
             },
           });
+        }
+        // Serialized units sold on this invoice go back to available and
+        // their warranties void (audit D5).
+        const saleSerials = await (tx as any).posUnitSerial.findMany({ where: { saleId, status: { in: ["sold", "delivered", "installed"] } } });
+        for (const serial of saleSerials) {
+          await (tx as any).posUnitSerial.update({ where: { id: serial.id }, data: { status: "available", saleId: null, customerId: null, customerName: null } });
+          await (tx as any).posWarranty.updateMany({ where: { serialId: serial.id }, data: { status: "void" } });
         }
         if (sale.paymentMethod === "credit") {
           const inv = await tx.customerLedgerEntry.findFirst({ where: { documentNumber: sale.saleNumber, entryType: "invoice" } });
@@ -717,21 +820,22 @@ async function postPos(req: NextRequest) {
           }
         }
 
-        // Adjust the register session the sale was rung up in (not whichever is open now),
-        // taking off the exact cash / card split that was tendered.
+        // Register adjustment (audit H7): a CLOSED Z is never mutated. If
+        // the sale's session is still open, reverse its totals there; if
+        // it is closed, the cash refund leaves TODAY's open drawer and is
+        // recorded in its refundsTotal (open register required for cash).
         let session: any = null;
+        let sessionIsSaleSession = false;
         if (sale.sessionId) {
           session = await (tx as any).posRegisterSession.findUnique({ where: { id: sale.sessionId } });
+          if (session?.status === "open") sessionIsSaleSession = true;
+          else session = null;
         }
         if (!session) {
-          session = await (tx as any).posRegisterSession.findFirst({
-            where: {
-              openedAt: { lte: sale.createdAt },
-              OR: [{ closedAt: null }, { closedAt: { gte: sale.createdAt } }],
-            },
-            orderBy: { openedAt: "desc" },
-          });
+          session = await (tx as any).posRegisterSession.findFirst({ where: { status: "open" }, orderBy: { openedAt: "desc" } });
         }
+        const refundCashPart = sale.cashAmount != null ? Number(sale.cashAmount) || 0 : sale.paymentMethod === "cash" ? Number(sale.totalAmount) || 0 : 0;
+        if (refundCashPart > 0 && !session) throw new Error("Cash refund needs an open register shift");
         if (session) {
           const refundAmount = Number(sale.totalAmount) || 0;
           let cashPart = 0;
@@ -747,12 +851,28 @@ async function postPos(req: NextRequest) {
             cashPart = splitCashFromJournal;
             cardPart = Math.max(0, Math.round((refundAmount - cashPart) * 100) / 100);
           }
-          await (tx as any).posRegisterSession.update({
-            where: { id: session.id },
+          if (sessionIsSaleSession) {
+            await (tx as any).posRegisterSession.update({
+              where: { id: session.id },
+              data: {
+                totalSalesCount: { decrement: 1 },
+                totalSalesAmount: { decrement: refundAmount },
+                cashSalesAmount: cashPart > 0 ? { decrement: cashPart } : undefined,
+                cardSalesAmount: cardPart > 0 ? { decrement: cardPart } : undefined,
+              },
+            });
+          } else if (cashPart > 0) {
+            await (tx as any).posRegisterSession.update({
+              where: { id: session.id },
+              data: { refundsTotal: { increment: cashPart } },
+            });
+          }
+          await (tx as any).posPayment.create({
             data: {
-              totalSalesAmount: { decrement: refundAmount },
-              cashSalesAmount: cashPart > 0 ? { decrement: cashPart } : undefined,
-              cardSalesAmount: cardPart > 0 ? { decrement: cardPart } : undefined,
+              paymentNumber: `PAY-${pktDateString().replace(/-/g, "")}-${crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`,
+              saleId, sessionId: session.id, customerId: sale.customerId || null, customerName: sale.customerName,
+              kind: "refund", method: cashPart > 0 ? "cash" : "card", amount: refundAmount,
+              status: "refunded", receivedBy: actor, journalEntryId: reversalIds[0] || null,
             },
           });
         }

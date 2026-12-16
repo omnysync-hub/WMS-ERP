@@ -29,20 +29,24 @@ export default function PayrollSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
     (async () => {
       try {
         const res = await fetch("/api/app-settings", { cache: "no-store" });
         const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Load failed (${res.status})`);
         const raw = data?.settings?.[PAYROLL_SETTINGS_KEY];
         if (raw) {
           setSettings(
             normalizePayrollSettings(typeof raw === "string" ? JSON.parse(raw) : raw)
           );
         }
-      } catch {
-        // Leave defaults — saving still works and reports errors properly.
+      } catch (err: any) {
+        // Defaults are shown but Save stays disabled (loadError) so a
+        // transient load failure can never overwrite the saved policy.
+        setLoadError(err?.message || "network error");
       } finally {
         setLoading(false);
       }
@@ -63,6 +67,7 @@ export default function PayrollSettingsPage() {
   };
 
   async function handleSave() {
+    if (loadError) return notify.error("Settings did not load — retry before saving.");
     setSaving(true);
     setSaved(false);
     try {
@@ -104,7 +109,7 @@ export default function PayrollSettingsPage() {
       min={opts?.min ?? 0}
       max={opts?.max}
       step={opts?.step ?? "any"}
-      disabled={loading}
+      disabled={loading || !!loadError}
       onChange={(e) => onChange(Number(e.target.value) || 0)}
     />
   );
@@ -116,6 +121,12 @@ export default function PayrollSettingsPage() {
         subtitle="Absent-day deduction, weekly off, income tax slabs, EOBI, and deduction caps."
       />
 
+      {loadError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2" role="alert">
+          <span>Could not load the saved settings ({loadError}). The values below are defaults, NOT your saved policy — saving is disabled so they cannot overwrite it.</span>
+          <button type="button" onClick={() => window.location.reload()} className="rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-bold text-white">Retry</button>
+        </div>
+      )}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-6 max-w-3xl space-y-7">
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 rounded-lg bg-[#0D7A5F]/10 flex items-center justify-center shrink-0">
@@ -142,7 +153,7 @@ export default function PayrollSettingsPage() {
                 className="mt-0.5 accent-[#0D7A5F]"
                 checked={!settings.absentDeductionEnabled}
                 onChange={() => patch({ absentDeductionEnabled: false })}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Off (default)</span>
@@ -165,7 +176,7 @@ export default function PayrollSettingsPage() {
                 onChange={() =>
                   patch({ absentDeductionEnabled: true, absentDeductionMode: "full" })
                 }
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Full — 1 absent = 1 day</span>
@@ -190,7 +201,7 @@ export default function PayrollSettingsPage() {
                 onChange={() =>
                   patch({ absentDeductionEnabled: true, absentDeductionMode: "custom" })
                 }
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Custom formula</span>
@@ -233,7 +244,7 @@ export default function PayrollSettingsPage() {
                   <select
                     className={inputCls}
                     value={settings.absentRounding}
-                    disabled={loading}
+                    disabled={loading || !!loadError}
                     onChange={(e) =>
                       patch({ absentRounding: e.target.value as PayrollSettings["absentRounding"] })
                     }
@@ -281,7 +292,7 @@ export default function PayrollSettingsPage() {
               <select
                 className={inputCls}
                 value={settings.absentBasis}
-                disabled={loading}
+                disabled={loading || !!loadError}
                 onChange={(e) => patch({ absentBasis: e.target.value as PayrollSettings["absentBasis"] })}
               >
                 <option value="calendar">Salary ÷ calendar days in month</option>
@@ -294,7 +305,7 @@ export default function PayrollSettingsPage() {
               <select
                 className={inputCls}
                 value={settings.leavePaid ? "paid" : "unpaid"}
-                disabled={loading}
+                disabled={loading || !!loadError}
                 onChange={(e) => patch({ leavePaid: e.target.value === "paid" })}
               >
                 <option value="paid">Paid (no deduction)</option>
@@ -306,7 +317,7 @@ export default function PayrollSettingsPage() {
               <select
                 className={inputCls}
                 value={settings.weeklyOffDay === null ? "" : String(settings.weeklyOffDay)}
-                disabled={loading}
+                disabled={loading || !!loadError}
                 onChange={(e) =>
                   patch({ weeklyOffDay: e.target.value === "" ? null : Number(e.target.value) })
                 }
@@ -336,7 +347,7 @@ export default function PayrollSettingsPage() {
                 className="mt-0.5 accent-[#0D7A5F]"
                 checked={settings.taxMode === "manual"}
                 onChange={() => patch({ taxMode: "manual" })}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Manual per-employee amounts</span>
@@ -353,7 +364,7 @@ export default function PayrollSettingsPage() {
                 className="mt-0.5 accent-[#0D7A5F]"
                 checked={settings.taxMode === "slab"}
                 onChange={() => patch({ taxMode: "slab" })}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Auto — calculate from slabs</span>
@@ -396,7 +407,7 @@ export default function PayrollSettingsPage() {
                         value={slab.to === null ? "" : slab.to}
                         min={0}
                         placeholder="No limit"
-                        disabled={loading}
+                        disabled={loading || !!loadError}
                         onChange={(e) =>
                           patchSlab(i, {
                             to: e.target.value === "" ? null : Number(e.target.value) || 0,
@@ -411,7 +422,7 @@ export default function PayrollSettingsPage() {
                     <td className="p-1.5 text-right">
                       <button
                         type="button"
-                        disabled={loading || settings.taxSlabs.length <= 1}
+                        disabled={loading || !!loadError || settings.taxSlabs.length <= 1}
                         onClick={() =>
                           patch({ taxSlabs: settings.taxSlabs.filter((_, j) => j !== i) })
                         }
@@ -428,7 +439,7 @@ export default function PayrollSettingsPage() {
           </div>
           <button
             type="button"
-            disabled={loading}
+            disabled={loading || !!loadError}
             onClick={() =>
               patch({
                 taxSlabs: [
@@ -461,7 +472,7 @@ export default function PayrollSettingsPage() {
                   className="mt-0.5 accent-[#0D7A5F]"
                   checked={settings.eobiMode === mode}
                   onChange={() => patch({ eobiMode: mode })}
-                  disabled={loading}
+                  disabled={loading || !!loadError}
                 />
                 <span>
                   <span className="block text-xs font-bold text-[#18181B]">{title}</span>
@@ -500,7 +511,7 @@ export default function PayrollSettingsPage() {
                   value={settings.eobiWageCap === null ? "" : settings.eobiWageCap}
                   min={0}
                   placeholder="No cap"
-                  disabled={loading}
+                  disabled={loading || !!loadError}
                   onChange={(e) =>
                     patch({ eobiWageCap: e.target.value === "" ? null : Number(e.target.value) || 0 })
                   }
@@ -531,7 +542,7 @@ export default function PayrollSettingsPage() {
                 min={0}
                 max={100}
                 placeholder="No cap"
-                disabled={loading}
+                disabled={loading || !!loadError}
                 onChange={(e) =>
                   patch({ fineCapPercent: e.target.value === "" ? null : Number(e.target.value) || 0 })
                 }
@@ -548,7 +559,7 @@ export default function PayrollSettingsPage() {
           <button
             type="button"
             onClick={handleSave}
-            disabled={loading || saving}
+            disabled={loading || saving || !!loadError}
             className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}

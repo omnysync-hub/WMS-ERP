@@ -391,12 +391,13 @@ export default function ProjectCompletionAuditTab({
       num(retentionAmountProp) ||
       num(project.retentionAmount) ||
       (retentionPercent > 0 ? (contract * retentionPercent) / 100 : 0);
-    const remainingToBill = Math.max(0, contract - invoiced);
-    // Advance not yet adjusted against invoices is money held for the client.
-    const excessAdvance = Math.max(0, advance - invoiced);
-    // Received may or may not already include the advance; take the larger
-    // so the balance is never overstated.
-    const received = Math.max(paid, advance);
+    const remainingToBill = Math.max(0, contract - retention - invoiced);
+    const advanceAdjusted = num(project.advanceAdjustedAmount) || num(hisaab?.advanceAdjustedAmount);
+    const unadjustedAdvance = Math.max(0, advance - advanceAdjusted);
+    const excessAdvance = Math.max(0, unadjustedAdvance - Math.max(0, invoiced - paid));
+    // Paid = receipts against invoices (incl. advance adjustments);
+    // unadjusted advance is additional money received.
+    const received = paid + unadjustedAdvance;
     const balanceReceivable = Math.max(0, contract - retention - received);
     const overReceived = Math.max(0, received + retention - contract);
     return {

@@ -17,6 +17,7 @@ import {
   Search,
 } from "lucide-react";
 import { realtimeSync } from "@/lib/realtimeSync";
+import { notify } from "@/lib/notify";
 import { cn, formatCurrency } from "@/lib/utils";
 import { presenceLine, sortPresentFirst, techPresence } from "@/lib/presenceDisplay";
 import { formatPktTime } from "@/lib/pktTime";
@@ -24,6 +25,7 @@ import SearchableSelect, { SelectOption } from "@/components/ui/SearchableSelect
 import SearchableCombobox from "@/components/ui/SearchableCombobox";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import PakistanAddressAutofill from "@/components/maps/PakistanAddressAutofill";
+import { pushSharedSetting } from "@/lib/sharedSettings";
 
 // Standard Dropdown Fallback Data
 const DEFAULT_JOB_TYPES = [
@@ -388,6 +390,13 @@ export default function FastJobIntakePage() {
       try {
         localStorage.setItem("custom_job_types", JSON.stringify(updated));
       } catch (e) {}
+      // The server validates jobType against the configured list
+      // (deep audit 2026-12-16, J-10), so a quick-added type must be
+      // pushed to the shared setting, not only kept in this browser.
+      pushSharedSetting("custom_job_types", updated).catch(() => {
+        // No jobs.manage permission: job creation will ask for a
+        // configured type, and Settings → Job Types is the route.
+      });
     }
     if (activeRowIdForAddType) {
       handleUpdateRow(activeRowIdForAddType, "typeOfWork", trimmed);
@@ -463,6 +472,29 @@ export default function FastJobIntakePage() {
     e.preventDefault();
     setErrorMsg("");
     setJobSubmitAttempted(true);
+
+    // Visible summary of everything missing (click audit D2: empty submit
+    // only scrolled, reading as a dead button). Inline field errors below
+    // still mark each field.
+    const missing: string[] = [];
+    if (!selectedCustomerId && !customerName.trim()) missing.push("customer name");
+    if (customerMobile.replace(/\D/g, "").length !== 11) missing.push("customer mobile (11 digits)");
+    if (!selectedCustomerId && !customerAddress.trim()) missing.push("customer address");
+    const badQty = rows.findIndex((r) => !Number.isFinite(Number(r.qty)) || Number(r.qty) <= 0);
+    if (badQty >= 0) missing.push(`qty for job item ${badQty + 1}`);
+    if (missing.length > 0) {
+      const summary = `Please complete: ${missing.join(", ")}.`;
+      setErrorMsg(summary);
+      notify.warning(summary);
+      focusJobField(
+        !selectedCustomerId && !customerName.trim()
+          ? "job-customer-name"
+          : !selectedCustomerId && !customerAddress.trim()
+            ? "job-customer-address"
+            : "job-customer-name"
+      );
+      return;
+    }
 
     try {
       setIsSubmitting(true);
@@ -631,7 +663,9 @@ export default function FastJobIntakePage() {
 
       router.push(`/jobs/${data.id}`);
     } catch (err: any) {
-      setErrorMsg(err.message || "An error occurred while creating the job.");
+      const msg = err.message || "An error occurred while creating the job.";
+      setErrorMsg(msg);
+      notify.error(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -697,7 +731,7 @@ export default function FastJobIntakePage() {
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form noValidate onSubmit={handleSubmit} className="space-y-4">
           {/* ========================================================================= */}
           {/* ROW 1: Customer (Name / Searchable Dropdown), Mobile, Secondary Mobile No */}
           {/* ========================================================================= */}

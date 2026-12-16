@@ -12,16 +12,18 @@ export default function StorekeeperContactPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
     (async () => {
       try {
         const res = await fetch("/api/app-settings", { cache: "no-store" });
         const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Load failed (${res.status})`);
         const value = data?.settings?.[SETTING_KEY];
         if (typeof value === "string") setPhone(value);
-      } catch {
-        // Leave empty — saving still works and reports errors properly.
+      } catch (err: any) {
+        setLoadError(err?.message || "network error");
       } finally {
         setLoading(false);
       }
@@ -29,6 +31,7 @@ export default function StorekeeperContactPage() {
   }, []);
 
   async function handleSave() {
+    if (loadError) return notify.error("Settings did not load — retry before saving.");
     setSaving(true);
     setSaved(false);
     try {
@@ -59,6 +62,12 @@ export default function StorekeeperContactPage() {
         subtitle="The number technicians tap in the mobile app to call the storekeeper."
       />
 
+      {loadError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2" role="alert">
+          <span>Could not load the saved settings ({loadError}). The values below are defaults, NOT your saved policy — saving is disabled so they cannot overwrite it.</span>
+          <button type="button" onClick={() => window.location.reload()} className="rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-bold text-white">Retry</button>
+        </div>
+      )}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-6 max-w-xl space-y-4">
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 rounded-lg bg-[#0D7A5F]/10 flex items-center justify-center shrink-0">
@@ -83,7 +92,7 @@ export default function StorekeeperContactPage() {
             value={phone}
             onChange={(e) => setPhone(e.target.value)}
             placeholder="e.g. 0300 1234567"
-            disabled={loading}
+            disabled={loading || !!loadError}
             className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-sm focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none disabled:opacity-50"
           />
         </div>
@@ -92,7 +101,7 @@ export default function StorekeeperContactPage() {
           <button
             type="button"
             onClick={handleSave}
-            disabled={loading || saving}
+            disabled={loading || saving || !!loadError}
             className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}

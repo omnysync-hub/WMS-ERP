@@ -137,10 +137,27 @@ async function postJobExpense(
     // the same per-category mapping as a normal claim.
     const jobState = await prisma.job.findUnique({
       where: { id: params.id },
-      select: { status: true, finalizedAt: true },
+      select: { status: true, finalizedAt: true, jobNumber: true },
     });
+    if (!jobState) {
+      return NextResponse.json({ error: "Job not found" }, { status: 404 });
+    }
+    // Job-status gate (deep audit 2026-12-16, expenses M2): claims
+    // could be filed on Cancelled/Closed jobs; a Closed-job claim
+    // skipped late approval and cleared immediately.
+    if (["Cancelled", "Canceled", "TechnicianReassigned"].includes(jobState.status)) {
+      return NextResponse.json(
+        {
+          error: `Job ${jobState.jobNumber} is ${jobState.status}; expense claims cannot be filed on it.`,
+        },
+        { status: 400 }
+      );
+    }
     const isLateAdjustment = Boolean(
-      jobState?.finalizedAt || jobState?.status === "Finalized" || jobState?.status === "Verified"
+      jobState.finalizedAt ||
+        jobState.status === "Finalized" ||
+        jobState.status === "Verified" ||
+        jobState.status === "Closed"
     );
 
     const claim = await prisma.jobExpenseClaim.create({

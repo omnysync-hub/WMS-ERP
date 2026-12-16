@@ -383,7 +383,7 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
       {
         key: "projects.hisaab",
         label: "Project Hisaab & Settlement",
-        description: "Allow viewing the project hisaab summary and settling it (Cashier / Accountant step)",
+        description: "Allow viewing the project hisaab summary and settling it (Accountant / Manager step; cashier excluded)",
         module: "projects",
       },
       {
@@ -1026,7 +1026,8 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "pos.quotation": true,
     "pos.reports": true,
     "pos.warranty": true,
-    "projects.hisaab": true,
+    // Deep audit H6: cashier must not settle project hisaab / clear petty.
+    "projects.hisaab": false,
     "projects.view": true,
     "hrm.payroll_disburse": true,
     // Jobs

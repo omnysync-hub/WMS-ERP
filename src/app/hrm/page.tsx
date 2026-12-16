@@ -8,6 +8,7 @@ import StatusBadge from "@/components/ui/StatusBadge";
 import { useRole } from "@/contexts/RoleContext";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import { notify } from "@/lib/notify";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import AddEmployeeDrawer from "@/components/drawers/AddEmployeeDrawer";
 import LeaveRequestDrawer from "@/components/drawers/LeaveRequestDrawer";
 import AddAssetDrawer from "@/components/drawers/AddAssetDrawer";
@@ -124,6 +125,8 @@ function HrmPayrollContent() {
 
   // General data
   const [employees, setEmployees] = useState<any[]>([]);
+  const [textPrompt, setTextPrompt] = useState<{ title: string; label: string; placeholder?: string; required?: boolean; confirmLabel: string; value: string; action: (value: string) => void } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [notification, setNotification] = useState("");
 
   // ---------------------------------------------------------------------------
@@ -419,9 +422,18 @@ function HrmPayrollContent() {
     }
   };
 
-  const handleRejectLeave = async (requestId: string) => {
-    const reason = prompt("Enter reason for rejection:");
-    if (!reason) return;
+  const handleRejectLeave = (requestId: string) => {
+    setTextPrompt({
+      title: "Reject leave request",
+      label: "Reason for rejection *",
+      required: true,
+      confirmLabel: "Reject leave",
+      value: "",
+      action: (reason) => void executeRejectLeave(requestId, reason),
+    });
+  };
+
+  const executeRejectLeave = async (requestId: string, reason: string) => {
     try {
       const res = await fetch("/api/hrm/leave", {
         method: "POST",
@@ -449,7 +461,17 @@ function HrmPayrollContent() {
       notify.error("You don't have permission to manage assets (hrm.manage_employees required).");
       return;
     }
-    const notes = prompt("Enter return condition notes (e.g. good condition, cleaned, tested):");
+    setTextPrompt({
+      title: "Return asset to store",
+      label: "Return condition notes",
+      placeholder: "e.g. good condition, cleaned, tested",
+      confirmLabel: "Record return",
+      value: "",
+      action: (notes) => void executeReturnAsset(assetId, notes),
+    });
+  };
+
+  const executeReturnAsset = async (assetId: string, notes: string) => {
     try {
       const res = await fetch("/api/hrm/assets", {
         method: "POST",
@@ -569,7 +591,7 @@ function HrmPayrollContent() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "calculate_draft",
-          period: new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric" }).format(new Date()),
+          period: new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "Asia/Karachi" }).format(new Date()),
         }),
       });
       if (!res.ok) throw new Error((await res.json()).error);
@@ -664,7 +686,16 @@ function HrmPayrollContent() {
       notify.error("You don't have permission to discard payroll drafts (hrm.payroll required).");
       return;
     }
-    if (!confirm("Discard this draft payroll cycle? This cannot be undone.")) return;
+    setPendingConfirm({
+      title: "Discard this draft payroll cycle?",
+      message: "The draft and its computed lines are deleted. This cannot be undone.",
+      confirmLabel: "Discard draft",
+      danger: true,
+      action: () => void executeDeleteDraftPayroll(runId),
+    });
+  };
+
+  const executeDeleteDraftPayroll = async (runId: string) => {
     try {
       const res = await fetch("/api/hrm/payroll", {
         method: "POST",
@@ -817,6 +848,48 @@ function HrmPayrollContent() {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-12">
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        message={pendingConfirm?.message || ""}
+        confirmLabel={pendingConfirm?.confirmLabel || "Confirm"}
+        danger={!!pendingConfirm?.danger}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); void a?.(); }}
+      />
+      {textPrompt && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={textPrompt.title}>
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
+            <h3 className="text-sm font-bold text-[#18181B]">{textPrompt.title}</h3>
+            <label className="mt-4 block text-xs font-semibold text-[#52525B]">
+              {textPrompt.label}
+              <input
+                autoFocus
+                value={textPrompt.value}
+                onChange={(e) => setTextPrompt({ ...textPrompt, value: e.target.value })}
+                placeholder={textPrompt.placeholder}
+                className="mt-1 w-full rounded-lg border border-[#D4D4D8] px-3 py-2 text-sm"
+              />
+            </label>
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" onClick={() => setTextPrompt(null)} className="h-9 rounded-lg border border-[#D4D4D8] px-4 text-xs font-bold">Cancel</button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (textPrompt.required && !textPrompt.value.trim()) return notify.warning("Please enter a reason.");
+                  const a = textPrompt.action;
+                  const v = textPrompt.value.trim();
+                  setTextPrompt(null);
+                  a(v);
+                }}
+                className="h-9 rounded-lg bg-[#0D7A5F] px-4 text-xs font-bold text-white"
+              >
+                {textPrompt.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* Page Header */}
       <PageHeader
         breadcrumbs={[

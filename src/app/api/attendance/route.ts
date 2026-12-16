@@ -7,6 +7,7 @@ import { comparePassword, resolveCaller } from "@/lib/auth/mobileAuth";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { pktDateString } from "@/lib/pktTime";
+import { withClientIdempotency } from "@/lib/idempotency";
 
 const BACKUP_VERIFY_MAX_ATTEMPTS = 5;
 const BACKUP_VERIFY_LOCK_MS = 15 * 60 * 1000;
@@ -273,6 +274,11 @@ export async function POST(req: NextRequest) {
       });
     }
 
+    // Idempotency-Key support (app audit 2026-12-16): an offline punch
+    // queue retrying after a lost response replays the stored result
+    // instead of double-punching. Scoped to the caller. No header =
+    // previous behaviour (the duplicate-punch guard still applies).
+    const runPunch = async (): Promise<NextResponse> => {
     const result = await AttendanceService.validateAndRecordAttendance({
       employeeId,
       geofenceZoneId,
@@ -294,14 +300,21 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(result, { status: 400 });
     }
 
-    // A recorded punch establishes (or confirms) this technician's
-    // presence for today — reconcile today's auto food/petrol now, so
-    // his auto expenses exist from the moment he is present instead of
-    // appearing only when an office screen is opened later. The
-    // service never throws, so a sync problem can't fail the punch.
-    await AutoExpenseService.syncAutoExpensesForDay(pktDateString(new Date()));
+    // A recorded punch establishes this technician's presence for the
+    // capture day — reconcile HIS auto food/petrol for that day now, so
+    // his auto expenses exist from the moment he is present. Scoped to
+    // the punching employee (app audit 2026-12-16): previously every
+    // punch reconciled the whole workforce for the day inside the punch
+    // request, serialising the morning check-in burst. The service
+    // never throws, so a sync problem can't fail the punch.
+    const captureDay = result.log?.timestamp
+      ? pktDateString(new Date(result.log.timestamp))
+      : pktDateString(new Date());
+    await AutoExpenseService.syncAutoExpensesForEmployeeDay(employeeId, captureDay);
 
     return NextResponse.json(result, { status: 200 });
+    };
+    return withClientIdempotency(req, "POST /api/attendance", caller.id, runPunch);
   } catch (err: any) {
     return NextResponse.json(
       {

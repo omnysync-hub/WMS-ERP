@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { useRole } from "@/contexts/RoleContext";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import {
@@ -66,6 +67,9 @@ export default function ProjectChangeOrdersTab({
   onRefresh,
   showToast,
 }: ProjectChangeOrdersTabProps) {
+  const { hasPermission } = useRole();
+  const canManageCO = hasPermission("projects.manage");
+  const canApproveCO = hasPermission("projects.approve_change_order");
   const [showDrawer, setShowDrawer] = useState(false);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -133,7 +137,9 @@ export default function ProjectChangeOrdersTab({
           title,
           description,
           requestedBy,
-          amountImpact: Number(amountImpact) || 0,
+          amountImpact: newItems.filter((i) => i.description.trim()).length
+            ? Math.round(newItems.filter((i) => i.description.trim()).reduce((sum, i) => sum + (Number(i.plannedQty) || 0) * (Number(i.unitRate) || 0), 0) * 100) / 100
+            : Number(amountImpact) || 0,
           daysImpact: Number(daysImpact) || 0,
           newBoqItems: newItems.filter((i) => i.description.trim()),
         }),
@@ -193,7 +199,7 @@ export default function ProjectChangeOrdersTab({
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-bold text-[#18181B] min-w-0">BOQ Versioning & Change Orders</h3>
             <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 shrink-0">
-              Current Baseline: Rev {currentRevision}.0
+              Current Baseline: R{Math.max(0, currentRevision - 1)}
             </span>
           </div>
           <p className="text-xs text-[#71717A]">
@@ -209,6 +215,7 @@ export default function ProjectChangeOrdersTab({
             </div>
           </div>
 
+          {canManageCO && (
           <button
             type="button"
             onClick={() => setShowDrawer(true)}
@@ -217,6 +224,7 @@ export default function ProjectChangeOrdersTab({
             <Plus className="w-3.5 h-3.5" />
             <span>Create Change Order</span>
           </button>
+          )}
         </div>
       </div>
 
@@ -261,6 +269,7 @@ export default function ProjectChangeOrdersTab({
                             <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
                               Pending approval
                             </span>
+                            {canApproveCO && (<>
                             <button
                               type="button"
                               disabled={submitting}
@@ -277,6 +286,7 @@ export default function ProjectChangeOrdersTab({
                             >
                               Reject
                             </button>
+                            </>)}
                           </span>
                         )}
                       </div>

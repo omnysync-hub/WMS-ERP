@@ -12,7 +12,8 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { ProcurementService } from "@/lib/services/ProcurementService";
 import { InventoryService } from "@/lib/services/InventoryService";
-import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
+import { withClientIdempotency, peekBodyAction, canonicalJson } from "@/lib/idempotency";
+import { createHash } from "crypto";
 import { prisma } from "@/lib/prisma";
 import {
   requireProcurementPermission,
@@ -66,6 +67,7 @@ const ACTION_PERMISSION: Record<string, string> = {
   create_grn: "procurement.grn.create",
   create_supplier_invoice: "procurement.invoice.create",
   approve_supplier_invoice: "procurement.invoice.approve",
+  cancel_supplier_invoice: "procurement.invoice.approve",
   record_payment: "procurement.payment.record",
 };
 
@@ -161,7 +163,7 @@ export async function GET(req: NextRequest) {
         category: searchParams.get("category") || undefined,
         search: searchParams.get("search") || undefined,
       });
-      return NextResponse.json(vendors);
+      return NextResponse.json(canViewCosts ? vendors : maskCostsDeep(vendors));
     }
 
     if (view === "prs") {
@@ -189,7 +191,7 @@ export async function GET(req: NextRequest) {
 
     if (view === "grns") {
       const grns = await ProcurementService.getGoodsReceipts();
-      return NextResponse.json(grns);
+      return NextResponse.json(canViewCosts ? grns : maskCostsDeep(grns));
     }
 
     if (view === "invoices") {
@@ -215,7 +217,11 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({
           ...prSafe,
           kpi: { ...prSafe.kpi, totalSpend: null, masked: true },
-          reports: { ...prSafe.reports, vendorWiseSpend: [], priceVarianceAnalysis: [] },
+          reports: maskCostsDeep({
+            ...prSafe.reports,
+            vendorWiseSpend: [],
+            priceVarianceAnalysis: [],
+          }),
         });
       }
       return NextResponse.json(prSafe);
@@ -291,11 +297,14 @@ export async function GET(req: NextRequest) {
       : { ...reportsData.kpi, pendingPrsCount: 0 };
 
     return NextResponse.json({
-      vendors,
+      // Deep-audit 2026-12-16 procurement #7: view=all leaked vendor bank
+      // details/spend and nested invoice/PO/RFQ costs to non-cost roles;
+      // maskers only nulled top-level fields. Deep-mask everything.
+      vendors: canViewCosts ? vendors : maskCostsDeep(vendors),
       prs: actorCanViewPrs ? prs : [],
       rfqs: canViewCosts ? safeRfqs : maskRfqCosts(safeRfqs),
       pos: canViewCosts ? safePos : maskPoCosts(safePos),
-      grns,
+      grns: canViewCosts ? grns : maskCostsDeep(grns),
       invoices: canViewCosts ? invoices : maskInvoiceCosts(invoices),
       products: safeProducts,
       employees,
@@ -306,7 +315,7 @@ export async function GET(req: NextRequest) {
         : { ...safeKpi, totalSpend: null, masked: true },
       reports: canViewCosts
         ? safeReports
-        : { ...safeReports, vendorWiseSpend: [], priceVarianceAnalysis: [] },
+        : maskCostsDeep({ ...safeReports, vendorWiseSpend: [], priceVarianceAnalysis: [] }),
       actor: { role: actor.role, name: actor.name },
     });
   } catch (err: any) {
@@ -315,51 +324,66 @@ export async function GET(req: NextRequest) {
   }
 }
 
-/** Rights model: roles without PR-view rights must not receive embedded PRs. */
+/** Rights model: roles without PR-view rights must not receive embedded PRs.
+ *  Deep-audit 2026-12-16 procurement #10: prId/prItemId identifiers also
+ *  leaked (only the embedded pr object was nulled). */
 function stripPrFromPos(pos: any[]) {
-  return pos.map((po) => ({ ...po, pr: null }));
+  return pos.map((po) => ({
+    ...po,
+    pr: null,
+    prId: null,
+    items: (po.items || []).map((it: any) => ({ ...it, prItemId: null })),
+  }));
 }
 function stripPrFromRfqs(rfqs: any[]) {
   return rfqs.map((rfq) => ({
     ...rfq,
-    prLinks: (rfq.prLinks || []).map((l: any) => ({ id: l.id, rfqId: l.rfqId, pr: null })),
+    prLinks: (rfq.prLinks || []).map((l: any) => ({ id: l.id, rfqId: l.rfqId, prId: null, pr: null })),
+    purchaseOrders: (rfq.purchaseOrders || []).map((po: any) => ({ ...po, prId: null })),
   }));
+}
+
+/**
+ * Deep cost masking for roles without procurement.costs.view (#7).
+ * The old maskers nulled only top-level totals, so nested supplier
+ * invoices, PO items, RFQ totalQuoted, payments and vendor bank/spend
+ * all leaked through view=all. Null every known cost/bank key at any
+ * depth; quantities, statuses and names stay visible for operations.
+ */
+const COST_KEYS = new Set([
+  "totalAmount", "totalQuoted", "unitCost", "lineTotal", "unitPrice",
+  "billedUnitPrice", "poUnitPrice", "costPrice", "targetPrice",
+  "taxAmount", "subtotal", "grossAmount", "discountAmount",
+  "lineDiscountTotal", "priceVariance", "paidAmount", "whtAmount",
+  "netPayable", "totalPoSpend", "totalInvoiced", "totalPaid",
+  "outstandingPayable", "runningBalance", "totalSpend",
+  "bankName", "bankAccountTitle", "bankAccountNumber",
+]);
+function maskCostsDeep(value: any): any {
+  if (Array.isArray(value)) return value.map(maskCostsDeep);
+  if (value && typeof value === "object") {
+    if (value instanceof Date) return value;
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = COST_KEYS.has(k) ? null : maskCostsDeep(v);
+    }
+    // Supplier payments carry their amount under plain `amount`.
+    if ("supplierInvoiceId" in out && "paymentNumber" in out) out.amount = null;
+    return out;
+  }
+  return value;
 }
 
 function maskPoCosts(pos: any[]) {
-  return pos.map((po) => ({
-    ...po,
-    totalAmount: null,
-    whtAmount: null,
-    netPayable: null,
-    items: (po.items || []).map((it: any) => ({ ...it, unitCost: null, lineTotal: null })),
-  }));
+  return maskCostsDeep(pos);
 }
 
 function maskRfqCosts(rfqs: any[]) {
-  return rfqs.map((rfq) => ({
-    ...rfq,
-    vendors: (rfq.vendors || []).map((v: any) => ({
-      ...v,
-      quotationItems: (v.quotationItems || []).map((qi: any) => ({
-        ...qi,
-        unitPrice: null,
-        lineTotal: null,
-      })),
-    })),
-  }));
+  return maskCostsDeep(rfqs);
 }
 
 function maskInvoiceCosts(invoices: any[]) {
-  return invoices.map((inv) => ({
-    ...inv,
-    subtotal: null,
-    taxAmount: null,
-    totalAmount: null,
-    priceVariance: null,
-    paidAmount: null,
-    items: (inv.items || []).map((it: any) => ({ ...it, unitPrice: null, lineTotal: null })),
-  }));
+  return maskCostsDeep(invoices);
 }
 
 // Client-supplied idempotency (FIX-ALL #7): vendor payments honour an
@@ -368,7 +392,25 @@ function maskInvoiceCosts(invoices: any[]) {
 export async function POST(req: NextRequest) {
   const action = await peekBodyAction(req);
   if (action === "record_payment") {
-    return withClientIdempotency(req, "POST /api/procurement:record_payment", null, () => postProcurement(req));
+    // Permission + actor/payload binding before replay (accounts D1
+    // pattern): a role without payment.record must get 403, never the
+    // stored payment response.
+    const gated = requireProcurementPermission(req, "procurement.payment.record");
+    if (gated.error) return gated.error;
+    let requestHash: string | null = null;
+    try {
+      const body = await req.clone().json();
+      requestHash = createHash("sha256").update(canonicalJson(body)).digest("hex");
+    } catch {
+      requestHash = null;
+    }
+    return withClientIdempotency(
+      req,
+      "POST /api/procurement:record_payment",
+      gated.actor.id || null,
+      () => postProcurement(req),
+      { requestHash }
+    );
   }
   return postProcurement(req);
 }
@@ -394,6 +436,24 @@ async function postProcurement(req: NextRequest) {
         { name: gatedAny.actor.name, role: gatedAny.actor.role, id: gatedAny.actor.id }
       );
       return NextResponse.json(pr);
+    }
+
+    // Cancelling an erroneous unapproved bill: its creator (invoice.create)
+    // or an approver (invoice.approve) may do it.
+    if (action === "cancel_supplier_invoice") {
+      const gatedAny = requireAnyProcurementPermission(req, [
+        "procurement.invoice.create",
+        "procurement.invoice.approve",
+      ]);
+      if (gatedAny.error) return gatedAny.error;
+      const invoiceId = payload.id ?? payload.invoiceId;
+      if (!invoiceId) return missingField("id");
+      const invoice = await ProcurementService.cancelSupplierInvoice(
+        invoiceId,
+        { name: gatedAny.actor.name, role: gatedAny.actor.role, id: gatedAny.actor.id },
+        payload.reason
+      );
+      return NextResponse.json(invoice);
     }
 
     const permKey = ACTION_PERMISSION[action];

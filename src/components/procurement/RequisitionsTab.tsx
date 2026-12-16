@@ -292,7 +292,7 @@ export default function RequisitionsTab({
     setDepartment(pr.department || "Central Warehouse");
     setDateRequired(
       pr.dateRequired
-        ? new Date(pr.dateRequired).toISOString().split("T")[0]
+        ? pktDateString(new Date(pr.dateRequired))
         : pktDateString(new Date(Date.now() + 7 * 86400000))
     );
     setPriority(pr.priority || "Normal");

@@ -410,10 +410,10 @@ export class JobReportService {
         },
         orderBy: { createdAt: "desc" },
       }),
-      prisma.product.findMany().catch(() => []),
+      prisma.product.findMany(),
       prisma.employee.findMany({
         where: { role: "technician" },
-      }).catch(() => []),
+      }),
       // Billed revenue is read from INVOICES (latest live invoice per job),
       // never recomputed from job items — see the revenue block below.
       prisma.invoice
@@ -421,8 +421,7 @@ export class JobReportService {
           where: { jobId: { not: null }, status: { not: "cancelled" } },
           select: { jobId: true, amount: true, subtotal: true, discountAmount: true, taxAmount: true, createdAt: true },
           orderBy: { createdAt: "desc" },
-        })
-        .catch(() => []),
+        }),
     ]);
 
     const invoiceByJobId = new Map<string, any>();

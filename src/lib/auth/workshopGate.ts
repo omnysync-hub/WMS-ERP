@@ -91,8 +91,10 @@ export async function resolveWorkshopIdentity(actor: ErpActor): Promise<Workshop
           isStaff = true;
         }
       }
-    } catch {
-      // DB lookup failed: fall back to the signed role alone.
+    } catch (err) {
+      // DB lookup failed: fall back to the signed role alone, but log it —
+      // a silent fail-open path must at least be countable (audit D-07).
+      console.error("[workshopGate] employee lookup failed, using signed role only:", err);
     }
   }
 

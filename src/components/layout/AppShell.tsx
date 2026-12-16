@@ -125,10 +125,6 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const handleOpenMobileSimInNewTab = () => {
-    window.open("/mobile", "_blank", "noopener,noreferrer");
-  };
-
   if (pathname === "/login" || pathname === "/change-password") {
     return <ToastProvider>{children}</ToastProvider>;
   }
@@ -161,7 +157,6 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             <Sidebar
               isCollapsed={isSidebarCollapsed}
               onToggleCollapse={handleToggleSidebar}
-              onOpenMobileSim={handleOpenMobileSimInNewTab}
             />
           </div>
 
@@ -177,8 +172,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
                 <Sidebar
                   isCollapsed={false}
                   onToggleCollapse={() => setIsMobileNavigationOpen(false)}
-                  onOpenMobileSim={handleOpenMobileSimInNewTab}
-                />
+                    />
               </div>
             </div>
           )}

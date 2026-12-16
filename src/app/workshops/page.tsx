@@ -26,7 +26,13 @@ const WEB_SURFACES = [
   },
 ];
 
-const MOBILE_SURFACES = [
+const MOBILE_SURFACES: Array<{
+  icon: React.ReactNode;
+  title: string;
+  description: string;
+  href?: string;
+  hrefLabel?: string;
+}> = [
   {
     icon: <ClipboardList className="w-5 h-5" />,
     title: "Workshop Job Cards",
@@ -38,6 +44,8 @@ const MOBILE_SURFACES = [
     title: "Tools & Equipment",
     description:
       "Tool issue/return is recorded in the workshop apps. The warehouse tool-crib register for heavy equipment also lives under Warehouse & Stock → Branches & Movements → Tool-Crib.",
+    href: "/inventory",
+    hrefLabel: "Open Warehouse & Stock",
   },
   {
     icon: <Recycle className="w-5 h-5" />,
@@ -67,11 +75,17 @@ export default function WorkshopsPage() {
               {s.icon}
             </div>
             <div>
-              <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-1.5">
+              <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-1.5 flex-wrap">
                 {s.title}
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-[#0D7A5F] bg-emerald-50 border border-emerald-200 rounded-full px-2 py-0.5">
+                  Web review
+                </span>
                 <ArrowRight className="w-3.5 h-3.5 text-[#0D7A5F] opacity-0 group-hover:opacity-100 transition" />
               </h3>
               <p className="text-xs text-[#71717A] mt-1 leading-relaxed">{s.description}</p>
+              <span className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#0D7A5F]">
+                Open meter readings <ArrowRight className="w-3.5 h-3.5" />
+              </span>
             </div>
           </Link>
         ))}
@@ -92,6 +106,14 @@ export default function WorkshopsPage() {
                 </span>
               </h3>
               <p className="text-xs text-[#71717A] mt-1 leading-relaxed">{s.description}</p>
+              {s.href && (
+                <Link
+                  href={s.href}
+                  className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#0D7A5F] hover:underline"
+                >
+                  {s.hrefLabel} <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+              )}
             </div>
           </div>
         ))}

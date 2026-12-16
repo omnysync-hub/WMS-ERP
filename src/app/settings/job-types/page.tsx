@@ -4,6 +4,7 @@ import { pushSharedSetting } from "@/lib/sharedSettings";
 import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import {
   Briefcase,
   Plus,
@@ -36,6 +37,7 @@ const DEFAULT_JOB_TYPES = [
 
 export default function JobTypesSettingsPage() {
   const [jobTypes, setJobTypes] = useState<string[]>(DEFAULT_JOB_TYPES);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [newJobType, setNewJobType] = useState("");
   const [filterSearch, setFilterSearch] = useState("");
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
@@ -164,20 +166,26 @@ export default function JobTypesSettingsPage() {
       setErrorMessage("You must keep at least one job type option.");
       return;
     }
-    if (!confirm(`Are you sure you want to remove "${item}" from the dropdown list?`)) {
-      return;
-    }
-
-    const next = jobTypes.filter((x) => x !== item);
-    persistJobTypes(next, `Removed "${item}" from Job Types.`);
+    setPendingConfirm({
+      title: `Remove "${item}"?`,
+      message: "It will disappear from the job-type dropdown for every user. Existing jobs keep their recorded type.",
+      confirmLabel: "Remove job type",
+      danger: true,
+      action: () => persistJobTypes(jobTypes.filter((x) => x !== item), `Removed "${item}" from Job Types.`),
+    });
   };
 
   const handleResetDefaults = () => {
-    if (!confirm("Reset Job Types back to standard HVAC industry defaults? This will restore the 8 default options.")) {
-      return;
-    }
-    persistJobTypes(DEFAULT_JOB_TYPES, "Reset all Job Types to standard HVAC defaults.");
-    setPreviewSelected(DEFAULT_JOB_TYPES[0]);
+    setPendingConfirm({
+      title: "Reset job types to defaults?",
+      message: "Your custom job-type list is replaced with the 8 standard HVAC options for every user.",
+      confirmLabel: "Reset to defaults",
+      danger: true,
+      action: () => {
+        persistJobTypes(DEFAULT_JOB_TYPES, "Reset all Job Types to standard HVAC defaults.");
+        setPreviewSelected(DEFAULT_JOB_TYPES[0]);
+      },
+    });
   };
 
   // Filtered list for display in the management column
@@ -196,6 +204,15 @@ export default function JobTypesSettingsPage() {
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto pb-24 animate-in fade-in">
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        message={pendingConfirm?.message || ""}
+        confirmLabel={pendingConfirm?.confirmLabel || "Confirm"}
+        danger={!!pendingConfirm?.danger}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); a?.(); }}
+      />
       <PageHeader
         moduleName="Settings"
         currentView="Job Nature / Type Dropdown Options"

@@ -264,6 +264,11 @@ model Job {
   qualityFlag           String? // clean, disputed
   verifiedChecklist     String? // JSON of checked items
   createdAt             DateTime                 @default(now())
+  /// Last modification (app audit 2026-12-16): mobile `updatedSince`
+  /// filters on this, not createdAt, so status/assignment changes to
+  /// older jobs reach incremental sync. Prisma @updatedAt covers client
+  /// writes; a DB trigger in the migration covers raw-SQL writes.
+  updatedAt             DateTime                 @updatedAt
   finalizedAt           DateTime?
   verifiedAt            DateTime?
   items                 JobItem[]
@@ -291,6 +296,7 @@ model Job {
   @@index([careOfPartyId], map: "idx_job_care_of_party")
   @@index([parentJobId], map: "idx_job_parent")
   @@index([projectId], map: "Job_projectId_idx")
+  @@index([updatedAt(sort: Desc)], map: "idx_job_updated_at")
 }
 
 /// Technician (mobile) discount request -> manager/accountant approval (jobs.approve_discount).
@@ -682,6 +688,16 @@ model IdempotencyRecord {
   endpoint     String // e.g. "POST /api/pos:checkout"
   key          String
   actorId      String?
+  /// Non-null actor scope for the unique key (app audit 2026-12-16):
+  /// actorId alone cannot be in a unique constraint (NULLs never
+  /// collide), so the wrapper stores actorId or the middleware-signed
+  /// actor id, falling back to "anonymous". One actor can never replay
+  /// (or be blocked by) another actor's key.
+  actorScope   String   @default("anonymous")
+  /// SHA-256 of the canonical request payload (deep-audit 2026-12-16 D1):
+  /// a replay with the same key but a different payload/actor is refused
+  /// instead of returning the original response. NULL for legacy rows.
+  requestHash  String?
   /// "in_progress" while the first request runs; "completed" once stored.
   status       String   @default("in_progress")
   responseStatus Int?
@@ -690,8 +706,19 @@ model IdempotencyRecord {
   createdAt    DateTime @default(now())
   completedAt  DateTime?
 
-  @@unique([endpoint, key])
+  @@unique([endpoint, key, actorScope])
   @@index([createdAt])
+}
+
+/// Persistent document-number counter (deep-audit 2026-12-16 accounts D9).
+/// Voucher numbers used to be max(existing)+1, so deleting/purging the
+/// highest voucher reissued its number to a different real voucher. The
+/// counter only ever moves forward; `key` is e.g. "JV-2026".
+model DocumentSequence {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  lastValue Int      @default(0)
+  updatedAt DateTime @default(now()) @updatedAt
 }
 
 model PurchaseRequisition {
@@ -956,10 +983,14 @@ model SupplierInvoice {
   lineDiscountTotal Float                 @default(0)
   /// Gross before any discount (sum billedQuantity x billedUnitPrice)
   grossAmount       Float                 @default(0)
-  matchStatus       String                @default("pending_match") // pending_match, matched, discrepancy, approved_for_payment, paid
+  matchStatus       String                @default("pending_match") // pending_match, matched, discrepancy, approved_for_payment, paid, cancelled
   priceVariance     Float                 @default(0)
   quantityVariance  Float                 @default(0)
   matchNotes        String?
+  /// Maker-checker (deep-audit 2026-12-16 procurement #4): who recorded
+  /// the bill. The creator can never approve it (incl. variance/direct).
+  createdBy         String?
+  createdById       String?
   approvedBy        String?
   approvedAt        DateTime?
   paidAmount        Float                 @default(0)
@@ -1041,7 +1072,7 @@ model PosSale {
   branch         String? // location/branch label; aligns with multi-branch later
   bookingId      String?
   quotationId    String?
-  fbrInvoiceNumber String?
+  fbrInvoiceNumber String? @unique
   fbrStatus      String? @default("local") // local | manual | submitted | not_applicable
   taxInclusive   Boolean @default(false)
   installationTotal Float @default(0)
@@ -1049,6 +1080,9 @@ model PosSale {
   balanceDue     Float   @default(0)
   dueDate        DateTime?
   deliveryStatus String  @default("pending") // pending | partial | delivered | not_required
+  /// Installation job auto-created for this sale (audit H4 dedupe anchor:
+  /// claimed once via updateMany where null, incl. non-serialized lines).
+  installationJobId String?
   isTestData     Boolean @default(false)
   items          PosSaleItem[]
   payments       PosPayment[]
@@ -1118,15 +1152,13 @@ model PosRegisterSession {
 }
 
 
-// ==========================================
-// POS AC HUB FLOW (2026-12-16, client PDF)
+// ===================================// POS AC HUB FLOW (2026-12-16, client PDF)
 // Quotation -> booking/advance/reserve -> sale -> payment -> FBR invoice ->
 // delivery (serials + gate pass) -> installation job -> warranty ->
 // returns/credit note -> recoveries ageing -> Z close/variance/deposit.
 // Branch is a location label on current prod main; it aligns with the
 // feature/multi-branch branch entity when that merges (not merged here).
-// ==========================================
-
+// ===================================
 model PosQuotation {
   id              String   @id @default(uuid())
   quotationNumber String   @unique
@@ -1253,6 +1285,11 @@ model PosUnitSerial {
   product       Product  @relation(fields: [productId], references: [id])
   indoorSerial  String   @unique
   outdoorSerial String   @unique
+  /// Normalised (trim+upper) serials (audit C6): uniqueness is enforced on
+  /// these across BOTH fields in the register transaction, so an indoor
+  /// serial can never equal another unit's outdoor serial case-insensitively.
+  indoorNorm    String?  @unique
+  outdoorNorm   String?  @unique
   status        String   @default("available") // available | reserved | sold | delivered | installed | returned | damaged | brand_claim
   location      String   @default("Head Office Warehouse")
   grnId         String?
@@ -1353,7 +1390,7 @@ model PosReturn {
   id              String   @id @default(uuid())
   returnNumber    String   @unique
   creditNoteNumber String? @unique
-  fbrCreditNoteNumber String?
+  fbrCreditNoteNumber String? @unique
   saleId          String
   sale            PosSale  @relation(fields: [saleId], references: [id])
   customerId      String?
@@ -1407,7 +1444,13 @@ model PosApproval {
   amount        Float    @default(0)
   percent       Float    @default(0)
   reason        String?
-  status        String   @default("pending") // pending | approved | rejected
+  status        String   @default("pending") // pending | approved | rejected | consumed
+  /// Binding (audit C1): the customer + ceilings this approval was granted
+  /// for, its expiry, and single-use consumption stamp. A sale may only
+  /// spend an approval whose type/customer/percent/amount cover it.
+  customerId    String?
+  expiresAt     DateTime?
+  consumedAt    DateTime?
   decidedBy     String?
   decidedAt     DateTime?
   decisionNote  String?
@@ -1870,6 +1913,14 @@ model AttendanceLog {
   /// Who entered a manual punch (audit). Null for app punches.
   createdBy           String?
   notes               String?
+  /// Structured punch identity (app audit 2026-12-16): punchType is
+  /// CHECK_IN/CHECK_OUT and punchDay the PKT calendar day (YYYY-MM-DD)
+  /// of the capture. The unique below makes the one-punch-pair-per-day
+  /// rule a DB constraint instead of read-then-insert (race -> double
+  /// check-in). Nullable: legacy/manual/correction rows stay NULL and
+  /// Postgres treats NULLs as distinct, so they never collide.
+  punchType           String?
+  punchDay            String?
   correctionRequests  AttendanceCorrectionRequest[] @relation("CorrectionOriginalLog")
   correctionOfRequest AttendanceCorrectionRequest?  @relation("CorrectionCreatedLog", fields: [correctionOfRequestId], references: [id])
   correctionOfRequestId String? @unique
@@ -1877,6 +1928,7 @@ model AttendanceLog {
   // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
+  @@unique([employeeId, punchDay, punchType], map: "uq_attendance_emp_day_type")
   @@index([employeeId, timestamp(sort: Desc)], map: "idx_attendance_emp_ts")
   @@index([timestamp], map: "idx_attendance_timestamp")
 }
@@ -2120,10 +2172,12 @@ model Project {
   clientPoNumber   String?
   workOrderRef     String?
   advanceAmount    Float              @default(0)
+  advanceAdjustedAmount Float         @default(0) // advance already adjusted against project invoices (deep audit 2026-12-16)
   advanceReceivedAt DateTime?
   supervisorId     String? // Employee id of the single site supervisor
   assistantManagerId String? // Employee id of the Assistant Manager
   budgetStatus     String             @default("none") // none, draft, waiting_approval, approved
+  budgetSubmittedBy String? // segregation: submitter cannot approve own budget
   auditStatus      String             @default("none") // none, in_progress, cleared, returned
   retentionAmount  Float              @default(0)
   defectPeriodEnd  DateTime?
@@ -2295,12 +2349,10 @@ model ProjectMilestone {
   createdAt     DateTime  @default(now())
 }
 
-// ==========================================
-// PROJECTS MODULE + TRACK & CONTROL (2026-12-16)
+// ===================================// PROJECTS MODULE + TRACK & CONTROL (2026-12-16)
 // Additive models for the 14-stage project flow. Status fields are
 // plain strings (house style); gates are enforced API-side.
-// ==========================================
-
+// ===================================
 model ProjectBoqRevision {
   id                String    @id @default(uuid())
   projectId         String
@@ -2870,6 +2922,10 @@ model TechnicianLocationPing {
   source        String   @default("mobile_gps") // mobile_gps, geofence_punch, manual
   timestamp     DateTime @default(now())
 
+  /// Dedupe identity (app audit 2026-12-16): a drain retry replays the
+  /// identical capture instant + coordinates; the DB now rejects the
+  /// second copy instead of the read-then-insert race duplicating it.
+  @@unique([employeeId, timestamp, lat, lng], map: "uq_ping_emp_ts_lat_lng")
   @@index([employeeId, timestamp])
   @@index([timestamp])
   @@index([activeJobId])
@@ -2908,9 +2964,9 @@ model OfflineGapLog {
   @@index([employeeId, gapStartAt])
 }
 
-// ============================================================================
+// ==========================================
 // WORKSHOP OPERATIONS MODELS (Bikes Workshop & HVAC Workshop)
-// ============================================================================
+// ==========================================
 
 model WorkshopJobCard {
   id                   String                       @id @default(uuid())

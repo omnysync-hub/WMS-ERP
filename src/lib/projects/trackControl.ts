@@ -30,9 +30,14 @@
  * - ProjectExpense kind "petty_topup" is funding, not spend, and is
  *   excluded from actuals. "petty_spend" counts under petty_cash.
  *
- * Double-count note for callers: BOQItem.actualCost, delivered material,
- * petty entries and expenses are SUMMED. Do not also write material or
- * petty amounts into BOQItem.actualCost, or they will count twice.
+ * Double-count rule (deep audit H4): BOQItem.actualCost is the manual
+ * actual for that item and delivered-material / petty / expense feeds
+ * linked to the same item are its detail, so an item's actual is
+ * max(BOQ actualCost, linked feeds) — never the sum. Unlinked feeds
+ * (no BOQ line) add on top. Only APPROVED budget heads form the budget
+ * basis; draft/waiting heads do not move variance or the overrun gate.
+ * Pending change-order lines (version 0 + changeOrderRef) are excluded.
+ * Negative legacy amounts are clamped to 0, never reported as healthy.
  *
  * This file is pure (no Prisma import) so it unit-tests standalone.
  * Settings are read by trackControlSettings.ts.
@@ -92,21 +97,12 @@ export type BudgetHead = (typeof BUDGET_HEADS)[number];
 
 /** BOQ category / expense category -> budget head. Unknown -> "other". */
 export function headForCategory(category: string | null | undefined): BudgetHead {
-  switch ((category ?? "").trim().toLowerCase()) {
-    case "material":
-      return "material";
-    case "labour":
-    case "labor":
-      return "labour";
-    case "petty_cash":
-    case "petty cash":
-    case "petty":
-      return "petty_cash";
-    case "transport":
-      return "transport";
-    default:
-      return "other";
-  }
+  const c = (category ?? "").trim().toLowerCase();
+  if (c.includes("material")) return "material";
+  if (c.includes("labour") || c.includes("labor") || c.includes("subcontract")) return "labour";
+  if (c.includes("petty")) return "petty_cash";
+  if (c.includes("transport") || c.includes("fuel") || c.includes("vehicle")) return "transport";
+  return "other";
 }
 
 function normalizeHead(head: string | null | undefined): BudgetHead {
@@ -129,6 +125,8 @@ export interface TrackBoqItemInput {
   marginPercent?: number | null;
   actualCost?: number | null;
   completedQty?: number | null;
+  version?: number | null;
+  changeOrderRef?: string | null;
 }
 
 export interface TrackBudgetHeadInput {
@@ -253,6 +251,10 @@ export interface TrackControlResult {
 function num(value: number | null | undefined): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
+/** Money/qty inputs are never negative in cost control. */
+function nonNeg(value: number | null | undefined): number {
+  return Math.max(0, num(value));
+}
 
 function round2(value: number): number {
   const rounded = Math.round((value + Number.EPSILON) * 100) / 100;
@@ -293,7 +295,7 @@ const COMMITTED_EXCLUDED_STATUSES = new Set([
 
 function materialAmount(req: TrackMaterialRequestInput): number {
   const rate = num(req.actualRate) > 0 ? num(req.actualRate) : num(req.estimatedRate);
-  return num(req.qty) * rate;
+  return nonNeg(req.qty) * nonNeg(rate);
 }
 
 // ---------------------------------------------------------------- core
@@ -305,24 +307,28 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
   );
   const warn = settings.warnPercent;
 
-  const boqItems = input.boqItems ?? [];
+  const boqItems = (input.boqItems ?? []).filter(
+    (i) => !(Number(i.version) === 0 && i.changeOrderRef)
+  );
   const itemById = new Map<string, TrackBoqItemInput>();
   for (const item of boqItems) itemById.set(item.id, item);
 
   // Per-item and per-head accumulators.
-  const itemActual = new Map<string, number>();
+  const itemFeedActual = new Map<string, number>();
+  const itemBoqActual = new Map<string, number>();
   const itemCommitted = new Map<string, number>();
-  const headActual = new Map<BudgetHead, number>();
   const headCommitted = new Map<BudgetHead, number>();
+  const unlinkedHeadActual = new Map<BudgetHead, number>();
   let unlinkedActual = 0;
   let unlinkedCommitted = 0;
 
   const addActual = (boqItemId: string | null | undefined, head: BudgetHead, amount: number) => {
-    headActual.set(head, (headActual.get(head) ?? 0) + amount);
+    const amt = Math.max(0, amount);
     if (boqItemId && itemById.has(boqItemId)) {
-      itemActual.set(boqItemId, (itemActual.get(boqItemId) ?? 0) + amount);
+      itemFeedActual.set(boqItemId, (itemFeedActual.get(boqItemId) ?? 0) + amt);
     } else {
-      unlinkedActual += amount;
+      unlinkedActual += amt;
+      unlinkedHeadActual.set(head, (unlinkedHeadActual.get(head) ?? 0) + amt);
     }
   };
   const addCommitted = (
@@ -330,6 +336,7 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
     head: BudgetHead,
     amount: number
   ) => {
+    amount = Math.max(0, amount);
     headCommitted.set(head, (headCommitted.get(head) ?? 0) + amount);
     if (boqItemId && itemById.has(boqItemId)) {
       itemCommitted.set(boqItemId, (itemCommitted.get(boqItemId) ?? 0) + amount);
@@ -342,10 +349,9 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
     return item ? headForCategory(item.category) : fallback;
   };
 
-  // BOQ actualCost feeds its own item + category head.
+  // BOQ actualCost is the manual item actual; linked feeds are its detail.
   for (const item of boqItems) {
-    const actualCost = num(item.actualCost);
-    if (actualCost !== 0) addActual(item.id, headForCategory(item.category), actualCost);
+    itemBoqActual.set(item.id, nonNeg(item.actualCost));
   }
 
   // Material requests: approved/issued/purchased = committed,
@@ -361,7 +367,7 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
 
   // Petty entries are actual spend under their head.
   for (const entry of input.pettyEntries ?? []) {
-    const amount = num(entry.amount);
+    const amount = nonNeg(entry.amount);
     if (amount === 0) continue;
     addActual(entry.boqItemId, normalizeHead(entry.head ?? "petty_cash"), amount);
   }
@@ -371,7 +377,7 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
   for (const expense of input.expenses ?? []) {
     const kind = (expense.kind ?? "expense").trim().toLowerCase();
     if (kind === "petty_topup") continue;
-    const amount = num(expense.amount);
+    const amount = nonNeg(expense.amount);
     if (amount === 0) continue;
     const head =
       kind === "petty_spend" ? "petty_cash" : headForCategory(expense.category);
@@ -387,7 +393,7 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
   for (const entry of committedInputs) {
     const status = (entry.status ?? "").trim().toLowerCase();
     if (COMMITTED_EXCLUDED_STATUSES.has(status)) continue;
-    const amount = num(entry.amount) !== 0 ? num(entry.amount) : num(entry.totalAmount);
+    const amount = num(entry.amount) !== 0 ? nonNeg(entry.amount) : nonNeg(entry.totalAmount);
     if (amount === 0) continue;
     const head = entry.head
       ? normalizeHead(entry.head)
@@ -397,10 +403,10 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
 
   // ---- per item
   const perItem: TrackItemResult[] = boqItems.map((item) => {
-    const quotedQty = num(item.plannedQty);
-    const quotedRate = num(item.unitRate);
+    const quotedQty = nonNeg(item.plannedQty);
+    const quotedRate = nonNeg(item.unitRate);
     const quotedAmount = quotedQty * quotedRate;
-    const marginPercent = num(item.marginPercent);
+    const marginPercent = nonNeg(item.marginPercent);
     const costRate =
       num(item.costRate) > 0
         ? num(item.costRate)
@@ -408,12 +414,12 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
           ? quotedRate / (1 + marginPercent / 100)
           : quotedRate;
     const costQuoted = quotedQty * costRate;
-    const actual = itemActual.get(item.id) ?? 0;
+    const actual = Math.max(itemBoqActual.get(item.id) ?? 0, itemFeedActual.get(item.id) ?? 0);
     const committed = itemCommitted.get(item.id) ?? 0;
     const exposure = actual + committed;
     const { variance, variancePercent } = varianceOf(costQuoted, exposure);
 
-    const completedQty = num(item.completedQty);
+    const completedQty = Math.min(nonNeg(item.completedQty), quotedQty || nonNeg(item.completedQty));
     let forecast: number;
     if (quotedQty > 0 && completedQty >= quotedQty) {
       forecast = exposure; // work done: final cost is what was spent/committed
@@ -453,8 +459,19 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
   // ---- per head (all five canonical heads always present)
   const headBudget = new Map<BudgetHead, number>();
   for (const head of input.budgetHeads ?? []) {
+    // Only approved heads are a basis; draft/waiting heads must not move
+    // reported variance or the overrun gate (audit H4/H9). Heads passed
+    // without a status (legacy callers/tests) count as approved.
+    if (head.status && String(head.status).toLowerCase() !== "approved") continue;
     const key = normalizeHead(head.head);
-    headBudget.set(key, (headBudget.get(key) ?? 0) + num(head.amount));
+    headBudget.set(key, (headBudget.get(key) ?? 0) + nonNeg(head.amount));
+  }
+  const headActual = new Map<BudgetHead, number>();
+  for (const item of perItem) {
+    headActual.set(item.head, (headActual.get(item.head) ?? 0) + item.actual);
+  }
+  for (const [head, amt] of unlinkedHeadActual) {
+    headActual.set(head, (headActual.get(head) ?? 0) + amt);
   }
   const headQuoted = new Map<BudgetHead, number>();
   for (const item of perItem) {
@@ -491,10 +508,16 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
   const exposure = actual + committed;
   const basis = budget > 0 ? budget : quotedCost;
   const { variance, variancePercent } = varianceOf(basis, exposure);
-  // Item forecasts already carry linked actual/committed; unlinked spend
-  // (petty/expense/material with no BOQ line) rides on top.
-  const forecastFinalCost =
-    perItem.reduce((sum, i) => sum + i.forecast, 0) + unlinkedActual + unlinkedCommitted;
+  // Item forecasts floor at quoted cost while work remains, so unlinked
+  // actual that merely did part of the quoted work must not ride on top in
+  // full (audit H4): only unlinked actual beyond the remaining quoted-cost
+  // headroom, plus unlinked committed, adds to the forecast.
+  const linkedExposure = perItem.reduce((sum, i) => sum + i.exposure, 0);
+  const unlinkedBeyondQuoted = Math.max(0, unlinkedActual - Math.max(0, quotedCost - linkedExposure));
+  const forecastFinalCost = Math.max(
+    exposure,
+    perItem.reduce((sum, i) => sum + i.forecast, 0) + unlinkedBeyondQuoted + unlinkedCommitted
+  );
   const marginQuoted = quotedSale - quotedCost;
   const marginForecast = quotedSale - forecastFinalCost;
 

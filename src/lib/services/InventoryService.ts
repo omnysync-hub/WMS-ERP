@@ -545,7 +545,8 @@ export class InventoryService {
     paidFromAccountCode?: string | null;
   }) {
     const { productId, quantity, unitCost, notes, source, paidFromAccountCode } = params;
-    if (quantity <= 0) throw new Error("Quantity must be greater than 0");
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error("Quantity must be greater than 0");
+    if (unitCost !== undefined && (!Number.isFinite(unitCost) || unitCost < 0)) throw new Error("Unit cost must be a number of 0 or more");
 
     const product = await prisma.product.findUnique({ where: { id: productId } });
     if (!product) throw new Error("Product not found");
@@ -560,7 +561,7 @@ export class InventoryService {
         where: { id: productId },
         data: {
           stockQuantity: { increment: quantity },
-          costPrice: InventoryService.movingAverageCost(live?.stockQuantity || 0, live?.costPrice || 0, quantity, effectiveCost),
+          costPrice: InventoryService.movingAverageCost(await InventoryService.ledgerBalance(tx, productId), live?.costPrice || 0, quantity, effectiveCost),
         },
       });
       const ledger = await tx.stockLedger.create({
@@ -626,7 +627,7 @@ export class InventoryService {
         unitPrice: Number(params.unitPrice) || 0,
         costPrice: Number(params.costPrice) || 0,
         stockQuantity: Number(params.stockQuantity) || 0,
-        reorderLevel: Number(params.reorderLevel) || 5,
+        reorderLevel: params.reorderLevel !== undefined && Number.isFinite(Number(params.reorderLevel)) ? Number(params.reorderLevel) : 5,
         forDirectSale: Boolean(params.forDirectSale),
       },
     });
@@ -678,7 +679,8 @@ export class InventoryService {
     openingDate?: string;
   }) {
     const { productId, quantity, unitCost, notes, openingDate } = params;
-    if (quantity <= 0) throw new Error("Opening stock quantity must be greater than 0");
+    if (!Number.isFinite(quantity) || quantity <= 0) throw new Error("Opening stock quantity must be greater than 0");
+    if (unitCost !== undefined && (!Number.isFinite(unitCost) || unitCost < 0)) throw new Error("Unit cost must be a number of 0 or more");
 
     const product = await prisma.product.findUnique({ where: { id: productId } });
     if (!product) throw new Error("Product not found");
@@ -705,7 +707,7 @@ export class InventoryService {
       where: { id: productId },
       data: {
         stockQuantity: { increment: quantity },
-        costPrice: InventoryService.movingAverageCost(live?.stockQuantity || 0, live?.costPrice || 0, quantity, effectiveCost),
+        costPrice: InventoryService.movingAverageCost(await InventoryService.ledgerBalance(tx, productId), live?.costPrice || 0, quantity, effectiveCost),
       },
     });
 

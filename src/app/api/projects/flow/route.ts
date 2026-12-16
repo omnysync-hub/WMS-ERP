@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { actorHasPermission, requireJobsPermission, resolveJobsActor, type ErpActor } from "@/lib/auth/erpActor";
 import { canViewPrs } from "@/lib/procurement/prRules";
-import { pktDayFromString, pktStartOfDay, pktTodayStart } from "@/lib/pktTime";
+import { pktDateString, pktDayFromString, pktStartOfDay, pktTodayStart } from "@/lib/pktTime";
 import { generateJobNumber } from "@/lib/sequenceUtils";
 import { computeTrackControl, type TrackControlResult } from "@/lib/projects/trackControl";
 import { getTrackControlSettings } from "@/lib/projects/trackControlSettings";
@@ -60,6 +60,9 @@ const num = (v: unknown) => {
 };
 const str = (v: unknown) => (v === undefined || v === null ? "" : String(v).trim());
 const round2 = (n: number) => Math.round(n * 100) / 100;
+const isNonNeg = (v: unknown) => v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v)) && Number(v) >= 0;
+const isPos = (v: unknown) => isNonNeg(v) && Number(v) > 0;
+const isPct = (v: unknown) => isNonNeg(v) && Number(v) <= 100;
 
 /** Parse a payload date as an Asia/Karachi calendar day (DD/MM/YYYY picker sends YYYY-MM-DD). */
 function parsePktDate(v: unknown): Date | null | undefined {
@@ -160,14 +163,23 @@ async function buildTrackControl(projectId: string, settings: TrackSettings): Pr
     }),
   ]);
   // Committed PR/PO money: approved-ish PR lines, or live PO totals once a
-  // PO exists (never both — that would double-count the same commitment).
+  // PO exists (never both). A PR already linked from a material request
+  // (prId) is the same commitment as that request — count it once (H4).
+  // BOQ-generated PR lines carry estimatedPrice = BOQ sale rate; cost
+  // control must use the BOQ cost rate for those lines.
+  const linkedPrIds = new Set(materialRequests.map((m: any) => m.prId).filter(Boolean));
+  const boqById = new Map<string, any>(boqItems.map((b: any) => [b.id, b]));
   const committed = requisitions
-    .filter((r: any) => !["draft", "rejected"].includes(r.status))
+    .filter((r: any) => !["draft", "rejected"].includes(r.status) && !linkedPrIds.has(r.id))
     .map((r: any) => {
       const poTotal = (r.purchaseOrders || [])
         .filter((po: any) => po.status !== "cancelled")
-        .reduce((a: number, po: any) => a + num(po.totalAmount), 0);
-      const prTotal = (r.items || []).reduce((a: number, it: any) => a + num(it.quantity) * num(it.estimatedPrice), 0);
+        .reduce((a: number, po: any) => a + Math.max(0, num(po.totalAmount)), 0);
+      const prTotal = (r.items || []).reduce((a: number, it: any) => {
+        const boq = it.boqItemId ? boqById.get(it.boqItemId) : null;
+        const rate = boq && num(boq.costRate) > 0 ? num(boq.costRate) : num(it.estimatedPrice);
+        return a + Math.max(0, num(it.quantity)) * Math.max(0, rate);
+      }, 0);
       return { amount: poTotal > 0 ? poTotal : prTotal, head: "material", status: r.status };
     })
     .filter((c: any) => c.amount > 0);
@@ -211,7 +223,9 @@ async function overrunGate(opts: {
   try {
     tc = await buildTrackControl(project.id, settings);
   } catch {
-    return { issue: null }; // never let a tracking read failure block site work
+    // Fail closed (audit H4): a tracking read failure must not silently
+    // wave spend through the gate.
+    return { blocked: err("Track & Control could not be read, so the overrun gate cannot verify this spend. Retry; if it persists, contact admin.", 503, { code: "TRACK_UNAVAILABLE" }) };
   }
   let basis = 0;
   let spent = 0;
@@ -232,9 +246,14 @@ async function overrunGate(opts: {
       label = `budget head '${opts.head}'`;
     }
   }
-  if (!basis) return { issue: null };
+  if (!basis) {
+    // No quoted/budget basis: spend is unbudgeted, not automatically fine.
+    basis = 0;
+    spent = num(tc.totals?.exposure);
+    label = label || "this project (no approved budget / quoted cost basis)";
+  }
   const projected = spent + addAmount;
-  if (projected <= basis + 0.01) return { issue: null };
+  if (basis > 0 && projected <= basis + 0.01) return { issue: null };
 
   const approved = await db.projectOverrunIssue.findFirst({
     where: {
@@ -243,8 +262,11 @@ async function overrunGate(opts: {
       ...(opts.boqItemId ? { boqItemId: opts.boqItemId } : {}),
       ...(opts.head && !opts.boqItemId ? { head: opts.head } : {}),
     },
+    orderBy: { createdAt: "desc" },
   });
-  if (approved) return { issue: null };
+  // An approved issue covers only up to its approved projected amount,
+  // not any future amount forever (audit H4).
+  if (approved && num(approved.actualAmount) >= projected - 0.01) return { issue: null };
 
   const detail = {
     code: "OVERRUN",
@@ -470,7 +492,7 @@ export async function POST(req: NextRequest) {
           where: { id: projectId },
           data: { surveyDate, ...(payload.surveyNotes !== undefined ? { surveyNotes: str(payload.surveyNotes) || null } : {}) },
         });
-        await logEvent(project, action, actor, `Survey booked for ${surveyDate.toISOString().slice(0, 10)}`);
+        await logEvent(project, action, actor, `Survey booked for ${pktDateString(surveyDate)}`);
         return NextResponse.json(updated);
       }
 
@@ -479,6 +501,12 @@ export async function POST(req: NextRequest) {
         if (!manageOrPM) return permissionDenied(actor, "projects.manage' (or be the project manager");
         let items: any[];
         if (Array.isArray(payload.items) && payload.items.length) {
+          for (const it of payload.items) {
+            if (!str(it?.description)) continue;
+            if (!isPos(it.plannedQty ?? 1) || !isNonNeg(it.unitRate ?? 0) || (it.costRate !== undefined && !isNonNeg(it.costRate)) || (it.marginPercent !== undefined && !isNonNeg(it.marginPercent))) {
+              return err(`Revision item '${str(it.description)}' needs plannedQty > 0 and rates/margin >= 0.`, 400);
+            }
+          }
           items = payload.items
             .filter((it: any) => str(it?.description))
             .map((it: any, idx: number) => {
@@ -497,7 +525,8 @@ export async function POST(req: NextRequest) {
               };
             });
         } else {
-          const boqItems = await db.bOQItem.findMany({ where: { projectId }, orderBy: { itemCode: "asc" } });
+          const boqItems = (await db.bOQItem.findMany({ where: { projectId }, orderBy: { itemCode: "asc" } }))
+            .filter((it: any) => !(Number(it.version) === 0 && it.changeOrderRef));
           items = boqItems.map((it: any) => ({
             itemCode: it.itemCode,
             description: it.description,
@@ -553,6 +582,9 @@ export async function POST(req: NextRequest) {
         if (action === "manager_approve_revision") {
           if (!has("projects.boq_approve")) return permissionDenied(actor, "projects.boq_approve");
           if (revision.status !== "waiting_approval") return err(`Revision cannot be manager-approved from status '${revision.status}'.`, 400);
+          if (revision.createdBy && revision.createdBy === actor.name && actor.role !== "admin") {
+            return err("Segregation of duties: the revision creator cannot manager-approve their own revision.", 403, { code: "SEGREGATION" });
+          }
           const updated = await db.projectBoqRevision.update({
             where: { id: revisionId },
             data: { status: "manager_approved", managerApprovedBy: actor.name, managerApprovedAt: new Date() },
@@ -577,10 +609,29 @@ export async function POST(req: NextRequest) {
         if (revision.status !== "manager_approved") {
           return err(`Client approval needs a manager-approved revision first (current: '${revision.status}').`, 400);
         }
+        if (!str(payload.clientApprovedBy)) {
+          return err("clientApprovedBy (client representative name) is required to lock the contract BOQ.", 400);
+        }
+        if (revision.managerApprovedBy && revision.managerApprovedBy === actor.name && actor.role !== "admin" && ["in_execution", "work_completed", "audit", "billed"].includes(project.stage)) {
+          return err("Segregation of duties: mid-execution revision lock cannot be recorded by the same user who manager-approved it.", 403, { code: "SEGREGATION" });
+        }
+        if (["billed", "closed", "warranty"].includes(project.stage)) {
+          return err(`BOQ revision cannot be locked at stage '${project.stage}'.`, 400);
+        }
         const items: any[] = Array.isArray(revision.items) ? revision.items : [];
         if (!items.length) return err("Revision has no items to lock as contract BOQ.", 400);
+        for (const it of items) {
+          if (!isPos(it.plannedQty ?? 1) || !isNonNeg(it.unitRate ?? 0) || !isNonNeg(it.costRate ?? 0)) {
+            return err(`Revision item '${str(it.description)}' has invalid quantity/rate and cannot lock.`, 400);
+          }
+        }
+        if (num(project.invoicedAmount) > num(revision.totalSale) + 0.01) {
+          return err(`Revision total PKR ${num(revision.totalSale).toLocaleString()} is below amount already invoiced PKR ${num(project.invoicedAmount).toLocaleString()}; contract cannot shrink under billing.`, 400);
+        }
         const awarded = !!(project.clientPoNumber || project.workOrderRef);
-        const nextStage = project.drawingsRequired ? "drawings" : awarded ? "assigned" : "boq";
+        const nextStage = ["in_execution", "work_completed", "audit"].includes(project.stage)
+          ? project.stage
+          : project.drawingsRequired ? "drawings" : awarded ? "assigned" : "boq";
         const result = await db.$transaction(async (tx: any) => {
           await tx.projectBoqRevision.updateMany({
             where: { projectId, status: "contract", id: { not: revisionId } },
@@ -588,13 +639,22 @@ export async function POST(req: NextRequest) {
           });
           const locked = await tx.projectBoqRevision.update({
             where: { id: revisionId },
-            data: { status: "contract", clientApprovedBy: str(payload.clientApprovedBy) || actor.name, clientApprovedAt: new Date() },
+            data: { status: "contract", clientApprovedBy: str(payload.clientApprovedBy), clientApprovedAt: new Date() },
           });
-          // Copy snapshot onto live BOQItems (tasks keep existing via null link).
+          // Preserve execution actuals + links (audit H2): match old live
+          // items to new lines by itemCode, carry actuals over, and remap
+          // task/material/petty/daily boqItemId references to the new ids.
+          const oldItems = (await tx.bOQItem.findMany({ where: { projectId } }))
+            .filter((o: any) => !(Number(o.version) === 0 && o.changeOrderRef));
+          const oldByCode = new Map<string, any>(oldItems.map((o: any) => [String(o.itemCode), o]));
+          const idRemap = new Map<string, string>();
+          const linkedTasks = await tx.projectTask.findMany({ where: { projectId, boqItemId: { not: null } }, select: { id: true, boqItemId: true } });
           await tx.projectTask.updateMany({ where: { projectId }, data: { boqItemId: null } });
-          await tx.bOQItem.deleteMany({ where: { projectId } });
+          // Pending change-order lines survive a revision lock.
+          await tx.bOQItem.deleteMany({ where: { projectId, OR: [{ version: { not: 0 } }, { changeOrderRef: null }] } });
           for (const it of items) {
-            await tx.bOQItem.create({
+            const old = oldByCode.get(str(it.itemCode));
+            const created = await tx.bOQItem.create({
               data: {
                 projectId,
                 itemCode: str(it.itemCode) || "BOQ-01",
@@ -606,14 +666,34 @@ export async function POST(req: NextRequest) {
                 marginPercent: num(it.marginPercent),
                 category: str(it.category) || "material",
                 version: revision.revisionNo + 1,
+                actualQty: old ? num(old.actualQty) : 0,
+                actualCost: old ? num(old.actualCost) : 0,
+                completedQty: old ? Math.min(num(old.completedQty), num(it.plannedQty) || num(old.completedQty)) : 0,
+                pendingActualQty: old?.pendingActualQty ?? null,
+                pendingActualCost: old?.pendingActualCost ?? null,
+                overrunStatus: old?.overrunStatus || "none",
+                status: old?.status || "pending",
+                changeOrderRef: old?.changeOrderRef || null,
               },
             });
+            if (old) idRemap.set(old.id, created.id);
           }
+          for (const [oldId, newId] of idRemap) {
+            await tx.projectMaterialRequest.updateMany({ where: { projectId, boqItemId: oldId }, data: { boqItemId: newId } });
+            await tx.projectPettyCashEntry.updateMany({ where: { projectId, boqItemId: oldId }, data: { boqItemId: newId } });
+            await tx.projectDailyProgress.updateMany({ where: { projectId, boqItemId: oldId }, data: { boqItemId: newId } });
+          }
+          for (const t of linkedTasks) {
+            const newId = idRemap.get(t.boqItemId);
+            if (newId) await tx.projectTask.update({ where: { id: t.id }, data: { boqItemId: newId } });
+          }
+          const approvedHeads = await tx.projectBudgetHead.count({ where: { projectId, status: "approved" } });
           const updatedProject = await tx.project.update({
             where: { id: projectId },
             data: {
               contractValue: num(revision.totalSale),
-              totalBudget: num(revision.totalCost) > 0 ? num(revision.totalCost) : num(revision.totalSale),
+              // Do not overwrite an approved budget basis with revision cost.
+              ...(approvedHeads === 0 ? { totalBudget: num(revision.totalCost) > 0 ? num(revision.totalCost) : num(revision.totalSale) } : {}),
               boqStatus: "approved",
               revision: revision.revisionNo + 1,
               stage: nextStage,
@@ -644,10 +724,22 @@ export async function POST(req: NextRequest) {
         const clientPoNumber = str(payload.clientPoNumber) || project.clientPoNumber || null;
         const workOrderRef = str(payload.workOrderRef) || project.workOrderRef || null;
         if (!clientPoNumber && !workOrderRef) return err("Client PO number or work order reference is required to award.", 400);
+        if (["billed", "closed", "warranty"].includes(project.stage)) return err(`Project cannot be awarded at stage '${project.stage}'.`, 400);
+        if (payload.advanceAmount !== undefined && !isNonNeg(payload.advanceAmount)) return err("advanceAmount must be >= 0.", 400);
+        if (payload.advanceAmount !== undefined && num(project.contractValue) > 0 && num(payload.advanceAmount) > num(project.contractValue) + 0.01) {
+          return err("Advance cannot exceed contract value.", 400);
+        }
+        if (payload.retentionPercent !== undefined && !isPct(payload.retentionPercent)) return err("retentionPercent must be between 0 and 100.", 400);
+        if (payload.retentionAmount !== undefined && !isNonNeg(payload.retentionAmount)) return err("retentionAmount must be >= 0.", 400);
+        if (payload.retentionAmount !== undefined && num(project.contractValue) > 0 && num(payload.retentionAmount) > num(project.contractValue) + 0.01) {
+          return err("Retention amount cannot exceed contract value.", 400);
+        }
         const advanceReceivedAt = parsePktDate(payload.advanceReceivedAt);
         if (payload.advanceReceivedAt && !advanceReceivedAt) return err("advanceReceivedAt must be a valid date.", 400);
         const defectPeriodEnd = parsePktDate(payload.defectPeriodEnd);
+        if (payload.defectPeriodEnd && !defectPeriodEnd) return err("defectPeriodEnd must be a valid date.", 400);
         const warrantyUntil = parsePktDate(payload.warrantyUntil);
+        if (payload.warrantyUntil && !warrantyUntil) return err("warrantyUntil must be a valid date.", 400);
         const data: any = {
           clientPoNumber,
           workOrderRef,
@@ -711,6 +803,13 @@ export async function POST(req: NextRequest) {
         const headsIn: any[] = Array.isArray(payload.heads) ? payload.heads : [];
         if (!headsIn.length) return err("heads array [{head, amount}] is required.", 400);
         const heads = headsIn.map((h) => ({ head: str(h?.head), amount: num(h?.amount) }));
+        if (new Set(heads.map((h) => h.head)).size !== heads.length) {
+          return err("Duplicate budget heads are not allowed — combine each head into one row.", 400);
+        }
+        for (const h of headsIn) if (!isNonNeg(h?.amount)) return err("Budget amounts must be numbers >= 0.", 400);
+        if (project.budgetStatus === "approved" && !payload.reopenBudget) {
+          return err("Budget is approved. Saving would silently reset it to draft — pass reopenBudget=true to explicitly reopen it for revision.", 409, { code: "BUDGET_APPROVED" });
+        }
         for (const h of heads) {
           if (!(BUDGET_HEADS as readonly string[]).includes(h.head)) {
             return err(`Invalid budget head '${h.head}'. Use: ${BUDGET_HEADS.join(", ")}.`, 400);
@@ -746,7 +845,7 @@ export async function POST(req: NextRequest) {
               update: { amount: h.amount, status: "draft" },
             }));
           }
-          await tx.project.update({ where: { id: projectId }, data: { budgetStatus: payload.submit ? "waiting_approval" : "draft" } });
+          await tx.project.update({ where: { id: projectId }, data: { budgetStatus: payload.submit ? "waiting_approval" : "draft", budgetSubmittedBy: payload.submit ? actor.name : null } as any });
           await stageEvent(tx, projectId, project.stage || "inquiry", action, actor, `Budget saved PKR ${total.toLocaleString()}`);
           return rows;
         });
@@ -755,20 +854,29 @@ export async function POST(req: NextRequest) {
 
       case "submit_budget": {
         if (!manageOrPM) return permissionDenied(actor, "projects.manage' (or be the project manager");
+        if (!["none", "draft"].includes(project.budgetStatus || "none")) {
+          return err(`Budget cannot be submitted from status '${project.budgetStatus}'.`, 400);
+        }
         const heads = await db.projectBudgetHead.findMany({ where: { projectId } });
-        if (!heads.length) return err("Save budget heads before submitting.", 400);
-        const updated = await db.project.update({ where: { id: projectId }, data: { budgetStatus: "waiting_approval" } });
+        if (!heads.length || heads.reduce((a: number, h: any) => a + num(h.amount), 0) <= 0) return err("Save budget heads with a positive total before submitting.", 400);
+        const updated = await db.project.update({ where: { id: projectId }, data: { budgetStatus: "waiting_approval", budgetSubmittedBy: actor.name } as any });
         await logEvent(project, action, actor);
         return NextResponse.json(updated);
       }
 
       case "approve_budget": {
         if (!has("projects.boq_approve")) return permissionDenied(actor, "projects.boq_approve");
+        if (project.budgetStatus !== "waiting_approval") {
+          return err(`Budget can only be approved after submission (current: '${project.budgetStatus}'). Submit it first.`, 400);
+        }
+        if (project.budgetSubmittedBy && project.budgetSubmittedBy === actor.name && actor.role !== "admin") {
+          return err("Segregation of duties: the budget submitter cannot approve their own budget.", 403, { code: "SEGREGATION" });
+        }
         const heads = await db.projectBudgetHead.findMany({ where: { projectId } });
         const total = heads.reduce((s: number, h: any) => s + num(h.amount), 0);
         if (!heads.length || total <= 0) return err("Budget approval needs saved budget heads with a positive total.", 400);
         const teamCount = await prisma.projectTeamMember.count({ where: { projectId } });
-        const ready = !!project.supervisorId && teamCount > 0;
+        const ready = !!project.managerId && !!project.supervisorId && teamCount > 0;
         const stage = ready && ["assigned", "drawings", "boq"].includes(project.stage) ? "in_execution" : project.stage || "assigned";
         const updated = await db.$transaction(async (tx: any) => {
           await tx.projectBudgetHead.updateMany({ where: { projectId }, data: { status: "approved" } });
@@ -776,7 +884,7 @@ export async function POST(req: NextRequest) {
           await stageEvent(tx, projectId, stage, action, actor, ready ? "Budget approved — execution started" : "Budget approved (waiting for supervisor/team to start execution)");
           return p;
         });
-        return NextResponse.json({ project: updated, executionStarted: stage === "in_execution", missingForExecution: ready ? [] : [!project.supervisorId ? "supervisor" : null, teamCount === 0 ? "team" : null].filter(Boolean) });
+        return NextResponse.json({ project: updated, executionStarted: stage === "in_execution", missingForExecution: ready ? [] : [!project.managerId ? "pm" : null, !project.supervisorId ? "supervisor" : null, teamCount === 0 ? "team" : null].filter(Boolean) });
       }
 
       // -----------------------------------------------------------------
@@ -817,17 +925,22 @@ export async function POST(req: NextRequest) {
         const mode = payload.mode === "own_pocket" ? "own_pocket" : "petty";
         const amount = num(payload.amount);
         if (mode === "petty" && !(amount > 0)) return err("Petty issue amount must be greater than zero.", 400);
+        if (payload.opening !== undefined && !isNonNeg(payload.opening)) return err("Petty opening balance must be >= 0.", 400);
         const date = parsePktDate(payload.date) ?? pktTodayStart();
         if (!date) return err("date must be a valid date.", 400);
         if (mode === "petty") {
-          // Top-up gate: previous petty day must be closed/cleared first.
-          const openDay = await db.projectPettyCashDay.findFirst({
-            where: { projectId, mode: "petty", status: "open" },
+          // Top-up gate: previous petty day must be fully cleared first —
+          // closed / PM-approved but uncleared still blocks (audit C3).
+          const uncleared = await db.projectPettyCashDay.findFirst({
+            where: { projectId, mode: "petty", status: { notIn: ["cleared", "claim_paid"] } },
             orderBy: { date: "desc" },
           });
-          if (openDay) {
-            return err("Previous petty cash day is still open. Close it (and get it approved/cleared) before a top-up.", 409, { code: "PETTY_DAY_OPEN", openDayId: openDay.id });
+          if (uncleared) {
+            return err(`Previous petty cash day is '${uncleared.status}'. It must be closed, PM-approved and cleared by accounts before a top-up.`, 409, { code: "PETTY_DAY_OPEN", openDayId: uncleared.id });
           }
+        } else {
+          const openOwn = await db.projectPettyCashDay.findFirst({ where: { projectId, mode: "own_pocket", status: "open" } });
+          if (openOwn) return err("An own-pocket day is already open. Close it before opening another.", 409, { code: "PETTY_DAY_OPEN", openDayId: openOwn.id });
         }
         const day = await db.$transaction(async (tx: any) => {
           const created = await tx.projectPettyCashDay.create({
@@ -866,10 +979,21 @@ export async function POST(req: NextRequest) {
         if (!(amount > 0)) return err("Entry amount must be greater than zero.", 400);
         if (!receiptUrl) return err("Receipt is required for every petty cash entry (receiptUrl).", 400);
         let day: any = null;
-        if (payload.dayId) day = await db.projectPettyCashDay.findFirst({ where: { id: str(payload.dayId), projectId } });
-        else day = await db.projectPettyCashDay.findFirst({ where: { projectId, status: "open" }, orderBy: { date: "desc" } });
+        if (payload.dayId) day = await db.projectPettyCashDay.findFirst({ where: { id: str(payload.dayId), projectId }, include: { entries: true } });
+        else {
+          const wantMode = payload.mode === "own_pocket" ? "own_pocket" : "petty";
+          day = await db.projectPettyCashDay.findFirst({ where: { projectId, status: "open", mode: wantMode }, orderBy: { date: "desc" }, include: { entries: true } });
+        }
         if (!day) return err("No open petty cash day. Issue petty cash first.", 400);
         if (day.status !== "open") return err(`Petty day is '${day.status}' — entries only go on an open day.`, 400);
+        if (payload.mode && payload.mode !== day.mode) return err(`Entry mode '${payload.mode}' does not match the day mode '${day.mode}'.`, 400);
+        if (day.mode === "petty") {
+          const spentSoFar = round2((day.entries || []).reduce((a: number, e: any) => a + num(e.amount), 0));
+          const available = round2(num(day.opening) + num(day.issued) - spentSoFar);
+          if (amount > available + 0.01) {
+            return err(`Petty entry PKR ${amount.toLocaleString()} exceeds the day balance PKR ${available.toLocaleString()} (issued PKR ${num(day.issued).toLocaleString()}, spent PKR ${spentSoFar.toLocaleString()}). Top up after clearing, or use own-pocket.`, 400, { code: "PETTY_BALANCE", available });
+          }
+        }
         const boqItemId = str(payload.boqItemId) || null;
         if (boqItemId) {
           const item = await prisma.bOQItem.findFirst({ where: { id: boqItemId, projectId }, select: { id: true } });
@@ -913,7 +1037,7 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ ...updated, spent, remaining });
         }
         if (action === "petty_clear") {
-          if (!has("projects.hisaab") && !has("projects.manage")) return permissionDenied(actor, "projects.hisaab' (accounts");
+          if ((!has("projects.hisaab") && !has("projects.manage")) || actor.role === "cashier") return permissionDenied(actor, "projects.hisaab' (accounts; cashier cannot clear");
           if (day.status !== "pm_approved") return err(`Petty day can only be cleared after PM approval (current: '${day.status}').`, 400);
           const updated = await db.projectPettyCashDay.update({ where: { id: dayId }, data: { status: "cleared", clearedBy: actor.name } });
           await logEvent(project, action, actor, "Petty day cleared by accounts");
@@ -928,7 +1052,7 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ ...updated, spent, remaining });
         }
         // petty_pay_claim
-        if (!has("projects.hisaab") && !has("projects.manage")) return permissionDenied(actor, "projects.hisaab' (accounts");
+        if ((!has("projects.hisaab") && !has("projects.manage")) || actor.role === "cashier") return permissionDenied(actor, "projects.hisaab' (accounts; cashier cannot pay claims");
         if (day.status !== "claim_submitted") return err(`Claim can only be paid from 'claim_submitted' (current: '${day.status}').`, 400);
         const updated = await db.projectPettyCashDay.update({ where: { id: dayId }, data: { status: "claim_paid", clearedBy: actor.name } });
         await logEvent(project, action, actor, `Own-pocket claim paid PKR ${spent.toLocaleString()}`);
@@ -950,6 +1074,7 @@ export async function POST(req: NextRequest) {
           const item = await prisma.bOQItem.findFirst({ where: { id: boqItemId, projectId }, select: { id: true } });
           if (!item) return err("BOQ item not found on this project.", 404);
         }
+        if (payload.estimatedRate !== undefined && !isNonNeg(payload.estimatedRate)) return err("estimatedRate must be >= 0.", 400);
         const estimatedRate = num(payload.estimatedRate);
         const gate = await overrunGate({
           project, actor, payload,
@@ -984,6 +1109,7 @@ export async function POST(req: NextRequest) {
         if (action === "material_pm_decide") {
           if (!managePmAm) return permissionDenied(actor, "projects.manage' (or be PM/AM");
           if (request.status !== "pending_pm") return err(`Request cannot be decided from status '${request.status}'.`, 400);
+          if (payload.actualRate !== undefined && !isNonNeg(payload.actualRate)) return err("actualRate must be >= 0.", 400);
           const approve = payload.decision !== "reject" && payload.approve !== false;
           const updated = await db.projectMaterialRequest.update({
             where: { id: requestId },
@@ -999,10 +1125,22 @@ export async function POST(req: NextRequest) {
         if (action === "material_issue_dc") {
           if (!has("projects.delivery_order") && !managePmAm) return permissionDenied(actor, "projects.delivery_order' (or be PM/AM");
           if (request.status !== "pm_approved") return err(`DC can only be issued after PM approval (current: '${request.status}').`, 400);
+          if (payload.actualRate !== undefined && !isNonNeg(payload.actualRate)) return err("actualRate must be >= 0.", 400);
+          if (payload.actualRate !== undefined && num(request.actualRate) > 0 && Math.abs(num(payload.actualRate) - num(request.actualRate)) > 0.01 && !has("projects.manage")) {
+            return err("Actual rate was set at PM approval and cannot be changed at DC stage without projects.manage.", 403);
+          }
           let dcNumber = str(payload.dcNumber);
-          if (!dcNumber) {
-            const count = await db.projectMaterialRequest.count({ where: { projectId, dcNumber: { not: null } } });
-            dcNumber = `DC-${project.projectNumber}-${count + 1}`;
+          if (dcNumber) {
+            const clash = await db.projectMaterialRequest.findFirst({ where: { projectId, dcNumber, id: { not: requestId } }, select: { id: true } });
+            if (clash) return err(`DC number '${dcNumber}' is already used on this project.`, 409);
+          } else {
+            for (let attempt = 0; attempt < 20 && !dcNumber; attempt++) {
+              const count = await db.projectMaterialRequest.count({ where: { projectId, dcNumber: { not: null } } });
+              const candidate = `DC-${project.projectNumber}-${count + 1 + attempt}`;
+              const clash = await db.projectMaterialRequest.findFirst({ where: { projectId, dcNumber: candidate }, select: { id: true } });
+              if (!clash) dcNumber = candidate;
+            }
+            if (!dcNumber) return err("Could not allocate a DC number. Please retry.", 409);
           }
           const updated = await db.projectMaterialRequest.update({
             where: { id: requestId },
@@ -1033,12 +1171,19 @@ export async function POST(req: NextRequest) {
           if (!has("projects.documents_approve") && !managePmAm) return permissionDenied(actor, "projects.documents_approve' (or be PM/AM");
           const approve = payload.decision !== "reject" && payload.approve !== false;
           if (!approve) {
+            if (request.status !== "delivered" || request.mirStatus === "approved") {
+              return err(`MIR cannot be rejected from status '${request.status}' / MIR '${request.mirStatus}'. Installed material stays installed.`, 400);
+            }
             const updated = await db.projectMaterialRequest.update({ where: { id: requestId }, data: { mirStatus: "rejected" } });
             await logEvent(project, action, actor, `MIR rejected: ${request.title}`);
             return NextResponse.json(updated);
           }
+          if (request.mirStatus === "approved" || request.status === "installed") return err("MIR is already approved and material installed.", 400);
           if (request.status !== "delivered" || !request.signedDcUrl) {
             return err("MIR approval (installed) needs delivered material with a signed DC first.", 400);
+          }
+          if (!str(payload.mirSignedUrl) && !request.mirSignedUrl) {
+            return err("Signed MIR is required (mirSignedUrl).", 400);
           }
           const updated = await db.projectMaterialRequest.update({
             where: { id: requestId },
@@ -1049,8 +1194,8 @@ export async function POST(req: NextRequest) {
         }
         // material_return
         if (!managePmAm && !isSupervisor(ctx, project)) return permissionDenied(actor, "projects.manage' (or be PM/AM/supervisor");
-        if (!["issued", "purchased", "delivered", "installed"].includes(request.status)) {
-          return err(`Material cannot be returned from status '${request.status}'.`, 400);
+        if (!["issued", "purchased", "delivered"].includes(request.status)) {
+          return err(`Material cannot be returned from status '${request.status}'. Installed material cannot be returned.`, 400);
         }
         const updated = await db.projectMaterialRequest.update({
           where: { id: requestId },
@@ -1074,10 +1219,14 @@ export async function POST(req: NextRequest) {
         const completionPercent = hasCompletion ? Math.min(100, Math.max(0, num(payload.completionPercent))) : 0;
         const date = parsePktDate(payload.date) ?? pktTodayStart();
         if (!date) return err("date must be a valid date.", 400);
+        if (date.getTime() > pktTodayStart().getTime() + 24 * 3600 * 1000 - 1) {
+          return err("Daily progress cannot be dated in the future (Pakistan time).", 400);
+        }
         const boqItemId = str(payload.boqItemId) || null;
+        let boqItem: any = null;
         if (boqItemId) {
-          const item = await prisma.bOQItem.findFirst({ where: { id: boqItemId, projectId }, select: { id: true } });
-          if (!item) return err("BOQ item not found on this project.", 404);
+          boqItem = await prisma.bOQItem.findFirst({ where: { id: boqItemId, projectId } });
+          if (!boqItem) return err("BOQ item not found on this project.", 404);
         }
         const progress = await db.projectDailyProgress.create({
           data: {
@@ -1089,6 +1238,13 @@ export async function POST(req: NextRequest) {
             postedBy: actor.name,
           },
         });
+        // Roll supervisor completion % up to the BOQ line (audit M5).
+        if (boqItem && hasCompletion && num(boqItem.plannedQty) > 0) {
+          const rolled = round2((num(boqItem.plannedQty) * completionPercent) / 100);
+          if (rolled > num(boqItem.completedQty)) {
+            await prisma.bOQItem.update({ where: { id: boqItem.id }, data: { completedQty: rolled } }).catch(() => null);
+          }
+        }
         return NextResponse.json(progress, { status: 201 });
       }
 
@@ -1100,6 +1256,9 @@ export async function POST(req: NextRequest) {
         if (!progress) return err("Daily progress entry not found.", 404);
         if (action === "wir_request") {
           if (!managePmAm && !isSupervisor(ctx, project)) return permissionDenied(actor, "projects.manage' (or be PM/AM/supervisor");
+          if (!["none", "rejected"].includes(progress.wirStatus || "none")) {
+            return err(`WIR cannot be requested from status '${progress.wirStatus}'. Approved/requested WIRs are not reset.`, 400);
+          }
           const updated = await db.projectDailyProgress.update({
             where: { id: progressId },
             data: { wirStatus: "requested", wirNotes: str(payload.wirNotes) || progress.wirNotes },
@@ -1121,6 +1280,9 @@ export async function POST(req: NextRequest) {
       // -----------------------------------------------------------------
       case "submit_work_completion": {
         if (!manageOrPM) return permissionDenied(actor, "projects.manage' (or be the project manager");
+        if (!["in_execution", "work_completed"].includes(project.stage) || ["submitted", "auditor_approved", "billed"].includes(project.completionStatus)) {
+          return err(`Work completion cannot be submitted at stage '${project.stage}' / completion '${project.completionStatus}'.`, 400);
+        }
         const [documents, materials, assets, pettyDays] = await Promise.all([
           prisma.projectDocument.findMany({ where: { projectId } }),
           db.projectMaterialRequest.findMany({ where: { projectId } }),
@@ -1132,19 +1294,14 @@ export async function POST(req: NextRequest) {
           }),
         ]);
         const signedDoc = (kind: string) =>
-          documents.some((d: any) => d.kind === kind && (d.signedAt || d.signedByName) && d.status !== "rejected");
+          documents.some((d: any) => d.kind === kind && d.status === "approved" && (d.signedAt || d.signedByName));
         const missing: string[] = [];
         if (!signedDoc("wcc")) missing.push("Signed WCC (work completion certificate) document");
         const activeMaterials = materials.filter((m: any) => !["rejected", "returned"].includes(m.status));
-        if (activeMaterials.length) {
-          if (!activeMaterials.some((m: any) => m.signedDcUrl) && !signedDoc("dc")) {
-            missing.push("Signed DC for delivered material");
+        for (const m of activeMaterials) {
+          if (m.status !== "installed" || m.mirStatus !== "approved" || !m.signedDcUrl) {
+            missing.push(`Material '${m.title}' is not installed with signed DC + approved MIR (status: ${m.status}, MIR: ${m.mirStatus})`);
           }
-          if (!activeMaterials.some((m: any) => m.mirStatus === "approved") && !signedDoc("mir")) {
-            missing.push("Approved MIR (material inspection report)");
-          }
-          const pending = activeMaterials.filter((m: any) => ["pending_pm", "pm_approved", "issued", "purchased"].includes(m.status));
-          if (pending.length) missing.push(`${pending.length} material request(s) not yet delivered/installed`);
         }
         if (assets.length) missing.push(`${assets.length} asset(s) not returned: ${assets.map((a: any) => a.assetName).join(", ")}`);
         if (pettyDays.length) {
@@ -1179,10 +1336,16 @@ export async function POST(req: NextRequest) {
 
       case "audit_start": {
         if (!has("projects.audit_completion") && !has("projects.manage")) return permissionDenied(actor, "projects.audit_completion");
+        if (["billed", "closed", "warranty"].includes(project.stage) || project.completionStatus === "billed") {
+          return err("Audit cannot be (re)started after the final bill.", 400);
+        }
+        if (project.auditStatus === "cleared") return err("Audit is already cleared.", 400);
         if (!["work_completed", "audit"].includes(project.stage) && project.completionStatus !== "submitted") {
           return err(`Audit can only start after work completion is submitted (stage: '${project.stage}').`, 400);
         }
         const checks = await db.$transaction(async (tx: any) => {
+          // Drop obsolete legacy checklist keys so they cannot block clearing.
+          await tx.projectAuditCheck.deleteMany({ where: { projectId, checkKey: { notIn: AUDIT_CHECKLIST.map((c) => c.checkKey) } } });
           for (const c of AUDIT_CHECKLIST) {
             await tx.projectAuditCheck.upsert({
               where: { projectId_checkKey: { projectId, checkKey: c.checkKey } },
@@ -1202,6 +1365,7 @@ export async function POST(req: NextRequest) {
 
       case "audit_check_update": {
         if (!has("projects.audit_completion") && !has("projects.manage")) return permissionDenied(actor, "projects.audit_completion");
+        if (project.auditStatus !== "in_progress") return err(`Audit checks can only change while the audit is in progress (current: '${project.auditStatus}').`, 400);
         const status = str(payload.status);
         if (!["pending", "cleared", "returned"].includes(status)) return err("status must be pending, cleared or returned.", 400);
         const where = payload.checkId
@@ -1224,6 +1388,12 @@ export async function POST(req: NextRequest) {
       case "audit_clear":
       case "audit_return": {
         if (!has("projects.audit_completion")) return permissionDenied(actor, "projects.audit_completion");
+        if (["billed", "closed", "warranty"].includes(project.stage) || project.completionStatus === "billed") {
+          return err("Audit state cannot be rewound after the final bill has been issued.", 400);
+        }
+        if (project.auditStatus !== "in_progress") {
+          return err(`Audit can only be ${action === "audit_return" ? "returned" : "cleared"} while in progress (current: '${project.auditStatus}').`, 400);
+        }
         if (action === "audit_return") {
           const updated = await setStage(project, "work_completed", action, actor, {
             auditStatus: "returned",
@@ -1233,8 +1403,9 @@ export async function POST(req: NextRequest) {
           }, str(payload.notes) || "Audit returned for corrections");
           return NextResponse.json(updated);
         }
-        const checks = await db.projectAuditCheck.findMany({ where: { projectId } });
-        if (!checks.length) return err("No audit checklist — start the audit first.", 400);
+        const allChecks = await db.projectAuditCheck.findMany({ where: { projectId } });
+        const checks = allChecks.filter((c: any) => AUDIT_CHECKLIST.some((k) => k.checkKey === c.checkKey));
+        if (checks.length < AUDIT_CHECKLIST.length) return err("Audit checklist is incomplete — start the audit first.", 400);
         const notCleared = checks.filter((c: any) => c.status !== "cleared");
         if (notCleared.length) {
           return err("Audit cannot be cleared until every checklist item is cleared.", 400, {
@@ -1270,7 +1441,7 @@ export async function POST(req: NextRequest) {
         if (!project.customerId) return err("Project has no linked customer for the warranty job.", 400);
         const warrantyUntil = project.warrantyUntil ? new Date(project.warrantyUntil) : null;
         if (warrantyUntil && warrantyUntil.getTime() < Date.now() && !payload.force) {
-          return err(`Warranty expired on ${warrantyUntil.toISOString().slice(0, 10)}. Pass force=true to create the job anyway.`, 400, { code: "WARRANTY_EXPIRED" });
+          return err(`Warranty expired on ${pktDateString(warrantyUntil)}. Pass force=true to create the job anyway.`, 400, { code: "WARRANTY_EXPIRED" });
         }
         const complaint = str(payload.complaint) || str(payload.notes) || "Warranty complaint";
         let job: any = null;
@@ -1302,18 +1473,35 @@ export async function POST(req: NextRequest) {
       }
 
       case "retention_bill": {
-        if (!has("projects.create_bill") && !has("projects.manage")) return permissionDenied(actor, "projects.create_bill");
+        if (!has("projects.manage")) return permissionDenied(actor, "projects.manage' (retention billing; auditor create_bill covers the final bill only");
+        if (project.auditStatus !== "cleared" || !["auditor_approved", "billed"].includes(project.completionStatus)) {
+          return err("Retention can only be billed after completion audit is cleared.", 400);
+        }
         const retention =
           num(project.retentionAmount) > 0
             ? num(project.retentionAmount)
             : round2((num(project.contractValue) * num(project.retentionPercent)) / 100);
         if (!(retention > 0)) return err("No retention amount/percent set on this project.", 400);
         if (project.defectPeriodEnd && new Date(project.defectPeriodEnd).getTime() > Date.now() && !payload.force) {
-          return err(`Defect period ends ${new Date(project.defectPeriodEnd).toISOString().slice(0, 10)} — retention is not due yet. Pass force=true to bill early.`, 400, { code: "RETENTION_NOT_DUE" });
+          return err(`Defect period ends ${pktDateString(new Date(project.defectPeriodEnd))} — retention is not due yet. Pass force=true to bill early.`, 400, { code: "RETENTION_NOT_DUE" });
         }
+        if (payload.amount !== undefined && Math.abs(num(payload.amount) - retention) > 0.01) {
+          return err(`Retention amount must equal retention held (PKR ${retention.toLocaleString()}).`, 400);
+        }
+        if (num(project.invoicedAmount) + retention > num(project.contractValue) + 0.01 && num(project.contractValue) > 0) {
+          return err("Retention cannot be billed: invoiced amount plus retention exceeds contract value (retention slice was already billed).", 409);
+        }
+        const alreadyBilled = await prisma.projectMilestone.findFirst({
+          where: { projectId, title: "Retention release", status: "billed" },
+        });
+        if (alreadyBilled) return err("Retention has already been billed.", 409);
         const existing = await prisma.projectMilestone.findFirst({
           where: { projectId, title: "Retention release", status: { not: "billed" } },
         });
+        if (existing && Math.abs(num(existing.amount) - retention) > 0.01) {
+          await prisma.projectMilestone.update({ where: { id: existing.id }, data: { amount: retention, percentage: num(project.retentionPercent) } });
+          existing.amount = retention;
+        }
         const milestone =
           existing ||
           (await prisma.projectMilestone.create({
@@ -1338,6 +1526,13 @@ export async function POST(req: NextRequest) {
         const title = str(payload.title);
         const reason = str(payload.reason);
         if (!title || !reason) return err("title and reason are required for an overrun issue.", 400);
+        if ((payload.quotedAmount !== undefined && !isNonNeg(payload.quotedAmount)) || (payload.actualAmount !== undefined && !isNonNeg(payload.actualAmount))) {
+          return err("Overrun amounts must be >= 0.", 400);
+        }
+        if (str(payload.boqItemId)) {
+          const bi = await prisma.bOQItem.findFirst({ where: { id: str(payload.boqItemId), projectId }, select: { id: true } });
+          if (!bi) return err("BOQ item not found on this project.", 404);
+        }
         const issue = await db.projectOverrunIssue.create({
           data: {
             projectId,
@@ -1363,7 +1558,11 @@ export async function POST(req: NextRequest) {
         const decision = str(payload.decision) || (payload.approve === false ? "reject" : "approve");
         const status = decision === "approve" ? "approved" : decision === "resolve" ? "resolved" : decision === "reject" ? "rejected" : "";
         if (!status) return err("decision must be approve, reject or resolve.", 400);
-        if (issue.status !== "open" && status !== "resolved") return err(`Issue cannot be ${decision}d from status '${issue.status}'.`, 400);
+        if (status === "approved" && issue.requestedBy && issue.requestedBy === actor.name && !["admin", "manager"].includes(actor.role)) {
+          return err("Segregation of duties: the user who raised/logged this overrun cannot approve it.", 403, { code: "SEGREGATION" });
+        }
+        if (status === "resolved" && issue.status !== "approved") return err(`Only an approved issue can be resolved (current: '${issue.status}').`, 400);
+        if (status !== "resolved" && issue.status !== "open") return err(`Issue cannot be ${decision}d from status '${issue.status}'.`, 400);
         const updated = await db.projectOverrunIssue.update({
           where: { id: issueId },
           data: { status, approvedBy: actor.name },

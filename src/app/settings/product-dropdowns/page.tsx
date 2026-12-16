@@ -4,6 +4,8 @@ import { pushSharedSetting } from "@/lib/sharedSettings";
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import { notify } from "@/lib/notify";
 import {
   Cpu,
   Tag,
@@ -70,6 +72,7 @@ const DEFAULT_MODELS = [
 
 export default function ProductDropdownSettingsPage() {
   const [equipmentTypes, setEquipmentTypes] = useState<string[]>(DEFAULT_EQUIPMENT_TYPES);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [brands, setBrands] = useState<string[]>(DEFAULT_BRANDS);
   const [models, setModels] = useState<string[]>(DEFAULT_MODELS);
 
@@ -140,7 +143,7 @@ export default function ProductDropdownSettingsPage() {
         pushSharedSetting("custom_equipment_types", nextEquip),
         pushSharedSetting("custom_hvac_brands", nextBrands),
         pushSharedSetting("custom_hvac_models", nextModels),
-      ]).catch((err) => alert(err.message));
+      ]).catch((err) => notify.error(err.message));
       window.dispatchEvent(new Event("storage"));
       window.dispatchEvent(new CustomEvent("custom_equipment_types_updated", { detail: nextEquip }));
       window.dispatchEvent(new CustomEvent("custom_hvac_brands_updated", { detail: nextBrands }));
@@ -232,15 +235,31 @@ export default function ProductDropdownSettingsPage() {
   };
 
   const handleResetDefaults = () => {
-    if (!confirm("Reset all dropdown options to HVAC industry standard defaults?")) return;
-    setEquipmentTypes(DEFAULT_EQUIPMENT_TYPES);
-    setBrands(DEFAULT_BRANDS);
-    setModels(DEFAULT_MODELS);
-    saveSettings(DEFAULT_EQUIPMENT_TYPES, DEFAULT_BRANDS, DEFAULT_MODELS);
+    setPendingConfirm({
+      title: "Reset all dropdown options?",
+      message: "Equipment types, brands and models return to the HVAC industry defaults for every user. Your custom entries are removed.",
+      confirmLabel: "Reset to defaults",
+      danger: true,
+      action: () => {
+        setEquipmentTypes(DEFAULT_EQUIPMENT_TYPES);
+        setBrands(DEFAULT_BRANDS);
+        setModels(DEFAULT_MODELS);
+        saveSettings(DEFAULT_EQUIPMENT_TYPES, DEFAULT_BRANDS, DEFAULT_MODELS);
+      },
+    });
   };
 
   return (
     <div className="space-y-6 max-w-6xl mx-auto pb-24 animate-in fade-in">
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        message={pendingConfirm?.message || ""}
+        confirmLabel={pendingConfirm?.confirmLabel || "Confirm"}
+        danger={!!pendingConfirm?.danger}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); a?.(); }}
+      />
       <PageHeader
         moduleName="Settings"
         currentView="Product, Brand & Model Dropdown Options"

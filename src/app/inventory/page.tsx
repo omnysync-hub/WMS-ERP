@@ -6,12 +6,14 @@ import PageHeader from "@/components/layout/PageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { cn, formatCurrency, formatDateTime, formatStockUnitName } from "@/lib/utils";
 import SideDrawer from "@/components/ui/SideDrawer";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import {
   FormField,
   INVALID_FIELD_CLS,
   focusFirstInvalidField,
 } from "@/components/ui/form";
 import { ensureStockUnit } from "@/lib/stockUnits";
+import { pushSharedSetting } from "@/lib/sharedSettings";
 import {
   Package,
   ShoppingCart,
@@ -76,69 +78,18 @@ interface WarehouseBranch {
   isCentral?: boolean;
 }
 
-const DEFAULT_BRANCHES: WarehouseBranch[] = [
-  {
-    id: "branch-lahore",
-    name: "Central Warehouse (Lahore Hub)",
-    city: "Lahore (HQ)",
-    type: "Primary Distribution",
-    badge: "Hub Central",
-    address: "",
-    incharge: "Tariq Mehmood (Lead Storekeeper)",
-    contact: "+92 300 1234567",
-    accent: "border-[#0D7A5F] bg-[#0D7A5F]/5",
-    isCentral: true,
-    locations: ["Zone A - Main Heavy Storage", "Rack 1 - Motors & Compressors", "Aisle 2 - Copper Pipes & Fittings", "Bin 5 - Electronics & Sensors", "Tool Crib B"],
-    stockRatio: 1.0,
-    customStocks: {},
-    itemLocations: {},
-  },
-  {
-    id: "branch-karachi",
-    name: "Karachi Regional Depot",
-    city: "Karachi (South)",
-    type: "Regional Bin",
-    badge: "Active Depot",
-    address: "Korangi Industrial Area, Sector 23, Karachi",
-    incharge: "Kashif Siddiqui (Depot Manager)",
-    contact: "+92 321 9876543",
-    accent: "border-blue-200 bg-white",
-    locations: ["Bay 1 - Fast Moving Parts", "Bay 2 - Refrigerant Cylinders", "Shelf A - Capacitors & Relays"],
-    stockRatio: 0.42,
-    customStocks: {},
-    itemLocations: {},
-  },
-  {
-    id: "branch-islamabad",
-    name: "Islamabad Regional Depot",
-    city: "Islamabad (North)",
-    type: "Regional Bin",
-    badge: "Active Depot",
-    address: "I-9 Industrial Area, Islamabad",
-    incharge: "Imran Abbasi (North Logistics)",
-    contact: "+92 333 4567890",
-    accent: "border-purple-200 bg-white",
-    locations: ["Section North - HVAC Spares", "Section B - Ducting Consumables", "Tool Locker 1"],
-    stockRatio: 0.28,
-    customStocks: {},
-    itemLocations: {},
-  },
-  {
-    id: "branch-faisalabad",
-    name: "Faisalabad Workshop & Spares",
-    city: "Faisalabad",
-    type: "Workshop Depot",
-    badge: "Workshop Center",
-    address: "Small Industrial Estate, Faisalabad",
-    incharge: "Muhammad Aslam (Workshop Head)",
-    contact: "+92 345 6789012",
-    accent: "border-amber-200 bg-white",
-    locations: ["Workshop Floor - Overhaul Spares", "Welding & Brazing Bay", "Scrap & Salvage Bin"],
-    stockRatio: 0.15,
-    customStocks: {},
-    itemLocations: {},
-  },
-];
+// No invented default branches (deep audit D-04): the register starts empty
+// and is server-backed (AppSetting workman_warehouse_branches). This
+// placeholder only keeps the detail strip renderable before any branch is
+// registered; it is never saved or presented as a real depot.
+const NO_BRANCH: WarehouseBranch = {
+  id: "",
+  name: "No warehouse branch registered yet",
+  city: "",
+  type: "",
+  badge: "",
+  locations: [],
+};
 
 function isServiceProduct(p: any) {
   if (!p) return false;
@@ -224,8 +175,12 @@ export default function InventoryPurchasingPage() {
   const [activeAllocationProduct, setActiveAllocationProduct] = useState<any>(null);
 
   // Branches & Multi-Movement Hub State
-  const [branches, setBranches] = useState<WarehouseBranch[]>(DEFAULT_BRANCHES);
-  const [selectedBranch, setSelectedBranch] = useState("Central Warehouse (Lahore Hub)");
+  const [branches, setBranches] = useState<WarehouseBranch[]>([]);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
+  const [equipmentReturn, setEquipmentReturn] = useState<{ asset: any; notes: string } | null>(null);
+  const [branchesLoaded, setBranchesLoaded] = useState(false);
+  const [branchesLoadError, setBranchesLoadError] = useState("");
+  const [selectedBranch, setSelectedBranch] = useState("");
   const [showBranchModal, setShowBranchModal] = useState(false);
   const [editingBranch, setEditingBranch] = useState<WarehouseBranch | null>(null);
   const [showAddLocationModal, setShowAddLocationModal] = useState(false);
@@ -259,8 +214,8 @@ export default function InventoryPurchasingPage() {
   // Transfer Form State
   const [transferProductId, setTransferProductId] = useState("");
   const [transferQty, setTransferQty] = useState("5");
-  const [transferFromBranch, setTransferFromBranch] = useState("Central Warehouse (Lahore Hub)");
-  const [transferToBranch, setTransferToBranch] = useState("Karachi Regional Depot");
+  const [transferFromBranch, setTransferFromBranch] = useState("");
+  const [transferToBranch, setTransferToBranch] = useState("");
   const [transferChallan, setTransferChallan] = useState("");
   const [transferNotes, setTransferNotes] = useState("");
 
@@ -799,7 +754,14 @@ export default function InventoryPurchasingPage() {
   // Create Predefined Service
   const handleCreateServiceSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newServiceSku || !newServiceName) return;
+    const missing = [
+      !newServiceSku.trim() ? "service code / SKU" : null,
+      !newServiceName.trim() ? "service name" : null,
+      newServiceCost === "" || !(Number(newServiceCost) >= 0) ? "cost (PKR)" : null,
+    ].filter(Boolean);
+    if (missing.length > 0) {
+      return notify.warning(`Please enter: ${missing.join(", ")}.`);
+    }
     try {
       setIsSubmittingStock(true);
       const cost = Number(newServiceCost) || 0;
@@ -944,31 +906,51 @@ export default function InventoryPurchasingPage() {
   const invEndIndex = Math.min(invStartIndex + inventoryPageSize, invTotalItems);
   const paginatedProducts = sortedProducts.slice(invStartIndex, invEndIndex);
 
-  // Persistent Branch Logic & Helpers
+  // Branch register: server-backed shared setting, empty until real
+  // branches are registered (deep audit D-04). Legacy localStorage branches
+  // are NOT migrated — they may be the old invented defaults.
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem("workman_warehouse_branches");
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setBranches(parsed);
+    (async () => {
+      try {
+        const res = await fetch("/api/app-settings", { cache: "no-store" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Load failed (${res.status})`);
+        const saved = data?.settings?.workman_warehouse_branches;
+        const list: WarehouseBranch[] = Array.isArray(saved)
+          ? saved.filter((b: any) => b && typeof b.name === "string" && b.name.trim())
+          : [];
+        setBranches(list);
+        if (list.length > 0) {
+          setSelectedBranch((prev) => prev || list[0].name);
+          setTransferFromBranch((prev) => prev || list[0].name);
+          setTransferToBranch((prev) => prev || (list[1]?.name ?? ""));
         }
+      } catch (err: any) {
+        setBranchesLoadError(err?.message || "network error");
+      } finally {
+        setBranchesLoaded(true);
       }
-    } catch (e) {
-      // ignore
-    }
+    })();
   }, []);
 
-  const saveBranches = (newBranches: WarehouseBranch[]) => {
+  /** Persist to the server first; only then update UI. False = not saved. */
+  const saveBranches = async (newBranches: WarehouseBranch[]): Promise<boolean> => {
+    try {
+      await pushSharedSetting("workman_warehouse_branches", newBranches);
+    } catch (err: any) {
+      notify.error(err?.message || "Could not save warehouse branches on the server.");
+      return false;
+    }
     setBranches(newBranches);
     try {
       localStorage.setItem("workman_warehouse_branches", JSON.stringify(newBranches));
-    } catch (e) {
-      // ignore
+    } catch {
+      // cache only
     }
+    return true;
   };
 
-  const currentBranch = branches.find((b) => b.name === selectedBranch) || branches[0] || DEFAULT_BRANCHES[0];
+  const currentBranch = branches.find((b) => b.name === selectedBranch) || branches[0] || NO_BRANCH;
 
   // Interim honesty fix: the ERP tracks ONE real stock figure per product
   // (Product.stockQuantity, global). Per-branch quantities do not exist
@@ -998,6 +980,7 @@ export default function InventoryPurchasingPage() {
   };
 
   const openEditBranchModal = (b: WarehouseBranch) => {
+    if (!b.id) return notify.warning("Register a warehouse branch first.");
     setEditingBranch(b);
     setBranchFormName(b.name);
     setBranchFormCity(b.city);
@@ -1010,7 +993,7 @@ export default function InventoryPurchasingPage() {
     setShowBranchModal(true);
   };
 
-  const handleSaveBranch = (e: React.FormEvent) => {
+  const handleSaveBranch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!branchFormName.trim() || !branchFormCity.trim()) {
       return notify.warning("Branch name and city/region are required.");
@@ -1037,7 +1020,7 @@ export default function InventoryPurchasingPage() {
         }
         return b;
       });
-      saveBranches(updated);
+      if (!(await saveBranches(updated))) return;
       setSelectedBranch(branchFormName.trim());
       setNotification(`Warehouse branch "${branchFormName.trim()}" updated successfully.`);
       notify.success(`Warehouse branch "${branchFormName.trim()}" updated successfully.`);
@@ -1052,13 +1035,12 @@ export default function InventoryPurchasingPage() {
         incharge: branchFormIncharge.trim(),
         contact: branchFormContact.trim(),
         accent: "border-emerald-200 bg-white",
-        locations: parsedLocations.length > 0 ? parsedLocations : ["Main Storage Bay", "Rack 1 - General"],
-        stockRatio: 0.25,
+        locations: parsedLocations,
         customStocks: {},
         itemLocations: {},
       };
       const updated = [...branches, newBranch];
-      saveBranches(updated);
+      if (!(await saveBranches(updated))) return;
       setSelectedBranch(newBranch.name);
       setNotification(`New warehouse branch "${newBranch.name}" created successfully.`);
       notify.success(`New warehouse branch "${newBranch.name}" created successfully.`);
@@ -1066,27 +1048,31 @@ export default function InventoryPurchasingPage() {
     setShowBranchModal(false);
   };
 
-  const handleDeleteBranch = (branchId: string) => {
+  const handleDeleteBranch = async (branchId: string) => {
     const target = branches.find((b) => b.id === branchId);
     if (!target) return;
     if (target.isCentral) {
       return notify.warning("The Central Distribution Hub cannot be deleted.");
     }
-    if (!confirm(`Are you sure you want to delete "${target.name}"? Stock assignments will be cleared.`)) {
-      return;
-    }
-    const updated = branches.filter((b) => b.id !== branchId);
-    saveBranches(updated);
-    if (selectedBranch === target.name) {
-      setSelectedBranch(updated[0]?.name || "Central Warehouse (Lahore Hub)");
-    }
-    setNotification(`Branch "${target.name}" deleted.`);
-    notify.success(`Branch "${target.name}" deleted.`);
+    setPendingConfirm({
+      title: `Delete branch "${target.name}"?`,
+      message: "The branch and its storage bins are removed from the server register for every user. Company-wide stock totals do not change.",
+      confirmLabel: "Delete branch",
+      danger: true,
+      action: async () => {
+        const updated = branches.filter((b) => b.id !== branchId);
+        if (!(await saveBranches(updated))) return;
+        if (selectedBranch === target.name) setSelectedBranch(updated[0]?.name || "");
+        setNotification(`Branch "${target.name}" deleted.`);
+        notify.success(`Branch "${target.name}" deleted.`);
+      },
+    });
   };
 
-  const handleAddLocationSubmit = (e: React.FormEvent) => {
+  const handleAddLocationSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newLocationName.trim()) return notify.warning("Location or Bin name is required");
+    if (branches.length === 0) return notify.warning("Register a warehouse branch first.");
     const targetName = newLocationTargetBranch || currentBranch.name;
     const updated = branches.map((b) => {
       if (b.name === targetName) {
@@ -1099,7 +1085,7 @@ export default function InventoryPurchasingPage() {
       }
       return b;
     });
-    saveBranches(updated);
+    if (!(await saveBranches(updated))) return;
     setNotification(`Storage location "${newLocationName.trim()}" added to ${targetName}.`);
     notify.success(`Storage location "${newLocationName.trim()}" added to ${targetName}.`);
     setNewLocationName("");
@@ -1124,12 +1110,14 @@ export default function InventoryPurchasingPage() {
       }
       return b;
     });
-    saveBranches(updated);
+    void saveBranches(updated);
   };
 
   const handleBranchTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!transferProductId) return notify.warning("Please select a product");
+    if (!transferFromBranch || !transferToBranch)
+      return notify.warning("Register at least two warehouse branches before recording a branch transfer.");
     if (transferFromBranch === transferToBranch) return notify.warning("Source and destination branch cannot be the same");
     setIsSubmittingMovement(true);
     try {
@@ -1151,33 +1139,9 @@ export default function InventoryPurchasingPage() {
         throw new Error(err.error || "Failed to transfer stock");
       }
 
-      // Update branch stock in source and destination
-      const qtyNum = Number(transferQty);
-      const prod = products.find((p) => p.id === transferProductId);
-      const updated = branches.map((b) => {
-        if (b.name === transferFromBranch) {
-          const current = getProductStockInBranch(b, prod);
-          return {
-            ...b,
-            customStocks: {
-              ...(b.customStocks || {}),
-              [transferProductId]: Math.max(0, current - qtyNum),
-            },
-          };
-        }
-        if (b.name === transferToBranch) {
-          const current = getProductStockInBranch(b, prod);
-          return {
-            ...b,
-            customStocks: {
-              ...(b.customStocks || {}),
-              [transferProductId]: current + qtyNum,
-            },
-          };
-        }
-        return b;
-      });
-      saveBranches(updated);
+      // No per-branch stock figures are derived here: the transfer record
+      // above is the real movement; stock totals stay global (see
+      // getProductStockInBranch honesty note).
 
       setNotification(`Stock transfer dispatched successfully from ${transferFromBranch} to ${transferToBranch}`);
       notify.success(`Stock transfer dispatched successfully from ${transferFromBranch} to ${transferToBranch}`);
@@ -1333,10 +1297,17 @@ export default function InventoryPurchasingPage() {
     }
   };
 
-  const handleReturnEquipment = async (asset: any) => {
+  const handleReturnEquipment = (asset: any) => {
+    // No pre-filled condition: the inspector types what they actually saw.
+    setEquipmentReturn({ asset, notes: "" });
+  };
+
+  const submitEquipmentReturn = async () => {
+    if (!equipmentReturn) return;
+    const { asset } = equipmentReturn;
+    const notes = equipmentReturn.notes.trim();
+    if (!notes) return notify.warning("Enter the return inspection condition.");
     const latestAssignment = asset.assignments?.[0];
-    const notes = prompt("Enter return inspection condition (e.g. Returned clean, functional & calibrated):", "Returned clean & calibrated");
-    if (notes === null) return;
     try {
       const res = await fetch("/api/inventory", {
         method: "POST",
@@ -1354,6 +1325,7 @@ export default function InventoryPurchasingPage() {
       }
       setNotification(`Equipment '${asset.name}' returned to tool crib storage.`);
       notify.success(`Equipment '${asset.name}' returned to tool crib storage.`);
+      setEquipmentReturn(null);
       loadData();
     } catch (err: any) {
       notify.error(err.message);
@@ -1372,6 +1344,36 @@ export default function InventoryPurchasingPage() {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        message={pendingConfirm?.message || ""}
+        confirmLabel={pendingConfirm?.confirmLabel || "Confirm"}
+        danger={!!pendingConfirm?.danger}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); void a?.(); }}
+      />
+      {equipmentReturn && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label="Return equipment">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
+            <h3 className="text-sm font-bold text-[#18181B]">Return {equipmentReturn.asset.name} to tool crib</h3>
+            <label className="mt-4 block text-xs font-semibold text-[#52525B]">
+              Return inspection condition *
+              <input
+                autoFocus
+                value={equipmentReturn.notes}
+                onChange={(e) => setEquipmentReturn({ ...equipmentReturn, notes: e.target.value })}
+                placeholder="e.g. Returned clean, functional & calibrated"
+                className="mt-1 w-full rounded-lg border border-[#D4D4D8] px-3 py-2 text-sm"
+              />
+            </label>
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" onClick={() => setEquipmentReturn(null)} className="h-9 rounded-lg border border-[#D4D4D8] px-4 text-xs font-bold">Cancel</button>
+              <button type="button" onClick={submitEquipmentReturn} className="h-9 rounded-lg bg-[#0D7A5F] px-4 text-xs font-bold text-white">Record return</button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* Enterprise Page Header */}
       <PageHeader
         breadcrumbs={[{ label: "Warehouse & Stock" }]}
@@ -2446,11 +2448,12 @@ export default function InventoryPurchasingPage() {
             <div className="flex items-center gap-2 flex-wrap">
               <button
                 type="button"
+                disabled={branches.length === 0}
                 onClick={() => {
                   setNewLocationTargetBranch(currentBranch.name);
                   setShowAddLocationModal(true);
                 }}
-                className="h-8 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-2xs"
+                className="h-8 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] disabled:opacity-50 text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-2xs"
               >
                 <MapPin className="w-3.5 h-3.5 text-[#71717A]" />
                 + Add Storage Location
@@ -2465,6 +2468,25 @@ export default function InventoryPurchasingPage() {
               </button>
             </div>
           </div>
+
+          {branchesLoaded && branchesLoadError && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800" role="alert">
+              Could not load warehouse branches ({branchesLoadError}). Nothing is shown rather than invented depots — reload to retry.
+            </div>
+          )}
+          {branchesLoaded && !branchesLoadError && branches.length === 0 && (
+            <div className="rounded-xl border border-dashed border-[#D4D4D8] bg-white px-4 py-5 text-center space-y-2">
+              <p className="text-sm font-bold text-[#18181B]">No warehouse branches registered yet</p>
+              <p className="text-xs text-[#71717A] max-w-lg mx-auto">
+                Stock below is the real company-wide total. Register your actual
+                warehouse/depot branches here and they will be saved on the server
+                for every user — no sample depots are shown.
+              </p>
+              <button type="button" onClick={openCreateBranchModal} className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5">
+                <Plus className="w-3.5 h-3.5" /> Register first branch
+              </button>
+            </div>
+          )}
 
           {/* Branch Overview Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -2603,7 +2625,7 @@ export default function InventoryPurchasingPage() {
                   <MapPin className="w-3 h-3 text-emerald-700" />
                   + Add Bin / Zone
                 </button>
-                {!currentBranch.isCentral && (
+                {currentBranch.id && !currentBranch.isCentral && (
                   <button
                     type="button"
                     onClick={() => handleDeleteBranch(currentBranch.id)}
@@ -4086,7 +4108,7 @@ export default function InventoryPurchasingPage() {
 
             {/* TAB 4: CREATE PREDEFINED SERVICE */}
             {stockModalTab === "new_service" && canCreateProduct && (
-              <form onSubmit={handleCreateServiceSubmit} className="p-5 space-y-4">
+              <form noValidate onSubmit={handleCreateServiceSubmit} className="p-5 space-y-4">
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <div className="flex items-center justify-between mb-1">
@@ -4113,7 +4135,6 @@ export default function InventoryPurchasingPage() {
                       value={newServiceSku}
                       onChange={(e) => setNewServiceSku(e.target.value.toUpperCase())}
                       className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-indigo-500 focus:outline-none font-mono font-bold uppercase text-[#18181B]"
-                      required
                     />
                   </div>
                   <div>
@@ -4127,7 +4148,6 @@ export default function InventoryPurchasingPage() {
                       value={newServiceCost}
                       onChange={(e) => setNewServiceCost(e.target.value)}
                       className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-indigo-500 focus:outline-none font-mono font-bold text-indigo-700"
-                      required
                     />
                   </div>
                 </div>
@@ -4169,7 +4189,7 @@ export default function InventoryPurchasingPage() {
                   </button>
                   <button
                     type="submit"
-                    disabled={isSubmittingStock || !newServiceSku || !newServiceName}
+                    disabled={isSubmittingStock}
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 inline-flex items-center gap-1.5"
                   >
                     <Wrench className="w-3.5 h-3.5" />

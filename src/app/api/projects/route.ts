@@ -11,6 +11,67 @@ import { generateProjectCode, generateProjectPrNumber } from "@/lib/sequenceUtil
 import { actorHasPermission, requireJobsPermission, resolveJobsActor, type ErpActor } from "@/lib/auth/erpActor";
 import { logProcurementActivity } from "@/lib/services/ProcurementService";
 import { canViewPrs, isValidPrPriority } from "@/lib/procurement/prRules";
+import { CustomerReceiptService } from "@/lib/services/CustomerReceiptService";
+
+// --- Deep-audit 2026-12-16 validation helpers ---
+const numOrNaN = (v: unknown) => (v === undefined || v === null || v === "" ? NaN : Number(v));
+const isNonNeg = (v: unknown) => Number.isFinite(numOrNaN(v)) && numOrNaN(v) >= 0;
+const isPos = (v: unknown) => Number.isFinite(numOrNaN(v)) && numOrNaN(v) > 0;
+const isPct = (v: unknown) => isNonNeg(v) && numOrNaN(v) <= 100;
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const bad = (msg: string) => NextResponse.json({ error: msg }, { status: 400 });
+/** Pending change-order BOQ lines (version 0 + CO ref) are not contract BOQ yet. */
+const isPendingCoItem = (i: any) => Number(i?.version) === 0 && !!i?.changeOrderRef;
+const retentionOf = (project: any) =>
+  Number(project?.retentionAmount) > 0
+    ? round2(Number(project.retentionAmount))
+    : round2(((Number(project?.contractValue) || 0) * (Number(project?.retentionPercent) || 0)) / 100);
+const PROJECT_STATUSES = ["planning", "active", "completed", "on_hold"];
+const BOQ_CATEGORIES = ["material", "labour", "labor", "subcontract", "equipment", "transport", "petty_cash", "other"];
+const DOC_KINDS = ["drawing", "wcc", "mir", "dc", "report", "as_built", "other"];
+
+/**
+ * Paid-to-date against a project's invoices, derived from posted
+ * customer_payment journals (receipts + advance adjustments). This is the
+ * authoritative figure; Project.paidAmount is a maintained cache that
+ * older receipt paths never updated (audit H10).
+ */
+async function projectPaidToDate(projectId: string): Promise<number> {
+  const invoices = await prisma.invoice.findMany({ where: { projectId }, select: { id: true } });
+  if (!invoices.length) return 0;
+  let total = 0;
+  for (const inv of invoices) {
+    total += await CustomerReceiptService.paidToDate(prisma as any, inv.id).catch(() => 0);
+  }
+  return round2(Math.max(0, total));
+}
+
+/** Completion gate shared by legacy submit_completion and the flow action (audit C1/H8). */
+async function completionGateMissing(projectId: string): Promise<string[]> {
+  const db = prisma as any;
+  const [documents, materials, assets, pettyDays] = await Promise.all([
+    prisma.projectDocument.findMany({ where: { projectId } }),
+    db.projectMaterialRequest.findMany({ where: { projectId } }),
+    db.projectAssetCustody.findMany({ where: { projectId, status: "issued" } }),
+    db.projectPettyCashDay.findMany({ where: { projectId, status: { notIn: ["cleared", "claim_paid"] } } }),
+  ]);
+  const missing: string[] = [];
+  // Signed means approved AND signed — a payload signedByName on a pending
+  // document is self-certification, not a signed WCC.
+  const signedApproved = (kind: string) =>
+    documents.some((d: any) => d.kind === kind && d.status === "approved" && (d.signedAt || d.signedByName));
+  if (!signedApproved("wcc")) missing.push("Signed WCC (work completion certificate) document");
+  const active = materials.filter((m: any) => !["rejected", "returned"].includes(m.status));
+  for (const m of active) {
+    if (m.status !== "installed" || m.mirStatus !== "approved" || !m.signedDcUrl) {
+      missing.push(`Material '${m.title}' is not installed with signed DC + approved MIR (status: ${m.status}, MIR: ${m.mirStatus})`);
+    }
+  }
+  if (assets.length) missing.push(`${assets.length} asset(s) not returned: ${assets.map((a: any) => a.assetName).join(", ")}`);
+  if (pettyDays.length) missing.push(`Petty cash not fully closed: ${pettyDays.length} day(s) not cleared / claim paid — finish them in the Petty Cash tab first`);
+  return missing;
+}
+
 
 function permissionDenied(actor: ErpActor, what: string) {
   return NextResponse.json(
@@ -93,16 +154,23 @@ async function fetchProjectDetail(id: string) {
   ]);
 
   const expenses = (project as any).expenses as Array<{ kind: string; amount: number }>;
-  const expensesTotal = expenses.filter((e) => e.kind === "expense").reduce((s, e) => s + (Number(e.amount) || 0), 0);
-  const pettyTopups = expenses.filter((e) => e.kind === "petty_topup").reduce((s, e) => s + (Number(e.amount) || 0), 0);
-  const pettySpends = expenses.filter((e) => e.kind === "petty_spend").reduce((s, e) => s + (Number(e.amount) || 0), 0);
+  const expensesTotal = expenses.filter((e) => e.kind === "expense").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+  const pettyTopups = expenses.filter((e) => e.kind === "petty_topup").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+  // Real petty spends live on petty days/entries (audit C3): legacy
+  // petty_spend expense rows are only a fallback for pre-flow projects.
+  const pettyEntries = await (prisma as any).projectPettyCashEntry.findMany({ where: { projectId: id }, select: { amount: true } }).catch(() => []);
+  const entrySpends = pettyEntries.reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+  const legacySpends = expenses.filter((e) => e.kind === "petty_spend").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+  const pettySpends = entrySpends > 0 ? entrySpends : legacySpends;
+  const paidAmount = await projectPaidToDate(id);
 
   return {
     ...project,
+    paidAmount,
     invoices,
     requisitions,
     expensesTotal,
-    pettyBalance: pettyTopups - pettySpends,
+    pettyBalance: round2(pettyTopups - pettySpends),
   };
 }
 
@@ -118,6 +186,8 @@ async function billProjectInvoice(opts: {
   percentage?: number;
   memoLabel: string;
   idempotencyKey?: string | null;
+  /** progress/final bills may not consume the retention slice; retention bills may. */
+  kind?: "progress" | "final" | "retention";
 }): Promise<{ invoice: any } | { errorResponse: NextResponse }> {
   const { project, milestoneId, milestoneTitle, percentage, memoLabel } = opts;
   const projectId = project.id;
@@ -162,14 +232,30 @@ async function billProjectInvoice(opts: {
           throw new BillingConflict("This milestone has already been billed (or does not belong to this project).");
         }
       }
-      // Cap: never invoice beyond the contract value (re-read inside the tx).
-      const fresh = await tx.project.findUnique({ where: { id: projectId }, select: { invoicedAmount: true, contractValue: true } });
+      // Caps (re-read inside the tx): never beyond contract; progress/final
+      // bills stop at contract minus retention so the retention slice stays
+      // billable after the defect period (audit C2).
+      const fresh = await tx.project.findUnique({ where: { id: projectId } });
       const contract = Number(fresh?.contractValue) || 0;
       const alreadyInvoiced = Number(fresh?.invoicedAmount) || 0;
-      if (contract > 0 && alreadyInvoiced + invoiceAmount > contract + 0.01) {
+      const retention = retentionOf(fresh);
+      const kind = opts.kind || "progress";
+      const cap = kind === "retention" ? contract : Math.max(0, contract - retention);
+      if (contract > 0 && alreadyInvoiced + invoiceAmount > cap + 0.01) {
         throw new BillingConflict(
-          `Invoice would exceed the contract value: already invoiced PKR ${alreadyInvoiced.toLocaleString()} of PKR ${contract.toLocaleString()}.`
+          kind === "retention"
+            ? `Invoice would exceed the contract value: already invoiced PKR ${alreadyInvoiced.toLocaleString()} of PKR ${contract.toLocaleString()}.`
+            : `Invoice would exceed the billable amount before retention: already invoiced PKR ${alreadyInvoiced.toLocaleString()} of PKR ${cap.toLocaleString()} (contract PKR ${contract.toLocaleString()} minus retention PKR ${retention.toLocaleString()}). Retention is billed separately after the defect period.`
         );
+      }
+      if (kind === "retention" && retention > 0) {
+        const billedRetention = await tx.projectMilestone.aggregate({
+          where: { projectId, title: "Retention release", status: "billed", ...(milestoneId ? { id: { not: milestoneId } } : {}) },
+          _sum: { amount: true },
+        });
+        if ((Number(billedRetention._sum.amount) || 0) + invoiceAmount > retention + 0.01) {
+          throw new BillingConflict(`Retention billed would exceed the retention held (PKR ${retention.toLocaleString()}).`);
+        }
       }
       const [arAccount, revAccount] = await Promise.all([
         AccountMappingService.resolveAccount({
@@ -246,6 +332,13 @@ async function billProjectInvoice(opts: {
         notes: `${memoLabel} invoice for Project: ${project.name}`,
         tx,
       });
+      // Advance adjustment (audit C2/H10): any customer advance on the books
+      // settles against this invoice now (Dr 21105 / Cr AR), and the project
+      // paid/advance-adjusted caches move with it.
+      await CustomerReceiptService.applyAdvancesToInvoice(tx as any, {
+        invoiceId: createdInvoice.id,
+        postedBy: "Project Billing System",
+      });
       return createdInvoice;
     });
 
@@ -254,6 +347,19 @@ async function billProjectInvoice(opts: {
     if (e instanceof BillingConflict) return { errorResponse: NextResponse.json({ error: e.message }, { status: 409 }) };
     throw e;
   }
+}
+
+async function projectDeleteGuard(projectId: string): Promise<NextResponse | null> {
+  const project = await prisma.project.findUnique({ where: { id: projectId }, select: { invoicedAmount: true, paidAmount: true, stage: true, completionStatus: true } as any });
+  if (!project) return NextResponse.json({ error: "Project not found." }, { status: 404 });
+  const invoiceCount = await prisma.invoice.count({ where: { projectId } });
+  if (invoiceCount > 0 || Number((project as any).invoicedAmount) > 0 || Number((project as any).paidAmount) > 0) {
+    return bad("A project with invoices / receipts cannot be deleted (GL and customer ledger would orphan). Close it instead.");
+  }
+  if (["billed", "closed", "warranty"].includes(String((project as any).stage))) {
+    return bad(`A project at stage '${(project as any).stage}' cannot be deleted.`);
+  }
+  return null;
 }
 
 export async function GET(req: NextRequest) {
@@ -481,30 +587,53 @@ export async function POST(req: NextRequest) {
     // 2. MILESTONE & PROGRESS BILLING
     // ==========================================
     if (action === "generate_progress_invoice") {
-      if (!has("projects.create_bill")) return permissionDenied(actor, "projects.create_bill");
-      const { projectId, milestoneId, amount, milestoneTitle, percentage } = payload;
-      if (!projectId) {
-        return NextResponse.json({ error: "Project ID is required." }, { status: 400 });
+      // Progress billing is a manage action. projects.create_bill alone is
+      // the auditor's final-bill key and must not progress-bill (audit C2).
+      if (!has("projects.manage")) return permissionDenied(actor, "projects.manage' (progress billing; auditor create_bill covers the final bill only");
+      const { projectId, milestoneId, amount } = payload;
+      if (!projectId || !milestoneId) {
+        return NextResponse.json({ error: "Project ID and milestoneId are required — progress invoices bill a defined milestone at its exact amount." }, { status: 400 });
       }
-
-      const project = await prisma.project.findUnique({
-        where: { id: projectId },
-        include: { customer: true },
-      });
-      if (!project) {
-        return NextResponse.json({ error: "Project not found." }, { status: 404 });
+      const project = await prisma.project.findUnique({ where: { id: projectId }, include: { customer: true } });
+      if (!project) return NextResponse.json({ error: "Project not found." }, { status: 404 });
+      if ((project as any).boqStatus !== "approved") {
+        return bad(`Progress billing needs an approved BOQ (current BOQ status: '${(project as any).boqStatus}').`);
       }
-
+      const stage = String((project as any).stage || "");
+      if (!["assigned", "in_execution", "work_completed", "audit"].includes(stage)) {
+        return bad(`Progress billing is not allowed at stage '${stage}'. The project must be awarded / in execution first.`);
+      }
+      const milestone = await prisma.projectMilestone.findFirst({ where: { id: milestoneId, projectId } });
+      if (!milestone) return NextResponse.json({ error: "Milestone not found on this project." }, { status: 404 });
+      if (milestone.status === "billed" || milestone.status === "paid") {
+        return NextResponse.json({ error: "This milestone has already been billed." }, { status: 409 });
+      }
+      const milestoneAmount = round2(Number(milestone.amount) || 0);
+      if (!(milestoneAmount > 0)) return bad("Milestone amount must be greater than zero before billing.");
+      if (amount !== undefined && amount !== null && Math.abs(round2(Number(amount)) - milestoneAmount) > 0.01) {
+        return bad(`Invoice amount must equal the milestone amount (PKR ${milestoneAmount.toLocaleString()}). Edit the milestone first if the certified amount changed.`);
+      }
+      const isRetention = milestone.title === "Retention release";
+      if (isRetention) {
+        if (!["auditor_approved", "billed"].includes(String((project as any).completionStatus)) || (project as any).auditStatus !== "cleared") {
+          return bad("Retention can only be billed after completion audit is cleared.");
+        }
+        const defectEnd = (project as any).defectPeriodEnd ? new Date((project as any).defectPeriodEnd) : null;
+        if (defectEnd && defectEnd.getTime() > Date.now() && !payload.force) {
+          return bad(`Defect period ends ${defectEnd.toISOString().slice(0, 10)} — retention is not due yet.`);
+        }
+        if (retentionOf(project) > 0 && Math.abs(milestoneAmount - retentionOf(project)) > 0.01) {
+          return bad(`Retention milestone amount must equal retention held (PKR ${retentionOf(project).toLocaleString()}).`);
+        }
+      }
       const result = await billProjectInvoice({
         project,
-        invoiceAmount: Number(amount) || 0,
-        milestoneId: milestoneId || null,
-        milestoneTitle,
-        percentage,
-        memoLabel: "Progress billing",
+        invoiceAmount: milestoneAmount,
+        milestoneId,
+        memoLabel: isRetention ? "Retention release" : "Progress billing",
+        kind: isRetention ? "retention" : "progress",
       });
       if ("errorResponse" in result) return result.errorResponse;
-
       return NextResponse.json({ invoice: result.invoice, message: "Progress billing invoice generated successfully" }, { status: 201 });
     }
 
@@ -516,10 +645,23 @@ export async function POST(req: NextRequest) {
       if (!projectId || !title || !String(title).trim()) {
         return NextResponse.json({ error: "Project ID and change order title are required." }, { status: 400 });
       }
-      const amount = Math.round((Number(amountImpact) || 0) * 100) / 100;
-      const days = Math.trunc(Number(daysImpact) || 0);
-      if (!Number.isFinite(amount) || Math.abs(amount) > 1_000_000_000) {
+      if (!Number.isFinite(numOrNaN(amountImpact)) || Math.abs(numOrNaN(amountImpact)) > 1_000_000_000) {
         return NextResponse.json({ error: "Invalid amount impact." }, { status: 400 });
+      }
+      const amount = round2(numOrNaN(amountImpact));
+      if (daysImpact !== undefined && !Number.isFinite(numOrNaN(daysImpact))) return bad("Invalid days impact.");
+      const days = Math.trunc(numOrNaN(daysImpact) || 0);
+      const coItems: any[] = Array.isArray(newBoqItems) ? newBoqItems.filter((i: any) => i?.description?.trim()) : [];
+      let itemsTotal = 0;
+      for (const item of coItems) {
+        if (!isPos(item.plannedQty) || !isNonNeg(item.unitRate)) {
+          return bad(`Change order line '${item.description}' needs quantity > 0 and rate >= 0.`);
+        }
+        if (item.category && !BOQ_CATEGORIES.includes(String(item.category))) return bad(`Invalid BOQ category '${item.category}'.`);
+        itemsTotal = round2(itemsTotal + Number(item.plannedQty) * Number(item.unitRate));
+      }
+      if (coItems.length && Math.abs(itemsTotal - amount) > 0.01) {
+        return bad(`Change order lines sum to PKR ${itemsTotal.toLocaleString()} but amount impact is PKR ${amount.toLocaleString()}. They must match.`);
       }
 
       const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true, projectNumber: true, managerId: true } });
@@ -561,9 +703,9 @@ export async function POST(req: NextRequest) {
 
       // Proposed BOQ lines are stored as pending, tagged with the CO, and only become part of the
       // revision when the CO is approved.
-      if (Array.isArray(newBoqItems) && newBoqItems.length > 0) {
-        for (let i = 0; i < newBoqItems.length; i++) {
-          const item = newBoqItems[i];
+      if (coItems.length > 0) {
+        for (let i = 0; i < coItems.length; i++) {
+          const item = coItems[i];
           if (item?.description?.trim()) {
             await prisma.bOQItem.create({
               data: {
@@ -610,12 +752,17 @@ export async function POST(req: NextRequest) {
             await tx.bOQItem.deleteMany({ where: { projectId: co.projectId, changeOrderRef: co.changeNumber, version: 0 } });
             return tx.bOQChangeOrder.findUnique({ where: { id: co.id } });
           }
+          const before = await tx.project.findUnique({ where: { id: co.projectId }, select: { contractValue: true, invoicedAmount: true, totalBudget: true } });
+          const newContract = round2((Number(before?.contractValue) || 0) + co.amountImpact);
+          if (newContract < 0 || newContract + 0.01 < (Number(before?.invoicedAmount) || 0)) {
+            throw new BillingConflict(`Approving this change order would take the contract to PKR ${newContract.toLocaleString()}, below the amount already invoiced (PKR ${(Number(before?.invoicedAmount) || 0).toLocaleString()}).`);
+          }
           const project = await tx.project.update({
             where: { id: co.projectId },
             data: {
               revision: { increment: 1 },
-              totalBudget: { increment: co.amountImpact },
-              contractValue: { increment: co.amountImpact },
+              totalBudget: Math.max(0, round2((Number(before?.totalBudget) || 0) + co.amountImpact)),
+              contractValue: newContract,
             },
             select: { revision: true },
           });
@@ -650,13 +797,24 @@ export async function POST(req: NextRequest) {
       }
       const pm = await isProjectPM(actor, item.project);
       if (!has("projects.tasks") && !pm) return permissionDenied(actor, "projects.tasks' (or be the project manager");
+      for (const [field, v] of [["completedQty", completedQty], ["actualQty", actualQty], ["actualCost", actualCost]] as const) {
+        if (v !== undefined && !isNonNeg(v)) return bad(`${field} must be a number >= 0.`);
+      }
+      if (completedQty !== undefined && item.plannedQty > 0 && Number(completedQty) > item.plannedQty) {
+        return bad(`completedQty cannot exceed planned quantity (${item.plannedQty}). Raise a change order / revision first.`);
+      }
+      if (category !== undefined && !BOQ_CATEGORIES.includes(String(category))) return bad(`Invalid BOQ category '${category}'.`);
+      if (status !== undefined && !["pending", "procuring", "in_progress", "completed"].includes(String(status))) return bad(`Invalid BOQ item status '${status}'.`);
 
       // Overrun rule: actual usage above the BOQ norm (plannedQty) needs PM / approver
       // authority. Without it, the actuals are parked as pending until approved.
       if (actualQty !== undefined) {
         const requestedQty = Number(actualQty) || 0;
         const requestedCost = actualCost !== undefined ? Number(actualCost) || 0 : item.actualCost;
-        const exceeds = item.plannedQty > 0 && requestedQty > item.plannedQty;
+        const quotedCost = (Number((item as any).costRate) || 0) > 0 ? item.plannedQty * Number((item as any).costRate) : item.plannedQty * item.unitRate;
+        const exceeds =
+          (item.plannedQty > 0 && requestedQty > item.plannedQty) ||
+          (quotedCost > 0 && requestedCost > quotedCost + 0.01);
         if (exceeds && !pm && !has("projects.approve_overrun")) {
           const parked = await prisma.bOQItem.update({
             where: { id: boqItemId },
@@ -666,7 +824,7 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({
             success: true,
             parked: true,
-            message: `Actual quantity ${requestedQty} exceeds the BOQ norm of ${item.plannedQty}; parked for PM/Manager overrun approval.`,
+            message: `Actuals exceed the BOQ norm (qty ${requestedQty}/${item.plannedQty}, cost PKR ${requestedCost.toLocaleString()}); parked for PM/Manager overrun approval.`,
             boqItem: parked,
           });
         }
@@ -689,6 +847,17 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      if (actualCost !== undefined && actualQty === undefined) {
+        const quotedCost = (Number((item as any).costRate) || 0) > 0 ? item.plannedQty * Number((item as any).costRate) : item.plannedQty * item.unitRate;
+        if (quotedCost > 0 && Number(actualCost) > quotedCost + 0.01 && !pm && !has("projects.approve_overrun")) {
+          const parked = await prisma.bOQItem.update({
+            where: { id: boqItemId },
+            data: { pendingActualQty: item.actualQty, pendingActualCost: Number(actualCost), overrunStatus: "pending" },
+            include: { tasks: true },
+          });
+          return NextResponse.json({ success: true, parked: true, message: `Actual cost PKR ${Number(actualCost).toLocaleString()} exceeds quoted PKR ${quotedCost.toLocaleString()}; parked for PM/Manager overrun approval.`, boqItem: parked });
+        }
+      }
       const updateData: any = {};
       if (completedQty !== undefined) updateData.completedQty = Number(completedQty);
       if (actualQty !== undefined) updateData.actualQty = Number(actualQty);
@@ -728,6 +897,9 @@ export async function POST(req: NextRequest) {
       const updateData: any = {};
       if (startDate !== undefined) updateData.startDate = startDate ? new Date(startDate) : null;
       if (dueDate !== undefined) updateData.dueDate = dueDate ? new Date(dueDate) : null;
+      if (estimatedHours !== undefined && !isNonNeg(estimatedHours)) return bad("estimatedHours must be >= 0.");
+      if (actualHours !== undefined && !isNonNeg(actualHours)) return bad("actualHours must be >= 0.");
+      if (progressPercent !== undefined && !isPct(progressPercent)) return bad("progressPercent must be between 0 and 100.");
       if (estimatedHours !== undefined) updateData.estimatedHours = Number(estimatedHours) || 0;
       if (actualHours !== undefined) updateData.actualHours = Number(actualHours) || 0;
       if (progressPercent !== undefined) updateData.progressPercent = Math.min(100, Math.max(0, Number(progressPercent) || 0));
@@ -750,10 +922,22 @@ export async function POST(req: NextRequest) {
     if (action === "create_milestone") {
       if (!has("projects.manage")) return permissionDenied(actor, "projects.manage");
       const { projectId, title, description, percentage, amount, targetDate } = payload;
-      if (!projectId || !title) {
+      if (!projectId || !title || !String(title).trim()) {
         return NextResponse.json({ error: "Project ID and title are required." }, { status: 400 });
       }
-
+      if (String(title).trim() === "Retention release") return bad("Retention milestone is created by the retention action, not manually.");
+      if (!isPct(percentage ?? 0)) return bad("Milestone percentage must be between 0 and 100.");
+      if (!isPos(amount)) return bad("Milestone amount must be greater than zero.");
+      if (targetDate && Number.isNaN(new Date(targetDate).getTime())) return bad("targetDate must be a valid date.");
+      const msProject = await prisma.project.findUnique({ where: { id: projectId }, select: { contractValue: true } });
+      if (!msProject) return NextResponse.json({ error: "Project not found." }, { status: 404 });
+      const siblings = await prisma.projectMilestone.findMany({ where: { projectId, title: { not: "Retention release" } }, select: { percentage: true, amount: true } });
+      const pctSum = siblings.reduce((a: number, m: any) => a + (Number(m.percentage) || 0), 0) + Number(percentage || 0);
+      if (pctSum > 100.01) return bad(`Milestone percentages would sum to ${round2(pctSum)}% (max 100%).`);
+      const amtSum = siblings.reduce((a: number, m: any) => a + (Number(m.amount) || 0), 0) + Number(amount);
+      if (msProject.contractValue > 0 && amtSum > msProject.contractValue + 0.01) {
+        return bad(`Milestone amounts would sum to PKR ${round2(amtSum).toLocaleString()}, above contract PKR ${msProject.contractValue.toLocaleString()}.`);
+      }
       const milestone = await prisma.projectMilestone.create({
         data: {
           projectId,
@@ -777,8 +961,26 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Milestone ID is required." }, { status: 400 });
       }
 
+      const existingMs = await prisma.projectMilestone.findUnique({ where: { id: targetId } });
+      if (!existingMs) return NextResponse.json({ error: "Milestone not found." }, { status: 404 });
+      if (existingMs.status === "billed" || existingMs.status === "paid") return bad("A billed milestone cannot be edited.");
+      if (percentage !== undefined && !isPct(percentage)) return bad("Milestone percentage must be between 0 and 100.");
+      if (amount !== undefined && !isPos(amount)) return bad("Milestone amount must be greater than zero.");
+      if (targetDate && Number.isNaN(new Date(targetDate).getTime())) return bad("targetDate must be a valid date.");
+      if (status !== undefined && !["pending", "ready_to_bill"].includes(String(status))) {
+        return bad("Milestone status can only be set to pending/ready_to_bill here; billed/paid come from billing and receipts.");
+      }
+      if (title !== undefined && String(title).trim() === "Retention release" && existingMs.title !== "Retention release") return bad("Retention milestone is created by the retention action, not manually.");
+      const msSiblings = await prisma.projectMilestone.findMany({ where: { projectId: existingMs.projectId, id: { not: targetId }, title: { not: "Retention release" } }, select: { percentage: true, amount: true } });
+      const newPct = percentage !== undefined ? Number(percentage) : existingMs.percentage;
+      const newAmt = amount !== undefined ? Number(amount) : existingMs.amount;
+      if (existingMs.title !== "Retention release") {
+        if (msSiblings.reduce((a: number, m: any) => a + (Number(m.percentage) || 0), 0) + newPct > 100.01) return bad("Milestone percentages would sum above 100%.");
+        const proj = await prisma.project.findUnique({ where: { id: existingMs.projectId }, select: { contractValue: true } });
+        if (proj && proj.contractValue > 0 && msSiblings.reduce((a: number, m: any) => a + (Number(m.amount) || 0), 0) + newAmt > proj.contractValue + 0.01) return bad("Milestone amounts would sum above the contract value.");
+      }
       const updateData: any = {};
-      if (title !== undefined) updateData.title = title.trim();
+      if (title !== undefined) updateData.title = String(title).trim();
       if (description !== undefined) updateData.description = description?.trim() || "";
       if (percentage !== undefined) updateData.percentage = Number(percentage) || 0;
       if (amount !== undefined) updateData.amount = Number(amount) || 0;
@@ -801,6 +1003,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Milestone ID is required." }, { status: 400 });
       }
 
+      const delMs = await prisma.projectMilestone.findUnique({ where: { id: targetId }, select: { status: true, invoiceNumber: true } });
+      if (!delMs) return NextResponse.json({ error: "Milestone not found." }, { status: 404 });
+      if (delMs.status === "billed" || delMs.status === "paid" || delMs.invoiceNumber) return bad("A billed milestone cannot be deleted.");
       await prisma.projectMilestone.delete({ where: { id: targetId } });
       return NextResponse.json({ success: true, deletedId: targetId });
     }
@@ -813,7 +1018,15 @@ export async function POST(req: NextRequest) {
       if (!projectId || !title) {
         return NextResponse.json({ error: "Project ID and task title are required." }, { status: 400 });
       }
+      if (estimatedHours !== undefined && !isNonNeg(estimatedHours)) return bad("estimatedHours must be >= 0.");
+      if (status !== undefined && !["Created", "Assigned", "InProgress", "Completed", "Verified"].includes(String(status))) return bad(`Invalid task status '${status}'.`);
+      for (const d of [startDate, dueDate]) if (d && Number.isNaN(new Date(d).getTime())) return bad("Task dates must be valid.");
       const taskProject = await prisma.project.findUnique({ where: { id: projectId }, select: { managerId: true } });
+      if (!taskProject) return NextResponse.json({ error: "Project not found." }, { status: 404 });
+      if (boqItemId) {
+        const bi = await prisma.bOQItem.findFirst({ where: { id: boqItemId, projectId }, select: { id: true } });
+        if (!bi) return bad("BOQ item does not belong to this project.");
+      }
       if (!has("projects.tasks") && !(await isProjectPM(actor, taskProject))) {
         return permissionDenied(actor, "projects.tasks' (or be the project manager");
       }
@@ -859,6 +1072,10 @@ export async function POST(req: NextRequest) {
       if (status !== undefined) updateData.status = status;
       if (startDate !== undefined) updateData.startDate = startDate ? new Date(startDate) : null;
       if (dueDate !== undefined) updateData.dueDate = dueDate ? new Date(dueDate) : null;
+      if (estimatedHours !== undefined && !isNonNeg(estimatedHours)) return bad("estimatedHours must be >= 0.");
+      if (actualHours !== undefined && !isNonNeg(actualHours)) return bad("actualHours must be >= 0.");
+      if (progressPercent !== undefined && !isPct(progressPercent)) return bad("progressPercent must be between 0 and 100.");
+      if (status !== undefined && !["Created", "Assigned", "InProgress", "Completed", "Verified"].includes(String(status))) return bad(`Invalid task status '${status}'.`);
       if (estimatedHours !== undefined) updateData.estimatedHours = Number(estimatedHours) || 0;
       if (actualHours !== undefined) updateData.actualHours = Number(actualHours) || 0;
       if (progressPercent !== undefined) updateData.progressPercent = Number(progressPercent) || 0;
@@ -888,6 +1105,7 @@ export async function POST(req: NextRequest) {
       if (!has("projects.tasks") && !(await isProjectPM(actor, existingTask.project))) {
         return permissionDenied(actor, "projects.tasks' (or be the project manager");
       }
+      if (!["Created", "Assigned", "InProgress", "Completed", "Verified"].includes(String(status))) return bad(`Invalid task status '${status}'.`);
       const task = await prisma.projectTask.update({
         where: { id: targetId },
         data: { status },
@@ -937,6 +1155,8 @@ export async function POST(req: NextRequest) {
       if (boqProject.boqStatus === "approved") {
         return NextResponse.json({ error: "BOQ is approved — changes go through a change order." }, { status: 400 });
       }
+      if (!isPos(plannedQty ?? 1) || !isNonNeg(unitRate ?? 0)) return bad("BOQ plannedQty must be > 0 and unitRate >= 0.");
+      if (category && !BOQ_CATEGORIES.includes(String(category))) return bad(`Invalid BOQ category '${category}'.`);
 
       let finalCode = itemCode?.trim();
       if (!finalCode) {
@@ -977,6 +1197,11 @@ export async function POST(req: NextRequest) {
       if (existingItem.project.boqStatus === "approved") {
         return NextResponse.json({ error: "BOQ is approved — changes go through a change order." }, { status: 400 });
       }
+      if (plannedQty !== undefined && !isPos(plannedQty)) return bad("plannedQty must be > 0.");
+      for (const [f, v] of [["unitRate", unitRate], ["actualQty", actualQty], ["actualCost", actualCost], ["completedQty", completedQty]] as const) {
+        if (v !== undefined && !isNonNeg(v)) return bad(`${f} must be >= 0.`);
+      }
+      if (category !== undefined && !BOQ_CATEGORIES.includes(String(category))) return bad(`Invalid BOQ category '${category}'.`);
       const updateData: any = {};
       if (itemCode !== undefined) updateData.itemCode = itemCode.trim();
       if (description !== undefined) updateData.description = description.trim();
@@ -1034,8 +1259,25 @@ export async function POST(req: NextRequest) {
       if (!targetId) {
         return NextResponse.json({ error: "Project ID is required." }, { status: 400 });
       }
+      const existingProj = await prisma.project.findUnique({ where: { id: targetId } });
+      if (!existingProj) return NextResponse.json({ error: "Project not found." }, { status: 404 });
+      if (status !== undefined && !PROJECT_STATUSES.includes(String(status))) return bad(`Invalid project status '${status}'.`);
+      if (status === "completed" && !["auditor_approved", "billed"].includes(String((existingProj as any).completionStatus))) {
+        return bad("Project cannot be marked completed before completion audit approval / final bill.");
+      }
+      for (const [f, v] of [["totalBudget", totalBudget], ["contractValue", contractValue]] as const) {
+        if (v !== undefined && !isNonNeg(v)) return bad(`${f} must be >= 0.`);
+      }
+      if (contractValue !== undefined && Number(contractValue) + 0.01 < (Number(existingProj.invoicedAmount) || 0)) {
+        return bad("Contract value cannot be reduced below the amount already invoiced.");
+      }
+      if (retentionPercent !== undefined && !isPct(retentionPercent)) return bad("retentionPercent must be between 0 and 100.");
+      for (const d of [startDate, endDate]) if (d && Number.isNaN(new Date(d).getTime())) return bad("Project dates must be valid.");
+      if (customerId !== undefined && customerId !== existingProj.customerId && (Number(existingProj.invoicedAmount) || 0) > 0) {
+        return bad("Customer cannot be changed after invoicing has started.");
+      }
       const updateData: any = {};
-      if (name !== undefined) updateData.name = name.trim();
+      if (name !== undefined) updateData.name = String(name).trim();
       if (customerId !== undefined) updateData.customerId = customerId;
       if (status !== undefined) updateData.status = status;
       if (totalBudget !== undefined) updateData.totalBudget = Number(totalBudget) || 0;
@@ -1066,6 +1308,8 @@ export async function POST(req: NextRequest) {
       if (!targetId) {
         return NextResponse.json({ error: "Project ID is required." }, { status: 400 });
       }
+      const guardErr = await projectDeleteGuard(targetId);
+      if (guardErr) return guardErr;
       await prisma.project.delete({
         where: { id: targetId },
       });
@@ -1145,11 +1389,28 @@ export async function POST(req: NextRequest) {
       if (action === "set_team_member") {
         const employee = await prisma.employee.findUnique({ where: { id: employeeId }, select: { id: true } });
         if (!employee) return NextResponse.json({ error: "Employee not found." }, { status: 404 });
-        const member = await prisma.projectTeamMember.upsert({
-          where: { projectId_employeeId: { projectId, employeeId } },
-          create: { projectId, employeeId, projectRole: projectRole || "member" },
-          update: { projectRole: projectRole || "member" },
-          include: { employee: { select: { id: true, name: true, designation: true } } },
+        const role = projectRole || "member";
+        if (!["pm", "assistant_manager", "supervisor", "member"].includes(String(role))) return bad(`Invalid project role '${role}'.`);
+        // Keep Project.managerId/supervisorId/assistantManagerId in sync with
+        // the team list (audit M4): single holder per leadership role.
+        const field = role === "pm" ? "managerId" : role === "supervisor" ? "supervisorId" : role === "assistant_manager" ? "assistantManagerId" : null;
+        const member = await prisma.$transaction(async (tx: any) => {
+          if (field) {
+            await tx.projectTeamMember.updateMany({ where: { projectId, projectRole: role, employeeId: { not: employeeId } }, data: { projectRole: "member" } });
+          }
+          // If this member held a leadership field and is demoted, clear it.
+          const clear: any = {};
+          if ((project as any).managerId === employeeId && role !== "pm") clear.managerId = null;
+          if ((project as any).supervisorId === employeeId && role !== "supervisor") clear.supervisorId = null;
+          if ((project as any).assistantManagerId === employeeId && role !== "assistant_manager") clear.assistantManagerId = null;
+          if (field) clear[field] = employeeId;
+          if (Object.keys(clear).length) await tx.project.update({ where: { id: projectId }, data: clear });
+          return tx.projectTeamMember.upsert({
+            where: { projectId_employeeId: { projectId, employeeId } },
+            create: { projectId, employeeId, projectRole: role },
+            update: { projectRole: role },
+            include: { employee: { select: { id: true, name: true, designation: true } } },
+          });
         });
         return NextResponse.json(member, { status: 201 });
       }
@@ -1161,7 +1422,13 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      await prisma.projectTeamMember.deleteMany({ where: { projectId, employeeId } });
+      await prisma.$transaction(async (tx: any) => {
+        const clear: any = {};
+        if ((project as any).supervisorId === employeeId) clear.supervisorId = null;
+        if ((project as any).assistantManagerId === employeeId) clear.assistantManagerId = null;
+        if (Object.keys(clear).length) await tx.project.update({ where: { id: projectId }, data: clear });
+        await tx.projectTeamMember.deleteMany({ where: { projectId, employeeId } });
+      });
       return NextResponse.json({ success: true, projectId, employeeId });
     }
 
@@ -1175,6 +1442,8 @@ export async function POST(req: NextRequest) {
       if (!has("projects.manage") && !(await isProjectPM(actor, project))) {
         return permissionDenied(actor, "projects.manage' (or be the project manager");
       }
+      if (kind && !DOC_KINDS.includes(String(kind))) return bad(`Invalid document kind '${kind}'. Use: ${DOC_KINDS.join(", ")}.`);
+      if (signedAt && Number.isNaN(new Date(signedAt).getTime())) return bad("signedAt must be a valid date.");
       const doc = await prisma.projectDocument.create({
         data: {
           projectId,
@@ -1184,8 +1453,10 @@ export async function POST(req: NextRequest) {
           notes: notes || null,
           status: "pending_approval",
           uploadedBy: actor.name,
-          signedByName: signedByName || null,
-          signedAt: signedAt ? new Date(signedAt) : null,
+          // Signing is the sign_document step (approver/PM), never a payload
+          // field at upload — otherwise anyone with manage self-certifies a WCC.
+          signedByName: null,
+          signedAt: null,
         },
       });
       return NextResponse.json(doc, { status: 201 });
@@ -1204,6 +1475,10 @@ export async function POST(req: NextRequest) {
       const doc = await prisma.projectDocument.findFirst({ where: { id: documentId, projectId } });
       if (!doc) return NextResponse.json({ error: "Document not found." }, { status: 404 });
 
+      if (doc.status === "rejected") return bad("A rejected document cannot be approved or signed. Upload a corrected document.");
+      if (action === "approve_document" && doc.status === "approved") return bad("Document is already approved.");
+      if (action === "reject_document" && doc.status !== "pending_approval") return bad(`Document cannot be rejected from status '${doc.status}'.`);
+      if (signedAt && Number.isNaN(new Date(signedAt).getTime())) return bad("signedAt must be a valid date.");
       if (action === "sign_document") {
         if (!signedByName || !String(signedByName).trim()) {
           return NextResponse.json({ error: "signedByName is required for sign-off." }, { status: 400 });
@@ -1222,20 +1497,29 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(updated);
     }
 
-    if (action === "add_expense" || action === "petty_topup" || action === "petty_spend") {
+    if (action === "petty_topup" || action === "petty_spend") {
+      // Legacy petty bypass (audit C3): petty money only moves through petty
+      // days in the flow API, where balance/approval gates live.
+      return NextResponse.json(
+        { error: "Petty cash is managed through Petty Cash Daily (issue day -> entries -> close -> PM approve -> accounts clear). Legacy petty_topup/petty_spend are disabled." },
+        { status: 400 }
+      );
+    }
+    if (action === "add_expense") {
       const { projectId, title, amount, category, notes, spentByName, spentById, expenseDate } = payload;
       if (!projectId || amount === undefined || amount === null) {
         return NextResponse.json({ error: "Project ID and amount are required." }, { status: 400 });
       }
       const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true, managerId: true } });
       if (!project) return NextResponse.json({ error: "Project not found." }, { status: 404 });
-      const isPetty = action !== "add_expense";
-      const gateKey = isPetty ? "projects.petty_cash" : "projects.expenses";
+      if (!isPos(amount)) return bad("Expense amount must be greater than zero.");
+      if (expenseDate && Number.isNaN(new Date(expenseDate).getTime())) return bad("expenseDate must be a valid date.");
+      const gateKey = "projects.expenses";
       if (!has(gateKey) && !(await isProjectPM(actor, project))) {
         return permissionDenied(actor, `${gateKey}' (or be the project manager`);
       }
-      const kind = action === "add_expense" ? "expense" : action;
-      const fallbackTitle = action === "petty_topup" ? "Petty cash top-up" : action === "petty_spend" ? "Petty cash spend" : "";
+      const kind = "expense";
+      const fallbackTitle = "";
       if (kind === "expense" && (!title || !String(title).trim())) {
         return NextResponse.json({ error: "Expense title is required." }, { status: 400 });
       }
@@ -1303,35 +1587,50 @@ export async function POST(req: NextRequest) {
         include: { boqItems: true, expenses: true, _count: { select: { deliveryOrders: true } } },
       });
       if (!project) return NextResponse.json({ error: "Project not found." }, { status: 404 });
-      const currentBoq = project.boqItems.filter((i) => i.version === project.revision);
-      const boqPlannedTotal = currentBoq.reduce((s, i) => s + (Number(i.plannedQty) || 0) * (Number(i.unitRate) || 0), 0);
-      const boqActualTotal = currentBoq.reduce((s, i) => s + (Number(i.actualCost) || 0), 0);
-      const expensesTotal = project.expenses.filter((e) => e.kind === "expense").reduce((s, e) => s + (Number(e.amount) || 0), 0);
-      const pettyTopups = project.expenses.filter((e) => e.kind === "petty_topup").reduce((s, e) => s + (Number(e.amount) || 0), 0);
-      const pettySpends = project.expenses.filter((e) => e.kind === "petty_spend").reduce((s, e) => s + (Number(e.amount) || 0), 0);
+      const currentBoq = project.boqItems.filter((i: any) => !isPendingCoItem(i));
+      const boqPlannedTotal = currentBoq.reduce((s: number, i: any) => s + (Number(i.plannedQty) || 0) * (Number(i.unitRate) || 0), 0);
+      const boqActualTotal = currentBoq.reduce((s: number, i: any) => s + (Number(i.actualCost) || 0), 0);
+      const expensesTotal = project.expenses.filter((e: any) => e.kind === "expense").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+      const pettyTopups = project.expenses.filter((e: any) => e.kind === "petty_topup").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+      const legacyPettySpends = project.expenses.filter((e: any) => e.kind === "petty_spend").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+      const pettyEntries = await (prisma as any).projectPettyCashEntry.findMany({ where: { projectId }, select: { amount: true } }).catch(() => []);
+      const entrySpends = pettyEntries.reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+      const pettySpends = entrySpends > 0 ? entrySpends : legacyPettySpends;
+      const paidAmount = await projectPaidToDate(projectId);
       return NextResponse.json({
         projectId: project.id,
         projectNumber: project.projectNumber,
         contractValue: project.contractValue,
         invoicedAmount: project.invoicedAmount,
-        paidAmount: project.paidAmount,
+        paidAmount,
+        advanceAmount: (project as any).advanceAmount || 0,
+        advanceAdjustedAmount: (project as any).advanceAdjustedAmount || 0,
+        retentionAmount: retentionOf(project),
         boqPlannedTotal,
         boqActualTotal,
         expensesTotal,
         pettyTopups,
         pettySpends,
-        pettyBalance: pettyTopups - pettySpends,
+        pettyBalance: round2(pettyTopups - pettySpends),
         deliveryOrderCount: project._count.deliveryOrders,
         hisaabStatus: project.hisaabStatus,
       });
     }
 
     if (action === "settle_hisaab") {
-      if (!has("projects.hisaab")) return permissionDenied(actor, "projects.hisaab");
+      // Cashier must not settle hisaab (audit H6) even if a stored role grant
+      // still carries projects.hisaab; accountant/manager/admin settle.
+      if (!has("projects.hisaab") || actor.role === "cashier") return permissionDenied(actor, "projects.hisaab' (accountant/manager; cashier cannot settle");
       const { projectId, note } = payload;
       if (!projectId) return NextResponse.json({ error: "Project ID is required." }, { status: 400 });
-      const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+      const project = await prisma.project.findUnique({ where: { id: projectId } });
       if (!project) return NextResponse.json({ error: "Project not found." }, { status: 404 });
+      if ((project as any).hisaabStatus === "settled") return bad("Hisaab is already settled.");
+      const openPetty = await (prisma as any).projectPettyCashDay.count({ where: { projectId, status: { notIn: ["cleared", "claim_paid"] } } }).catch(() => 0);
+      if (openPetty > 0) return bad(`Hisaab cannot settle while ${openPetty} petty cash day(s) are not cleared / claim paid.`);
+      if (!["auditor_approved", "billed"].includes(String((project as any).completionStatus))) {
+        return bad("Hisaab can only settle after completion audit approval.");
+      }
       const updated = await prisma.project.update({
         where: { id: projectId },
         data: {
@@ -1358,9 +1657,13 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
+      const missing = await completionGateMissing(projectId);
+      if (missing.length) {
+        return NextResponse.json({ error: "Work completion cannot be submitted yet. Missing items listed.", code: "COMPLETION_GATE", missing }, { status: 400 });
+      }
       const updated = await prisma.project.update({
         where: { id: projectId },
-        data: { completionStatus: "submitted", completionSubmittedBy: actor.name, completionSubmittedAt: new Date() },
+        data: { completionStatus: "submitted", completionSubmittedBy: actor.name, completionSubmittedAt: new Date(), stage: "work_completed" } as any,
       });
       return NextResponse.json(updated);
     }
@@ -1378,6 +1681,9 @@ export async function POST(req: NextRequest) {
           { error: `Completion can only be audited from status 'submitted' (current: '${project.completionStatus}').` },
           { status: 400 }
         );
+      }
+      if (decision === "approved" && (project as any).auditStatus !== "cleared") {
+        return bad("Completion approval needs the audit checklist cleared first (Completion & Audit tab). Legacy one-click approval is disabled.");
       }
       const updated = await prisma.project.update({
         where: { id: projectId },
@@ -1405,25 +1711,32 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      // Projects flow (2026-12-16): once the audit checklist exists it must be
-      // cleared before the final bill. Legacy projects (auditStatus "none" +
-      // auditor_approved via audit_completion) keep their old behaviour.
       const auditStatus = (project as any).auditStatus as string | undefined;
-      if (auditStatus && auditStatus !== "none" && auditStatus !== "cleared") {
+      if (auditStatus !== "cleared") {
         return NextResponse.json(
-          { error: `Final bill requires a cleared project audit (current audit status: '${auditStatus}'). Clear the audit checklist first.` },
+          { error: `Final bill requires a cleared project audit (current audit status: '${auditStatus || "none"}'). Clear the audit checklist first.` },
           { status: 400 }
         );
       }
-      const remaining = Math.round(((Number(project.contractValue) || 0) - (Number(project.invoicedAmount) || 0)) * 100) / 100;
+      // Final bill stops at contract minus retention; retention is billed
+      // separately after the defect period (audit C2).
+      const retention = retentionOf(project);
+      const retentionBilled = await prisma.projectMilestone.aggregate({
+        where: { projectId, title: "Retention release", status: "billed" }, _sum: { amount: true },
+      });
+      const cap = (Number(retentionBilled._sum.amount) || 0) > 0
+        ? (Number(project.contractValue) || 0)
+        : Math.max(0, (Number(project.contractValue) || 0) - retention);
+      const remaining = round2(cap - (Number(project.invoicedAmount) || 0));
       if (remaining <= 0) {
-        return NextResponse.json({ error: "Nothing left to bill: the full contract value has already been invoiced." }, { status: 400 });
+        return NextResponse.json({ error: retention > 0 ? "Nothing left to bill before retention: contract minus retention has already been invoiced. Bill retention after the defect period." : "Nothing left to bill: the full contract value has already been invoiced." }, { status: 400 });
       }
       const result = await billProjectInvoice({
         project,
         invoiceAmount: remaining,
         memoLabel: "Final billing",
         idempotencyKey: `project_final_bill:${projectId}`,
+        kind: "final",
       });
       if ("errorResponse" in result) return result.errorResponse;
       const updated = await prisma.project.update({
@@ -1459,6 +1772,10 @@ export async function POST(req: NextRequest) {
         qty: Number(it?.qty) || 0,
         unit: it?.unit || "unit",
       }));
+      for (const it of cleanItems) {
+        if (!it.description) return bad("Every delivery order item needs a description.");
+        if (!(it.qty > 0)) return bad(`Delivery order item '${it.description}' needs quantity > 0.`);
+      }
       let deliveryOrder = null;
       for (let attempt = 0; attempt < 5 && !deliveryOrder; attempt++) {
         const count = await prisma.projectDeliveryOrder.count({ where: { projectId } });
@@ -1482,9 +1799,30 @@ export async function POST(req: NextRequest) {
     // ==========================================
     if (!has("projects.manage")) return permissionDenied(actor, "projects.manage");
     const { name, customerId, totalBudget, contractValue, retentionPercent, billingMethod, startDate, endDate, status, projectNumber: customNumber, boqItems = [] } = payload;
-    if (!name || !customerId) {
+    if (!name || !String(name).trim() || !customerId) {
       return NextResponse.json({ error: "Project name and customer are required." }, { status: 400 });
     }
+    if (status !== undefined && status !== null && status !== "" && !["planning", "active", "on_hold"].includes(String(status))) {
+      return bad(`New project status must be planning/active/on_hold (got '${status}'). Completed comes from the completion flow.`);
+    }
+    for (const [f, v] of [["totalBudget", totalBudget], ["contractValue", contractValue]] as const) {
+      if (v !== undefined && v !== null && v !== "" && !isNonNeg(v)) return bad(`${f} must be >= 0.`);
+    }
+    if (retentionPercent !== undefined && retentionPercent !== null && retentionPercent !== "" && !isPct(retentionPercent)) {
+      return bad("retentionPercent must be between 0 and 100.");
+    }
+    for (const d of [startDate, endDate]) if (d && Number.isNaN(new Date(d).getTime())) return bad("Project dates must be valid.");
+    if (Array.isArray(boqItems)) {
+      for (const item of boqItems) {
+        if (!item?.description?.trim()) continue;
+        if (!isPos(item.plannedQty ?? 1) || !isNonNeg(item.unitRate ?? 0)) {
+          return bad(`BOQ item '${item.description}' needs plannedQty > 0 and unitRate >= 0.`);
+        }
+        if (item.category && !BOQ_CATEGORIES.includes(String(item.category))) return bad(`Invalid BOQ category '${item.category}'.`);
+      }
+    }
+    const custExists = await prisma.customer.findUnique({ where: { id: customerId }, select: { id: true } });
+    if (!custExists) return NextResponse.json({ error: "Customer not found." }, { status: 404 });
 
     let projectNumber = customNumber?.trim();
     if (!projectNumber) {
@@ -1596,18 +1934,29 @@ export async function DELETE(req: NextRequest) {
 
     if (entity === "milestone") {
       if (!has("projects.manage")) return permissionDenied(actor, "projects.manage");
+      const ms = await prisma.projectMilestone.findUnique({ where: { id }, select: { status: true, invoiceNumber: true } });
+      if (!ms) return NextResponse.json({ error: "Milestone not found." }, { status: 404 });
+      if (ms.status === "billed" || ms.status === "paid" || ms.invoiceNumber) return bad("A billed milestone cannot be deleted.");
       await prisma.projectMilestone.delete({ where: { id } });
       return NextResponse.json({ success: true, deletedId: id });
     }
 
     if (entity === "change_order") {
       if (!has("projects.manage")) return permissionDenied(actor, "projects.manage");
-      await prisma.bOQChangeOrder.delete({ where: { id } });
+      const co = await prisma.bOQChangeOrder.findUnique({ where: { id } });
+      if (!co) return NextResponse.json({ error: "Change order not found." }, { status: 404 });
+      if (co.status === "approved") return bad("An approved change order cannot be deleted — contract value and BOQ lines already include it. Raise a reversing change order.");
+      await prisma.$transaction(async (tx: any) => {
+        await tx.bOQItem.deleteMany({ where: { projectId: co.projectId, changeOrderRef: co.changeNumber, version: 0 } });
+        await tx.bOQChangeOrder.delete({ where: { id } });
+      });
       return NextResponse.json({ success: true, deletedId: id });
     }
 
     // Default: delete project
     if (!has("projects.manage")) return permissionDenied(actor, "projects.manage");
+    const guardErr = await projectDeleteGuard(id);
+    if (guardErr) return guardErr;
     await prisma.project.delete({ where: { id } });
     return NextResponse.json({ success: true, deletedId: id });
   } catch (err: any) {

@@ -172,12 +172,14 @@ export default function ProjectFlowTab({
   onRefresh,
   showToast,
 }: ProjectFlowTabProps) {
-  const { hasPermission } = useRole();
+  const { hasPermission, activeUser } = useRole();
   const canDo = can ?? hasPermission;
   const canManage = canDo("projects.manage");
   const canAssign = canDo("projects.assign_team") || canManage;
-  const canApproveBudget = canDo("projects.boq_approve") || canManage;
-  const canCreateBill = canDo("projects.create_bill") || canManage;
+  const canApproveBudget = canDo("projects.boq_approve");
+  const canCreateBill = canManage; // retention/progress billing is manage-only; auditor final bill lives in Completion & Audit
+  const empId = activeUser?.linkedEmployee?.id;
+  const canManagePmAm = canManage || (!!empId && (empId === (project as any)?.managerId || empId === (project as any)?.assistantManagerId));
 
   const toast = useCallback(
     (msg: string, type: "success" | "error" | "info" = "success") => {
@@ -695,7 +697,7 @@ export default function ProjectFlowTab({
             <label className={labelCls}>Client feedback rating</label>
             <div className="flex items-center gap-1">
               {[1, 2, 3, 4, 5].map((n) => (
-                <button key={n} type="button" disabled={!canManage} aria-label={`${n} star${n > 1 ? "s" : ""}`}
+                <button key={n} type="button" disabled={!canManagePmAm} aria-label={`${n} star${n > 1 ? "s" : ""}`}
                   onClick={() => setFeedback({ ...feedback, rating: n })}
                   className="p-0.5 disabled:cursor-not-allowed">
                   <Star className={cn("w-5 h-5", n <= feedback.rating ? "fill-amber-400 text-amber-400" : "text-[#D4D4D8]")} />
@@ -705,10 +707,10 @@ export default function ProjectFlowTab({
                 <span className="ml-2 text-[11px] text-[#71717A]">Recorded {formatDate(flowProject.feedbackAt)}</span>
               )}
             </div>
-            <textarea rows={2} className={cn(inputCls, "h-auto py-2 mt-2")} value={feedback.notes} disabled={!canManage}
+            <textarea rows={2} className={cn(inputCls, "h-auto py-2 mt-2")} value={feedback.notes} disabled={!canManagePmAm}
               onChange={(e) => setFeedback({ ...feedback, notes: e.target.value })}
               placeholder="What the client said at completion…" />
-            {canManage && (
+            {canManagePmAm && (
               <button type="button" disabled={busy !== null || feedback.rating === 0} className={cn(btnPrimary, "mt-2")}
                 onClick={() => post("record_feedback", { rating: feedback.rating, feedbackRating: feedback.rating, notes: feedback.notes, feedbackNotes: feedback.notes }, "Client feedback recorded.")}>
                 Record feedback
@@ -718,13 +720,13 @@ export default function ProjectFlowTab({
 
           <div className="pt-3 border-t border-[#F4F4F5] space-y-2">
             <label className={labelCls}>Warranty complaint (creates a linked Complain job)</label>
-            <input className={inputCls} value={warranty.title} disabled={!canManage}
+            <input className={inputCls} value={warranty.title} disabled={!canManagePmAm}
               onChange={(e) => setWarranty({ ...warranty, title: e.target.value })}
               placeholder="e.g. AC not cooling — warranty visit" />
-            <textarea rows={2} className={cn(inputCls, "h-auto py-2")} value={warranty.description} disabled={!canManage}
+            <textarea rows={2} className={cn(inputCls, "h-auto py-2")} value={warranty.description} disabled={!canManagePmAm}
               onChange={(e) => setWarranty({ ...warranty, description: e.target.value })}
               placeholder="Complaint details…" />
-            {canManage && (
+            {canManagePmAm && (
               <button type="button" disabled={busy !== null || !warranty.title.trim()} className={btnGhost}
                 onClick={async () => {
                   const done = await post("create_warranty_job", { title: warranty.title.trim(), description: warranty.description }, "Warranty job created and linked to this project.");

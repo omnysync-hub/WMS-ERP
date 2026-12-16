@@ -20,6 +20,7 @@ import {
   Edit2,
 } from "lucide-react";
 import DateField from "@/components/ui/DateField";
+import { useRole } from "@/contexts/RoleContext";
 
 interface ProjectMilestone {
   id: string;
@@ -78,6 +79,8 @@ export default function ProjectBillingTab({
   const [amount, setAmount] = useState<number | string>("");
   const [targetDate, setTargetDate] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const { hasPermission } = useRole();
+  const canManage = hasPermission("projects.manage");
 
   // Quick invoice generation modal
   const [billingMilestone, setBillingMilestone] = useState<ProjectMilestone | null>(null);
@@ -218,7 +221,7 @@ export default function ProjectBillingTab({
             {formatCurrency(remainingToBill)}
           </div>
           <div className="text-[11px] text-[#71717A] mt-1">
-            {(100 - invoicedPercent).toFixed(1)}% pending certification
+            {(100 - invoicedPercent).toFixed(1)}% pending certification (excl. sales tax; retention billed separately)
           </div>
         </div>
 
@@ -250,6 +253,7 @@ export default function ProjectBillingTab({
               Certify physical work completion and trigger client tax invoices directly into Accounts.
             </p>
           </div>
+          {canManage && (
           <button
             type="button"
             onClick={() => {
@@ -261,6 +265,7 @@ export default function ProjectBillingTab({
             <Plus className="w-3.5 h-3.5" />
             <span>Add Milestone</span>
           </button>
+          )}
         </div>
 
         <div className="divide-y divide-[#E4E4E7]">
@@ -318,7 +323,7 @@ export default function ProjectBillingTab({
                   </div>
 
                   <div className="flex items-center gap-2 self-end sm:self-center">
-                    {!isBilled && (
+                    {!isBilled && canManage && (
                       <button
                         type="button"
                         onClick={() => {
@@ -515,13 +520,14 @@ export default function ProjectBillingTab({
 
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">
-                Certified Billing Amount (PKR)
+                Milestone Amount (PKR) — billed exactly
               </label>
               <input
                 type="number"
                 step="any"
                 value={billingAmount}
-                onChange={(e) => setBillingAmount(e.target.value)}
+                readOnly
+                title="Invoice amount equals the milestone amount. Edit the milestone to change it."
                 className="w-full bg-[#FAFAFA] p-2.5 rounded-lg text-sm font-bold border border-[#D4D4D8] focus:ring-2 focus:ring-blue-600 focus:outline-none text-[#18181B]"
               />
             </div>

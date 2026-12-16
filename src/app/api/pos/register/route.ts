@@ -22,7 +22,8 @@ export async function GET(req: NextRequest) {
         activeSession.openingFloat +
         activeSession.cashSalesAmount +
         activeSession.cashInTotal -
-        activeSession.cashOutTotal;
+        activeSession.cashOutTotal -
+        (activeSession.refundsTotal || 0);
 
       currentSessionData = {
         ...activeSession,
@@ -64,7 +65,14 @@ export async function POST(req: NextRequest) {
       if (existingOpen) {
         return NextResponse.json(
           { error: `Register session #${existingOpen.sessionNumber} is already open by ${existingOpen.cashierName}` },
-          { status: 400 }
+          { status: 409 }
+        );
+      }
+      const pendingVariance = await (prisma as any).posRegisterSession.findFirst({ where: { varianceStatus: "pending" }, orderBy: { closedAt: "desc" } });
+      if (pendingVariance) {
+        return NextResponse.json(
+          { error: `Z variance on ${pendingVariance.sessionNumber} is awaiting Manager decision — decide it in AC Hub Approvals before opening the next shift` },
+          { status: 409 }
         );
       }
 
@@ -74,24 +82,33 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Opening float must be a non-negative amount" }, { status: 400 });
       }
 
-      const session = await (prisma as any).posRegisterSession.create({
-        data: {
-          sessionNumber,
-          cashierName: gate.actor.name,
-          openingFloat: numFloat,
-          status: "open",
-          notes: typeof notes === "string" ? notes.trim() || null : null,
-        },
-      });
-
-      // Float journal: Dr Cash in Hand – Counter / Cr Cash in Hand – Main
-      if (numFloat > 0) {
-        await ensurePosAccounts().catch(() => null);
-        const counter = await AccountMappingService.resolveAccountOptional({ transactionType: "pos_counter_cash" });
-        const main = await AccountMappingService.resolveAccountOptional({ transactionType: "pos_sale_cash" });
-        if (counter && main) {
-          await AccountsPostingService.post({ memo: `Shift opened with float ${sessionNumber}`, refType: "pos_shift_float", refId: session.id, postedBy: gate.actor.name, lines: [{ accountId: counter.id, debit: numFloat, credit: 0 }, { accountId: main.id, debit: 0, credit: numFloat }] });
-        }
+      // Session + float journal in one tx; missing mappings fail loudly
+      // instead of silently skipping the journal (audit H9). The partial
+      // unique index on open sessions is the race backstop.
+      await ensurePosAccounts(); // failure fails the money action (UI D-07)
+      let session: any;
+      try {
+        session = await prisma.$transaction(async (tx) => {
+          const created = await (tx as any).posRegisterSession.create({
+            data: {
+              sessionNumber,
+              cashierName: gate.actor.name,
+              cashierId: gate.actor.id,
+              openingFloat: numFloat,
+              status: "open",
+              notes: typeof notes === "string" ? notes.trim() || null : null,
+            },
+          });
+          if (numFloat > 0) {
+            const counter = await AccountMappingService.resolveAccount({ transactionType: "pos_counter_cash", prismaClient: tx } as any);
+            const main = await AccountMappingService.resolveAccount({ transactionType: "pos_sale_cash", prismaClient: tx } as any);
+            await AccountsPostingService.post({ memo: `Shift opened with float ${sessionNumber}`, refType: "pos_shift_float", refId: created.id, postedBy: gate.actor.name, tx, lines: [{ accountId: counter.id, debit: numFloat, credit: 0 }, { accountId: main.id, debit: 0, credit: numFloat }] });
+          }
+          return created;
+        });
+      } catch (e: any) {
+        if (e?.code === "P2002") return NextResponse.json({ error: "A register shift is already open" }, { status: 409 });
+        throw e;
       }
       await AuditService.logActivity({
         actorName: gate.actor.name,
@@ -129,12 +146,33 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "No active register session is currently open" }, { status: 400 });
       }
 
+      if (!String(reason || "").trim()) {
+        return NextResponse.json({ error: "Drawer movement needs a reason" }, { status: 400 });
+      }
       const isCashIn = dropType === "cash_in";
-      const updatedSession = await (prisma as any).posRegisterSession.update({
-        where: { id: activeSession.id },
-        data: isCashIn
-          ? { cashInTotal: { increment: numAmount } }
-          : { cashOutTotal: { increment: numAmount } },
+      const drawerNow = activeSession.openingFloat + activeSession.cashSalesAmount + activeSession.cashInTotal - activeSession.cashOutTotal - (activeSession.refundsTotal || 0);
+      if (!isCashIn && numAmount > drawerNow + 0.01) {
+        return NextResponse.json({ error: `Cash-out PKR ${numAmount} exceeds drawer contents PKR ${Math.round(drawerNow * 100) / 100}` }, { status: 409 });
+      }
+      // GL posting + session totals together (audit H9: legacy cash_drop
+      // previously posted no GL at all).
+      await ensurePosAccounts(); // failure fails the money action (UI D-07)
+      const updatedSession = await prisma.$transaction(async (tx) => {
+        const counter = await AccountMappingService.resolveAccount({ transactionType: "pos_counter_cash", prismaClient: tx } as any);
+        const main = await AccountMappingService.resolveAccount({ transactionType: "pos_sale_cash", prismaClient: tx } as any);
+        await AccountsPostingService.post({
+          memo: `Cash drawer ${isCashIn ? "top-up from main cash" : "payout to main cash"} ${activeSession.sessionNumber}: ${reason}`,
+          refType: "pos_cash_drop", refId: activeSession.id, postedBy: gate.actor.name, tx,
+          lines: isCashIn
+            ? [{ accountId: counter.id, debit: numAmount, credit: 0 }, { accountId: main.id, debit: 0, credit: numAmount }]
+            : [{ accountId: main.id, debit: numAmount, credit: 0 }, { accountId: counter.id, debit: 0, credit: numAmount }],
+        });
+        const upd = await (tx as any).posRegisterSession.updateMany({
+          where: { id: activeSession.id, status: "open" },
+          data: isCashIn ? { cashInTotal: { increment: numAmount } } : { cashOutTotal: { increment: numAmount } },
+        });
+        if (upd.count !== 1) throw new Error("Register was closed during the drawer movement");
+        return (tx as any).posRegisterSession.findUnique({ where: { id: activeSession.id } });
       });
 
       await AuditService.logActivity({
@@ -179,23 +217,26 @@ export async function POST(req: NextRequest) {
 
       const discrepancy = numClosingCash - expectedCash;
 
-      const closedSession = await (prisma as any).posRegisterSession.update({
-        where: { id: activeSession.id },
-        data: {
-          status: "closed",
-          closedAt: new Date(),
-          closingCash: numClosingCash,
-          expectedCash,
-          discrepancy,
-          varianceStatus: discrepancy === 0 ? "none" : "pending",
-          varianceReason: discrepancy !== 0 ? (notes || "Z variance — Manager approval required") : null,
-          notes: notes ? notes.trim() : activeSession.notes,
-        },
+      const closedSession = await prisma.$transaction(async (tx) => {
+        const claim = await (tx as any).posRegisterSession.updateMany({
+          where: { id: activeSession.id, status: "open" },
+          data: {
+            status: "closed",
+            closedAt: new Date(),
+            closingCash: numClosingCash,
+            expectedCash,
+            discrepancy,
+            varianceStatus: discrepancy === 0 ? "none" : "pending",
+            varianceReason: discrepancy !== 0 ? (notes || "Z variance — Manager approval required") : null,
+            notes: notes ? notes.trim() : activeSession.notes,
+          },
+        });
+        if (claim.count !== 1) throw new Error("Register was already closed");
+        if (discrepancy !== 0) {
+          await (tx as any).posApproval.create({ data: { type: "cash_variance", refType: "register_session", refId: activeSession.id, refNumber: activeSession.sessionNumber, requestedBy: gate.actor.name, amount: discrepancy, expiresAt: new Date(Date.now() + 7 * 86400000), reason: notes || `Z variance PKR ${discrepancy}` } });
+        }
+        return (tx as any).posRegisterSession.findUnique({ where: { id: activeSession.id } });
       });
-
-      if (discrepancy !== 0) {
-        await (prisma as any).posApproval.create({ data: { type: "cash_variance", refType: "register_session", refId: activeSession.id, refNumber: activeSession.sessionNumber, requestedBy: gate.actor.name, amount: discrepancy, reason: notes || `Z variance PKR ${discrepancy}` } }).catch(() => null);
-      }
       await AuditService.logActivity({
         actorName: gate.actor.name,
         actorRole: "cashier",

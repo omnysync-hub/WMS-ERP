@@ -216,9 +216,9 @@ function DashboardsContent() {
       />
 
       {/* Top Filter Controls: Domain Switcher & Time Range Picker */}
-      <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-white p-3.5 rounded-2xl border border-[#EDEDED] shadow-2xs">
+      <div className="flex flex-col items-start justify-between gap-3 bg-white p-3.5 rounded-2xl border border-[#EDEDED] shadow-2xs">
         {/* Domain Navigation Pills */}
-        <div className="flex items-center gap-1.5 overflow-x-auto w-full sm:w-auto pb-1 sm:pb-0">
+        <div className="flex flex-wrap items-center gap-1.5 w-full pb-1 sm:pb-0">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -345,7 +345,7 @@ function DashboardsContent() {
             <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs space-y-2">
               <div className="flex items-center justify-between text-xs text-zinc-500 font-semibold">
                 <span>Customer Satisfaction (CSAT)</span>
-                <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full text-[10px] font-bold">
+                <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap shrink-0">
                   Call Center QA
                 </span>
               </div>

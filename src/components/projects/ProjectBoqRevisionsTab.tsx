@@ -96,7 +96,7 @@ export default function ProjectBoqRevisionsTab({
   const { hasPermission } = useRole();
   const canDo = can ?? hasPermission;
   const canManage = canDo("projects.manage");
-  const canApprove = canDo("projects.boq_approve") || canManage;
+  const canApprove = canDo("projects.boq_approve");
 
   const toast = useCallback(
     (msg: string, type: "success" | "error" | "info" = "success") => {

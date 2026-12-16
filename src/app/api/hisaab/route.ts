@@ -68,7 +68,13 @@ import { TaxSettingsService } from "@/lib/tax/TaxSettingsService";
 // Idempotency-Key header replays its original result instead of settling
 // twice.
 export async function POST(req: NextRequest) {
-  return withClientIdempotency(req, "POST /api/hisaab:settle", null, () => postHisaab(req));
+  // Authenticate before any idempotent replay and bind the key to
+  // this actor (deep audit 2026-12-16, jobs J-05).
+  const gate = await requireJobsPermission(req, "jobs.collect_payment");
+  if (gate.error) return gate.error;
+  return withClientIdempotency(req, "POST /api/hisaab:settle", gate.actor.id || null, () =>
+    postHisaab(req)
+  );
 }
 
 async function postHisaab(req: NextRequest) {
@@ -81,7 +87,6 @@ async function postHisaab(req: NextRequest) {
       technicianId,
       amountExpected,
       amountCollected,
-      settledBy = "Accountant",
       nextVisitDate,
       paidExpenseClaimIds = [],
       pendingExpenseClaimIds = [],
@@ -94,6 +99,11 @@ async function postHisaab(req: NextRequest) {
       paymentMeans = "cash",
       finalizeAndLock = false,
     } = body;
+    // Settler identity is the authenticated actor, never the request
+    // body (deep audit 2026-12-16, expenses H5): body.settledBy let
+    // the settler spoof any name into settlement/audit records and
+    // self-approve late adhoc claims under that name.
+    const settledBy = gate.actor.name || "Accountant";
 
     if (finalizeAndLock) {
       // Check before any mutation so a denied finalize doesn't leave a half-done hisaab
@@ -103,11 +113,75 @@ async function postHisaab(req: NextRequest) {
     if (!jobId) {
       return NextResponse.json({ error: "jobId required" }, { status: 400 });
     }
+    if (!technicianId || typeof technicianId !== "string") {
+      return NextResponse.json(
+        { error: "technicianId required — a hisaab settlement is for one named technician." },
+        { status: 400 }
+      );
+    }
+    // Money inputs are validated before anything is created (H1/H5/M6):
+    // negative collected used to store a negative settlement, and a
+    // negative/zero/NaN partial payout paid every claim in full.
+    if (
+      amountCollected !== undefined &&
+      amountCollected !== null &&
+      amountCollected !== "" &&
+      (!Number.isFinite(Number(amountCollected)) || Number(amountCollected) < 0)
+    ) {
+      return NextResponse.json(
+        { error: "Amount collected must be a valid amount of 0 or more." },
+        { status: 400 }
+      );
+    }
+    if (
+      partialPayoutAmount !== undefined &&
+      partialPayoutAmount !== null &&
+      partialPayoutAmount !== ""
+    ) {
+      try {
+        JobsService.assertPayNowAmount(Number(partialPayoutAmount));
+      } catch (err: any) {
+        return NextResponse.json({ error: err.message }, { status: 400 });
+      }
+    }
+    if (!Array.isArray(paidExpenseClaimIds) || !Array.isArray(pendingExpenseClaimIds)) {
+      return NextResponse.json(
+        { error: "paidExpenseClaimIds and pendingExpenseClaimIds must be lists." },
+        { status: 400 }
+      );
+    }
+    if (!Array.isArray(adhocExpenses) || adhocExpenses.length > 20) {
+      return NextResponse.json(
+        { error: "adhocExpenses must be a list of at most 20 expenses." },
+        { status: 400 }
+      );
+    }
+    for (const adhoc of adhocExpenses) {
+      const amt = Number(adhoc?.amount);
+      if (!Number.isFinite(amt) || amt <= 0 || amt > 1_000_000) {
+        return NextResponse.json(
+          { error: "Each verbal (adhoc) expense must be between PKR 0.01 and PKR 1,000,000." },
+          { status: 400 }
+        );
+      }
+      if (Math.abs(amt * 100 - Math.round(amt * 100)) > 1e-8) {
+        return NextResponse.json(
+          { error: "Verbal expense amounts can have at most two decimal places." },
+          { status: 400 }
+        );
+      }
+      if (typeof adhoc?.note === "string" && adhoc.note.length > 200) {
+        return NextResponse.json(
+          { error: "Verbal expense note cannot exceed 200 characters." },
+          { status: 400 }
+        );
+      }
+    }
 
     // FOC and office-collected jobs: technician owes nothing — expected 0, no field collection allowed.
     const jobBilling = await prisma.job.findUnique({
       where: { id: jobId },
-      select: { isFoc: true, paymentCollectionMode: true, jobNumber: true, customerId: true, status: true, finalizedAt: true, verifiedAt: true },
+      select: { isFoc: true, paymentCollectionMode: true, jobNumber: true, customerId: true, status: true, finalizedAt: true, verifiedAt: true, assignedTechnicianId: true },
     });
     if (!jobBilling) {
       return NextResponse.json({ error: "Job not found" }, { status: 404 });
@@ -117,6 +191,39 @@ async function postHisaab(req: NextRequest) {
         { error: `Job ${jobBilling.jobNumber} must be completed before expenses or collections can be settled.` },
         { status: 400 }
       );
+    }
+    // The named technician must actually be on this job (expenses
+    // M6): an unvalidated technicianId paid claims first and failed
+    // on the technician-ledger write after the settlement committed.
+    if (technicianId !== jobBilling.assignedTechnicianId) {
+      const assignment = await prisma.jobAssignment.findFirst({
+        where: { jobId, technicianId, status: { not: "Removed" } },
+        select: { id: true },
+      });
+      if (!assignment) {
+        return NextResponse.json(
+          { error: "The named technician is not assigned to this job." },
+          { status: 400 }
+        );
+      }
+    }
+    // Claim ids must belong to this job + technician (M6): foreign
+    // ids were silently ignored while the response reported success
+    // and counted them as paid.
+    const namedClaimIds = [...paidExpenseClaimIds, ...pendingExpenseClaimIds].filter(
+      (id: any) => typeof id === "string" && id
+    );
+    if (namedClaimIds.length > 0) {
+      const ownedClaims = await prisma.jobExpenseClaim.findMany({
+        where: { id: { in: namedClaimIds }, jobId, technicianId },
+        select: { id: true },
+      });
+      if (ownedClaims.length !== new Set(namedClaimIds).size) {
+        return NextResponse.json(
+          { error: "One or more expense claims do not belong to this job and technician." },
+          { status: 400 }
+        );
+      }
     }
     // Late-adjustment claims (filed after the job was finalized, FIX-ALL
     // #4a) cannot be paid OR accrued at hisaab until a manager approves
@@ -142,7 +249,10 @@ async function postHisaab(req: NextRequest) {
     // hisaab (paid now OR carried forward as accrued) while the technician
     // still holds unaccounted leftover stock from the job. A settlement
     // that clears no claims (cash only) is unaffected.
-    if (requestedClaimIds.length > 0) {
+    // Adhoc verbal expenses are claims of this job too: the stock
+    // block applies to them exactly as to named claims (H5 — they
+    // used to bypass it because only named ids were inspected).
+    if (requestedClaimIds.length > 0 || adhocExpenses.length > 0) {
       const stockClearance = await JobsService.getJobStockClearance(jobId);
       if (stockClearance.blocked) {
         return NextResponse.json(
@@ -185,35 +295,63 @@ async function postHisaab(req: NextRequest) {
         expected = (await TaxSettingsService.forJob(jobForExpected as any, t.gross, t.discount)).total;
       }
     }
+    if (techCollects && collected > expected + 0.005) {
+      return NextResponse.json(
+        {
+          error: `Amount collected (PKR ${collected.toLocaleString()}) exceeds the amount due on Job ${jobBilling.jobNumber} (PKR ${expected.toLocaleString()}). Record any excess separately through Accounts.`,
+        },
+        { status: 400 }
+      );
+    }
     const isFull = collected >= expected;
     const balanceDue = Math.max(0, expected - collected);
 
-    // 1. If verbal/adhoc expenses were told to the accountant, create them immediately.
-    // On an already-FINALIZED job these are late adjustments (FIX-ALL #4a):
-    // they are labelled as such, and the settlement itself is their
-    // approval act — the settler is recorded as approver, so no late claim
-    // is ever paid without an approver on record.
-    const adhocIsLate = Boolean(jobBilling.finalizedAt || jobBilling.status === "Finalized" || jobBilling.status === "Verified");
+    // 1. Verbal/adhoc expenses told to the accountant. On an
+    // already-FINALIZED job these are late adjustments (FIX-ALL #4a)
+    // and need MANAGER approval before they can be paid (deep audit
+    // 2026-12-16, expenses H5): the settler used to approve their own
+    // late claim in the same request (approvedBy = body settledBy).
+    // A late adhoc expense is therefore refused here — file it as a
+    // claim, get it approved, then settle — instead of being created
+    // pre-approved. Non-late adhoc claims are created below, after
+    // the payout plan/funds check inputs are known, and are removed
+    // again if planning fails so a retry cannot duplicate them.
+    const adhocIsLate = Boolean(
+      jobBilling.finalizedAt ||
+        jobBilling.status === "Finalized" ||
+        jobBilling.status === "Verified" ||
+        jobBilling.status === "Closed"
+    );
+    if (adhocExpenses.length > 0 && adhocIsLate) {
+      return NextResponse.json(
+        {
+          error:
+            "This job is already finalized, so a verbal expense is a late adjustment: file it as an expense claim and get manager approval before settling it. It cannot be approved and paid in the same hisaab.",
+          code: "LATE_CLAIM_UNAPPROVED",
+        },
+        { status: 400 }
+      );
+    }
     const createdAdhocClaimIds: string[] = [];
-    if (Array.isArray(adhocExpenses) && adhocExpenses.length > 0) {
+    if (adhocExpenses.length > 0) {
       for (const adhoc of adhocExpenses) {
-        if (Number(adhoc.amount) > 0) {
-          const claim = await prisma.jobExpenseClaim.create({
-            data: {
-              jobId,
-              technicianId,
-              amount: Number(adhoc.amount),
-              note: adhocIsLate
-                ? `[Late adjustment — job already finalized] [Verbal Field Expense] ${adhoc.note || "Ad-hoc expense reported at settlement"}`
-                : `[Verbal Field Expense] ${adhoc.note || "Ad-hoc expense reported at settlement"}`,
-              status: "pending",
-              lateAdjustment: adhocIsLate,
-              approvedBy: adhocIsLate ? settledBy : null,
-              approvedAt: adhocIsLate ? new Date() : null,
-            },
-          });
-          createdAdhocClaimIds.push(claim.id);
-        }
+        const claim = await prisma.jobExpenseClaim.create({
+          data: {
+            jobId,
+            technicianId,
+            amount: Math.round(Number(adhoc.amount) * 100) / 100,
+            note: `[Verbal Field Expense] ${typeof adhoc.note === "string" && adhoc.note.trim() ? adhoc.note.trim() : "Ad-hoc expense reported at settlement"}`,
+            category:
+              typeof adhoc.category === "string" && adhoc.category.trim()
+                ? adhoc.category.trim().slice(0, 60)
+                : "Other",
+            status: "pending",
+            lateAdjustment: false,
+            approvedBy: null,
+            approvedAt: null,
+          },
+        });
+        createdAdhocClaimIds.push(claim.id);
       }
     }
 
@@ -500,6 +638,13 @@ async function postHisaab(req: NextRequest) {
             memo: `Technician expense settlement: PKR ${actuallyDisbursed} disbursed via ${disbursingAccount.name}${remainingUnpaid > 0.005 ? ` (PKR ${remainingUnpaid} remains outstanding on the claims)` : ""}`,
             refType: "tech_expense_settlement",
             refId: settlement.id,
+            postedBy: settledBy,
+            // Auditor confirmation (expenses H4a): hisaab payouts
+            // bypassed the auditor queue, which only listed
+            // expense_reimbursement. Flagged like every other
+            // disbursement voucher; the queue lists both refTypes.
+            requiresApproval: true,
+            approvalMode: "confirm",
             lines: [
               ...Array.from(paidByAccount.entries()).map(([accountId, amt]) => ({
                 accountId,

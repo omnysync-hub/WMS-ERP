@@ -67,6 +67,7 @@ export default function TaxSettingsPage() {
     () => hasPermission("settings.taxes") || hasPermission("settings.accounting")
   );
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [jobTypes, setJobTypes] = useState<string[]>([]);
@@ -85,8 +86,11 @@ export default function TaxSettingsPage() {
       setPolicy(normalizeTaxPolicy(data.policy));
       setRoleAccounts(data.roleAccounts || {});
       setCanEdit(Boolean(data.canEdit));
+      setLoadFailed(false);
     } catch (e: any) {
-      setMsg({ ok: false, text: e.message });
+      // Defaults must not be saveable over the real tax policy (audit D-07).
+      setLoadFailed(true);
+      setMsg({ ok: false, text: `${e.message} — saving is disabled until the saved settings load. Retry by reloading this page.` });
     } finally {
       setLoading(false);
     }
@@ -110,6 +114,7 @@ export default function TaxSettingsPage() {
   };
 
   const save = async () => {
+    if (loadFailed) return setMsg({ ok: false, text: "Tax settings did not load — reload the page before saving." });
     setSaving(true);
     setMsg(null);
     try {
@@ -155,7 +160,7 @@ export default function TaxSettingsPage() {
     return { rate, calc: computeTax({ gross: 10000, discount: 1000, ratePercent: rate.rate, inclusive: policy.jobs.pricesIncludeTax, applyAfterDiscount: policy.jobs.applyAfterDiscount, rounding: policy.rounding }) };
   }, [rates, policy]);
 
-  const disabled = !canEdit || saving;
+  const disabled = !canEdit || saving || loadFailed;
   if (!hasPermission("settings.taxes") && !hasPermission("settings.accounting")) {
     return (
       <div className="space-y-6">

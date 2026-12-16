@@ -54,6 +54,7 @@ import {
 import ImageLightboxModal, { downloadImageFile } from "@/components/modals/ImageLightboxModal";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
 import { canAddServiceOrItem, canChangeTechnician } from "@/lib/jobStatus";
@@ -98,6 +99,7 @@ export default function JobDetailPage() {
   const canVoidExpenseClaim = hasPermission("jobs.void_expense_claim");
 
   const [job, setJob] = useState<any>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
@@ -345,14 +347,17 @@ export default function JobDetailPage() {
   });
 
   // Handle accountant finalizing job
-  const handleFinalizeJob = async () => {
-    if (
-      !confirm(
-        "Finalize this job? This will lock the record as READ-ONLY, generate the invoice, and post revenue through the Accounts Posting Engine."
-      )
-    ) {
-      return;
-    }
+  const handleFinalizeJob = () => {
+    setPendingConfirm({
+      title: "Finalize this job?",
+      message: "This locks the record as READ-ONLY, generates the invoice, and posts revenue through the Accounts Posting Engine.",
+      confirmLabel: "Finalize job",
+      danger: true,
+      action: () => void executeFinalizeJob(),
+    });
+  };
+
+  const executeFinalizeJob = async () => {
     try {
       setIsProcessing(true);
       const res = await fetch(`/api/jobs/${jobId}`, {
@@ -437,32 +442,28 @@ export default function JobDetailPage() {
     );
   };
 
-  const handleVoidExpenseClaim = async (claim: any) => {
-    if (!confirm("Void this pending expense claim? This cannot be undone from here.")) {
-      return;
-    }
-    await patchJobAction(
-      { action: "void_expense_claim", claimId: claim.id },
-      "Expense claim voided."
-    );
+  const handleVoidExpenseClaim = (claim: any) => {
+    setPendingConfirm({
+      title: "Void this expense claim?",
+      message: "The pending claim is voided and cannot be undone from here.",
+      confirmLabel: "Void claim",
+      danger: true,
+      action: () => patchJobAction({ action: "void_expense_claim", claimId: claim.id }, "Expense claim voided."),
+    });
   };
 
   // Item 11: remove a service line that was added through Add Service.
   // The confirmation is deliberate (client rule: no accidental removals) —
   // the server independently enforces the permission, the finalization
   // boundary and the over-collection guard.
-  const handleRemoveServiceItem = async (item: any, title: string, lineTotal: number) => {
-    if (
-      !confirm(
-        `Remove ${title} — ${formatCurrency(lineTotal)}? This cannot be undone.`
-      )
-    ) {
-      return;
-    }
-    await patchJobAction(
-      { action: "remove_service", itemId: item.id },
-      "Service removed from the job."
-    );
+  const handleRemoveServiceItem = (item: any, title: string, lineTotal: number) => {
+    setPendingConfirm({
+      title: `Remove ${title}?`,
+      message: `${formatCurrency(lineTotal)} comes off this job. This cannot be undone.`,
+      confirmLabel: "Remove service",
+      danger: true,
+      action: () => patchJobAction({ action: "remove_service", itemId: item.id }, "Service removed from the job."),
+    });
   };
 
   // Handle auditor / admin checklist verification
@@ -564,6 +565,15 @@ export default function JobDetailPage() {
 
   return (
     <div className="space-y-6 w-full max-w-[1600px] mx-auto">
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        message={pendingConfirm?.message || ""}
+        confirmLabel={pendingConfirm?.confirmLabel || "Confirm"}
+        danger={!!pendingConfirm?.danger}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); void a?.(); }}
+      />
       {/* Enterprise Page Header */}
       <PageHeader
         breadcrumbs={[

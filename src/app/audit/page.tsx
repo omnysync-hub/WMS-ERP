@@ -23,6 +23,7 @@ import {
   FileText,
 } from "lucide-react";
 import { realtimeSync, notifySync } from "@/lib/realtimeSync";
+import { notify } from "@/lib/notify";
 import { formatPktDate, formatPktDateTime, pktDateString } from "@/lib/pktTime";
 import { useRole } from "@/contexts/RoleContext";
 
@@ -488,6 +489,16 @@ export default function AuditHubPage() {
     };
   }, [fetchRollbacks]);
 
+  // Escape closes the rollback dialog (unless a rollback is executing).
+  useEffect(() => {
+    if (!isDiffModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isExecutingRollback) setIsDiffModalOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isDiffModalOpen, isExecutingRollback]);
+
   // Execute safe rollback
   const handleExecuteRollback = async () => {
     if (!selectedRollback) return;
@@ -512,10 +523,10 @@ export default function AuditHubPage() {
         fetchRollbacks();
         notifySync("AUDIT_LOG_UPDATE", { rolledBackId: selectedRollback.id });
       } else {
-        alert(data.error || "Failed to execute rollback.");
+        notify.error(data.error || "Failed to execute rollback.");
       }
     } catch (err: any) {
-      alert("Error executing rollback: " + err.message);
+      notify.error("Error executing rollback: " + err.message);
     } finally {
       setIsExecutingRollback(false);
     }

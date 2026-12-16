@@ -35,6 +35,9 @@ const COMMISSION_FIELDS: Array<{
 
 const FOOD_KEY = "food_expense_per_day";
 const PETROL_KEY = "petrol_rate_per_km";
+const PETROL_MAX_KM_KEY = "petrol_max_km_per_day";
+const PETROL_MAX_AMOUNT_KEY = "petrol_max_amount_per_day";
+const FOOD_MAX_KEY = "food_max_per_day";
 const COMMISSION_KEY = "tech_commission_rates";
 
 /**
@@ -53,6 +56,9 @@ const COMMISSION_KEY = "tech_commission_rates";
 export default function AutoExpensesSettingsPage() {
   const [food, setFood] = useState("");
   const [petrol, setPetrol] = useState("");
+  const [petrolMaxKm, setPetrolMaxKm] = useState("");
+  const [petrolMaxAmount, setPetrolMaxAmount] = useState("");
+  const [foodMax, setFoodMax] = useState("");
   const [commission, setCommission] = useState<Record<string, string>>(() =>
     Object.fromEntries(
       COMMISSION_RATE_KEYS.map((k) => [k, String(DEFAULT_COMMISSION_RATES[k])])
@@ -61,16 +67,24 @@ export default function AutoExpensesSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
     (async () => {
       try {
         const res = await fetch("/api/app-settings", { cache: "no-store" });
         const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `Load failed (${res.status})`);
         const foodValue = data?.settings?.[FOOD_KEY];
         const petrolValue = data?.settings?.[PETROL_KEY];
         if (typeof foodValue === "string") setFood(foodValue);
         if (typeof petrolValue === "string") setPetrol(petrolValue);
+        const petrolMaxKmValue = data?.settings?.[PETROL_MAX_KM_KEY];
+        const petrolMaxAmountValue = data?.settings?.[PETROL_MAX_AMOUNT_KEY];
+        const foodMaxValue = data?.settings?.[FOOD_MAX_KEY];
+        if (typeof petrolMaxKmValue === "string") setPetrolMaxKm(petrolMaxKmValue);
+        if (typeof petrolMaxAmountValue === "string") setPetrolMaxAmount(petrolMaxAmountValue);
+        if (typeof foodMaxValue === "string") setFoodMax(foodMaxValue);
         const rawCommission = data?.settings?.[COMMISSION_KEY];
         const parsed =
           typeof rawCommission === "string"
@@ -92,8 +106,8 @@ export default function AutoExpensesSettingsPage() {
             return next;
           });
         }
-      } catch {
-        // Leave defaults — saving still works and reports errors properly.
+      } catch (err: any) {
+        setLoadError(err?.message || "network error");
       } finally {
         setLoading(false);
       }
@@ -111,11 +125,15 @@ export default function AutoExpensesSettingsPage() {
   }
 
   async function handleSave() {
+    if (loadError) return notify.error("Settings did not load — retry before saving.");
     setSaving(true);
     setSaved(false);
     try {
       await saveSetting(FOOD_KEY, food);
       await saveSetting(PETROL_KEY, petrol);
+      await saveSetting(PETROL_MAX_KM_KEY, petrolMaxKm);
+      await saveSetting(PETROL_MAX_AMOUNT_KEY, petrolMaxAmount);
+      await saveSetting(FOOD_MAX_KEY, foodMax);
       const rates: Record<string, number> = {};
       for (const k of COMMISSION_RATE_KEYS) {
         const n = Number(commission[k]);
@@ -146,6 +164,12 @@ export default function AutoExpensesSettingsPage() {
         subtitle="Rates for the food, petrol and commission expenses the system adds automatically for technicians."
       />
 
+      {loadError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2" role="alert">
+          <span>Could not load the saved settings ({loadError}). The values below are defaults, NOT your saved policy — saving is disabled so they cannot overwrite it.</span>
+          <button type="button" onClick={() => window.location.reload()} className="rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-bold text-white">Retry</button>
+        </div>
+      )}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-6 max-w-xl space-y-5">
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 rounded-lg bg-[#0D7A5F]/10 flex items-center justify-center shrink-0">
@@ -173,7 +197,7 @@ export default function AutoExpensesSettingsPage() {
             value={food}
             onChange={(e) => setFood(e.target.value)}
             placeholder="e.g. 500 — blank / 0 = off"
-            disabled={loading}
+            disabled={loading || !!loadError}
             className={inputCls}
           />
           <p className="text-[11px] text-[#71717A] mt-1.5 leading-relaxed">
@@ -193,7 +217,7 @@ export default function AutoExpensesSettingsPage() {
             value={petrol}
             onChange={(e) => setPetrol(e.target.value)}
             placeholder="e.g. 15 — blank / 0 = off"
-            disabled={loading}
+            disabled={loading || !!loadError}
             className={inputCls}
           />
           <p className="text-[11px] text-[#71717A] mt-1.5 leading-relaxed">
@@ -201,6 +225,65 @@ export default function AutoExpensesSettingsPage() {
             starting reading for the day. Today&apos;s ending reading becomes
             tomorrow&apos;s starting reading automatically.
           </p>
+        </div>
+
+        <div className="border-t border-[#E4E4E7] pt-5 space-y-4">
+          <div>
+            <h4 className="text-sm font-bold text-[#18181B]">Daily safety caps</h4>
+            <p className="text-[11px] text-[#71717A] mt-1 leading-relaxed">
+              A wrong meter reading must not create a huge petrol claim. Auto
+              petrol is capped at the kilometres and amount below per bike per
+              day, and auto food at the food cap per employee per day. Leave a
+              cap blank to use the built-in default shown in the field.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
+                Max petrol km / day
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                value={petrolMaxKm}
+                onChange={(e) => setPetrolMaxKm(e.target.value)}
+                placeholder="Default 500"
+                disabled={loading}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
+                Max petrol amount / day (PKR)
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={petrolMaxAmount}
+                onChange={(e) => setPetrolMaxAmount(e.target.value)}
+                placeholder="Default 10,000"
+                disabled={loading}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
+                Max food amount / day (PKR)
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                value={foodMax}
+                onChange={(e) => setFoodMax(e.target.value)}
+                placeholder="Default 5,000"
+                disabled={loading}
+                className={inputCls}
+              />
+            </div>
+          </div>
         </div>
 
         <div className="border-t border-[#E4E4E7] pt-5 space-y-4">
@@ -229,7 +312,7 @@ export default function AutoExpensesSettingsPage() {
                   onChange={(e) =>
                     setCommission((prev) => ({ ...prev, [field.key]: e.target.value }))
                   }
-                  disabled={loading}
+                  disabled={loading || !!loadError}
                   className={inputCls}
                 />
                 {field.hint && (
@@ -244,7 +327,7 @@ export default function AutoExpensesSettingsPage() {
           <button
             type="button"
             onClick={handleSave}
-            disabled={loading || saving}
+            disabled={loading || saving || !!loadError}
             className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}

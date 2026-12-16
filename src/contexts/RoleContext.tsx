@@ -424,7 +424,7 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
   const ensureAdminData = async () => {
     if (!adminDataPromiseRef.current) {
       const { perms, role } = sessionScopeRef.current;
-      adminDataPromiseRef.current = loadAdminData(perms, role).catch(() => undefined);
+      adminDataPromiseRef.current = loadAdminData(perms, role).catch((e) => console.error("[role] admin data load failed:", e));
     }
     return adminDataPromiseRef.current;
   };
@@ -468,7 +468,7 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
       // Shared settings lists come from the server so every user/device sees the same values.
       const can = (key: string) =>
         sessionUser.role === "admin" || (SHARED_SETTING_PERMISSIONS[key] || []).some((k) => Boolean(perms?.[k]));
-      await syncSharedSettingsFromServer(can).catch(() => undefined);
+      await syncSharedSettingsFromServer(can).catch((e) => console.error("[role] shared settings sync failed:", e));
     }
   };
 
@@ -493,7 +493,7 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
     })();
     // Pick up permission changes made by an administrator without needing to sign in again.
     const onFocus = () => {
-      refreshSession(false).catch(() => undefined);
+      refreshSession(false).catch((e) => console.error("[role] session refresh failed:", e));
     };
     window.addEventListener("focus", onFocus);
     const timer = window.setInterval(onFocus, 60000);

@@ -181,6 +181,12 @@ export class CustomerReceiptService {
         where: { id: inv.id },
         data: { status: r2(paid + part) >= inv.amount - 0.01 ? "paid" : "partially_paid" },
       });
+      if ((inv as any).projectId) {
+        await (tx as any).project.update({
+          where: { id: (inv as any).projectId },
+          data: { paidAmount: { increment: part } },
+        }).catch(() => null);
+      }
       settled.push({ invoiceNumber: inv.invoiceNumber, amount: part });
       toAr = r2(toAr - part);
     }
@@ -301,6 +307,12 @@ export class CustomerReceiptService {
     });
     const fullyPaid = r2(paid + amount) >= invoice.amount - 0.01;
     await tx.invoice.update({ where: { id: invoice.id }, data: { status: fullyPaid ? "paid" : "partially_paid" } });
+    if ((invoice as any).projectId) {
+      await (tx as any).project.update({
+        where: { id: (invoice as any).projectId },
+        data: { paidAmount: { increment: amount }, advanceAdjustedAmount: { increment: amount } },
+      }).catch(() => null);
+    }
     return amount;
   }
 }

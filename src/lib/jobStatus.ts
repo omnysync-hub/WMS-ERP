@@ -52,10 +52,23 @@ export function isCompletedJobStatus(status?: string | null): boolean {
   return (JOB_COMPLETED_STATUSES as readonly string[]).includes(String(status || ""));
 }
 
+/** Dead statuses: the job will never complete, whatever timestamps it carries. */
+export const JOB_DEAD_STATUSES = ["Cancelled", "Canceled", "TechnicianReassigned"] as const;
+
+export function isDeadJobStatus(status?: string | null): boolean {
+  return (JOB_DEAD_STATUSES as readonly string[]).includes(String(status || ""));
+}
+
 export function isJobCompleted(
   job?: { status?: string | null; finalizedAt?: unknown; verifiedAt?: unknown; completedAt?: unknown } | null
 ): boolean {
   if (!job) return false;
+  // Deep audit 2026-12-16 (expenses H2): a Cancelled/reassigned job that
+  // carries finalizedAt/verifiedAt (cancelled after finalize, legacy rows)
+  // was treated as completed, so its expense claims cleared, hisaab
+  // settled and commission accrued on a dead job. The terminal status
+  // wins over every timestamp.
+  if (isDeadJobStatus(job.status)) return false;
   if (Boolean(job.finalizedAt) || Boolean(job.verifiedAt) || Boolean((job as any).completedAt)) return true;
   return isCompletedJobStatus(job.status);
 }

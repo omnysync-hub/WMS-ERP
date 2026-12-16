@@ -43,7 +43,11 @@ function pakistanDayRange(dateText?: unknown) {
 // key when its offline queue drains — a replay returns the original
 // result instead of filing the claim twice.
 export async function POST(req: NextRequest) {
-  return withClientIdempotency(req, "POST /api/mobile/expenses", null, () =>
+  // Authenticate before any idempotent replay and bind the key to
+  // this actor (deep audit 2026-12-16, jobs J-05).
+  const gate = await requireJobsPermission(req, "jobs.expense_claim");
+  if (gate.error) return gate.error;
+  return withClientIdempotency(req, "POST /api/mobile/expenses", gate.actor.id || null, () =>
     postMobileExpense(req)
   );
 }
@@ -94,6 +98,15 @@ async function postMobileExpense(req: NextRequest) {
     }
 
     const day = pakistanDayRange(body.expenseDate);
+    // A future expense date is never valid (expenses M2 backdating
+    // class): it would replace a future day's auto expense.
+    const todayPkt = pakistanDayRange(undefined).value;
+    if (day.value > todayPkt) {
+      return NextResponse.json(
+        { error: "Expense date cannot be in the future." },
+        { status: 400 }
+      );
+    }
 
     // Manual replacement of auto food/petrol (Muhammad's decision,
     // 2026-11-30): a manual Food/Fuel claim REPLACES that day's auto
@@ -175,7 +188,10 @@ async function postMobileExpense(req: NextRequest) {
         // already-FINALIZED/Verified job is a late adjustment — labelled,
         // and unpayable until a manager approves it.
         const isLateAdjustment = Boolean(
-          job.finalizedAt || job.status === "Finalized" || job.status === "Verified"
+          job.finalizedAt ||
+            job.status === "Finalized" ||
+            job.status === "Verified" ||
+            job.status === "Closed"
         );
         return prisma.jobExpenseClaim.create({
           data: {

@@ -4,7 +4,8 @@ import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { JobsService } from "@/lib/services/JobsService";
-import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
+import { withClientIdempotency, peekBodyAction, canonicalJson } from "@/lib/idempotency";
+import { createHash } from "crypto";
 import { CustomerReceiptService, type ReceiptMode } from "@/lib/services/CustomerReceiptService";
 import { AuditService } from "@/lib/services/AuditService";
 import {
@@ -36,6 +37,14 @@ const FINANCIAL_REPORT_VIEWS = new Set([
   "subledger_reconciliation",
   "parties",
   "party_ledger",
+  // Deep-audit 2026-12-16 accounts D2: journal/cashbook/drilldown expose
+  // the same GL numbers account-by-account, and party_options lists every
+  // party name — a cashier (financial_reports = false) read all of them
+  // through general_ledger, making the financial-reports denial cosmetic.
+  "journal",
+  "cashbook",
+  "account_drilldown",
+  "party_options",
 ]);
 
 /** General-voucher actions protected by client idempotency (header or
@@ -206,6 +215,19 @@ export async function GET(req: NextRequest) {
     // but a 403 on the queue itself — "the discount option does not appear".
     const isDiscountQueueView =
       view === "discounts" && actorHasPermission(resolved.actor, "jobs.approve_discount");
+    // Deep-audit 2026-12-16 accounts D5: temporary vouchers are removed
+    // for EVERY authenticated role (owner order: only General Voucher),
+    // exactly like the POST actions — 410 before the permission gate, so
+    // creator/hr do not get a misleading 403.
+    if (view === "vouchers") {
+      return NextResponse.json(
+        {
+          error: "Temporary vouchers have been removed. Use General Vouchers (manual_journal_entry) instead.",
+          code: "TEMPORARY_VOUCHERS_REMOVED",
+        },
+        { status: 410 }
+      );
+    }
     if (!isOwnTechnicianLedger && !isDiscountQueueView && !actorHasPermission(resolved.actor, "accounts.general_ledger")) {
       return NextResponse.json(
         { error: "You do not have permission to view accounting records.", code: "PERMISSION_DENIED" },
@@ -239,6 +261,24 @@ export async function GET(req: NextRequest) {
         {
           error: "You do not have permission to view financial reports.",
           permission: "accounts.financial_reports",
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
+    }
+    // Chart (and the default leaf list, which is the chart with balances)
+    // needs chart_of_accounts OR financial_reports: the auditor/manager
+    // read the chart through financial_reports while chart maintenance
+    // stays chart_of_accounts; a cashier holds neither (D2).
+    if (
+      (view === "chart" || view === null) &&
+      !actorHasPermission(resolved.actor, "accounts.chart_of_accounts") &&
+      !actorHasPermission(resolved.actor, "accounts.financial_reports")
+    ) {
+      return NextResponse.json(
+        {
+          error: "You do not have permission to view the chart of accounts.",
+          permission: "accounts.chart_of_accounts",
           code: "PERMISSION_DENIED",
         },
         { status: 403 }
@@ -285,36 +325,40 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: true, suggestions });
     }
 
-    // 0.09 TEMPORARY VOUCHERS — REMOVED 2026-12-15 (owner order: only
-    // General Voucher). The queue view answers 410; historical entries
-    // (none live at removal) remain readable in the journal log.
-    if (view === "vouchers") {
-      return NextResponse.json(
-        {
-          error: "Temporary vouchers have been removed. Use General Vouchers (manual_journal_entry) instead.",
-          code: "TEMPORARY_VOUCHERS_REMOVED",
-        },
-        { status: 410 }
-      );
-    }
+    // 0.09 TEMPORARY VOUCHERS — removed; answered 410 above the
+    // permission gate (see D5 note there).
 
     // 0.095 PARTY OPTIONS — lightweight id/name lists for the optional
     // party picker on General Voucher lines.
     if (view === "party_options") {
+      // Deep-audit 2026-12-16 accounts D8: the picker silently capped at
+      // 500 per type with no search, so party #501+ was unpickable.
+      // ?search= filters by name; `truncated` says when the cap bit.
+      const partySearch = searchParams.get("search")?.trim();
+      const nameFilter = partySearch ? { contains: partySearch, mode: "insensitive" as const } : undefined;
       const [customers, vendors, technicians, careOf] = await Promise.all([
-        prisma.customer.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" }, take: 500 }),
-        prisma.vendor.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" }, take: 500 }),
+        prisma.customer.findMany({ where: nameFilter ? { name: nameFilter } : undefined, select: { id: true, name: true }, orderBy: { name: "asc" }, take: 501 }),
+        prisma.vendor.findMany({ where: nameFilter ? { name: nameFilter } : undefined, select: { id: true, name: true }, orderBy: { name: "asc" }, take: 501 }),
         prisma.employee.findMany({
-          where: { active: true },
+          where: { active: true, ...(nameFilter ? { name: nameFilter } : {}) },
           select: { id: true, name: true },
           orderBy: { name: "asc" },
-          take: 500,
+          take: 501,
         }),
         prisma.careOfParty
-          .findMany({ select: { id: true, companyName: true }, orderBy: { companyName: "asc" }, take: 500 })
+          .findMany({ where: nameFilter ? { companyName: nameFilter } : undefined, select: { id: true, companyName: true }, orderBy: { companyName: "asc" }, take: 501 })
           .then((rows) => rows.map((r) => ({ id: r.id, name: r.companyName }))),
       ]);
-      return NextResponse.json({ success: true, customers, vendors, technicians, careOf });
+      const truncated =
+        customers.length > 500 || vendors.length > 500 || technicians.length > 500 || careOf.length > 500;
+      return NextResponse.json({
+        success: true,
+        customers: customers.slice(0, 500),
+        vendors: vendors.slice(0, 500),
+        technicians: technicians.slice(0, 500),
+        careOf: careOf.slice(0, 500),
+        truncated,
+      });
     }
 
     // 0.1 FINANCIAL STATEMENTS (Trial Balance, Balance Sheet, Income Statement, Cash Flow)
@@ -895,7 +939,7 @@ export async function GET(req: NextRequest) {
       );
 
       // C. Vendors / Suppliers (from Vendor database model with WHT configuration)
-      let dbVendors = await prisma.vendor.findMany({
+      const dbVendors = await prisma.vendor.findMany({
         include: {
           vendorLedgerEntries: {
             orderBy: { postingDate: "desc" },
@@ -907,52 +951,10 @@ export async function GET(req: NextRequest) {
         orderBy: { name: "asc" },
       });
 
-      if (dbVendors.length === 0) {
-        // Seed standard HVAC suppliers with custom WHT rates
-        await prisma.vendor.createMany({
-          data: [
-            {
-              name: "Pak Electron Limited (PEL Spares)",
-              contactPerson: "Kamran Siddiqui",
-              phone: "+92 300 1234567",
-              ntnNumber: "0819234-1",
-              whtRate: 8, // Section 153 standard goods
-              whtExempt: false,
-              paymentTermsDays: 30,
-            },
-            {
-              name: "Dawood Engineering Copper & Gas",
-              contactPerson: "Tariq Mahmood",
-              phone: "+92 321 9876543",
-              ntnNumber: "1482930-5",
-              whtRate: 11, // Section 153 services/mixed
-              whtExempt: false,
-              paymentTermsDays: 15,
-            },
-            {
-              name: "Al-Rehman Refrigerants & Chemicals",
-              contactPerson: "Hamza Farooq",
-              phone: "+92 333 4567890",
-              ntnNumber: "2948102-7",
-              whtRate: 5,
-              whtExempt: false,
-              paymentTermsDays: 30,
-            },
-          ],
-        });
-
-        dbVendors = await prisma.vendor.findMany({
-          include: {
-            vendorLedgerEntries: {
-              orderBy: { postingDate: "desc" },
-              take: 1,
-            },
-            purchaseOrders: true,
-            supplierInvoices: true,
-          },
-          orderBy: { name: "asc" },
-        });
-      }
+      // No seeding on read: an empty vendor table is returned empty.
+      // (Previously this GET invented 3 suppliers with fake contacts/NTNs/WHT
+      // rates — deep audit 2026-12-16 D-02. Real vendors are created in
+      // Procurement > Vendors.)
 
       const vendors = await Promise.all(dbVendors.map(async (v) => {
         const totalPurchases = v.purchaseOrders.reduce((s, po) => s + po.totalAmount, 0);
@@ -2241,9 +2243,21 @@ async function resolveJournalLines(
 }
 
 /** Namespaced journal idempotency key from payload, or null. */
-function voucherIdempotencyKey(action: string, payload: any): string | null {
+function voucherIdempotencyKey(action: string, payload: any, actorId?: string): string | null {
   const raw = typeof payload?.idempotencyKey === "string" ? payload.idempotencyKey.trim() : "";
-  return raw ? `${action}:${raw}`.slice(0, 190) : null;
+  // Actor-scoped (deep-audit 2026-12-16 accounts D1/D10): another user's
+  // identical payload key is a different request, never a replay of
+  // someone else's voucher.
+  return raw ? `${action}:${actorId || "anon"}:${raw}`.slice(0, 190) : null;
+}
+
+/** Existing journal for a payload idempotency key, or null. */
+async function existingJournalForKey(key: string | null) {
+  if (!key) return null;
+  return prisma.journalEntry.findUnique({
+    where: { idempotencyKey: key },
+    include: { lines: { include: { account: true } } },
+  });
 }
 
 /** Optional voucher date from payload with the back/future policy applied. */
@@ -2269,7 +2283,10 @@ async function approvalThresholdError(
   actorHas: (permission: string) => boolean
 ): Promise<string | null> {
   const settings = await prisma.companySettings.findFirst({ select: { approvalThreshold: true } });
-  const threshold = settings?.approvalThreshold && settings.approvalThreshold > 0 ? settings.approvalThreshold : 50000;
+  // An explicitly saved 0 means "no approval threshold" and is respected;
+  // only a missing settings row falls back to the PKR 50,000 default.
+  if (settings && !(settings.approvalThreshold > 0)) return null;
+  const threshold = settings ? settings.approvalThreshold : 50000;
   if (amount <= threshold) return null;
   const role = String(actor.role || "").toLowerCase();
   if (role === "admin" || role === "manager" || actorHas("accounts.approve_vouchers")) return null;
@@ -2289,11 +2306,35 @@ function coaShapeError(opts: {
   level: unknown;
   parentId: unknown;
   parent: { level: number; type: string; isActive: boolean; code: string } | null;
+  /** Validate the numeric code pattern/prefix (new accounts only; legacy
+   *  codes like 5111 must stay editable/reparentable). */
+  validateCodePattern?: boolean;
 }): string | null {
   const code = typeof opts.code === "string" ? opts.code.trim() : "";
   if (!code) return "Account code is required.";
   if (code !== opts.code || /\s/.test(code)) return "Account code cannot contain spaces.";
   if (code.length > 20) return "Account code is too long (max 20 characters).";
+  // Deep-audit 2026-12-16 accounts D11/D6: code "ZZ-663747!" was accepted.
+  // The chart's own rule (chartOfAccountsHierarchy): L1/L2 = 2 digits,
+  // L3 = 4 digits ending in 0, L4 = 5 digits, and the code must sit
+  // inside its parent's numeric family (11106 under 1110, 64104 under
+  // 6410) so classification can never drift from the code.
+  if (opts.validateCodePattern) {
+    const lvl = Number(opts.level);
+    const pattern =
+      lvl === 1 || lvl === 2 ? /^\d{2}$/ : lvl === 3 ? /^\d{3}0$/ : lvl === 4 ? /^\d{5}$/ : null;
+    if (pattern && !pattern.test(code)) {
+      return lvl === 3
+        ? `Account code '${code}' is invalid: a level-3 group code is 4 digits ending in 0 (e.g. 6410).`
+        : `Account code '${code}' is invalid: a level-${lvl} account code is ${lvl === 4 ? 5 : 2} digits (e.g. ${lvl === 4 ? "64104" : "64"}).`;
+    }
+    if (opts.parent && lvl > 1) {
+      const family = opts.parent.code.replace(/0+$/, "");
+      if (family && !code.startsWith(family)) {
+        return `Account code '${code}' does not belong under parent ${opts.parent.code}: codes in that group start with '${family}'.`;
+      }
+    }
+  }
   const name = typeof opts.name === "string" ? opts.name.trim() : "";
   if (!name) return "Account name is required.";
   const type = typeof opts.type === "string" ? opts.type.trim().toLowerCase() : "";
@@ -2365,7 +2406,47 @@ export async function POST(req: NextRequest) {
     );
   }
   if (action && IDEMPOTENT_VOUCHER_ACTIONS.has(action)) {
-    return withClientIdempotency(req, `POST /api/accounts:${action}`, null, () => postAccounts(req));
+    // Deep-audit 2026-12-16 accounts D1: idempotency used to wrap BEFORE
+    // the permission gate with actorId null and no payload binding, so a
+    // creator/cashier/auditor replaying the accountant's key (even with a
+    // different payload) received the original voucher with 200. Gate
+    // first (same checks postAccounts repeats), bind actor + payload hash.
+    const gate = requirePermission(req, "accounts.general_ledger");
+    if (gate.error) return gate.error;
+    const requiredForAction = ACCOUNTS_ACTION_PERMISSION[action] || "accounts.post_entries";
+    if (requiredForAction !== "accounts.general_ledger" && !actorHasPermission(gate.actor, requiredForAction)) {
+      return NextResponse.json(
+        {
+          error: `Forbidden: role '${gate.actor.role}' lacks permission '${requiredForAction}' for '${action}'.`,
+          permission: requiredForAction,
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
+    }
+    if (isAccountantRole(gate.actor.role) && ACCOUNTANT_BLOCKED_ACTIONS.has(action)) {
+      return NextResponse.json(
+        {
+          error: `Forbidden: role 'accountant' cannot use '${action}': this accounting area is restricted for the accountant role.`,
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
+    }
+    let requestHash: string | null = null;
+    try {
+      const body = await req.clone().json();
+      requestHash = createHash("sha256").update(canonicalJson(body)).digest("hex");
+    } catch {
+      requestHash = null;
+    }
+    return withClientIdempotency(
+      req,
+      `POST /api/accounts:${action}`,
+      gate.actor.id || null,
+      () => postAccounts(req),
+      { requestHash }
+    );
   }
   return postAccounts(req);
 }
@@ -2574,7 +2655,7 @@ async function postAccounts(req: NextRequest) {
             refId: cleanReceiptRef ? String(cleanReceiptRef) : null,
             postedBy: actorName,
             actorRole: payload.actorRole,
-            idempotencyKey: voucherIdempotencyKey("add_expense", payload),
+            idempotencyKey: voucherIdempotencyKey("add_expense", payload, gate.actor.id),
             lines: [
               {
                 accountId: expenseAcc.id,
@@ -2746,7 +2827,7 @@ async function postAccounts(req: NextRequest) {
             refId: invoiceId,
             postedBy: actorName,
             actorRole: payload.actorRole,
-            idempotencyKey: voucherIdempotencyKey("record_customer_payment", payload),
+            idempotencyKey: voucherIdempotencyKey("record_customer_payment", payload, gate.actor.id),
             lines: [
               { accountId: cashAcc.id, debit: numAmount, credit: 0 },
               { accountId: arAcc.id, debit: 0, credit: numAmount, partyType: "customer", partyId: effectiveCustomerId },
@@ -2959,7 +3040,7 @@ async function postAccounts(req: NextRequest) {
             refId: technician.id,
             postedBy: actorName,
             actorRole: payload.actorRole,
-            idempotencyKey: voucherIdempotencyKey("give_tech_advance", payload),
+            idempotencyKey: voucherIdempotencyKey("give_tech_advance", payload, gate.actor.id),
             lines: [
               { accountId: advanceAcc.id, debit: numAmount, credit: 0, partyType: "technician", partyId: technician.id },
               { accountId: cashAcc.id, debit: 0, credit: numAmount },
@@ -3035,7 +3116,7 @@ async function postAccounts(req: NextRequest) {
           memo: memo || `Payment to supplier: ${vendor.name}`,
           postedBy: actorName,
           postedByRole: payload.actorRole,
-          idempotencyKey: voucherIdempotencyKey("record_vendor_payment", payload),
+          idempotencyKey: voucherIdempotencyKey("record_vendor_payment", payload, gate.actor.id),
         });
         const journal = paid.journal;
 
@@ -3085,13 +3166,40 @@ async function postAccounts(req: NextRequest) {
         );
         if (thresholdErr) return NextResponse.json({ error: thresholdErr }, { status: 400 });
 
+        // Payload-idempotency replay (D10): same key + same voucher
+        // returns the original WITHOUT a fresh "Posted" activity log;
+        // same key + different memo/lines is a 409, never a fake success.
+        const payloadKey = voucherIdempotencyKey("manual_journal_entry", payload, gate.actor.id);
+        const existingJournal = await existingJournalForKey(payloadKey);
+        if (existingJournal) {
+          const existingTotal = existingJournal.lines.reduce((sum: number, l: any) => sum + l.debit, 0);
+          const sameLines =
+            existingJournal.lines.length === resolvedLines.length &&
+            resolvedLines.every((l: any) =>
+              existingJournal.lines.some(
+                (el: any) => el.accountId === l.accountId && el.debit === l.debit && el.credit === l.credit
+              )
+            );
+          if (
+            existingJournal.memo !== (memo || "Manual General Journal Adjustment") ||
+            Math.abs(existingTotal - journalTotal) > 0.005 ||
+            !sameLines
+          ) {
+            return NextResponse.json(
+              { error: "This idempotency key was already used for a different voucher. Use a new key for a new voucher.", code: "IDEMPOTENCY_KEY_REUSED" },
+              { status: 409 }
+            );
+          }
+          return NextResponse.json({ success: true, journal: existingJournal, idempotentReplay: true });
+        }
+
         const journal = await AccountsPostingService.post({
           ...(voucherDate ? { date: voucherDate } : {}),
           memo: memo || "Manual General Journal Adjustment",
           postedBy: actorName,
           actorRole: payload.actorRole,
           refType: "manual_journal",
-          idempotencyKey: voucherIdempotencyKey("manual_journal_entry", payload),
+          idempotencyKey: payloadKey,
           lines: resolvedLines,
         });
 
@@ -3208,6 +3316,26 @@ async function postAccounts(req: NextRequest) {
         if (controlMsg) return NextResponse.json({ error: controlMsg }, { status: 400 });
 
         const cleanPartyName = typeof partyName === "string" ? partyName.trim() : "";
+        // Payload-idempotency replay (D10), same rule as manual journals.
+        const cashPayloadKey = voucherIdempotencyKey("record_cash_transaction", payload, gate.actor.id);
+        const existingCashJournal = await existingJournalForKey(cashPayloadKey);
+        if (existingCashJournal) {
+          const existingTotal = existingCashJournal.lines.reduce((sum: number, l: any) => sum + l.debit, 0);
+          const sameLines =
+            existingCashJournal.lines.length === postingLines.length &&
+            postingLines.every((l) =>
+              existingCashJournal.lines.some(
+                (el: any) => el.accountId === l.accountId && el.debit === l.debit && el.credit === l.credit
+              )
+            );
+          if (Math.abs(existingTotal - numAmount) > 0.005 || !sameLines) {
+            return NextResponse.json(
+              { error: "This idempotency key was already used for a different voucher. Use a new key for a new voucher.", code: "IDEMPOTENCY_KEY_REUSED" },
+              { status: 409 }
+            );
+          }
+          return NextResponse.json({ success: true, journal: existingCashJournal, idempotentReplay: true });
+        }
         const journal = await AccountsPostingService.post({
           ...(vDate.date ? { date: vDate.date } : {}),
           postedBy: actorName,
@@ -3219,7 +3347,7 @@ async function postAccounts(req: NextRequest) {
               : memo
             : `Cashbook ${transactionType.toUpperCase()} - ${cleanPartyName || "Direct Transaction"}`,
           refType: `cashbook_${transactionType}`,
-          idempotencyKey: voucherIdempotencyKey("record_cash_transaction", payload),
+          idempotencyKey: cashPayloadKey,
           lines: postingLines,
         });
 
@@ -3240,6 +3368,49 @@ async function postAccounts(req: NextRequest) {
         const { entryId, reason, actorName = "Finance & Accounts" } = payload;
         if (!entryId) {
           return NextResponse.json({ error: "Missing entryId to reverse" }, { status: 400 });
+        }
+        // Deep-audit 2026-12-16 accounts D7: the approval threshold had
+        // no reversal counterpart — an accountant who could not post
+        // PKR 60,000 reversed the manager's PKR 60,000 JV unchecked.
+        // Reversing above the threshold needs the same approver standing
+        // as posting, and never the original poster (maker-checker).
+        const entryToReverse = await prisma.journalEntry.findUnique({
+          where: { id: String(entryId) },
+          include: { lines: { select: { debit: true } } },
+        });
+        if (!entryToReverse) {
+          return NextResponse.json({ error: "Journal entry not found." }, { status: 404 });
+        }
+        const reversalTotal = entryToReverse.lines.reduce((sum, l) => sum + l.debit, 0);
+        const reversalThresholdErr = await approvalThresholdError(gate.actor, reversalTotal, (perm) =>
+          actorHasPermission(gate.actor, perm)
+        );
+        if (reversalThresholdErr) {
+          return NextResponse.json(
+            { error: reversalThresholdErr.replace("This voucher", "Reversing this voucher") },
+            { status: 400 }
+          );
+        }
+        const settingsForReversal = await prisma.companySettings.findFirst({
+          select: { approvalThreshold: true },
+        });
+        const reversalThreshold =
+          settingsForReversal?.approvalThreshold && settingsForReversal.approvalThreshold > 0
+            ? settingsForReversal.approvalThreshold
+            : 50000;
+        if (
+          reversalTotal > reversalThreshold &&
+          entryToReverse.postedBy &&
+          gate.actor.name &&
+          entryToReverse.postedBy.trim().toLowerCase() === gate.actor.name.trim().toLowerCase()
+        ) {
+          return NextResponse.json(
+            {
+              error: `Segregation of duties: you posted this PKR ${reversalTotal.toLocaleString()} voucher, which is above the approval threshold of PKR ${reversalThreshold.toLocaleString()}, so another manager, admin or voucher approver must reverse it.`,
+              code: "PERMISSION_DENIED",
+            },
+            { status: 403 }
+          );
         }
         const reversal = await AccountsPostingService.reverseEntry({
           journalEntryId: String(entryId),
@@ -3283,7 +3454,7 @@ async function postAccounts(req: NextRequest) {
           cprNumber,
           postedBy: actorName,
           postedByRole: payload.actorRole,
-          idempotencyKey: voucherIdempotencyKey("vendor_payment", payload),
+          idempotencyKey: voucherIdempotencyKey("vendor_payment", payload, gate.actor.id),
         });
 
         return NextResponse.json(result);
@@ -3672,12 +3843,21 @@ async function postAccounts(req: NextRequest) {
           const existing = await tx.account.findUnique({ where: { code: normalizedCode } });
           if (existing) throw new Error(`Account with code '${normalizedCode}' already exists.`);
 
-          if (parentId) {
-            const parent = await tx.account.findUnique({ where: { id: parentId } });
-            if (!parent || !parent.isActive || parent.level !== 3 || !typeFitsGroup(type, parent.type)) {
-              throw new Error("Parent must be an active level-3 account with the same classification.");
-            }
+          // Deep-audit 2026-12-16 accounts D6: no parentId used to create
+          // an orphan level-4 leaf (the 11106-11108 shape). A parent
+          // group is mandatory, and the code must fit the chart pattern.
+          if (!parentId) {
+            throw new Error("Choose a parent group (level 3) for the new account.");
           }
+          const parent = await tx.account.findUnique({ where: { id: parentId } });
+          if (!parent || !parent.isActive || parent.level !== 3 || !typeFitsGroup(type, parent.type)) {
+            throw new Error("Parent must be an active level-3 account with the same classification.");
+          }
+          const shapeError = coaShapeError({
+            code: normalizedCode, name, type, level: 4,
+            parentId, parent, validateCodePattern: true,
+          });
+          if (shapeError) throw new Error(shapeError);
 
           const account = await tx.account.create({
             data: {
@@ -3726,6 +3906,7 @@ async function postAccounts(req: NextRequest) {
           level,
           parentId: parentId || null,
           parent,
+          validateCodePattern: true,
         });
         // Whitespace-padded codes are rejected, not silently trimmed into a
         // different account (" 99908 " was created verbatim before).
@@ -3872,7 +4053,7 @@ async function postAccounts(req: NextRequest) {
 
         const acc = await prisma.account.findUnique({
           where: { id: String(id) },
-          include: { mappings: true },
+          include: { mappings: true, children: { select: { id: true } } },
         });
 
         if (!acc) return NextResponse.json({ error: "Account not found" }, { status: 404 });
@@ -3880,7 +4061,11 @@ async function postAccounts(req: NextRequest) {
         const mappedTypes = acc.mappings.map((m) => m.transactionType);
         // Real count, not capped at 10 (QA low list).
         const journalLinesCount = await prisma.journalLine.count({ where: { accountId: acc.id } });
-        const canDelete = !acc.isSystem && journalLinesCount === 0 && mappedTypes.length === 0;
+        // Deep-audit 2026-12-16 accounts D11: a group with children said
+        // canDelete and then 500'd on the FK. Children block deletion.
+        const childrenCount = acc.children.length;
+        const canDelete =
+          !acc.isSystem && journalLinesCount === 0 && mappedTypes.length === 0 && childrenCount === 0;
 
         return NextResponse.json({
           success: true,
@@ -3893,9 +4078,12 @@ async function postAccounts(req: NextRequest) {
           },
           mappedTransactionTypes: mappedTypes,
           journalLinesCount,
+          childrenCount,
           canDelete,
           deleteBlockReason: acc.isSystem
             ? "System-protected accounts cannot be deleted."
+            : childrenCount > 0
+            ? `Account is a group with ${childrenCount} sub-account(s). Delete or move the sub-accounts first.`
             : journalLinesCount > 0
             ? `Account has ${journalLinesCount} posted journal entry lines and must be retained for GAAP audit compliance.`
             : mappedTypes.length > 0
@@ -3914,6 +4102,7 @@ async function postAccounts(req: NextRequest) {
           include: {
             mappings: true,
             journalLines: { select: { id: true }, take: 1 },
+            children: { select: { id: true } },
           },
         });
 
@@ -3923,6 +4112,13 @@ async function postAccounts(req: NextRequest) {
           return NextResponse.json(
             { error: `System account "${existing.code} — ${existing.name}" is permanently locked and cannot be deleted.` },
             { status: 403 }
+          );
+        }
+
+        if (existing.children.length > 0) {
+          return NextResponse.json(
+            { error: `Account "${existing.code} — ${existing.name}" is a group with ${existing.children.length} sub-account(s) and cannot be deleted. Delete or move the sub-accounts first.` },
+            { status: 400 }
           );
         }
 
@@ -4062,15 +4258,28 @@ async function postAccounts(req: NextRequest) {
               } else if (parent) {
                 const shapeError = coaShapeError({
                   code: row.code, name: row.name, type: row.type, level: row.level,
-                  parentId: parent.id, parent,
+                  parentId: parent.id, parent, validateCodePattern: true,
                 });
                 if (shapeError) txErrors.push(`Account ${row.code}: ${shapeError}`);
               } else if (parentInBatch) {
                 if (parentInBatch.level !== row.level - 1 || !typeFitsGroup(row.type, parentInBatch.type)) {
                   txErrors.push(`Account ${row.code}: batch parent ${parentInBatch.code} must be an active level-${row.level - 1} account of the same class`);
+                } else {
+                  const shapeError = coaShapeError({
+                    code: row.code, name: row.name, type: row.type, level: row.level,
+                    parentId: "batch", parent: { level: parentInBatch.level, type: parentInBatch.type, isActive: true, code: parentInBatch.code },
+                    validateCodePattern: true,
+                  });
+                  if (shapeError) txErrors.push(`Account ${row.code}: ${shapeError}`);
                 }
               } else if (row.level === 1 && (row.parentCode || row.parentId)) {
                 txErrors.push(`Account ${row.code}: a level-1 account cannot have a parent`);
+              } else if (row.level === 1) {
+                const shapeError = coaShapeError({
+                  code: row.code, name: row.name, type: row.type, level: row.level,
+                  parentId: null, parent: null, validateCodePattern: true,
+                });
+                if (shapeError) txErrors.push(`Account ${row.code}: ${shapeError}`);
               }
             }
           }

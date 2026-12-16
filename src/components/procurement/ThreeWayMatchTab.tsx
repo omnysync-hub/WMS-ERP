@@ -53,6 +53,7 @@ function matchStatusLabel(status: string) {
   if (s === "discrepancy") return { label: "Discrepancy", hint: "Variance detected — review before approval" };
   if (s === "approved_for_payment") return { label: "Approved for payment", hint: "Cleared 3-way match" };
   if (s === "paid") return { label: "Paid", hint: "Settled" };
+  if (s === "cancelled") return { label: "Cancelled", hint: "Voided before approval — quantity and invoice number released for the corrected bill" };
   return { label: "Pending match", hint: "Awaiting PO/GRN reconciliation" };
 }
 
@@ -363,6 +364,29 @@ export default function ThreeWayMatchTab({
     }
   };
 
+  const handleCancelInvoice = async (invoiceId: string) => {
+    if (!confirm("Cancel this unapproved bill? Its billed quantity and invoice number are released so the corrected bill can be recorded and match cleanly.")) return;
+    setIsSubmitting(true);
+    try {
+      const res = await fetch("/api/procurement", {
+        method: "POST",
+        headers: procurementActorHeaders(activeRole || currentRole, currentPersona?.name || activeUser?.name, activeUser?.id),
+        body: JSON.stringify({ action: "cancel_supplier_invoice", invoiceId }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Failed to cancel invoice");
+      }
+      toast.success("Bill cancelled. Record the corrected bill — it will match against the released quantity.");
+      setActiveInvoice(null);
+      onRefresh();
+    } catch (err: any) {
+      toast.error(err.message || "Failed to cancel invoice", { title: "Cancel Failed" });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const filteredInvoices = invoices.filter((inv) => {
     const matchStatus = statusFilter === "all" || inv.matchStatus === statusFilter;
     const q = search.toLowerCase();
@@ -549,6 +573,7 @@ export default function ThreeWayMatchTab({
 
                         {(inv.matchStatus === "matched" ||
                           inv.matchStatus === "discrepancy") && (
+                          <>
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -559,6 +584,18 @@ export default function ThreeWayMatchTab({
                           >
                             Approve for AP
                           </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleCancelInvoice(inv.id);
+                            }}
+                            disabled={isSubmitting}
+                            title="Cancel this unapproved bill and release its quantity for a corrected re-bill"
+                            className="text-[10px] bg-white hover:bg-rose-50 text-rose-700 border border-rose-200 font-bold px-2 py-1 rounded shadow-2xs transition"
+                          >
+                            Cancel bill
+                          </button>
+                          </>
                         )}
 
                         {inv.matchStatus === "approved_for_payment" &&

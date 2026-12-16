@@ -79,7 +79,11 @@ export async function GET(req: NextRequest) {
     if (searchParams.get("auditorQueue") === "1") {
       const journals = await prisma.journalEntry.findMany({
         where: {
-          refType: "expense_reimbursement",
+          // Hisaab payouts post as tech_expense_settlement and used to
+          // bypass auditor confirmation entirely (deep audit
+          // 2026-12-16, expenses H4a). They are flagged
+          // requiresApproval at posting now and listed here too.
+          refType: { in: ["expense_reimbursement", "tech_expense_settlement"] },
           requiresApproval: true,
           approvedBy: null,
           status: "posted",
@@ -285,26 +289,55 @@ export async function GET(req: NextRequest) {
       const claims = allClaims.filter((c) => c.clearanceEligible);
       const excludedClaims = allClaims.filter((c) => !c.clearanceEligible);
 
+      // Summary totals cover ALL pending claims, not only the capped
+      // page (expenses M5: totals silently stopped at 500 rows). The
+      // lightweight aggregate read runs only when truncated.
+      let summaryClaims = allClaims;
+      if (truncated) {
+        const allRows = await prisma.jobExpenseClaim.findMany({
+          where: {
+            status: { in: ["pending", "partially_paid"] },
+            ...(technicianFilter ? { technicianId: technicianFilter } : {}),
+          },
+          select: {
+            amount: true,
+            paidAmount: true,
+            jobId: true,
+            job: { select: { status: true, finalizedAt: true, verifiedAt: true } },
+          },
+        });
+        summaryClaims = allRows.map((c) => ({
+          remainingAmount: JobsService.claimRemaining(c),
+          clearanceEligible: !c.jobId || isJobClearanceEligible(c.job),
+        })) as typeof allClaims;
+      }
+      const summaryEligible = summaryClaims.filter((c) => c.clearanceEligible);
+      const summaryExcluded = summaryClaims.filter((c) => !c.clearanceEligible);
+
       return NextResponse.json({
         queue: claims,
         summary: {
-          pendingCount: claims.length,
-          pendingTotal: Math.round(claims.reduce((s, c) => s + c.remainingAmount, 0) * 100) / 100,
-          excludedJobIncompleteCount: excludedClaims.length,
+          pendingCount: summaryEligible.length,
+          pendingTotal:
+            Math.round(summaryEligible.reduce((s, c) => s + c.remainingAmount, 0) * 100) / 100,
+          excludedJobIncompleteCount: summaryExcluded.length,
           excludedJobIncompleteTotal:
-            Math.round(excludedClaims.reduce((s, c) => s + c.remainingAmount, 0) * 100) / 100,
+            Math.round(summaryExcluded.reduce((s, c) => s + c.remainingAmount, 0) * 100) / 100,
           truncated,
         },
       });
     }
 
     const dateParam = searchParams.get("date") || undefined;
-    const isAllDates = dateParam === "all";
+    // Default scope is ALL dates (expenses M4): the today-only default
+    // hid 118 pending claims / PKR 19,037.50 from before today. A
+    // specific date still scopes to that day.
+    const isAllDates = dateParam === "all" || dateParam === undefined;
     const day = isAllDates ? null : pakistanDayRange(dateParam);
     const technicianFilter = searchParams.get("technicianId");
 
     // Retrieve active technicians
-    const technicians = await prisma.employee.findMany({
+    const technicianRows = await prisma.employee.findMany({
       where: {
         role: "technician",
         active: true,
@@ -357,6 +390,23 @@ export async function GET(req: NextRequest) {
         })
       );
     }
+
+    // Claim holders who are not active technicians (e.g. an HR-role
+    // employee with auto-food claims, or a since-deactivated
+    // technician) must still appear, or their pending money is
+    // invisible here while summary counts include it (expenses M4).
+    const knownTechIds = new Set(technicianRows.map((t) => t.id));
+    const otherHolderIds = [
+      ...new Set(claims.map((c) => c.technicianId).filter((id) => !knownTechIds.has(id))),
+    ];
+    const otherHolders = otherHolderIds.length
+      ? await prisma.employee.findMany({
+          where: { id: { in: otherHolderIds } },
+          select: { id: true, name: true, phone: true, email: true, role: true },
+          orderBy: { name: "asc" },
+        })
+      : [];
+    const technicians = [...technicianRows, ...otherHolders];
 
     // Find jobs handled by each technician on this date (or currently active)
     const technicianData = await Promise.all(
@@ -422,6 +472,28 @@ export async function GET(req: NextRequest) {
         const totalPending = pendingClaims
           .filter(isClearanceEligibleClaim)
           .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        // Payable-now split (expenses M4): totalPending included
+        // stock-blocked and late-unapproved claims, overstating the
+        // selectable money, and the page's stock-blocked KPI also
+        // counted waiting-job claims (double-presenting the same
+        // rupees). Buckets are mutually exclusive over ELIGIBLE
+        // pending claims — stock first, then late — so
+        // clearable + stockBlocked + lateUnapproved = totalPending.
+        const eligiblePending = pendingClaims.filter(isClearanceEligibleClaim);
+        const isStockBlockedClaim = (c: (typeof techClaims)[number]) =>
+          Boolean(c.jobId && clearanceByJob.get(c.jobId)?.blocked);
+        const isLateUnapprovedClaim = (c: (typeof techClaims)[number]) =>
+          Boolean(c.lateAdjustment && !c.approvedAt);
+        const totalStockBlocked = eligiblePending
+          .filter(isStockBlockedClaim)
+          .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        const totalLateUnapproved = eligiblePending
+          .filter((c) => !isStockBlockedClaim(c) && isLateUnapprovedClaim(c))
+          .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        const totalClearable = Math.max(
+          0,
+          Math.round((totalPending - totalStockBlocked - totalLateUnapproved) * 100) / 100
+        );
         const totalPendingJobIncomplete = pendingClaims
           .filter((c) => !isClearanceEligibleClaim(c))
           .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
@@ -459,6 +531,9 @@ export async function GET(req: NextRequest) {
           role: tech.role,
           totalClaimed,
           totalPending,
+          totalClearable,
+          totalStockBlocked,
+          totalLateUnapproved,
           totalPendingJobIncomplete,
           totalPaid,
           hasPending: totalPending > 0,
@@ -562,6 +637,15 @@ export async function GET(req: NextRequest) {
 
     const grandClaimed = activeTechnicians.reduce((s, t) => s + t.totalClaimed, 0);
     const grandPending = activeTechnicians.reduce((s, t) => s + t.totalPending, 0);
+    const grandClearable = activeTechnicians.reduce((s, t) => s + (t.totalClearable || 0), 0);
+    const grandStockBlocked = activeTechnicians.reduce(
+      (s, t) => s + (t.totalStockBlocked || 0),
+      0
+    );
+    const grandLateUnapproved = activeTechnicians.reduce(
+      (s, t) => s + (t.totalLateUnapproved || 0),
+      0
+    );
     const grandPendingJobIncomplete = activeTechnicians.reduce(
       (s, t) => s + (t.totalPendingJobIncomplete || 0),
       0
@@ -580,6 +664,9 @@ export async function GET(req: NextRequest) {
       summary: {
         totalClaimed: grandClaimed,
         totalPending: grandPending,
+        totalClearable: grandClearable,
+        totalStockBlocked: grandStockBlocked,
+        totalLateUnapproved: grandLateUnapproved,
         totalPendingJobIncomplete: grandPendingJobIncomplete,
         totalPaid: grandPaid,
         commissionTotalClaimed: activeTechnicians.reduce((s, t) => s + (t.commissionTotalClaimed || 0), 0),
@@ -588,7 +675,9 @@ export async function GET(req: NextRequest) {
         commissionClaimsCount: activeTechnicians.reduce((s, t) => s + (t.commissionClaimsCount || 0), 0),
         activeTechniciansCount: activeTechnicians.length,
         pendingTechniciansCount: techniciansWithPending,
-        totalClaimsCount: claims.length,
+        // Counts the claims actually listed under the technicians
+        // above (incl. non-technician holders), so the KPI ties out.
+        totalClaimsCount: activeTechnicians.reduce((s, t) => s + t.claimsCount, 0),
       },
       technicians: activeTechnicians,
     });
@@ -723,8 +812,20 @@ export async function POST(req: NextRequest) {
       const stockBlockedClaims = completedClaims.filter(
         (c) => c.jobId && stockBlockedByJob.has(c.jobId)
       );
+      // Late-unapproved claims are excluded up front too (expenses
+      // M5): the sweep used to pay earlier claims, then throw on the
+      // late one — an error response with no record of what was
+      // already disbursed.
+      const lateUnapprovedClaims = completedClaims.filter(
+        (c) =>
+          !(c.jobId && stockBlockedByJob.has(c.jobId)) &&
+          c.lateAdjustment &&
+          !c.approvedAt
+      );
       const eligibleClaims = completedClaims.filter(
-        (c) => !(c.jobId && stockBlockedByJob.has(c.jobId))
+        (c) =>
+          !(c.jobId && stockBlockedByJob.has(c.jobId)) &&
+          !(c.lateAdjustment && !c.approvedAt)
       );
 
       if (eligibleClaims.length === 0 && stockBlockedClaims.length > 0) {
@@ -733,6 +834,16 @@ export async function POST(req: NextRequest) {
           {
             error: JobsService.stockClearanceBlockMessage(first.jobNumber, first.outstanding),
             code: "STOCK_NOT_RETURNED",
+          },
+          { status: 400 }
+        );
+      }
+
+      if (eligibleClaims.length === 0 && lateUnapprovedClaims.length > 0) {
+        return NextResponse.json(
+          {
+            error: `${lateUnapprovedClaims.length} late-adjustment claim(s) are awaiting manager approval and cannot be cleared yet. Approve them first.`,
+            code: "LATE_CLAIM_UNAPPROVED",
           },
           { status: 400 }
         );
@@ -761,10 +872,22 @@ export async function POST(req: NextRequest) {
       }
 
       const totalPending = eligibleClaims.reduce((sum, c) => sum + JobsService.claimRemaining(c), 0);
-      let remainingFund =
-        amountToPay !== undefined && amountToPay !== null && Number(amountToPay) > 0
-          ? Math.min(Number(amountToPay), totalPending)
-          : totalPending;
+      // Present-but-invalid pay-now (negative/zero/NaN) is refused,
+      // never treated as "pay everything" (H1); over-total is refused
+      // instead of silently capped, matching clearExpense.
+      const requestedFund =
+        amountToPay !== undefined && amountToPay !== null && amountToPay !== ""
+          ? JobsService.assertPayNowAmount(Number(amountToPay))
+          : undefined;
+      if (requestedFund !== undefined && requestedFund > totalPending + 0.005) {
+        return NextResponse.json(
+          {
+            error: `Pay-now amount PKR ${requestedFund.toLocaleString()} exceeds the technician's clearable pending total PKR ${Math.round(totalPending * 100) / 100}.`,
+          },
+          { status: 400 }
+        );
+      }
+      let remainingFund = requestedFund ?? totalPending;
 
       if (remainingFund <= 0) {
         return NextResponse.json(
@@ -799,7 +922,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({
         success: true,
         clearedCount: clearedClaims.length,
-        disbursed: amountToPay || totalPending,
+        disbursed: Math.round((requestedFund ?? totalPending) * 100) / 100,
+        ...(lateUnapprovedClaims.length > 0
+          ? { lateUnapprovedClaims: lateUnapprovedClaims.length }
+          : {}),
         ...(stockBlockedClaims.length > 0
           ? {
               stockBlockedClaims: stockBlockedClaims.length,
@@ -854,15 +980,21 @@ export async function POST(req: NextRequest) {
       const totalSelected = claims
         .filter((c) => c.status === "pending" || c.status === "partially_paid")
         .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
-      let remainingFund =
-        amountToPay !== undefined && amountToPay !== null && amountToPay !== ""
-          ? Math.min(Number(amountToPay), totalSelected)
-          : null; // null = pay every selected claim in full
-      if (remainingFund !== null && (!Number.isFinite(remainingFund) || remainingFund <= 0)) {
-        return NextResponse.json(
-          { error: "Disbursement amount must be greater than zero" },
-          { status: 400 }
-        );
+      let remainingFund: number | null = null; // null = pay every selected claim in full
+      if (amountToPay !== undefined && amountToPay !== null && amountToPay !== "") {
+        try {
+          remainingFund = JobsService.assertPayNowAmount(Number(amountToPay)) ?? null;
+        } catch (err: any) {
+          return NextResponse.json({ error: err.message }, { status: 400 });
+        }
+        if (remainingFund !== null && remainingFund > totalSelected + 0.005) {
+          return NextResponse.json(
+            {
+              error: `Pay-now amount PKR ${remainingFund.toLocaleString()} exceeds the selected claims' remaining total PKR ${Math.round(totalSelected * 100) / 100}.`,
+            },
+            { status: 400 }
+          );
+        }
       }
 
       const results: Array<{
@@ -927,8 +1059,11 @@ export async function POST(req: NextRequest) {
         message: `Bulk expense clearance by ${actorName}: ${cleared.length} claim(s) paid.`,
       });
 
+      // success means at least one claim was paid (expenses M5): an
+      // all-failed batch used to report success:true and the UI
+      // announced "Paid PKR 0 — voucher posted".
       return NextResponse.json({
-        success: true,
+        success: cleared.length > 0,
         results,
         clearedCount: cleared.length,
         failedCount: results.length - cleared.length,
@@ -957,7 +1092,10 @@ export async function POST(req: NextRequest) {
         );
       }
       const journal = await prisma.journalEntry.findUnique({ where: { id: journalEntryId } });
-      if (!journal || journal.refType !== "expense_reimbursement") {
+      if (
+        !journal ||
+        !["expense_reimbursement", "tech_expense_settlement"].includes(journal.refType || "")
+      ) {
         return NextResponse.json({ error: "Expense voucher not found" }, { status: 404 });
       }
       if (journal.status !== "posted" || !journal.requiresApproval || journal.approvedBy) {
@@ -976,10 +1114,23 @@ export async function POST(req: NextRequest) {
 
       if (action === "approve_voucher") {
         await prisma.$transaction(async (tx) => {
-          await tx.journalEntry.update({
-            where: { id: journalEntryId },
+          // Conditional claim (expenses H4b): state was checked
+          // outside the transaction and then updated unconditionally,
+          // so concurrent approve + send-back could both succeed.
+          const claimed = await tx.journalEntry.updateMany({
+            where: {
+              id: journalEntryId,
+              status: "posted",
+              requiresApproval: true,
+              approvedBy: null,
+            },
             data: { approvedBy: actorName, approvedAt: new Date() },
           });
+          if (claimed.count !== 1) {
+            throw new Error(
+              "This voucher is no longer awaiting auditor confirmation. Refresh and retry."
+            );
+          }
           await tx.financialAuditLog.create({
             data: {
               entity: "JournalEntry",
@@ -1001,6 +1152,24 @@ export async function POST(req: NextRequest) {
           : "Sent back by auditor for correction";
       await prisma.$transaction(
         async (tx) => {
+          // Claim the voucher before reversing (H4b): a concurrent
+          // approve/send-back that already moved it makes this fail
+          // instead of double-reversing or wiping a concurrent
+          // instalment's paidAmount from a stale read.
+          const claimed = await tx.journalEntry.updateMany({
+            where: {
+              id: journalEntryId,
+              status: "posted",
+              requiresApproval: true,
+              approvedBy: null,
+            },
+            data: { approvedBy: actorName, approvedAt: new Date() },
+          });
+          if (claimed.count !== 1) {
+            throw new Error(
+              "This voucher is no longer awaiting auditor confirmation. Refresh and retry."
+            );
+          }
           await AccountsPostingService.reverseEntry({
             journalEntryId,
             reversedBy: actorName,
@@ -1017,14 +1186,19 @@ export async function POST(req: NextRequest) {
               0,
               Math.round(((claim.paidAmount || 0) - payment.amount) * 100) / 100
             );
-            await tx.jobExpenseClaim.update({
-              where: { id: claim.id },
+            const reverted = await tx.jobExpenseClaim.updateMany({
+              where: { id: claim.id, paidAmount: claim.paidAmount },
               data: {
                 paidAmount: newPaid,
                 status: newPaid <= 0 ? "pending" : "partially_paid",
                 paidAt: newPaid <= 0 ? null : undefined,
               },
             });
+            if (reverted.count !== 1) {
+              throw new Error(
+                "A claim on this voucher changed while it was being sent back. Refresh and retry."
+              );
+            }
             // Accrued claims carry an expense_paid mirror row in the
             // technician ledger (PayrollService nets owed − paid): offset
             // it so the send-back leaves the mirror balanced.

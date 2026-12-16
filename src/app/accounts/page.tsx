@@ -156,7 +156,9 @@ export default function AccountsPage() {
   // Tabs whose API views require accounts.financial_reports (party ledgers,
   // statements, bank rec, sub-ledger): rendering them for a cashier only
   // produced a silent empty screen (403 swallowed).
-  const FINANCIAL_REPORT_TABS = ["ledgers", "reports", "bankrec", "subledgers"];
+  // Deep-audit 2026-12-16 accounts D2: journal/cashbook are financial
+  // reports too (full GL), and chart needs chart or financial access.
+  const FINANCIAL_REPORT_TABS = ["ledgers", "reports", "bankrec", "subledgers", "cashbook", "journal"];
   // Owner rule: POS Register, Bank Reconciliation and Fixed Assets
   // are hidden entirely for the accountant role. No permission key separates
   // accountant from admin/manager for these tabs (accountant holds accounts.pos,
@@ -181,7 +183,8 @@ export default function AccountsPage() {
   const activeTabHiddenForAccountant =
     activeRole === "accountant" && ACCOUNTANT_HIDDEN_TABS.includes(activeTab);
   const activeTabNoAccess =
-    FINANCIAL_REPORT_TABS.includes(activeTab) && !canFinancialReports;
+    (FINANCIAL_REPORT_TABS.includes(activeTab) && !canFinancialReports) ||
+    (activeTab === "chart" && !canManageChart && !canFinancialReports);
 
   // Sync tab with URL query parameter (?tab=...)
   useEffect(() => {
@@ -519,7 +522,7 @@ export default function AccountsPage() {
         if (data.flat) setCoaFlat(data.flat);
         if (data.tree) setCoaTree(data.tree);
       })
-      .catch((e: any) => setTabLoadError(e.message || "Failed to load the chart of accounts"));
+      .catch((e: any) => { if (canManageChart || canFinancialReports) setTabLoadError(e.message || "Failed to load the chart of accounts"); });
   }, []);
 
   // ---- Chart-derived picker lists (the pickers follow the live COA, never frozen lists) ----
@@ -2159,7 +2162,7 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* TAB 5.5: CASHBOOK (CASH & BANK BOOK) */}
       {/* ========================================================================= */}
-      {activeTab === "cashbook" && (
+      {activeTab === "cashbook" && canFinancialReports && (
         <div className="space-y-6 animate-in fade-in">
           {/* Cashbook Header & Controls */}
           <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-5 space-y-4">
@@ -2416,7 +2419,7 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* TAB 6: CHART OF ACCOUNTS (COA) — LEVEL 1 TO LEVEL 4 (TREE & TABULAR)      */}
       {/* ========================================================================= */}
-      {activeTab === "chart" && (
+      {activeTab === "chart" && (canManageChart || canFinancialReports) && (
         <div className="space-y-4 animate-in fade-in">
           {/* Header & View Mode Switcher */}
           <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-5 space-y-4">
@@ -3016,7 +3019,7 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* TAB 7: GENERAL JOURNAL & MANUAL BALANCED POSTINGS */}
       {/* ========================================================================= */}
-      {activeTab === "journal" && (
+      {activeTab === "journal" && canFinancialReports && (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div>

@@ -9,6 +9,9 @@ import {
 import { UnifiedAttendanceService } from "@/lib/services/UnifiedAttendanceService";
 import {
   FOOD_EXPENSE_PER_DAY_KEY,
+  FOOD_MAX_PER_DAY_KEY,
+  PETROL_MAX_AMOUNT_PER_DAY_KEY,
+  PETROL_MAX_KM_PER_DAY_KEY,
   PETROL_RATE_PER_KM_KEY,
   TECH_COMMISSION_RATES_KEY,
 } from "@/lib/sharedSettings";
@@ -91,7 +94,22 @@ export const COMMISSION_CATEGORY = "Commission";
 export interface AutoExpenseSettings {
   foodPerDay: number;
   petrolPerKm: number;
+  /** Sanity caps (M8); Settings → Auto Expenses overrides the defaults. */
+  petrolMaxKmPerDay: number;
+  petrolMaxAmountPerDay: number;
+  foodMaxPerDay: number;
 }
+
+/**
+ * Built-in auto-expense caps, applied when the client has not set its
+ * own in Settings → Auto Expenses (deep audit 2026-12-16, expenses
+ * M8). Deliberately generous for city HVAC work — they exist to stop a
+ * fat-fingered meter reading (100,000 km in a day created a
+ * PKR 890,000 claim), not to constrain a real day's riding.
+ */
+export const DEFAULT_PETROL_MAX_KM_PER_DAY = 500;
+export const DEFAULT_PETROL_MAX_AMOUNT_PER_DAY = 10_000;
+export const DEFAULT_FOOD_MAX_PER_DAY = 5_000;
 
 function parseAmount(value: unknown): number {
   const n =
@@ -105,24 +123,60 @@ function parseAmount(value: unknown): number {
  * the client sets petrol_rate_per_km in Settings → Auto Expenses) or the
  * distance is missing/non-positive. Exported for the logic tests.
  */
-export function computePetrolAmount(km: number | null | undefined, petrolPerKm: number): number {
+export function computePetrolAmount(
+  km: number | null | undefined,
+  petrolPerKm: number,
+  caps?: { maxKmPerDay?: number; maxAmountPerDay?: number }
+): number {
   if (km == null || !Number.isFinite(km) || km <= 0) return 0;
   if (!Number.isFinite(petrolPerKm) || petrolPerKm <= 0) return 0;
-  return Math.round(km * petrolPerKm * 100) / 100;
+  const maxKm =
+    caps?.maxKmPerDay && caps.maxKmPerDay > 0
+      ? caps.maxKmPerDay
+      : DEFAULT_PETROL_MAX_KM_PER_DAY;
+  const maxAmount =
+    caps?.maxAmountPerDay && caps.maxAmountPerDay > 0
+      ? caps.maxAmountPerDay
+      : DEFAULT_PETROL_MAX_AMOUNT_PER_DAY;
+  const cappedKm = Math.min(km, maxKm);
+  return Math.min(Math.round(cappedKm * petrolPerKm * 100) / 100, maxAmount);
 }
 
 export async function getAutoExpenseSettings(): Promise<AutoExpenseSettings> {
   try {
     const rows = await prisma.appSetting.findMany({
-      where: { key: { in: [FOOD_EXPENSE_PER_DAY_KEY, PETROL_RATE_PER_KM_KEY] } },
+      where: {
+        key: {
+          in: [
+            FOOD_EXPENSE_PER_DAY_KEY,
+            PETROL_RATE_PER_KM_KEY,
+            PETROL_MAX_KM_PER_DAY_KEY,
+            PETROL_MAX_AMOUNT_PER_DAY_KEY,
+            FOOD_MAX_PER_DAY_KEY,
+          ],
+        },
+      },
     });
     const byKey = new Map(rows.map((r) => [r.key, r.value]));
     return {
       foodPerDay: parseAmount(byKey.get(FOOD_EXPENSE_PER_DAY_KEY)),
       petrolPerKm: parseAmount(byKey.get(PETROL_RATE_PER_KM_KEY)),
+      petrolMaxKmPerDay:
+        parseAmount(byKey.get(PETROL_MAX_KM_PER_DAY_KEY)) || DEFAULT_PETROL_MAX_KM_PER_DAY,
+      petrolMaxAmountPerDay:
+        parseAmount(byKey.get(PETROL_MAX_AMOUNT_PER_DAY_KEY)) ||
+        DEFAULT_PETROL_MAX_AMOUNT_PER_DAY,
+      foodMaxPerDay: parseAmount(byKey.get(FOOD_MAX_PER_DAY_KEY)) || DEFAULT_FOOD_MAX_PER_DAY,
     };
   } catch {
-    return { foodPerDay: 0, petrolPerKm: 0 }; // settings table not migrated yet
+    // settings table not migrated yet
+    return {
+      foodPerDay: 0,
+      petrolPerKm: 0,
+      petrolMaxKmPerDay: DEFAULT_PETROL_MAX_KM_PER_DAY,
+      petrolMaxAmountPerDay: DEFAULT_PETROL_MAX_AMOUNT_PER_DAY,
+      foodMaxPerDay: DEFAULT_FOOD_MAX_PER_DAY,
+    };
   }
 }
 
@@ -220,12 +274,6 @@ async function reconcileAutoClaims(opts: {
   source: string;
   sourceKey: string;
 }): Promise<{ created: number; updated: number; removed: number; locked: boolean }> {
-  const existing = await prisma.jobExpenseClaim.findMany({
-    where: { sourceKey: opts.sourceKey },
-  });
-  const locked = existing.some((c) => c.status !== "pending" || c.accruedAt != null);
-  if (locked) return { created: 0, updated: 0, removed: 0, locked: true };
-
   const amountCents = Math.round(opts.amount * 100);
   // Client rule 2026-12-12: only completed/closed jobs come for
   // clearance, so a DAILY auto expense (food/petrol) must never be
@@ -234,80 +282,137 @@ async function reconcileAutoClaims(opts: {
   // across the day's completed jobs only; with none, the claim stays
   // unallocated (jobId NULL) and clearable the same day. (Manual claims
   // keep the mobile allocation rule — a manual job claim waiting for
-  // job completion is exactly what the client asked for.)
+  // job completion is exactly what the client asked for.) The split
+  // itself is planAutoAllocation: the day amount is DIVIDED across the
+  // jobs (extra cents to the earliest), never repeated in full per job
+  // (data-integrity D2 — petrol rows in prod repeated the full amount;
+  // the pending-date repair sweep in syncAutoExpensesForTodayAndYesterday
+  // re-runs this reconcile for older pending petrol keys so those rows
+  // are re-split before they can be cleared).
   const jobs =
     amountCents > 0
       ? (await eligibleJobsForDay(opts.technicianId, opts.dateStr)).filter((j) =>
           isJobClearanceEligible(j)
         )
       : [];
-
   const plan = planAutoAllocation(amountCents, jobs.map((j) => j.id));
-  if (plan.length === 0) {
-    if (existing.length > 0) {
-      await prisma.jobExpenseClaim.deleteMany({
-        where: { sourceKey: opts.sourceKey, status: "pending", accruedAt: null },
+
+  // Race safety (deep audit 2026-12-16, expenses H3): the old shape
+  // read existing rows, checked the paid lock, then issued
+  // unconditional delete/update by id — a clearance landing between
+  // the read and the batch deleted a PAID claim (payment rows
+  // cascade-deleted, GL orphaned) or rewrote its amount, and merely
+  // opening the clearance queue triggered the sync. Now the whole
+  // reconcile runs in one transaction under a per-sourceKey advisory
+  // lock, re-reads the rows inside it, and every write is conditional
+  // on the row still being pending + unaccrued (voided rows are
+  // resurrected conditionally — see below). A row that changed under
+  // us aborts the transaction; the next sync sees the paid lock and
+  // leaves the key alone.
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRawUnsafe(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        `auto_expense:${opts.sourceKey}`
+      );
+      const existing = await tx.jobExpenseClaim.findMany({
+        where: { sourceKey: opts.sourceKey },
       });
-    }
-    return { created: 0, updated: 0, removed: existing.length, locked: false };
-  }
+      // Locked = money moved (paid / partially paid / accrued). A
+      // VOIDED row is not locked (expenses M3): voiding an auto claim
+      // used to block manual filing and recreation forever. Voided
+      // rows are reusable slots — the (sourceKey, jobId) unique
+      // constraint means resurrecting the row is the only way back.
+      const locked = existing.some(
+        (c) => c.status === "paid" || c.status === "partially_paid" || c.accruedAt != null
+      );
+      if (locked) return { created: 0, updated: 0, removed: 0, locked: true };
 
-  // The wanted allocation: jobId → amount. The NULL key is the
-  // unallocated claim used when the day has no clearance-eligible job.
-  const wanted = new Map<string | null, number>(plan.map((p) => [p.jobId, p.amount]));
-  const allocationGroupId = existing[0]?.allocationGroupId || crypto.randomUUID();
+      if (plan.length === 0) {
+        const removed = await tx.jobExpenseClaim.deleteMany({
+          where: { sourceKey: opts.sourceKey, status: "pending", accruedAt: null },
+        });
+        return { created: 0, updated: 0, removed: removed.count, locked: false };
+      }
 
-  let created = 0;
-  let updated = 0;
-  let removed = 0;
-  const ops: any[] = [];
-  for (const claim of existing) {
-    const target = wanted.get(claim.jobId);
-    if (target === undefined || claim.technicianId !== opts.technicianId) {
-      ops.push(prisma.jobExpenseClaim.delete({ where: { id: claim.id } }));
-      removed++;
-    } else if (
-      Math.abs(claim.amount - target) > 1e-9 ||
-      claim.category !== opts.category ||
-      claim.note !== opts.note ||
-      claim.expenseDate !== opts.dateStr
-    ) {
-      ops.push(
-        prisma.jobExpenseClaim.update({
-          where: { id: claim.id },
+      // The wanted allocation: jobId → amount. The NULL key is the
+      // unallocated claim used when the day has no clearance-eligible job.
+      const wanted = new Map<string | null, number>(plan.map((p) => [p.jobId, p.amount]));
+      const allocationGroupId = existing[0]?.allocationGroupId || crypto.randomUUID();
+
+      let created = 0;
+      let updated = 0;
+      let removed = 0;
+      for (const claim of existing) {
+        const target = wanted.get(claim.jobId);
+        if (target === undefined || claim.technicianId !== opts.technicianId) {
+          if (claim.status === "pending") {
+            const del = await tx.jobExpenseClaim.deleteMany({
+              where: { id: claim.id, status: "pending", accruedAt: null },
+            });
+            if (del.count !== 1) {
+              throw new Error(
+                "Auto expense claim changed while it was being reconciled. It will be re-checked on the next sync."
+              );
+            }
+            removed++;
+          }
+          // Voided rows for jobs no longer in the plan stay voided —
+          // they are the audit trail of the void.
+        } else {
+          const needsWrite =
+            claim.status === "voided" ||
+            Math.abs(claim.amount - target) > 1e-9 ||
+            claim.category !== opts.category ||
+            claim.note !== opts.note ||
+            claim.expenseDate !== opts.dateStr;
+          if (needsWrite) {
+            const upd = await tx.jobExpenseClaim.updateMany({
+              where: { id: claim.id, status: claim.status, accruedAt: null },
+              data: {
+                amount: target,
+                category: opts.category,
+                note: opts.note,
+                expenseDate: opts.dateStr,
+                status: "pending",
+                paidAmount: 0,
+                paidAt: null,
+                voidedBy: null,
+                voidedAt: null,
+                voidReason: null,
+              },
+            });
+            if (upd.count !== 1) {
+              throw new Error(
+                "Auto expense claim changed while it was being reconciled. It will be re-checked on the next sync."
+              );
+            }
+            updated++;
+          }
+        }
+        wanted.delete(claim.jobId);
+      }
+      for (const [jobId, amount] of wanted) {
+        await tx.jobExpenseClaim.create({
           data: {
-            amount: target,
+            jobId,
+            technicianId: opts.technicianId,
+            amount,
             category: opts.category,
             note: opts.note,
+            allocationGroupId,
+            status: "pending",
+            source: opts.source,
+            sourceKey: opts.sourceKey,
             expenseDate: opts.dateStr,
           },
-        })
-      );
-      updated++;
-    }
-    wanted.delete(claim.jobId);
-  }
-  for (const [jobId, amount] of wanted) {
-    ops.push(
-      prisma.jobExpenseClaim.create({
-        data: {
-          jobId,
-          technicianId: opts.technicianId,
-          amount,
-          category: opts.category,
-          note: opts.note,
-          allocationGroupId,
-          status: "pending",
-          source: opts.source,
-          sourceKey: opts.sourceKey,
-          expenseDate: opts.dateStr,
-        },
-      })
-    );
-    created++;
-  }
-  if (ops.length > 0) await prisma.$transaction(ops);
-  return { created, updated, removed, locked: false };
+        });
+        created++;
+      }
+      return { created, updated, removed, locked: false };
+    },
+    { maxWait: 10000, timeout: 30000 }
+  );
 }
 
 /** Remove every pending claim of one auto expense key (paid rows stay). */
@@ -368,9 +473,13 @@ async function autoClaimsForTechDayCategory(
   });
 }
 
-/** Locked = money already moved: paid out, or accrued at hisaab. */
+/**
+ * Locked = money already moved: paid / partially paid, or accrued at
+ * hisaab. A voided claim moved no money and must not lock manual
+ * replacement or recreation (expenses M3).
+ */
 function isLockedClaim(c: { status: string; accruedAt: Date | null }) {
-  return c.status !== "pending" || c.accruedAt != null;
+  return c.status === "paid" || c.status === "partially_paid" || c.accruedAt != null;
 }
 
 /** The client-editable Tech Commission List rates (seeded defaults fill gaps). */
@@ -399,64 +508,90 @@ async function reconcileCommissionClaim(opts: {
   note: string;
 }): Promise<{ created: number; updated: number; removed: number; locked: boolean }> {
   const sourceKey = `commission:${opts.jobId}`;
-  const existing = await prisma.jobExpenseClaim.findMany({ where: { sourceKey } });
-  const locked = existing.some((c) => c.status !== "pending" || c.accruedAt != null);
-  if (locked) return { created: 0, updated: 0, removed: 0, locked: true };
-
   const amount = Math.round(opts.amount * 100) / 100;
-  if (!(amount > 0)) {
-    if (existing.length > 0) {
-      await prisma.jobExpenseClaim.deleteMany({
-        where: { sourceKey, status: "pending", accruedAt: null },
-      });
-    }
-    return { created: 0, updated: 0, removed: existing.length, locked: false };
-  }
+  // Same race shape as reconcileAutoClaims (H3): advisory lock,
+  // in-transaction re-read, conditional writes only.
+  return prisma.$transaction(
+    async (tx) => {
+      await tx.$executeRawUnsafe(
+        "SELECT pg_advisory_xact_lock(hashtext($1))",
+        `auto_expense:${sourceKey}`
+      );
+      const existing = await tx.jobExpenseClaim.findMany({ where: { sourceKey } });
+      const locked = existing.some(
+        (c) => c.status === "paid" || c.status === "partially_paid" || c.accruedAt != null
+      );
+      if (locked) return { created: 0, updated: 0, removed: 0, locked: true };
 
-  const current = existing[0];
-  if (!current) {
-    await prisma.jobExpenseClaim.create({
-      data: {
-        jobId: opts.jobId,
-        technicianId: opts.technicianId,
-        amount,
-        category: COMMISSION_CATEGORY,
-        note: opts.note,
-        allocationGroupId: crypto.randomUUID(),
-        status: "pending",
-        source: AUTO_COMMISSION_SOURCE,
-        sourceKey,
-      },
-    });
-    return { created: 1, updated: 0, removed: 0, locked: false };
-  }
-  let updated = 0;
-  if (
-    Math.abs(current.amount - amount) > 1e-9 ||
-    current.category !== COMMISSION_CATEGORY ||
-    current.note !== opts.note ||
-    current.technicianId !== opts.technicianId
-  ) {
-    await prisma.jobExpenseClaim.update({
-      where: { id: current.id },
-      data: {
-        amount,
-        category: COMMISSION_CATEGORY,
-        note: opts.note,
-        technicianId: opts.technicianId,
-      },
-    });
-    updated = 1;
-  }
-  // Defensive: the unique (sourceKey, jobId) constraint means there can be
-  // only one row; drop any extras a pre-constraint build might have left.
-  const extras = existing.slice(1);
-  if (extras.length > 0) {
-    await prisma.jobExpenseClaim.deleteMany({
-      where: { id: { in: extras.map((c) => c.id) }, status: "pending", accruedAt: null },
-    });
-  }
-  return { created: 0, updated, removed: extras.length, locked: false };
+      if (!(amount > 0)) {
+        const removed = await tx.jobExpenseClaim.deleteMany({
+          where: { sourceKey, status: "pending", accruedAt: null },
+        });
+        return { created: 0, updated: 0, removed: removed.count, locked: false };
+      }
+
+      const current = existing[0];
+      if (!current) {
+        await tx.jobExpenseClaim.create({
+          data: {
+            jobId: opts.jobId,
+            technicianId: opts.technicianId,
+            amount,
+            category: COMMISSION_CATEGORY,
+            note: opts.note,
+            allocationGroupId: crypto.randomUUID(),
+            status: "pending",
+            source: AUTO_COMMISSION_SOURCE,
+            sourceKey,
+          },
+        });
+        return { created: 1, updated: 0, removed: 0, locked: false };
+      }
+      let updated = 0;
+      if (
+        current.status === "voided" ||
+        Math.abs(current.amount - amount) > 1e-9 ||
+        current.category !== COMMISSION_CATEGORY ||
+        current.note !== opts.note ||
+        current.technicianId !== opts.technicianId
+      ) {
+        const upd = await tx.jobExpenseClaim.updateMany({
+          where: { id: current.id, status: current.status, accruedAt: null },
+          data: {
+            amount,
+            category: COMMISSION_CATEGORY,
+            note: opts.note,
+            technicianId: opts.technicianId,
+            status: "pending",
+            paidAmount: 0,
+            paidAt: null,
+            voidedBy: null,
+            voidedAt: null,
+            voidReason: null,
+          },
+        });
+        if (upd.count !== 1) {
+          throw new Error(
+            "Commission claim changed while it was being reconciled. It will be re-checked on the next sync."
+          );
+        }
+        updated = 1;
+      }
+      // Defensive: the unique (sourceKey, jobId) constraint means there
+      // can be only one row; drop any pending extras a pre-constraint
+      // build might have left.
+      const extras = existing.slice(1);
+      let removed = 0;
+      if (extras.length > 0) {
+        const del = await tx.jobExpenseClaim.deleteMany({
+          where: { id: { in: extras.map((c) => c.id) }, status: "pending", accruedAt: null },
+        });
+        removed = del.count;
+      }
+      return { created: 0, updated, removed, locked: false };
+    },
+    { maxWait: 10000, timeout: 30000 }
+  );
 }
 
 /**
@@ -469,8 +604,12 @@ async function reconcileFoodForEmployee(
   employeeId: string,
   dateStr: string,
   foodPerDay: number,
-  present: boolean
+  present: boolean,
+  foodMaxPerDay: number = DEFAULT_FOOD_MAX_PER_DAY
 ) {
+  // Sanity cap (M8): a mis-set food rate cannot create an unbounded
+  // daily claim for every present employee.
+  foodPerDay = Math.min(foodPerDay, foodMaxPerDay > 0 ? foodMaxPerDay : DEFAULT_FOOD_MAX_PER_DAY);
   const sourceKey = `food:${employeeId}:${dateStr}`;
   if (!present || foodPerDay <= 0) {
     await reconcileAutoClaims({
@@ -508,7 +647,7 @@ export const AutoExpenseService = {
   async syncFoodForDay(dateStr: string) {
     const bounds = dayBounds(dateStr);
     if (!bounds) return;
-    const { foodPerDay } = await getAutoExpenseSettings();
+    const { foodPerDay, foodMaxPerDay } = await getAutoExpenseSettings();
 
     const days = await UnifiedAttendanceService.getUnifiedDays({
       start: bounds.start,
@@ -530,13 +669,13 @@ export const AutoExpenseService = {
       if (!sourceKey) continue;
       const employeeId = sourceKey.slice("food:".length, -1 * (dateStr.length + 1));
       if (!presentIds.has(employeeId) || foodPerDay <= 0) {
-        await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, false);
+        await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, false, foodMaxPerDay);
       }
     }
 
     if (foodPerDay <= 0) return;
     for (const employeeId of presentIds) {
-      await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, true);
+      await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, true, foodMaxPerDay);
     }
   },
 
@@ -549,7 +688,7 @@ export const AutoExpenseService = {
   async syncFoodForEmployeeDay(employeeId: string, dateStr: string) {
     const bounds = dayBounds(dateStr);
     if (!bounds || !employeeId) return;
-    const { foodPerDay } = await getAutoExpenseSettings();
+    const { foodPerDay, foodMaxPerDay } = await getAutoExpenseSettings();
     const days = await UnifiedAttendanceService.getUnifiedDays({
       start: bounds.start,
       end: bounds.end,
@@ -557,7 +696,7 @@ export const AutoExpenseService = {
     const present = days.some(
       (d) => d.employeeId === employeeId && d.date === dateStr && d.firstCheckIn != null
     );
-    await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, present);
+    await reconcileFoodForEmployee(employeeId, dateStr, foodPerDay, present, foodMaxPerDay);
   },
 
   /** Petrol for every bike one employee rode (or has claims on) that day. */
@@ -668,7 +807,8 @@ export const AutoExpenseService = {
 
   /** Petrol for one bike+day, reconciled from its current readings. */
   async syncPetrolForBikeDay(bikeRegNo: string, dateStr: string) {
-    const { petrolPerKm } = await getAutoExpenseSettings();
+    const { petrolPerKm, petrolMaxKmPerDay, petrolMaxAmountPerDay } =
+      await getAutoExpenseSettings();
     const sourceKey = `petrol:${bikeRegNo}:${dateStr}`;
     const day = await AutoExpenseService.bikeDayReadings(bikeRegNo, dateStr);
     // Manual replacement: a manual Fuel claim by this rider for this
@@ -706,13 +846,20 @@ export const AutoExpenseService = {
       }
       return;
     }
-    const amount = computePetrolAmount(day.km, petrolPerKm);
+    const amount = computePetrolAmount(day.km, petrolPerKm, {
+      maxKmPerDay: petrolMaxKmPerDay,
+      maxAmountPerDay: petrolMaxAmountPerDay,
+    });
+    const capped =
+      day.km > petrolMaxKmPerDay || amount >= petrolMaxAmountPerDay
+        ? ` (capped at ${petrolMaxKmPerDay} km / PKR ${petrolMaxAmountPerDay.toLocaleString()} per day — check the meter reading)`
+        : "";
     await reconcileAutoClaims({
       technicianId: day.riderId,
       dateStr,
       amount,
       category: "Fuel",
-      note: `Auto petrol — ${bikeRegNo} on ${dateStr}: ${day.km} km × Rs ${petrolPerKm}/km`,
+      note: `Auto petrol — ${bikeRegNo} on ${dateStr}: ${day.km} km × Rs ${petrolPerKm}/km${capped}`,
       source: AUTO_PETROL_SOURCE,
       sourceKey,
     });
@@ -889,12 +1036,45 @@ export const AutoExpenseService = {
     }
   },
 
-  /** Convenience: sync today (PKT) — used by the expense clearance queue. */
+  /**
+   * Convenience: sync today + yesterday (PKT) — used by the expense
+   * clearance queue — plus a bounded repair sweep for older PENDING
+   * petrol keys (data-integrity D2): rows created before the split
+   * allocation (or by a stale concurrent reconcile) repeat the full
+   * day amount on every job, and the today/yesterday sync never
+   * revisits them, so they would clear at the duplicated total.
+   * Re-running each pending bike+day reconcile re-splits the amount
+   * across the day's completed jobs exactly like food. Bounded to
+   * the last 45 days and 100 keys; paid/accrued keys stay locked.
+   */
   async syncAutoExpensesForTodayAndYesterday() {
     const now = new Date();
-    await AutoExpenseService.syncAutoExpensesForDay(pktDateString(now));
-    await AutoExpenseService.syncAutoExpensesForDay(
-      pktDateString(new Date(now.getTime() - 24 * 60 * 60 * 1000))
-    );
+    const today = pktDateString(now);
+    const yesterday = pktDateString(new Date(now.getTime() - 24 * 60 * 60 * 1000));
+    await AutoExpenseService.syncAutoExpensesForDay(today);
+    await AutoExpenseService.syncAutoExpensesForDay(yesterday);
+    try {
+      const cutoff = pktDateString(new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000));
+      const pendingKeys = await prisma.jobExpenseClaim.findMany({
+        where: {
+          source: AUTO_PETROL_SOURCE,
+          status: "pending",
+          accruedAt: null,
+          expenseDate: { gte: cutoff, lt: yesterday },
+        },
+        select: { sourceKey: true, expenseDate: true },
+        distinct: ["sourceKey"],
+        take: 100,
+      });
+      for (const { sourceKey, expenseDate } of pendingKeys) {
+        if (!sourceKey || !expenseDate) continue;
+        const bikeRegNo = sourceKey.slice("petrol:".length, -1 * (expenseDate.length + 1));
+        if (bikeRegNo) {
+          await AutoExpenseService.syncPetrolForBikeDay(bikeRegNo, expenseDate);
+        }
+      }
+    } catch (err) {
+      console.error("AutoExpense petrol repair sweep failed:", err);
+    }
   },
 };

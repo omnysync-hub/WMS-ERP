@@ -16,14 +16,26 @@ import { useRouter } from "next/navigation";
 import { posSectionBySlug, posSlugForTab } from "@/components/pos/posSections";
 import DateField from "@/components/ui/DateField";
 import SearchableSelect from "@/components/ui/SearchableSelect";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
 
 const money = (n: any) => `PKR ${Number(n || 0).toLocaleString("en-PK", { maximumFractionDigits: 2 })}`;
-const dmy = (d: any) => (d ? new Date(d).toLocaleDateString("en-GB") : "—");
+const dmy = (d: any) => (d ? new Date(d).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" }) : "—");
 const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 
+const IDEMPOTENT_ACTIONS = new Set(["create_sale", "create_booking", "create_quotation", "record_recovery", "create_delivery", "create_return", "receive_return", "cancel_booking", "open_register", "close_register", "deposit_cash", "cash_drop", "card_settlement", "installation_extra", "register_serials"]);
 async function api(action: string, body?: any) {
+  // Idempotency-Key derived from action+payload: a double-click or retry of
+  // the SAME submission replays the stored result instead of duplicating
+  // the document; a changed payload is a new submission.
+  let idemKey = "";
+  if (body && IDEMPOTENT_ACTIONS.has(action)) {
+    const text = JSON.stringify(body);
+    let h = 5381;
+    for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) >>> 0;
+    idemKey = `${action}-${h.toString(36)}-${text.length}`;
+  }
   const res = body
-    ? await fetch("/api/pos/flow", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...body }) })
+    ? await fetch("/api/pos/flow", { method: "POST", headers: { "Content-Type": "application/json", ...(idemKey ? { "Idempotency-Key": idemKey } : {}) }, body: JSON.stringify({ action, ...body }) })
     : await fetch(`/api/pos/flow?action=${action}`);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
@@ -130,6 +142,31 @@ function Badge({ v }: any) {
     : /pending|reserved|partial|sold/.test(String(v)) ? "bg-amber-100 text-amber-800"
     : /rejected|cancelled|void|damaged|expired/.test(String(v)) ? "bg-red-100 text-red-800" : "bg-slate-100 text-slate-700";
   return <span className={`inline-block rounded-full px-2 py-0.5 text-xs font-semibold ${tone}`}>{String(v || "—")}</span>;
+}
+
+/** Themed money-entry modal replacing native prompt() (audit D-10). */
+function MoneyModal({ title, children, confirmLabel, busy, error, onConfirm, onCancel }: any) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) onCancel();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy, onCancel]);
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={title}
+      onClick={() => { if (!busy) onCancel(); }}>
+      <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <h3 className="text-sm font-bold text-slate-900">{title}</h3>
+        <div className="mt-4 space-y-3">{children}</div>
+        {error && <p className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800" role="alert">{error}</p>}
+        <div className="mt-5 flex justify-end gap-2">
+          <button className={btn2Cls} disabled={busy} onClick={onCancel}>Cancel</button>
+          <button className={btnCls} disabled={busy} onClick={onConfirm}>{busy ? "Posting…" : confirmLabel}</button>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function Pager({ page, setPage, total, pageSize }: any) {
@@ -323,17 +360,36 @@ function QuotationTab({ products, productOptions, customerOptions, customers, se
 
 function BookingsTab({ bookings, flash, fail, reload }: any) {
   const [advance, setAdvance] = useState<Record<string, any>>({});
+  const [cancelTarget, setCancelTarget] = useState<any>(null);
+  const [cancelling, setCancelling] = useState(false);
   return (
     <Card title="Bookings & reserved stock (advance adjusted on invoice)">
+      <ConfirmDialog
+        open={!!cancelTarget}
+        danger
+        busy={cancelling}
+        title={cancelTarget ? `Cancel booking ${cancelTarget.bookingNumber}?` : ""}
+        message="Reserved units are released. Any advance refunds by the original payment method (Manager approval if an advance was paid)."
+        confirmLabel="Cancel booking"
+        cancelLabel="Keep booking"
+        onCancel={() => setCancelTarget(null)}
+        onConfirm={async () => {
+          if (!cancelTarget) return;
+          setCancelling(true);
+          try {
+            await api("cancel_booking", { bookingId: cancelTarget.id });
+            flash(`Booking ${cancelTarget.bookingNumber} cancelled, reserved units released`);
+            setCancelTarget(null);
+            reload();
+          } catch (e) { fail(e); } finally { setCancelling(false); }
+        }}
+      />
       <p className="mb-3 text-sm text-slate-600">Create a booking from the Sale tab (booking mode) or convert an approved quotation there. Reserved units cannot be sold to another customer.</p>
       <Table head={["Booking", "Customer", "Salesman", "Total", "Advance paid", "Adjusted", "Status", "Delivery", "Items", ""]}>
         {bookings.map((b: any) => (
           <tr key={b.id}><Td className="font-semibold">{b.bookingNumber}</Td><Td>{b.customerName}</Td><Td>{b.salesmanName}</Td><Td>{money(b.totalAmount)}</Td><Td>{money(b.advancePaid)}</Td><Td>{money(b.advanceAdjusted)}</Td><Td><Badge v={b.status} /></Td><Td>{dmy(b.deliveryDate)}</Td>
             <Td>{b.items.map((i: any) => `${i.description} x${i.quantity} (reserved ${i.reservedQty}, sold ${i.soldQty})`).join("; ")}</Td>
-            <Td>{["reserved", "partially_sold"].includes(b.status) && <button className={btn2Cls} onClick={async () => {
-              if (!confirm(`Cancel booking ${b.bookingNumber}? Advance refunds by original method (Manager approval if advance paid).`)) return;
-              try { await api("cancel_booking", { bookingId: b.id }); flash(`Booking ${b.bookingNumber} cancelled, reserved units released`); reload(); } catch (e) { fail(e); }
-            }}>Cancel</button>}</Td></tr>
+            <Td>{["reserved", "partially_sold"].includes(b.status) && <button className={btn2Cls} onClick={() => setCancelTarget(b)}>Cancel</button>}</Td></tr>
         ))}
         {!bookings.length && <tr><Td>No bookings yet.</Td></tr>}
       </Table>
@@ -440,7 +496,7 @@ function SaleTab({ products, productOptions, customerOptions, customers, setting
             <input className="w-72 rounded-lg border border-slate-300 px-2 py-1" placeholder="Approved approval ID (from Approvals)" value={approvalId} onChange={(e) => setApprovalId(e.target.value)} />
             <button className={btn2Cls} onClick={async () => {
               try {
-                const d = await api("request_approval", { type: balance > 0 ? "credit" : "discount", refType: "sale_draft", refNumber: customer?.name || "Walk-in", amount: t.discount, percent: t.discountPercent, reason: `Sale draft total ${money(t.total)}, discount ${t.discountPercent}%, credit balance ${money(Math.max(0, balance))}` });
+                const d = await api("request_approval", { type: balance > 0 ? "credit" : "discount", customerId: customerId || null, refNumber: customer?.name || "Walk-in", amount: balance > 0 ? Math.max(balance, t.discount) : t.discount, percent: t.discountPercent, reason: `Sale draft total ${money(t.total)}, discount ${t.discountPercent}%, credit balance ${money(Math.max(0, balance))}` });
                 flash(`Approval requested: ${d.approval.id} — Manager approves in Approvals tab, then paste the ID here`);
                 setApprovalId(d.approval.id);
               } catch (e) { fail(e); }
@@ -548,7 +604,7 @@ function SerialsTab({ serials, productOptions, locations, flash, fail, reload }:
         <Field label="Serial pairs — one per line: indoor,outdoor">
           <textarea className={`${inputCls} mt-2 h-28 font-mono`} value={pairsText} onChange={(e) => setPairsText(e.target.value)} placeholder={"IND-1001,OUT-2001\nIND-1002,OUT-2002"} />
         </Field>
-        <label className="mt-2 flex items-center gap-2 text-sm"><input type="checkbox" checked={addToStock} onChange={(e) => setAddToStock(e.target.checked)} /> Also add to stock (opening serials not yet in stock; leave off if GRN already added stock)</label>
+        <label className="mt-2 flex items-center gap-2 text-sm"><input type="checkbox" checked={addToStock} onChange={(e) => setAddToStock(e.target.checked)} /> Also add to stock against the GRN above (only if procurement GRN did not already stock these units; GRN ID required)</label>
         <button className={`${btnCls} mt-3`} onClick={async () => {
           try {
             const pairs = pairsText.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => { const [indoorSerial, outdoorSerial] = l.split(/[,\t ]+/); return { indoorSerial, outdoorSerial }; });
@@ -577,7 +633,7 @@ function WarrantyTab({ warranties, flash, fail, reload }: any) {
   const [q, setQ] = useState("");
   const [lookup, setLookup] = useState<any>(null);
   const [claim, setClaim] = useState<any>({ warrantyId: "", partDescription: "", quantity: 1, claimedAmount: 0 });
-  const [extra, setExtra] = useState<any>({ jobId: "", description: "Extra copper pipe (per foot)", quantity: 1, unitRate: 0 });
+  const [extra, setExtra] = useState<any>({ jobId: "", saleId: "", description: "Extra copper pipe (per foot)", quantity: 1, unitRate: 0 });
   return (
     <div className="space-y-4">
       <Card title="Warranty lookup by serial (complaint desk / Feedback)">
@@ -613,12 +669,13 @@ function WarrantyTab({ warranties, flash, fail, reload }: any) {
         <Card title="Installation extras (bill to customer)">
           <div className="grid gap-3">
             <Field label="Installation job ID (from Jobs / warranty register)"><input className={inputCls} value={extra.jobId} onChange={(e) => setExtra({ ...extra, jobId: e.target.value })} /></Field>
+            <Field label="Original invoice ID (extra bills as a supplementary invoice)"><input className={inputCls} value={extra.saleId} onChange={(e) => setExtra({ ...extra, saleId: e.target.value })} /></Field>
             <Field label="Extra (pipe / holes / brazing)"><input className={inputCls} value={extra.description} onChange={(e) => setExtra({ ...extra, description: e.target.value })} /></Field>
             <div className="grid grid-cols-2 gap-3">
               <Field label="Qty / feet"><input type="number" className={inputCls} value={extra.quantity} onChange={(e) => setExtra({ ...extra, quantity: Number(e.target.value) })} /></Field>
               <Field label="Rate"><input type="number" className={inputCls} value={extra.unitRate} onChange={(e) => setExtra({ ...extra, unitRate: Number(e.target.value) })} /></Field>
             </div>
-            <button className={btnCls} onClick={async () => { try { const d = await api("installation_extra", extra); flash(`Extra billed ${money(d.billed)} incl. PRA tax — added to customer balance`); } catch (e) { fail(e); } }}>Add extra & bill</button>
+            <button className={btnCls} onClick={async () => { try { const d = await api("installation_extra", extra); flash(`Extra billed ${money(d.billed)} incl. PRA tax as supplementary invoice ${d.supplementarySaleNumber}`); } catch (e) { fail(e); } }}>Add extra & bill</button>
           </div>
         </Card>
       </div>
@@ -684,6 +741,9 @@ function ReturnsTab({ returns, sales, flash, fail, reload }: any) {
 
 function RecoveriesTab({ data, flash, fail, reload }: any) {
   const [pay, setPay] = useState<Record<string, any>>({});
+  const [settlement, setSettlement] = useState<any>(null); // {gross, charges, reference}
+  const [settlementBusy, setSettlementBusy] = useState(false);
+  const [settlementError, setSettlementError] = useState("");
   const rows = data?.rows || [];
   return (
     <div className="space-y-4">
@@ -694,7 +754,49 @@ function RecoveriesTab({ data, flash, fail, reload }: any) {
           ))}
           {!data?.bySalesman?.length && <tr><Td>No credit outstanding.</Td></tr>}
         </Table>
-        <button className={`${btn2Cls} mt-3`} onClick={async () => { try { const d = await api("card_settlement", { grossAmount: Number(prompt("Gross card amount settled by bank?") || 0), charges: Number(prompt("Card charges deducted?") || 0), reference: prompt("Settlement reference?") || "" }); flash("Card settlement posted: Bank + Card Charges / Card Clearing"); } catch (e) { fail(e); } }}>Record card settlement</button>
+        <button className={`${btn2Cls} mt-3`} onClick={() => { setSettlementError(""); setSettlement({ gross: "", charges: "", reference: "" }); }}>Record card settlement</button>
+        {settlement && (
+          <MoneyModal
+            title="Record card settlement"
+            confirmLabel="Post settlement"
+            busy={settlementBusy}
+            error={settlementError}
+            onCancel={() => setSettlement(null)}
+            onConfirm={async () => {
+              const gross = Number(settlement.gross);
+              const charges = Number(settlement.charges || 0);
+              if (!Number.isFinite(gross) || gross <= 0) return setSettlementError("Enter the gross card amount settled by the bank (above zero).");
+              if (!Number.isFinite(charges) || charges < 0) return setSettlementError("Card charges cannot be negative.");
+              if (charges > gross) return setSettlementError("Card charges cannot exceed the gross settled amount.");
+              if (!String(settlement.reference || "").trim()) return setSettlementError("Enter the bank settlement reference.");
+              setSettlementBusy(true);
+              setSettlementError("");
+              try {
+                await api("card_settlement", { grossAmount: gross, charges, reference: String(settlement.reference).trim() });
+                flash(`Card settlement posted: Bank ${money(gross - charges)} + Card Charges ${money(charges)} / Card Clearing ${money(gross)}`);
+                setSettlement(null);
+                reload();
+              } catch (e: any) { setSettlementError(e.message || String(e)); } finally { setSettlementBusy(false); }
+            }}
+          >
+            <Field label="Gross card amount settled by bank (PKR) *"><input type="number" min="0" step="any" autoFocus className={inputCls} value={settlement.gross} onChange={(e) => setSettlement({ ...settlement, gross: e.target.value })} /></Field>
+            <Field label="Card charges deducted (PKR)"><input type="number" min="0" step="any" className={inputCls} value={settlement.charges} onChange={(e) => setSettlement({ ...settlement, charges: e.target.value })} /></Field>
+            <Field label="Settlement reference *"><input className={inputCls} value={settlement.reference} onChange={(e) => setSettlement({ ...settlement, reference: e.target.value })} placeholder="Bank settlement / batch reference" /></Field>
+            {Number(settlement.gross) > 0 && <p className="text-xs text-slate-600">Net to bank: <b>{money(Math.max(0, Number(settlement.gross) - Number(settlement.charges || 0)))}</b></p>}
+          </MoneyModal>
+        )}
+      </Card>
+      <Card title="Cheques pending clearance">
+        <Table head={["Cheque", "Bank", "Date", "Customer", "Kind", "Amount", ""]}>
+          {(data?.pendingCheques || []).map((c: any) => (
+            <tr key={c.id}><Td className="font-semibold">{c.reference || "—"}</Td><Td>{c.bankName || "—"}</Td><Td>{dmy(c.chequeDate)}</Td><Td>{c.customerName || "—"}</Td><Td>{c.kind}</Td><Td>{money(c.amount)}</Td>
+              <Td className="flex gap-2">
+                <button className={btnCls} onClick={async () => { try { await api("clear_cheque", { paymentId: c.id }); flash(`Cheque ${c.reference} cleared`); reload(); } catch (e) { fail(e); } }}>Cleared</button>
+                <button className={btn2Cls} onClick={async () => { try { await api("bounce_cheque", { paymentId: c.id }); flash(`Cheque ${c.reference} bounced — amount put back on the customer balance`); reload(); } catch (e) { fail(e); } }}>Bounced</button>
+              </Td></tr>
+          ))}
+          {!(data?.pendingCheques || []).length && <tr><Td>No cheques pending clearance.</Td></tr>}
+        </Table>
       </Card>
       <Card title="Credit invoices — apply recovery payment">
         <Table head={["Invoice", "Customer", "Salesman", "Due", "Age", "Bucket", "Balance", "Recovery"]}>
@@ -705,7 +807,8 @@ function RecoveriesTab({ data, flash, fail, reload }: any) {
                 <Td><div className="flex flex-wrap items-center gap-1">
                   <SearchableSelect options={["cash", "card", "bank", "cheque"]} value={p.method} onChange={(v: string) => setPay({ ...pay, [s.id]: { ...p, method: v } })} />
                   <input type="number" className="w-28 rounded-lg border border-slate-300 px-2 py-1" value={p.amount} onChange={(e) => setPay({ ...pay, [s.id]: { ...p, amount: Number(e.target.value) } })} />
-                  <input placeholder="Ref" className="w-24 rounded-lg border border-slate-300 px-2 py-1" value={p.reference} onChange={(e) => setPay({ ...pay, [s.id]: { ...p, reference: e.target.value } })} />
+                  <input placeholder={p.method === "cheque" ? "Cheque no." : "Ref"} className="w-24 rounded-lg border border-slate-300 px-2 py-1" value={p.reference} onChange={(e) => setPay({ ...pay, [s.id]: { ...p, reference: e.target.value } })} />
+                  {p.method === "cheque" && <><input placeholder="Bank" className="w-24 rounded-lg border border-slate-300 px-2 py-1" value={p.bankName || ""} onChange={(e) => setPay({ ...pay, [s.id]: { ...p, bankName: e.target.value } })} /><DateField value={p.chequeDate || ""} onChange={(e: any) => setPay({ ...pay, [s.id]: { ...p, chequeDate: e.target.value } })} className="w-32 rounded-lg border border-slate-300 px-2 py-1" /></>}
                   <input type="number" placeholder="WHT" title="Tax deducted by customer" className="w-20 rounded-lg border border-slate-300 px-2 py-1" value={p.whtAmount} onChange={(e) => setPay({ ...pay, [s.id]: { ...p, whtAmount: Number(e.target.value) } })} />
                   <button className={btnCls} onClick={async () => { try { await api("record_recovery", { saleId: s.id, ...p }); flash(`Recovery applied to ${s.saleNumber}`); reload(); } catch (e) { fail(e); } }}>Receive</button>
                 </div></Td></tr>
@@ -725,6 +828,10 @@ function RegisterTab({ session, locations, flash, fail, reload }: any) {
   const [varianceReason, setVarianceReason] = useState("");
   const [drop, setDrop] = useState<any>({ dropType: "cash_out", amount: 0, reason: "" });
   const [zReport, setZReport] = useState<any>(null);
+  const [depositTarget, setDepositTarget] = useState<any>(null);
+  const [depositRef, setDepositRef] = useState("");
+  const [depositBusy, setDepositBusy] = useState(false);
+  const [depositError, setDepositError] = useState("");
   const [past, setPast] = useState<any[]>([]);
   useEffect(() => { api("reports").then((d) => setPast(d.sessions || [])).catch(() => null); }, [session?.id, zReport]);
   const counted = Object.entries(denoms).reduce((s, [d, c]) => s + Number(d) * (Number(c) || 0), 0);
@@ -772,12 +879,35 @@ function RegisterTab({ session, locations, flash, fail, reload }: any) {
             <tr key={s.id}><Td className="font-semibold">{s.sessionNumber}</Td><Td>{s.cashierName}</Td><Td>{dmy(s.openedAt)}</Td><Td>{dmy(s.closedAt)}</Td><Td>{money(s.expectedCash)}</Td><Td>{money(s.closingCash)}</Td><Td>{money(s.discrepancy)}</Td><Td><Badge v={s.varianceStatus} /></Td><Td><Badge v={s.depositStatus} /> {s.depositAmount ? money(s.depositAmount) : ""}</Td>
               <Td className="flex gap-2">
                 <button className={btn2Cls} onClick={() => printDoc("Z Report", `<h1>Z Report ${s.sessionNumber}</h1><p>Cashier ${s.cashierName} · ${dmy(s.openedAt)} – ${dmy(s.closedAt)}</p><table><tr><td>Float</td><td class="r">${money(s.openingFloat)}</td></tr><tr><td>Cash sales</td><td class="r">${money(s.cashSalesAmount)}</td></tr><tr><td>Card / Bank / Cheque / Credit</td><td class="r">${money(s.cardTotal)} / ${money(s.bankTotal)} / ${money(s.chequeTotal)} / ${money(s.creditTotal)}</td></tr><tr><td>Expected cash</td><td class="r">${money(s.expectedCash)}</td></tr><tr><td>Counted</td><td class="r">${money(s.closingCash)}</td></tr><tr class="tot"><td>Variance (${s.varianceStatus})</td><td class="r">${money(s.discrepancy)}</td></tr></table>`, s.id, s.sessionNumber)}>Print Z</button>
-                {s.status === "closed" && s.depositStatus !== "deposited" && <button className={btnCls} onClick={async () => { try { await api("deposit_cash", { sessionId: s.id, amount: s.closingCash, reference: prompt("Bank deposit reference?") || "" }); flash(`Deposited ${money(s.closingCash)} against ${s.sessionNumber}`); reload(); } catch (e) { fail(e); } }}>Deposit to bank</button>}
+                {s.status === "closed" && s.depositStatus !== "deposited" && <button className={btnCls} onClick={() => { setDepositError(""); setDepositRef(""); setDepositTarget(s); }}>Deposit to bank</button>}
               </Td></tr>
           ))}
           {!past.length && <tr><Td>No register sessions yet.</Td></tr>}
         </Table>
       </Card>
+      {depositTarget && (
+        <MoneyModal
+          title={`Deposit cash to bank — ${depositTarget.sessionNumber}`}
+          confirmLabel={`Deposit ${money(depositTarget.closingCash)}`}
+          busy={depositBusy}
+          error={depositError}
+          onCancel={() => setDepositTarget(null)}
+          onConfirm={async () => {
+            if (!depositRef.trim()) return setDepositError("Enter the bank deposit slip / reference number.");
+            setDepositBusy(true);
+            setDepositError("");
+            try {
+              await api("deposit_cash", { sessionId: depositTarget.id, amount: depositTarget.closingCash, reference: depositRef.trim() });
+              flash(`Deposited ${money(depositTarget.closingCash)} against ${depositTarget.sessionNumber}`);
+              setDepositTarget(null);
+              reload();
+            } catch (e: any) { setDepositError(e.message || String(e)); } finally { setDepositBusy(false); }
+          }}
+        >
+          <p className="text-sm text-slate-700">Counted cash for this closed shift: <b>{money(depositTarget.closingCash)}</b></p>
+          <Field label="Bank deposit reference *"><input autoFocus className={inputCls} value={depositRef} onChange={(e) => setDepositRef(e.target.value)} placeholder="Deposit slip / transaction reference" /></Field>
+        </MoneyModal>
+      )}
     </div>
   );
 }

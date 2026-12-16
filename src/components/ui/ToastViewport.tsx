@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { usePathname } from "next/navigation";
 import Link from "next/link";
 import {
   AlertTriangle,
@@ -83,7 +84,19 @@ const toneIcons = {
 };
 
 export default function ToastViewport() {
+  const pathname = usePathname();
   const [toasts, setToasts] = useState<ActiveToast[]>([]);
+
+  // LIVE queue alerts do not follow the user across pages covering the next
+  // screen's actions; success/error feedback for the action just taken stays.
+  const firstPathRef = useRef(true);
+  useEffect(() => {
+    if (firstPathRef.current) {
+      firstPathRef.current = false;
+      return;
+    }
+    setToasts((current) => current.filter((t) => t.tone !== "notification"));
+  }, [pathname]);
   const timeoutsRef = useRef<Map<string | number, ReturnType<typeof setTimeout>>>(new Map());
   const animationFramesRef = useRef<Map<string | number, number>>(new Map());
   // Dismiss a specific toast
@@ -117,10 +130,14 @@ export default function ToastViewport() {
       message,
       title,
       tone = "info",
-      duration = 4500,
+      duration: rawDuration = 4500,
       sound = true,
       action,
     }: ToastEventDetail) => {
+      // Cap every toast at 15s: persistent LIVE alerts covered modal/drawer
+      // action buttons (click audit D1). The queue itself stays in the
+      // notifications centre / sidebar badges after the toast expires.
+      const duration = Math.min(Math.max(rawDuration || 4500, 1500), 15000);
       const cleanMessage = String(message ?? "").trim();
       if (!cleanMessage) return;
 
@@ -304,7 +321,7 @@ export default function ToastViewport() {
 
   return (
     <aside
-      className="fixed bottom-20 right-4 sm:right-5 xl:bottom-5 z-[99999] flex w-[min(26rem,calc(100vw-2rem))] flex-col gap-2.5 pointer-events-none"
+      className="fixed top-20 right-4 sm:right-5 z-[99999] flex w-[min(26rem,calc(100vw-2rem))] flex-col gap-2.5 pointer-events-none"
       aria-label="Notifications and alerts"
       aria-live="polite"
     >

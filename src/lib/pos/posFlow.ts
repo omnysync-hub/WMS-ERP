@@ -44,10 +44,42 @@ export const POS_SETTINGS_DEFAULTS: PosSettings = {
   overdueBlockDays: 0,
 };
 
+const clampNum = (v: any, lo: number, hi: number, dflt: number) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
+};
+
+/** Validate/sanitise a settings payload (audit H10): unknown keys dropped,
+ *  every numeric range-clamped, enums whitelisted. Used on save AND load so a
+ *  previously stored bad value can never widen a gate at runtime. */
+export function sanitizePosSettings(input: any, base: PosSettings = POS_SETTINGS_DEFAULTS): PosSettings {
+  const v = input && typeof input === "object" ? input : {};
+  const out: PosSettings = {
+    salesmanDiscountLimitPercent: clampNum(v.salesmanDiscountLimitPercent, 0, 100, base.salesmanDiscountLimitPercent),
+    managerDiscountLimitPercent: clampNum(v.managerDiscountLimitPercent, 0, 100, base.managerDiscountLimitPercent),
+    defaultCreditTermsDays: Math.round(clampNum(v.defaultCreditTermsDays, 0, 365, base.defaultCreditTermsDays)),
+    defaultWarrantyMonths: Math.round(clampNum(v.defaultWarrantyMonths, 0, 120, base.defaultWarrantyMonths)),
+    goodsTaxRatePercent: clampNum(v.goodsTaxRatePercent, 0, 100, base.goodsTaxRatePercent),
+    installationTaxRatePercent: clampNum(v.installationTaxRatePercent, 0, 100, base.installationTaxRatePercent),
+    taxInclusiveDefault: typeof v.taxInclusiveDefault === "boolean" ? v.taxInclusiveDefault : base.taxInclusiveDefault,
+    varianceApprovalThreshold: clampNum(v.varianceApprovalThreshold, 0, 1e9, base.varianceApprovalThreshold),
+    locations: Array.isArray(v.locations) && v.locations.length
+      ? v.locations.map((x: any) => String(x).trim()).filter(Boolean).slice(0, 50)
+      : base.locations,
+    fbrMode: ["local", "manual", "integration"].includes(v.fbrMode) ? v.fbrMode : base.fbrMode,
+    fbrPrefix: String(v.fbrPrefix || base.fbrPrefix).replace(/[^A-Za-z0-9-]/g, "").slice(0, 20) || base.fbrPrefix,
+    requireOpenRegister: typeof v.requireOpenRegister === "boolean" ? v.requireOpenRegister : base.requireOpenRegister,
+    blockOverdueCredit: typeof v.blockOverdueCredit === "boolean" ? v.blockOverdueCredit : base.blockOverdueCredit,
+    overdueBlockDays: Math.round(clampNum(v.overdueBlockDays, 0, 3650, base.overdueBlockDays)),
+  };
+  if (!out.locations.length) out.locations = base.locations;
+  if (out.managerDiscountLimitPercent < out.salesmanDiscountLimitPercent) out.managerDiscountLimitPercent = out.salesmanDiscountLimitPercent;
+  return out;
+}
+
 export async function loadPosSettings(): Promise<PosSettings> {
   const row = await (prisma as any).appSetting.findUnique({ where: { key: "pos_settings" } }).catch(() => null);
-  const v = (row?.value && typeof row.value === "object" ? row.value : {}) as Partial<PosSettings>;
-  return { ...POS_SETTINGS_DEFAULTS, ...v, locations: Array.isArray(v.locations) && v.locations.length ? v.locations : POS_SETTINGS_DEFAULTS.locations };
+  return sanitizePosSettings(row?.value);
 }
 
 export const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
@@ -55,7 +87,10 @@ export const r2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 /** Sequential document number PREFIX-YYYYMMDD-XXXXXX (PKT day), collision-safe via unique column + caller retry. */
 export function docNumber(prefix: string) {
   const datePart = pktDateString().replace(/-/g, "");
-  const rand = Math.random().toString(36).slice(2, 8).toUpperCase();
+  // 10 hex chars from crypto (audit H2): collision odds negligible; the
+  // unique column remains the final guard. FBR numbers are sequential and
+  // generated separately inside the sale transaction.
+  const rand = globalThis.crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase();
   return `${prefix}-${datePart}-${rand}`;
 }
 
@@ -114,7 +149,7 @@ export function tenderMapping(method: string): string {
     case "bank": case "cheque": case "transfer": return "pos_sale_bank";
     case "credit": return "pos_sale_receivable";
     case "advance": return "pos_customer_advances";
-    default: return "pos_counter_cash";
+    default: throw new Error(`Unsupported tender method: ${method}`);
   }
 }
 
@@ -129,15 +164,25 @@ export interface PricedLine {
  * Goods tax on (goods - discount); installation is a separate service line
  * taxed at the PRA rate. Tax-inclusive backs tax out of the quoted price.
  */
-export function priceCart(lines: PricedLine[], settings: PosSettings, opts: { taxInclusive: boolean; orderDiscountPercent?: number }) {
+export function priceCart(lines: PricedLine[], settings: PosSettings, opts: { taxInclusive: boolean; orderDiscountPercent?: number; taxExempt?: boolean }) {
   const goodsGross = r2(lines.reduce((s, l) => s + l.quantity * l.unitPrice, 0));
-  const lineDiscount = r2(lines.reduce((s, l) => s + (l.discountAmount || 0), 0));
-  const orderDiscount = r2(((goodsGross - lineDiscount) * (opts.orderDiscountPercent || 0)) / 100);
+  // Clamp every discount input (audit H11): a line discount can never exceed
+  // its line gross and the order percent is pinned to 0..100, so totals can
+  // never go negative or be inflated by a negative percent.
+  const lineDiscount = r2(lines.reduce((s, l) => s + Math.min(Math.max(0, l.discountAmount || 0), l.quantity * l.unitPrice), 0));
+  const orderPct = Math.min(100, Math.max(0, Number(opts.orderDiscountPercent) || 0));
+  const orderDiscount = r2(((goodsGross - lineDiscount) * orderPct) / 100);
   const discountAmount = r2(lineDiscount + orderDiscount);
   const installationTotal = r2(lines.reduce((s, l) => s + (l.withInstallation ? (l.installationCharge || 0) * l.quantity : 0), 0));
   const goodsNet = r2(goodsGross - discountAmount);
   let goodsTax = 0, praTax = 0, total = 0;
-  if (opts.taxInclusive) {
+  if (opts.taxExempt) {
+    // Tax-exempt (audit H12): no tax is charged and none is backed out —
+    // inclusive or not, the customer pays goodsNet + installation. The old
+    // code subtracted backed-out tax from an inclusive total, understating
+    // quotations and unbalancing the sale journal.
+    total = r2(goodsNet + installationTotal);
+  } else if (opts.taxInclusive) {
     goodsTax = settings.goodsTaxRatePercent > 0 ? r2(goodsNet - goodsNet / (1 + settings.goodsTaxRatePercent / 100)) : 0;
     praTax = settings.installationTaxRatePercent > 0 ? r2(installationTotal - installationTotal / (1 + settings.installationTaxRatePercent / 100)) : 0;
     total = r2(goodsNet + installationTotal);

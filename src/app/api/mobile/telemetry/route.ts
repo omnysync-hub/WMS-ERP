@@ -339,15 +339,33 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // DB-level dedupe (app audit 2026-12-16): unique
+    // (employeeId, timestamp, lat, lng) + skipDuplicates closes the
+    // read-then-insert race where concurrent drain retries both passed
+    // the `seen` check and duplicated pings (80 dup groups in prod).
     let singlePingId: string | null = null;
     if (rowsToCreate.length === 1 && !isBatch) {
-      const created = await prisma.technicianLocationPing.create({
-        data: rowsToCreate[0],
-        select: { id: true },
-      });
-      singlePingId = created.id;
+      try {
+        const created = await prisma.technicianLocationPing.create({
+          data: rowsToCreate[0],
+          select: { id: true },
+        });
+        singlePingId = created.id;
+      } catch (err: any) {
+        if (err?.code !== "P2002") throw err;
+        dedupedCount++;
+        storedCount = Math.max(0, storedCount - 1);
+      }
     } else if (rowsToCreate.length > 0) {
-      await prisma.technicianLocationPing.createMany({ data: rowsToCreate });
+      const inserted = await prisma.technicianLocationPing.createMany({
+        data: rowsToCreate,
+        skipDuplicates: true,
+      });
+      if (inserted.count < rowsToCreate.length) {
+        const skipped = rowsToCreate.length - inserted.count;
+        dedupedCount += skipped;
+        storedCount = Math.max(0, storedCount - skipped);
+      }
     }
 
     // Offline-gap log: a live resume after >=10 min silence. Skipped

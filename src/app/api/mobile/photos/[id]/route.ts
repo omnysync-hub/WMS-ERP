@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { canSeeJobProofPhotos } from "@/lib/auth/exposure";
 import { JOB_PHOTO_URL_PREFIX, readJobPhoto, readJobPhotoMeta } from "@/lib/jobPhotos";
 import { prisma } from "@/lib/prisma";
 
@@ -18,8 +19,13 @@ import { prisma } from "@/lib/prisma";
  * photos they uploaded themselves, or proof photos attached to a job
  * assigned to them (legacy uploads predate the ownership sidecar).
  * Previously any jobs.complete holder could fetch any client-site photo
- * by id. Desk roles (view_directory / verify) keep full read access for
- * the ERP job and verification pages.
+ * by id.
+ *
+ * Desk roles (deep audit 2026-12-16, jobs J-06): view_directory alone
+ * no longer suffices — a storekeeper fetched any proof photo by id.
+ * Non-technicians need a proof-photo right (jobs.verify /
+ * view_financials / finalize / feedback, see canSeeJobProofPhotos);
+ * everyone else gets the same 404 as a missing photo.
  */
 export async function GET(
   req: NextRequest,
@@ -29,10 +35,17 @@ export async function GET(
     "jobs.view_directory",
     "jobs.complete",
     "jobs.verify",
+    "jobs.view_financials",
+    "jobs.finalize",
+    "jobs.feedback",
   ]);
   if (gate.error) return gate.error;
 
   const { id } = await context.params;
+
+  if ((gate.actor.role || "").toLowerCase() !== "technician" && !canSeeJobProofPhotos(gate.actor)) {
+    return NextResponse.json({ error: "Photo not found." }, { status: 404 });
+  }
 
   if ((gate.actor.role || "").toLowerCase() === "technician") {
     const meta = await readJobPhotoMeta(id);
@@ -43,7 +56,11 @@ export async function GET(
           completionPhotos: { contains: `${JOB_PHOTO_URL_PREFIX}${id}` },
           OR: [
             { assignedTechnicianId: gate.actor.id },
-            { assignments: { some: { technicianId: gate.actor.id } } },
+            {
+              assignments: {
+                some: { technicianId: gate.actor.id, status: { not: "Removed" } },
+              },
+            },
           ],
         },
         select: { id: true },
@@ -64,7 +81,9 @@ export async function GET(
     headers: {
       "Content-Type": photo.mime,
       "Content-Length": String(photo.buf.length),
-      "Cache-Control": "private, max-age=86400, immutable",
+      // Short private cache: a day-long immutable cache meant photo
+      // removal/access changes could not revoke already-cached copies.
+      "Cache-Control": "private, max-age=300",
       "X-Content-Type-Options": "nosniff",
       "Content-Disposition": "inline",
     },

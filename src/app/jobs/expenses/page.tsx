@@ -89,6 +89,11 @@ interface TechnicianSummary {
   role: string;
   totalClaimed: number;
   totalPending: number;
+  // Payable-now split of totalPending (expenses M4): clearable today,
+  // stock-blocked, and late-awaiting-approval buckets.
+  totalClearable?: number;
+  totalStockBlocked?: number;
+  totalLateUnapproved?: number;
   // Pending on jobs not yet completed — visible, clears on completion.
   totalPendingJobIncomplete?: number;
   totalPaid: number;
@@ -143,6 +148,9 @@ export default function TechnicianExpensesPage() {
     summary: {
       totalClaimed: number;
       totalPending: number;
+      totalClearable?: number;
+      totalStockBlocked?: number;
+      totalLateUnapproved?: number;
       totalPendingJobIncomplete?: number;
       totalPaid: number;
       activeTechniciansCount: number;
@@ -631,19 +639,12 @@ export default function TechnicianExpensesPage() {
         .slice(0, 8)
     : [];
 
-  // Stock-blocked pending total (was labelled in the removed queue;
-  // kept visible on the Pending KPI card).
-  const stockBlockedPending = (data?.technicians || []).reduce(
-    (sum, t) =>
-      sum +
-      (t.claims || [])
-        .filter(
-          (c) =>
-            (c.status === "pending" || c.status === "partially_paid") && c.stockBlocked
-        )
-        .reduce((s2, c) => s2 + (c.remainingAmount ?? c.amount), 0),
-    0
-  );
+  // Stock-blocked / late-unapproved pending totals from the server
+  // buckets (expenses M4): eligible claims only, mutually exclusive
+  // with the clearable figure — the old client-side sum also counted
+  // waiting-job claims, double-presenting the same rupees.
+  const stockBlockedPending = data?.summary.totalStockBlocked ?? 0;
+  const lateUnapprovedPending = data?.summary.totalLateUnapproved ?? 0;
 
   return (
     <div className="space-y-6 w-full max-w-[1600px] mx-auto p-4 sm:p-6">
@@ -740,7 +741,7 @@ export default function TechnicianExpensesPage() {
             </div>
           </div>
           <div className="text-2xl font-black font-mono text-amber-950">
-            {formatCurrency(data?.summary.totalPending || 0)}
+            {formatCurrency(data?.summary.totalClearable ?? data?.summary.totalPending ?? 0)}
           </div>
           <p className="text-[11px] text-amber-800">
             {data?.summary.pendingTechniciansCount || 0} technicians with pending payouts — click to view details
@@ -754,6 +755,11 @@ export default function TechnicianExpensesPage() {
           {stockBlockedPending > 0 && (
             <p className="text-[11px] font-semibold text-rose-700">
               {formatCurrency(stockBlockedPending)} blocked — leftover stock not returned
+            </p>
+          )}
+          {lateUnapprovedPending > 0 && (
+            <p className="text-[11px] font-semibold text-rose-700">
+              {formatCurrency(lateUnapprovedPending)} awaiting manager approval (late claims)
             </p>
           )}
         </button>

@@ -453,31 +453,92 @@ export class FinancialReportingService {
       (netIncome + depreciationAdjustment + netWorkingCapital) * 100
     ) / 100;
 
-    // Cash balances
-    const cashAccounts = await prisma.account.findMany({
-      where: {
-        id: { in: cashAccountIds },
-      },
-      include: {
-        journalLines: {
-          where: {
-            journalEntry: {
-              date: { lte: toDate },
-              status: { in: ["posted", "reversed", "reversal"] },
-            },
+    // Cash balances — actuals, never a plug (deep-audit 2026-12-16
+    // accounts D3: beginningCash used to be endingCash - operating, so
+    // the PKR 900,000 opening-equity cash that arrived INSIDE the period
+    // was presented as fictitious beginning cash, with investing and
+    // financing hardcoded to 0).
+    const cashLineAgg = async (dateWhere: any) => {
+      const agg = await prisma.journalLine.aggregate({
+        where: {
+          accountId: { in: cashAccountIds },
+          journalEntry: { status: { in: ["posted", "reversed", "reversal"] }, date: dateWhere },
+        },
+        _sum: { debit: true, credit: true },
+      });
+      return Math.round(((agg._sum.debit || 0) - (agg._sum.credit || 0)) * 100) / 100;
+    };
+    const beginningCash = await cashLineAgg({ lt: fromDate });
+    const endingCash = await cashLineAgg({ lte: toDate });
+    const netCashChange = Math.round((endingCash - beginningCash) * 100) / 100;
+
+    // Investing: movement in fixed-asset cost accounts (group 15,
+    // excluding contra-asset accumulated depreciation). An increase is
+    // capital expenditure (cash out); a decrease is disposal proceeds.
+    const fixedGroup = await this.groupMembersByCode("15");
+    const fixedAccounts = await prisma.account.findMany({
+      where: { level: 4, type: "asset" },
+      select: { id: true, code: true },
+    });
+    const fixedIds = fixedAccounts
+      .filter((a) => (fixedGroup ? fixedGroup.has(a.id) : a.code.startsWith("15")))
+      .map((a) => a.id);
+    let capitalExpenditures = 0;
+    if (fixedIds.length) {
+      const agg = await prisma.journalLine.aggregate({
+        where: {
+          accountId: { in: fixedIds },
+          journalEntry: {
+            status: { in: ["posted", "reversed", "reversal"] },
+            date: { gte: fromDate, lte: toDate },
           },
         },
-      },
+        _sum: { debit: true, credit: true },
+      });
+      capitalExpenditures = Math.round(((agg._sum.debit || 0) - (agg._sum.credit || 0)) * 100) / 100;
+    }
+    const netCashFromInvesting = Math.round(-capitalExpenditures * 100) / 100;
+
+    // Financing: equity movements (capital in, drawings out, opening
+    // balance equity — retained earnings excluded, it is closed profit,
+    // not cash) plus long-term loan movements (group 22).
+    const longTermGroup = await this.groupMembersByCode("22");
+    const financingAccounts = await prisma.account.findMany({
+      where: { level: 4, OR: [{ type: "equity" }, { type: "liability" }] },
+      select: { id: true, code: true, type: true },
     });
+    const equityIds = financingAccounts
+      .filter((a) => a.type === "equity" && a.code !== "31103")
+      .map((a) => a.id);
+    const loanIds = financingAccounts
+      .filter((a) => a.type === "liability" && (longTermGroup ? longTermGroup.has(a.id) : a.code.startsWith("22")))
+      .map((a) => a.id);
+    const creditMovement = async (ids: string[]) => {
+      if (!ids.length) return 0;
+      const agg = await prisma.journalLine.aggregate({
+        where: {
+          accountId: { in: ids },
+          journalEntry: {
+            status: { in: ["posted", "reversed", "reversal"] },
+            date: { gte: fromDate, lte: toDate },
+          },
+        },
+        _sum: { debit: true, credit: true },
+      });
+      return Math.round(((agg._sum.credit || 0) - (agg._sum.debit || 0)) * 100) / 100;
+    };
+    const equityChanges = await creditMovement(equityIds);
+    const loanChanges = await creditMovement(loanIds);
+    const netCashFromFinancing = Math.round((equityChanges + loanChanges) * 100) / 100;
 
-    const endingCash = Math.round(
-      cashAccounts.reduce(
-        (sum, a) => sum + a.journalLines.reduce((s, l) => s + (l.debit - l.credit), 0),
-        0
-      ) * 100
-    ) / 100;
-
-    const beginningCash = Math.round((endingCash - netCashFromOperations) * 100) / 100;
+    // Whatever the indirect operating section + investing + financing do
+    // not explain is shown explicitly as other/unclassified — the
+    // statement still foots (beginning + change = ending) without
+    // inventing beginning cash or hiding the residual in operations.
+    const otherCashFlows =
+      Math.round(
+        (netCashChange - netCashFromOperations - netCashFromInvesting - netCashFromFinancing) * 100
+      ) / 100;
 
     return {
       fromDate,
@@ -500,16 +561,25 @@ export class FinancialReportingService {
         netCashFromOperations,
       },
       investingActivities: {
-        total: 0,
-        capitalExpenditures: 0,
+        total: netCashFromInvesting,
+        capitalExpenditures: -capitalExpenditures,
+        netCashFromInvesting,
       },
       financingActivities: {
-        total: 0,
-        equityChanges: 0,
+        total: netCashFromFinancing,
+        equityChanges,
+        loanChanges,
+        netCashFromFinancing,
       },
-      netCashChange: netCashFromOperations,
+      otherActivities: {
+        total: otherCashFlows,
+        label: "Other / unclassified cash movements",
+      },
+      netCashChange,
       beginningCash,
       endingCash,
+      isReconciled:
+        Math.round((beginningCash + netCashChange - endingCash) * 100) / 100 === 0,
     };
   }
 }

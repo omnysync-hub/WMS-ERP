@@ -1,7 +1,7 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { apiErrorResponse } from "@/lib/apiError";
-import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { requireJobsPermission, actorHasPermission } from "@/lib/auth/erpActor";
 import { canSeeCosts } from "@/lib/auth/exposure";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
@@ -197,7 +197,7 @@ export async function GET(req: NextRequest) {
 
 
     if (view === "equipment") {
-      let assets = await prisma.asset.findMany({
+      const assets = await prisma.asset.findMany({
         where: {
           category: { in: ["HVAC Gauges", "Hand Tools", "Vacuum Pump", "Equipment", "Recovery Unit", "Brazing Kit"] },
         },
@@ -210,31 +210,8 @@ export async function GET(req: NextRequest) {
         orderBy: { createdAt: "desc" },
       });
 
-      // Auto-seed default HVAC field equipment if none found
-      if (assets.length === 0) {
-        const seedItems = [
-          { tag: "EQ-VP-01", name: "Value 2-Stage Vacuum Pump 1/2 HP", category: "Vacuum Pump", status: "In Storage" },
-          { tag: "EQ-VP-02", name: "Yellow Jacket SuperEvac Vacuum Pump", category: "Vacuum Pump", status: "In Storage" },
-          { tag: "EQ-RU-01", name: "Appion G5Twin Refrigerant Recovery Unit", category: "Recovery Unit", status: "In Storage" },
-          { tag: "EQ-MN-01", name: "Testo 550s Digital Manifold Gauge Set", category: "HVAC Gauges", status: "In Storage" },
-          { tag: "EQ-BZ-01", name: "Oxygen/Acetylene Portable Brazing Torch Kit", category: "Brazing Kit", status: "In Storage" },
-        ];
-        for (const item of seedItems) {
-          await prisma.asset.create({ data: item });
-        }
-        assets = await prisma.asset.findMany({
-          where: {
-            category: { in: ["HVAC Gauges", "Hand Tools", "Vacuum Pump", "Equipment", "Recovery Unit", "Brazing Kit"] },
-          },
-          include: {
-            assignments: {
-              include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
-              orderBy: { assignedAt: "desc" },
-            },
-          },
-          orderBy: { createdAt: "desc" },
-        });
-      }
+      // No seeding on read: an empty equipment register is returned empty
+      // (deep audit 2026-12-16 D-03). Real kit is added via Tool-Crib.
 
       return NextResponse.json(assets);
     }
@@ -484,7 +461,7 @@ const INVENTORY_ACTION_PERMISSIONS: Record<string, string[]> = {
 // Client-supplied idempotency (FIX-ALL #7): the stock-moving actions
 // honour an Idempotency-Key header — a replay returns the original result
 // instead of moving stock twice.
-const IDEMPOTENT_INVENTORY_ACTIONS = new Set(["fulfill_request", "branch_transfer", "receive_transfer"]);
+const IDEMPOTENT_INVENTORY_ACTIONS = new Set(["fulfill_request", "branch_transfer", "receive_transfer", "stock_adjustment", "add_stock", "set_opening_stock", "workshop_consumption", "acknowledge_return"]);
 
 export async function POST(req: NextRequest) {
   const action = await peekBodyAction(req);
@@ -633,8 +610,10 @@ async function postInventory(req: NextRequest) {
 
               // Claim the request first (status-guarded) so a concurrent fulfill
               // of the same request cannot double-issue stock.
+              // Guarded on qtyIssued too (audit D1 proven race): concurrent
+              // partial fulfils cannot both pass; loser matches 0 rows.
               const claimed = await tx.inventoryRequest.updateMany({
-                where: { id: requestId, status: { in: ["pending", "partially_issued"] } },
+                where: { id: requestId, status: { in: ["pending", "partially_issued"] }, qtyIssued: existingRequest.qtyIssued },
                 data: { status: "issued" },
               });
               if (claimed.count === 0) {
@@ -783,6 +762,16 @@ async function postInventory(req: NextRequest) {
 
       case "add_stock": {
         const { productId, quantity, unitCost, notes, source, paidFromAccountCode } = payload;
+        if (!String(notes || source || "").trim()) return NextResponse.json({ error: "Direct stock-in needs a reason/source note (purchase document reference)." }, { status: 400 });
+        if (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0) return NextResponse.json({ error: "Quantity must be a positive number." }, { status: 400 });
+        if (unitCost !== undefined && (!Number.isFinite(Number(unitCost)) || Number(unitCost) < 0)) return NextResponse.json({ error: "Unit cost must be a number of 0 or more." }, { status: 400 });
+        {
+          const prod = await prisma.product.findUnique({ where: { id: productId }, select: { costPrice: true } });
+          const value = Number(quantity) * (unitCost !== undefined && Number(unitCost) > 0 ? Number(unitCost) : prod?.costPrice || 0);
+          if (value > 50000 && !canSeeCosts(actionGate.actor) && !actorHasPermission(actionGate.actor, "pos.approve")) {
+            return NextResponse.json({ error: `Direct stock-in of PKR ${Math.round(value).toLocaleString()} needs a Manager/Head of Accounts (above PKR 50,000). Use a GRN against a purchase order instead.` }, { status: 403 });
+          }
+        }
         const result = await InventoryService.addStock({
           productId,
           quantity: Number(quantity),
@@ -796,6 +785,8 @@ async function postInventory(req: NextRequest) {
 
       case "set_opening_stock": {
         const { productId, quantity, unitCost, notes, openingDate } = payload;
+        if (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0) return NextResponse.json({ error: "Opening stock quantity must be a positive number." }, { status: 400 });
+        if (unitCost !== undefined && (!Number.isFinite(Number(unitCost)) || Number(unitCost) < 0)) return NextResponse.json({ error: "Unit cost must be a number of 0 or more." }, { status: 400 });
         const result = await InventoryService.setOpeningStock({
           productId,
           quantity: Number(quantity),
@@ -844,7 +835,7 @@ async function postInventory(req: NextRequest) {
           unitPrice: Number(payload.unitPrice) || 0,
           costPrice: Number(payload.costPrice) || 0,
           stockQuantity: isService ? 0 : Number(payload.stockQuantity) || 0,
-          reorderLevel: isService ? 0 : Number(payload.reorderLevel) || 5,
+          reorderLevel: isService ? 0 : payload.reorderLevel !== undefined ? Number(payload.reorderLevel) : 5,
           notes: payload.notes || (isService ? "Predefined billable service" : "Inventory product setup"),
           forDirectSale: !isService && Boolean(payload.forDirectSale),
         });
@@ -911,8 +902,11 @@ async function postInventory(req: NextRequest) {
       case "branch_transfer": {
         const { productId, quantity, fromBranch, toBranch, challanNumber, notes } = payload;
         const qtyNum = Number(quantity);
-        if (!qtyNum || qtyNum <= 0) {
+        if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
           return NextResponse.json({ error: "Transfer quantity must be greater than zero." }, { status: 400 });
+        }
+        if (String(fromBranch || "Central Warehouse").trim().toLowerCase() === String(toBranch || "Branch Depot").trim().toLowerCase()) {
+          return NextResponse.json({ error: "Transfer source and destination branches must differ." }, { status: 400 });
         }
 
         const result = await prisma.$transaction(async (tx) => {
@@ -1026,6 +1020,9 @@ async function postInventory(req: NextRequest) {
           if (!transfer) throw new Error("Transfer not found");
           if (transfer.status === "received" || transfer.closedShortAt) {
             throw new Error(`Transfer ${transfer.transferNumber} is already closed.`);
+          }
+          if (transfer.sentBy && transfer.sentBy === actionGate.actor.name && !canSeeCosts(actionGate.actor) && !actorHasPermission(actionGate.actor, "pos.approve")) {
+            throw new Error(`Transfer ${transfer.transferNumber} was sent by you — a second person must confirm receipt.`);
           }
           const alreadyReceived = Number(transfer.quantityReceived) || 0;
           const outstanding = Math.round((Number(transfer.quantitySent) - alreadyReceived) * 1000) / 1000;
@@ -1171,6 +1168,11 @@ async function postInventory(req: NextRequest) {
         if (!Number.isFinite(qtyNum) || qtyNum <= 0) {
           return NextResponse.json({ error: "Quantity must be greater than zero" }, { status: 400 });
         }
+        if (!String(reason || "").trim()) return NextResponse.json({ error: "Stock adjustment needs a reason." }, { status: 400 });
+        const adjustmentValue = qtyNum * (Number(product.costPrice) || 0);
+        if (adjustmentValue > 50000 && !canSeeCosts(actionGate.actor) && !actorHasPermission(actionGate.actor, "pos.approve")) {
+          return NextResponse.json({ error: `Adjustment worth PKR ${Math.round(adjustmentValue).toLocaleString()} needs a Manager/Head of Accounts (above PKR 50,000).` }, { status: 403 });
+        }
         const direction = type === "increase" ? "in" : "out";
         // Quantity, stock ledger and the inventory value in the GL change together.
         const ledger = await prisma.$transaction(async (tx) => {
@@ -1245,41 +1247,43 @@ async function postInventory(req: NextRequest) {
 
       case "checkout_equipment": {
         const { assetId, employeeId, assignedBy, conditionNotes } = payload;
-        const assignment = await prisma.assetAssignment.create({
-          data: {
-            assetId,
-            employeeId,
-            assignedBy: assignedBy || "Storekeeper",
-            conditionNotes: conditionNotes || "Normal functional check pass / calibrated",
-          },
-        });
-        await prisma.asset.update({
-          where: { id: assetId },
-          data: {
-            status: "Assigned",
-            currentEmployeeId: employeeId,
-          },
+        if (!assetId || !employeeId) return NextResponse.json({ error: "assetId and employeeId are required." }, { status: 400 });
+        const assignment = await prisma.$transaction(async (tx) => {
+          const asset = await tx.asset.findUnique({ where: { id: assetId } });
+          if (!asset) throw new Error("Asset not found");
+          const employee = await tx.employee.findUnique({ where: { id: employeeId }, select: { id: true } });
+          if (!employee) throw new Error("Employee not found");
+          const openAssignment = await tx.assetAssignment.findFirst({ where: { assetId, returnedAt: null } });
+          if (openAssignment || asset.status === "Assigned") throw new Error(`Asset is already checked out (${asset.status})`);
+          const claim = await tx.asset.updateMany({
+            where: { id: assetId, status: asset.status, currentEmployeeId: asset.currentEmployeeId },
+            data: { status: "Assigned", currentEmployeeId: employeeId },
+          });
+          if (claim.count !== 1) throw new Error("Asset changed while checking out — refresh and retry");
+          return tx.assetAssignment.create({
+            data: { assetId, employeeId, assignedBy: assignedBy || actionGate.actor.name || "Storekeeper", conditionNotes: conditionNotes || "Normal functional check pass / calibrated" },
+          });
         });
         return NextResponse.json(assignment);
       }
 
       case "return_equipment": {
         const { assetId, assignmentId, conditionNotes } = payload;
-        if (assignmentId) {
-          await prisma.assetAssignment.update({
-            where: { id: assignmentId },
-            data: {
-              returnedAt: new Date(),
-              conditionNotes: conditionNotes ? `Returned: ${conditionNotes}` : undefined,
-            },
+        if (!assetId) return NextResponse.json({ error: "assetId is required." }, { status: 400 });
+        await prisma.$transaction(async (tx) => {
+          const asset = await tx.asset.findUnique({ where: { id: assetId } });
+          if (!asset) throw new Error("Asset not found");
+          const openAssignment = assignmentId
+            ? await tx.assetAssignment.findUnique({ where: { id: assignmentId } })
+            : await tx.assetAssignment.findFirst({ where: { assetId, returnedAt: null } });
+          if (!openAssignment || openAssignment.assetId !== assetId) throw new Error("No open assignment for this asset");
+          if (openAssignment.returnedAt) throw new Error("Assignment was already returned");
+          const claim = await tx.assetAssignment.updateMany({
+            where: { id: openAssignment.id, returnedAt: null },
+            data: { returnedAt: new Date(), conditionNotes: conditionNotes ? `Returned: ${conditionNotes}` : undefined },
           });
-        }
-        await prisma.asset.update({
-          where: { id: assetId },
-          data: {
-            status: "In Storage",
-            currentEmployeeId: null,
-          },
+          if (claim.count !== 1) throw new Error("Assignment was already returned");
+          await tx.asset.update({ where: { id: assetId }, data: { status: "In Storage", currentEmployeeId: null } });
         });
         return NextResponse.json({ success: true });
       }

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from "react";
 import Link from "next/link";
+import { notify } from "@/lib/notify";
 import {
   ShoppingBag,
   Search,
@@ -479,7 +480,7 @@ export default function PosTerminalPage() {
       setShowOpenShiftModal(false);
       loadData();
     } catch (e: any) {
-      alert(e.message);
+      notify.error(e.message);
     } finally {
       setShiftSubmitting(false);
     }
@@ -506,7 +507,7 @@ export default function PosTerminalPage() {
       setDropReason("");
       loadData();
     } catch (e: any) {
-      alert(e.message);
+      notify.error(e.message);
     } finally {
       setShiftSubmitting(false);
     }
@@ -531,7 +532,7 @@ export default function PosTerminalPage() {
       setShowCloseShiftModal(false);
       loadData();
     } catch (e: any) {
-      alert(e.message);
+      notify.error(e.message);
     } finally {
       setShiftSubmitting(false);
     }

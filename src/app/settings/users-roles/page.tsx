@@ -2,6 +2,8 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import PageHeader from "@/components/layout/PageHeader";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import { notify as notifyToast } from "@/lib/notify";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import SideDrawer from "@/components/ui/SideDrawer";
 import PasswordField from "@/components/ui/PasswordField";
@@ -82,6 +84,7 @@ export default function UsersAndRolesSettingsPage() {
   // Technicians sign in via the mobile app; only web roles can be assigned to ERP users.
   const assignableRoles = availablePersonas.filter((p) => p.role !== "technician");
   const [overrideUser, setOverrideUser] = useState<SystemUser | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [overrideDraft, setOverrideDraft] = useState<Record<string, boolean>>({});
   const [savingOverrides, setSavingOverrides] = useState(false);
   const openOverrides = (user: SystemUser) => {
@@ -96,7 +99,7 @@ export default function UsersAndRolesSettingsPage() {
       notify(`Permission overrides saved for @${overrideUser.username}`);
       setOverrideUser(null);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "Could not save overrides");
+      notifyToast.error(error instanceof Error ? error.message : "Could not save overrides");
     } finally {
       setSavingOverrides(false);
     }
@@ -106,7 +109,7 @@ export default function UsersAndRolesSettingsPage() {
       await fn();
       notify(success);
     } catch (error) {
-      alert(error instanceof Error ? error.message : "Could not save the role");
+      notifyToast.error(error instanceof Error ? error.message : "Could not save the role");
     }
   };
 
@@ -176,6 +179,7 @@ export default function UsersAndRolesSettingsPage() {
   const [newRoleDepartment, setNewRoleDepartment] = useState("");
   const [newRoleDesc, setNewRoleDesc] = useState("");
   const [cloneFromRole, setCloneFromRole] = useState<string>("call_center");
+  const [roleFormError, setRoleFormError] = useState("");
 
   const notify = (msg: string) => {
     setNotification(msg);
@@ -217,7 +221,7 @@ export default function UsersAndRolesSettingsPage() {
       setResetPasswordUser(null);
       setResetPasswordValue("");
     } catch (err: any) {
-      alert(err instanceof Error ? err.message : "Failed to reset password");
+      notifyToast.error(err instanceof Error ? err.message : "Failed to reset password");
     } finally {
       setResetSubmitting(false);
     }
@@ -316,16 +320,18 @@ export default function UsersAndRolesSettingsPage() {
   const handleCreateRoleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanKey = newRoleKey.trim().toLowerCase().replace(/[\s-]+/g, "_");
-    if (!cleanKey || !newRoleName.trim()) {
-      return alert("Role key and display name are required");
+    const roleError = !cleanKey || !newRoleName.trim()
+      ? "Role key and display name are required."
+      : !/^[a-z][a-z0-9_]{2,39}$/.test(cleanKey)
+        ? "Role key must be 3-40 characters: lowercase letters, numbers and underscores, starting with a letter."
+        : availablePersonas.some((p) => p.role === cleanKey)
+          ? `Role key '${cleanKey}' already exists.`
+          : "";
+    if (roleError) {
+      setRoleFormError(roleError);
+      return notifyToast.warning(roleError);
     }
-    if (!/^[a-z][a-z0-9_]{2,39}$/.test(cleanKey)) {
-      return alert("Role key must be 3-40 characters: lowercase letters, numbers and underscores, starting with a letter.");
-    }
-
-    if (availablePersonas.some((p) => p.role === cleanKey)) {
-      return alert(`Role key '${cleanKey}' already exists`);
-    }
+    setRoleFormError("");
 
     const clonedPermissions = rolePermissions[cloneFromRole] || {};
 
@@ -346,7 +352,9 @@ export default function UsersAndRolesSettingsPage() {
       clonedPermissions
     );
     } catch (error) {
-      return alert(error instanceof Error ? error.message : "Could not create the role");
+      const msg = error instanceof Error ? error.message : "Could not create the role";
+      setRoleFormError(msg);
+      return notifyToast.error(msg);
     }
 
     setSelectedRoleKey(cleanKey);
@@ -399,6 +407,15 @@ export default function UsersAndRolesSettingsPage() {
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        message={pendingConfirm?.message || ""}
+        confirmLabel={pendingConfirm?.confirmLabel || "Confirm"}
+        danger={!!pendingConfirm?.danger}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); a?.(); }}
+      />
       <PageHeader
         breadcrumbs={[
           { label: "Settings", href: "/settings" },
@@ -612,7 +629,7 @@ export default function UsersAndRolesSettingsPage() {
                       <td className="py-3 px-4 text-center">
                         <button
                           type="button"
-                          onClick={() => toggleUserStatus(u.id).catch((error) => alert(error.message))}
+                          onClick={() => toggleUserStatus(u.id).catch((error) => notifyToast.error(error.message))}
                           className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold transition shadow-2xs border ${
                             isActive
                               ? "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
@@ -679,11 +696,15 @@ export default function UsersAndRolesSettingsPage() {
                           {u.role !== "admin" && (
                             <button
                               type="button"
-                              onClick={() => {
-                                if (confirm(`Are you sure you want to delete user @${u.username}?`)) {
-                                  deleteUser(u.id).catch((error) => alert(error.message));
-                                }
-                              }}
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: `Delete user @${u.username}?`,
+                                  message: "Their login is removed immediately. This cannot be undone; suspend the account instead if access may be restored.",
+                                  confirmLabel: "Delete user",
+                                  danger: true,
+                                  action: () => deleteUser(u.id).catch((error) => notifyToast.error(error.message)),
+                                })
+                              }
                               className="p-1.5 rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 border border-[#E4E4E7] hover:border-rose-200 transition"
                               title="Delete User"
                             >
@@ -780,11 +801,15 @@ export default function UsersAndRolesSettingsPage() {
                         {def.isSystem && def.customized && canManageRoles && (
                           <button
                             type="button"
-                            onClick={() => {
-                              if (confirm(`Reset '${def.label}' to its built-in permissions?`)) {
-                                void runRoleChange(() => resetRolePermissions(def.key), `${def.label} reset to defaults`);
-                              }
-                            }}
+                            onClick={() =>
+                              setPendingConfirm({
+                                title: `Reset '${def.label}' permissions?`,
+                                message: "All custom permission changes for this role are replaced with the built-in defaults, effective immediately for its users.",
+                                confirmLabel: "Reset to defaults",
+                                danger: true,
+                                action: () => void runRoleChange(() => resetRolePermissions(def.key), `${def.label} reset to defaults`),
+                              })
+                            }
                             className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 font-semibold"
                           >
                             Reset to defaults
@@ -793,14 +818,19 @@ export default function UsersAndRolesSettingsPage() {
                         {!def.isSystem && canManageRoles && (
                           <button
                             type="button"
-                            onClick={() => {
-                              if (confirm(`Delete the custom role '${def.label}'? Users must be moved off it first.`)) {
-                                void runRoleChange(async () => {
-                                  await deleteRole(def.key);
-                                  setSelectedRoleKey("manager");
-                                }, `Role '${def.label}' deleted`);
-                              }
-                            }}
+                            onClick={() =>
+                              setPendingConfirm({
+                                title: `Delete role '${def.label}'?`,
+                                message: "Users must be moved off this role first. The role and its permission set are removed permanently.",
+                                confirmLabel: "Delete role",
+                                danger: true,
+                                action: () =>
+                                  void runRoleChange(async () => {
+                                    await deleteRole(def.key);
+                                    setSelectedRoleKey("manager");
+                                  }, `Role '${def.label}' deleted`),
+                              })
+                            }
                             className="px-2 py-0.5 rounded border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 font-semibold"
                           >
                             Delete role
@@ -1198,7 +1228,12 @@ export default function UsersAndRolesSettingsPage() {
           </div>
         }
       >
-        <form id="create-role-form" onSubmit={handleCreateRoleSubmit} className="space-y-4 text-xs">
+        <form id="create-role-form" noValidate onSubmit={handleCreateRoleSubmit} className="space-y-4 text-xs">
+          {roleFormError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800" role="alert">
+              {roleFormError}
+            </div>
+          )}
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-mono text-[#71717A] mb-1">
@@ -1206,8 +1241,7 @@ export default function UsersAndRolesSettingsPage() {
               </label>
               <input
                 type="text"
-                required
-                placeholder="e.g. workshop_lead, field_supervisor"
+                placeholder="e.g. workshop_lead"
                 value={newRoleKey}
                 onChange={(e) => setNewRoleKey(e.target.value)}
                 className="w-full bg-white border border-[#D4D4D8] rounded-lg px-3 py-1.5 text-xs text-[#18181B] font-mono focus:ring-1 focus:ring-[#0D7A5F] outline-none"
@@ -1220,7 +1254,6 @@ export default function UsersAndRolesSettingsPage() {
               </label>
               <input
                 type="text"
-                required
                 placeholder="e.g. Workshop Lead Supervisor"
                 value={newRoleName}
                 onChange={(e) => setNewRoleName(e.target.value)}

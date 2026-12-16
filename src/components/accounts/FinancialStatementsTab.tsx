@@ -629,11 +629,28 @@ export default function FinancialStatementsTab() {
               </div>
               <div className="divide-y divide-[#E4E4E7] pl-4">
                 <div className="py-2 flex justify-between">
-                  <span className="text-[#52525B]">Equity Contributions / Drawings</span>
+                  <span className="text-[#52525B]">Equity Contributions / Drawings / Opening Balances</span>
                   <span className="font-mono font-medium">{formatCurrency(cashFlowData.financingActivities.equityChanges)}</span>
+                </div>
+                <div className="py-2 flex justify-between">
+                  <span className="text-[#52525B]">Long-term Loans (drawn / repaid)</span>
+                  <span className="font-mono font-medium">{formatCurrency(cashFlowData.financingActivities.loanChanges || 0)}</span>
                 </div>
               </div>
             </div>
+
+            {/* Other / unclassified — explicit residual, never plugged into beginning cash */}
+            {cashFlowData.otherActivities && cashFlowData.otherActivities.total !== 0 && (
+              <div className="space-y-2">
+                <div className="flex justify-between items-center bg-amber-50 p-2.5 rounded-lg font-bold text-xs text-amber-900">
+                  <span>Other / Unclassified Cash Movements</span>
+                  <span className="font-mono">{formatCurrency(cashFlowData.otherActivities.total)}</span>
+                </div>
+                <p className="pl-4 text-[11px] text-[#71717A]">
+                  Cash movement not explained by operating, investing or financing above. Shown openly so the statement reconciles to actual beginning and ending cash.
+                </p>
+              </div>
+            )}
 
             {/* Reconciliation of Cash Balances */}
             <div className="p-4 bg-[#FAFAFA] border border-[#E4E4E7] rounded-xl space-y-2">

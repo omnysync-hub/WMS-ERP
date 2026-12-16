@@ -5,6 +5,8 @@ import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
 import SideDrawer from "@/components/ui/SideDrawer";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import { notify } from "@/lib/notify";
 import {
   Layers,
   Plus,
@@ -42,6 +44,7 @@ const UNWANTED_PRESET_IDS = new Set([
 
 export default function StockUnitsPage() {
   const [units, setUnits] = useState<StockUnit[]>([]);
+  const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [search, setSearch] = useState("");
   const [notification, setNotification] = useState("");
 
@@ -80,7 +83,7 @@ export default function StockUnitsPage() {
   const saveUnits = (newUnits: StockUnit[]) => {
     setUnits(newUnits);
     localStorage.setItem("workman_stock_units", JSON.stringify(newUnits));
-    pushSharedSetting("workman_stock_units", newUnits).catch((err) => alert(err.message));
+    pushSharedSetting("workman_stock_units", newUnits).catch((err) => notify.error(err.message));
     window.dispatchEvent(new Event("storage"));
     window.dispatchEvent(new CustomEvent("workman_stock_units_updated", { detail: newUnits }));
   };
@@ -129,7 +132,7 @@ export default function StockUnitsPage() {
     e.preventDefault();
     const cleanUnit = unitInput.trim();
     if (!cleanUnit) {
-      return alert("Please enter a unit");
+      return notify.warning("Please enter a unit");
     }
 
     const formattedName = cleanUnit.charAt(0).toUpperCase() + cleanUnit.slice(1);
@@ -150,7 +153,7 @@ export default function StockUnitsPage() {
     } else {
       // Create
       if (units.some((u) => u.name.toLowerCase() === cleanUnit.toLowerCase())) {
-        return alert(`A unit '${cleanUnit}' already exists`);
+        return notify.warning(`A unit '${cleanUnit}' already exists`);
       }
       const newUnit: StockUnit = {
         id: `unit-${Date.now()}`,
@@ -165,10 +168,16 @@ export default function StockUnitsPage() {
   };
 
   const handleDeleteUnit = (unit: StockUnit) => {
-    if (!confirm(`Are you sure you want to remove unit '${unit.name}'?`)) return;
-    const updated = units.filter((u) => u.id !== unit.id);
-    saveUnits(updated);
-    setNotification(`Stock Unit '${unit.name}' deleted successfully`);
+    setPendingConfirm({
+      title: `Remove unit '${unit.name}'?`,
+      message: "It will disappear from stock-unit dropdowns for every user. Existing products keep their recorded unit.",
+      confirmLabel: "Remove unit",
+      danger: true,
+      action: () => {
+        saveUnits(units.filter((u) => u.id !== unit.id));
+        setNotification(`Stock Unit '${unit.name}' deleted successfully`);
+      },
+    });
   };
 
   const handleToggleStatus = (id: string) => {
@@ -191,6 +200,15 @@ export default function StockUnitsPage() {
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto">
+      <ConfirmDialog
+        open={!!pendingConfirm}
+        title={pendingConfirm?.title || ""}
+        message={pendingConfirm?.message || ""}
+        confirmLabel={pendingConfirm?.confirmLabel || "Confirm"}
+        danger={!!pendingConfirm?.danger}
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); a?.(); }}
+      />
       <PageHeader
         breadcrumbs={[
           { label: "Settings", href: "/settings" },

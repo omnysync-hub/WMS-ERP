@@ -18,7 +18,6 @@ import ProjectDocumentsTab, {
   ProjectDeliveryOrder,
 } from "@/components/projects/ProjectDocumentsTab";
 import ProjectExpensesTab, { ProjectExpense } from "@/components/projects/ProjectExpensesTab";
-import ProjectCompletionPanel from "@/components/projects/ProjectCompletionPanel";
 import ProjectFlowTab from "@/components/projects/ProjectFlowTab";
 import ProjectBoqRevisionsTab from "@/components/projects/ProjectBoqRevisionsTab";
 import ProjectTrackControlTab from "@/components/projects/ProjectTrackControlTab";
@@ -29,7 +28,7 @@ import ProjectDailyProgressTab from "@/components/projects/ProjectDailyProgressT
 import ProjectCompletionAuditTab from "@/components/projects/ProjectCompletionAuditTab";
 import { useRole } from "@/contexts/RoleContext";
 import { useRouter } from "next/navigation";
-import { PROJECT_SECTIONS, projectSectionBySlug, projectSlugForTab, ProjectTabKey } from "@/components/projects/projectSections";
+import { PROJECT_SECTIONS, projectSectionBySlug, projectSlugForTab, canSeeProjectSection, ProjectTabKey } from "@/components/projects/projectSections";
 import { formatCurrency, formatDate, formatDateTime, cn } from "@/lib/utils";
 import toastNotify from "@/lib/toast";
 import {
@@ -200,6 +199,8 @@ interface Project {
   // Role-spec workflow fields
   boqStatus?: string | null; // draft | submitted | approved
   managerId?: string | null;
+  supervisorId?: string | null;
+  assistantManagerId?: string | null;
   hisaabStatus?: string | null; // open | settled
   completionStatus?: string | null; // none | submitted | auditor_approved | auditor_rejected | billed
   finalBillInvoiceId?: string | null;
@@ -239,7 +240,11 @@ const SAMPLE_MEP_TEMPLATES = [
 ];
 
 export default function ProjectsWorkspace({ section = "overview" }: { section?: string }) {
-  const { hasPermission } = useRole();
+  const { hasPermission, activeUser } = useRole();
+  const canManageProjects = hasPermission("projects.manage");
+  const canTasks = hasPermission("projects.tasks") || canManageProjects;
+  const sectionAllowed = canSeeProjectSection(projectSectionBySlug(section) || PROJECT_SECTIONS[0], hasPermission);
+  const selectionKey = `wms_selected_project:${activeUser?.id || activeUser?.username || "anon"}`;
   const router = useRouter();
   const sectionMeta = projectSectionBySlug(section) || PROJECT_SECTIONS[0];
   const isOverview = sectionMeta.tab === null;
@@ -258,7 +263,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   const activeTab: ProjectTabKey = (sectionMeta.tab || "flow") as ProjectTabKey;
   const goToTab = (tab: ProjectTabKey, projectId?: string) => {
     const pid = projectId || selectedProjectId;
-    router.push(`/projects/${projectSlugForTab(tab)}${pid ? `?project=${encodeURIComponent(pid)}` : ""}`);
+    const slug = projectSlugForTab(tab) || "overview";
+    router.push(`/projects/${slug}${pid ? `?project=${encodeURIComponent(pid)}` : ""}`);
   };
   const [boqSearch, setBoqSearch] = useState("");
   // Track & Control totals for the selected project (GET /api/projects/flow),
@@ -267,10 +273,16 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   const [trackTotals, setTrackTotals] = useState<{
     projectId: string;
     actual: number;
+    committed: number;
+    exposure: number;
+    forecastFinalCost: number;
+    quotedCost: number;
+    variance: number;
     budget: number;
     budgetHeadsApproved: boolean;
     hasBudgetHeads: boolean;
   } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [trackFetchFailed, setTrackFetchFailed] = useState(false);
   const [taskStatusFilter, setTaskStatusFilter] = useState<string>("ALL");
 
@@ -373,19 +385,33 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
       ]);
 
       const [projData, custData, techData] = await Promise.all([
-        projRes.json(),
-        custRes.json(),
-        techRes.json(),
+        projRes.json().catch(() => null),
+        custRes.json().catch(() => null),
+        techRes.json().catch(() => null),
       ]);
+      if (!projRes.ok || !Array.isArray(projData)) {
+        setLoadError(projData?.error || `Projects failed to load (${projRes.status}). You may not have access, or the server errored.`);
+        return;
+      }
+      setLoadError(null);
 
       if (Array.isArray(projData)) {
         setProjects(projData);
         const urlProjectId = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("project") : null;
-        const storedProjectId = typeof window !== "undefined" ? window.localStorage.getItem("wms_selected_project") : null;
-        const targetId = preserveSelectionId || urlProjectId || storedProjectId || selectedProjectId || (projData.length > 0 ? projData[0].id : null);
+        const storedProjectId = typeof window !== "undefined" ? window.localStorage.getItem(selectionKey) : null;
+        const valid = (id: string | null | undefined) => !!id && projData.some((p) => p.id === id);
+        const targetId = [preserveSelectionId, urlProjectId, storedProjectId, selectedProjectId].find(valid) || (projData.length > 0 ? projData[0].id : null);
         if (targetId && projData.some((p) => p.id === targetId)) {
           setSelectedProjectId(targetId);
-          try { window.localStorage.setItem("wms_selected_project", targetId); } catch {}
+          try {
+            window.localStorage.setItem(selectionKey, targetId);
+            // Invalid/deleted ?project= is corrected in the URL, not silently kept.
+            if (urlProjectId && urlProjectId !== targetId) {
+              const url = new URL(window.location.href);
+              url.searchParams.set("project", targetId);
+              window.history.replaceState(null, "", url.toString());
+            }
+          } catch {}
           fetch(`/api/projects?id=${targetId}`)
             .then((r) => r.json())
             .then((detail) => {
@@ -396,6 +422,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
             .catch(() => {});
         } else if (projData.length > 0) {
           setSelectedProjectId(projData[0].id);
+          try { window.localStorage.setItem(selectionKey, projData[0].id); } catch {}
         } else {
           setSelectedProjectId(null);
         }
@@ -419,10 +446,10 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   async function handleSelectProject(id: string) {
     setSelectedProjectId(id);
     try {
-      window.localStorage.setItem("wms_selected_project", id);
+      window.localStorage.setItem(selectionKey, id);
       const url = new URL(window.location.href);
       url.searchParams.set("project", id);
-      window.history.replaceState(null, "", url.toString());
+      router.push(`${url.pathname}?${url.searchParams.toString()}`, { scroll: false });
     } catch {}
     setSelectedBoqIds([]);
     try {
@@ -441,10 +468,18 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     try {
       const params = new URLSearchParams(window.location.search);
       const legacyTab = params.get("tab");
-      if (isOverview && legacyTab) {
+      if (legacyTab) {
         const pid = params.get("project");
-        router.replace(`/projects/${projectSlugForTab(legacyTab)}${pid ? `?project=${encodeURIComponent(pid)}` : ""}`);
-        return;
+        const slug = projectSlugForTab(legacyTab);
+        if (!slug) {
+          showToast(`Unknown projects tab '${legacyTab}' — showing Overview.`, "error");
+          router.replace(`/projects${pid ? `?project=${encodeURIComponent(pid)}` : ""}`);
+          return;
+        }
+        if (slug !== section) {
+          router.replace(`/projects/${slug}${pid ? `?project=${encodeURIComponent(pid)}` : ""}`);
+          return;
+        }
       }
     } catch {}
     loadData();
@@ -481,6 +516,11 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         setTrackTotals({
           projectId: selectedProjectId,
           actual: Number(totals.actual) || 0,
+          committed: Number(totals.committed) || 0,
+          exposure: Number(totals.exposure) || 0,
+          forecastFinalCost: Number(totals.forecastFinalCost) || 0,
+          quotedCost: Number(totals.quotedCost) || 0,
+          variance: Number(totals.variance) || 0,
           budget: Number(totals.budget) || 0,
           hasBudgetHeads: heads.length > 0,
           budgetHeadsApproved:
@@ -490,8 +530,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
       })
       .catch(() => {
         if (cancelled) return;
-        // Honest fallback: header falls back to BOQ-only figures, labelled so.
-        setTrackTotals((prev) => (prev?.projectId === selectedProjectId ? prev : null));
+        // Honest fallback: clear stale totals, header labels BOQ-only figures.
+        setTrackTotals(null);
         setTrackFetchFailed(true);
       });
     return () => {
@@ -502,10 +542,9 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   // Derived Calculations for Selected Project
   const scheduledBOQTotal = useMemo(() => {
     if (!selectedProject?.boqItems) return 0;
-    return selectedProject.boqItems.reduce(
-      (sum, item) => sum + (Number(item.plannedQty) || 0) * (Number(item.unitRate) || 0),
-      0
-    );
+    return selectedProject.boqItems
+      .filter((item: any) => !(Number(item.version) === 0 && item.changeOrderRef))
+      .reduce((sum, item) => sum + Math.max(0, Number(item.plannedQty) || 0) * Math.max(0, Number(item.unitRate) || 0), 0);
   }, [selectedProject]);
 
   // BOQ actualCost only — used ONLY as the labelled fallback when the
@@ -523,27 +562,34 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   // material + petty + expenses) when available, else BOQ-only fallback.
   const actualCostTotal = hasTrackTotals ? trackTotals!.actual : boqActualCostTotal;
   const budgetHeadsTotal = hasTrackTotals ? trackTotals!.budget : 0;
-  // Variance is judged against the same basis Track & Control uses:
-  // budget heads when they exist, otherwise the planned BOQ value.
-  const varianceBasis =
-    hasTrackTotals && budgetHeadsTotal > 0 ? budgetHeadsTotal : scheduledBOQTotal;
-  const varianceBasisLabel =
-    hasTrackTotals && budgetHeadsTotal > 0 ? "budget heads" : "planned BOQ";
+  // Same basis + exposure as Track & Control (audit H5): approved budget
+  // heads when they exist, otherwise quoted COST (never BOQ sale value),
+  // judged on exposure = actual + committed.
+  const varianceBasis = hasTrackTotals
+    ? budgetHeadsTotal > 0 ? budgetHeadsTotal : trackTotals!.quotedCost
+    : scheduledBOQTotal;
+  const varianceBasisLabel = hasTrackTotals
+    ? budgetHeadsTotal > 0 ? "approved budget heads" : "quoted cost"
+    : "planned BOQ (fallback)";
 
   const costVariance = useMemo(() => {
+    if (hasTrackTotals) return trackTotals!.variance;
     return varianceBasis - actualCostTotal;
-  }, [varianceBasis, actualCostTotal]);
+  }, [hasTrackTotals, trackTotals, varianceBasis, actualCostTotal]);
 
   const effectiveContract = useMemo(() => {
     return selectedProject?.contractValue || selectedProject?.totalBudget || scheduledBOQTotal;
   }, [selectedProject, scheduledBOQTotal]);
 
   const projectedMargin = useMemo(() => {
-    // Same reconciled actual as the header strip (Track & Control when
-    // available); planned BOQ only before any actual cost exists.
+    // Contract minus Track & Control forecast final cost (includes
+    // committed + remaining work), so header and Track tab tell one story.
+    if (hasTrackTotals && trackTotals!.forecastFinalCost > 0) {
+      return effectiveContract - trackTotals!.forecastFinalCost;
+    }
     const currentCost = actualCostTotal > 0 ? actualCostTotal : scheduledBOQTotal;
     return effectiveContract - currentCost;
-  }, [effectiveContract, actualCostTotal, scheduledBOQTotal]);
+  }, [effectiveContract, hasTrackTotals, trackTotals, actualCostTotal, scheduledBOQTotal]);
 
   const marginPercent = useMemo(() => {
     return effectiveContract > 0 ? Math.round((projectedMargin / effectiveContract) * 100) : 0;
@@ -577,10 +623,9 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     const planningProjects = projects.filter((p) => p.status === "planning").length;
     const totalBudgetSum = projects.reduce((sum, p) => sum + (Number(p.totalBudget) || 0), 0);
     const totalBOQSum = projects.reduce((sum, p) => {
-      const pSum = (p.boqItems || []).reduce(
-        (s, it) => s + (Number(it.plannedQty) || 0) * (Number(it.unitRate) || 0),
-        0
-      );
+      const pSum = (p.boqItems || [])
+        .filter((it: any) => !(Number(it.version) === 0 && it.changeOrderRef))
+        .reduce((s, it) => s + Math.max(0, Number(it.plannedQty) || 0) * Math.max(0, Number(it.unitRate) || 0), 0);
       return sum + pSum;
     }, 0);
 
@@ -754,8 +799,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     setEditProjectCustomerId(proj.customerId);
     setEditProjectBudget(proj.totalBudget);
     setEditProjectStatus(proj.status);
-    setEditProjectStartDate(proj.startDate ? new Date(proj.startDate).toISOString().split("T")[0] : "");
-    setEditProjectEndDate(proj.endDate ? new Date(proj.endDate).toISOString().split("T")[0] : "");
+    setEditProjectStartDate(proj.startDate ? pktDateString(new Date(proj.startDate)) : "");
+    setEditProjectEndDate(proj.endDate ? pktDateString(new Date(proj.endDate)) : "");
     setShowEditProjectModal(true);
   };
 
@@ -1194,6 +1239,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               <RefreshCw className={cn("w-3.5 h-3.5", refreshing && "animate-spin text-[#0D7A5F]")} />
               <span>Refresh</span>
             </button>
+            {canManageProjects && (
             <button
               type="button"
               onClick={handleOpenCreateProject}
@@ -1202,10 +1248,23 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               <Plus className="w-4 h-4" />
               <span>New Commercial Project</span>
             </button>
+            )}
           </div>
         }
       />
 
+      {loadError && (
+        <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-4 text-xs font-semibold">
+          {loadError}
+        </div>
+      )}
+      {!sectionAllowed ? (
+        <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-xs text-[#71717A] shadow-xs">
+          <h3 className="text-sm font-bold text-[#18181B]">Not available for your role</h3>
+          <p className="mt-1">The {sectionMeta.label} section needs a permission your role does not hold. Ask admin if you need access.</p>
+        </div>
+      ) : (
+      <>
       {isOverview && <ProjectsOverrunList hideWhenEmpty showToast={showToast} onSelectProject={(id) => { setSelectedProjectId(id); goToTab("trackControl", id); }} />}
 
       {/* High-Level Executive KPI Stat Cards */}
@@ -1234,13 +1293,13 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
           <div>
             <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
-              Total Contract Budget
+              Total Project Budget
             </span>
             <div className="text-2xl font-black text-[#18181B] mt-1 tracking-tight">
               {formatCurrency(globalKpis.totalBudgetSum)}
             </div>
             <span className="text-[11px] text-[#71717A] font-medium mt-0.5 block">
-              Sum of active commercial scopes
+              Sum of project budgets (not contract value)
             </span>
           </div>
           <div className="w-10 h-10 rounded-xl bg-sky-50 border border-sky-100 flex items-center justify-center text-sky-600">
@@ -1272,7 +1331,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
           <div>
             <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
-              Milestone Velocity
+              Task Completion
             </span>
             <div className="text-2xl font-black text-[#18181B] mt-1 tracking-tight">
               {globalKpis.overallVelocity}%
@@ -1353,6 +1412,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 { key: "planning", label: "Planning" },
                 { key: "active", label: "Active" },
                 { key: "completed", label: "Completed" },
+                { key: "on_hold", label: "On Hold" },
               ].map((tab) => (
                 <button
                   type="button"
@@ -1383,22 +1443,21 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                   <p className="text-[11px] mt-1 text-[#71717A]">
                     {searchQuery ? "Try refining your search terms" : "Click '+ New Commercial Project' to start"}
                   </p>
-                  <button
+                  {canManageProjects && (<button
                     type="button"
                     onClick={handleOpenCreateProject}
                     className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold hover:bg-[#0A624C] transition"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     Create First Project
-                  </button>
+                  </button>)}
                 </div>
               ) : (
                 filteredProjects.map((proj) => {
                   const isSelected = selectedProjectId === proj.id;
-                  const boqSum = (proj.boqItems || []).reduce(
-                    (s, it) => s + (Number(it.plannedQty) || 0) * (Number(it.unitRate) || 0),
-                    0
-                  );
+                  const boqSum = (proj.boqItems || [])
+                    .filter((it: any) => !(Number(it.version) === 0 && it.changeOrderRef))
+                    .reduce((s, it) => s + Math.max(0, Number(it.plannedQty) || 0) * Math.max(0, Number(it.unitRate) || 0), 0);
                   const tasksDone = (proj.tasks || []).filter(
                     (t) => t.status === "Verified" || t.status === "Completed"
                   ).length;
@@ -1423,13 +1482,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <div className="flex items-center gap-1.5">
                           <StatusBadge status={proj.status} />
                           {/* Quick Card Action Buttons */}
+                          {canManageProjects && (<>
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
                               handleOpenEditProject(proj);
                             }}
-                            className="opacity-0 group-hover:opacity-100 p-1 hover:bg-[#F4F4F5] rounded text-[#71717A] hover:text-[#18181B] transition"
+                            className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 hover:bg-[#F4F4F5] rounded text-[#71717A] hover:text-[#18181B] transition"
                             title="Edit Project"
                           >
                             <Edit3 className="w-3.5 h-3.5" />
@@ -1441,11 +1501,11 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                               setProjectToDelete(proj);
                               setShowDeleteProjectModal(true);
                             }}
-                            className="opacity-0 group-hover:opacity-100 p-1 hover:bg-rose-50 rounded text-[#71717A] hover:text-rose-600 transition"
+                            className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-1 hover:bg-rose-50 rounded text-[#71717A] hover:text-rose-600 transition"
                             title="Delete Project"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                          </button></>)}
                         </div>
                       </div>
 
@@ -1506,7 +1566,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                       <span className="font-mono font-bold text-xs text-[#0D7A5F] bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
                         {selectedProject.projectNumber}
                       </span>
-                      {/* Interactive Status Changer */}
+                      {/* Interactive Status Changer (manage only) */}
+                      {!canManageProjects ? <StatusBadge status={selectedProject.status} /> : (
                       <select
                         value={selectedProject.status}
                         onChange={(e) => handleQuickStatusChange(e.target.value)}
@@ -1517,6 +1578,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <option value="completed">Status: Completed</option>
                         <option value="on_hold">Status: On Hold</option>
                       </select>
+                      )}
                     </div>
 
                     <h2 className="text-lg font-bold text-[#18181B] mt-2 break-words">
@@ -1548,13 +1610,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                     <div className="text-center">
                       <ProgressRing
                         percentage={milestoneProgress}
-                        label="Milestone Rate"
+                        label="Task Rate"
                         sublabel={`${completedTasksCount} of ${totalTasksCount} tasks verified`}
                         size={100}
                       />
                     </div>
 
                     <div className="flex flex-col gap-1.5">
+                      {canManageProjects && (
                       <button
                         type="button"
                         onClick={() => handleOpenEditProject(selectedProject)}
@@ -1563,6 +1626,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <Edit3 className="w-3.5 h-3.5 text-[#71717A]" />
                         Edit Project
                       </button>
+                      )}
                       <button
                         type="button"
                         onClick={handleExportBOQToCSV}
@@ -1571,6 +1635,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <Download className="w-3.5 h-3.5 text-[#0D7A5F]" />
                         Export BOQ CSV
                       </button>
+                      {canManageProjects && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1582,6 +1647,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <Trash2 className="w-3.5 h-3.5 text-rose-600" />
                         Delete
                       </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1594,7 +1660,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         Contract Value
                       </span>
                       <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200">
-                        Rev {selectedProject.revision || 1}.0
+                        R{Math.max(0, (selectedProject.revision || 1) - 1)}
                       </span>
                     </div>
                     <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">
@@ -1648,7 +1714,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                     </span>
                     <span className="text-[10px] text-[#71717A] mt-0.5 block">
                       {hasTrackTotals
-                        ? "Material + petty + expenses + BOQ actual"
+                        ? `Exposure (actual + committed) ${formatCurrency(trackTotals!.exposure)} · forecast ${formatCurrency(trackTotals!.forecastFinalCost)}`
                         : trackFetchFailed
                         ? "Track & Control unavailable — BOQ actual only"
                         : "Loading Track & Control…"}
@@ -1686,7 +1752,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                       {formatCurrency(projectedMargin)}
                     </span>
                     <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
-                      {marginPercent}% of contract vs actual cost
+                      {marginPercent}% of contract vs forecast final cost
                     </span>
                   </div>
                 </div>
@@ -1801,6 +1867,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         )}
                       </div>
 
+                      {canManageProjects && (
                       <button
                         type="button"
                         onClick={handleLoadSampleBOQPackage}
@@ -1810,6 +1877,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <Sparkles className="w-3.5 h-3.5 text-[#0D7A5F]" />
                         <span>Load Template</span>
                       </button>
+                      )}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
@@ -1824,6 +1892,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         </button>
                       )}
 
+                      {canManageProjects && (
                       <button
                         type="button"
                         onClick={handleOpenAddBOQ}
@@ -1832,6 +1901,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <Plus className="w-3.5 h-3.5" />
                         <span>Add BOQ Item</span>
                       </button>
+                      )}
                     </div>
                   </div>
 
@@ -2162,6 +2232,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <option value="Verified">Verified</option>
                       </select>
 
+                      {canTasks && (
                       <button
                         type="button"
                         onClick={() => handleOpenAddTask()}
@@ -2170,6 +2241,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         <Plus className="w-3.5 h-3.5" />
                         <span>Add Task</span>
                       </button>
+                      )}
                     </div>
                   </div>
 
@@ -2277,6 +2349,24 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               {/* ============================================================= */}
               {!isOverview && activeTab === "analytics" && (
                 <div className="space-y-6 min-w-0 max-w-full">
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                    {[
+                      { label: "Quoted Cost", value: hasTrackTotals ? trackTotals!.quotedCost : 0 },
+                      { label: "Actual Cost", value: actualCostTotal },
+                      { label: "Committed", value: hasTrackTotals ? trackTotals!.committed : 0 },
+                      { label: "Forecast Final Cost", value: hasTrackTotals ? trackTotals!.forecastFinalCost : 0 },
+                      { label: "Exposure (Actual + Committed)", value: hasTrackTotals ? trackTotals!.exposure : actualCostTotal },
+                      { label: "Variance vs Basis", value: costVariance },
+                      { label: "Projected Margin (Contract - Forecast)", value: projectedMargin },
+                      { label: "Approved Budget Heads", value: budgetHeadsTotal },
+                    ].map((k) => (
+                      <div key={k.label} className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
+                        <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">{k.label}</span>
+                        <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">{formatCurrency(k.value)}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-[#71717A]">Figures from Track &amp; Control. Full per-item / per-head breakdown is in the Track &amp; Control section.</p>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6 min-w-0">
                     {/* Top 5 High Value BOQ Items */}
                     <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-4 min-w-0 max-w-full">
@@ -2290,6 +2380,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
 
                       <div className="space-y-3">
                         {[...(selectedProject.boqItems || [])]
+                          .filter((item: any) => !(Number(item.version) === 0 && item.changeOrderRef))
                           .sort(
                             (a, b) =>
                               (Number(b.plannedQty) || 0) * (Number(b.unitRate) || 0) -
@@ -2297,8 +2388,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                           )
                           .slice(0, 5)
                           .map((item, idx) => {
-                            const val = (Number(item.plannedQty) || 0) * (Number(item.unitRate) || 0);
-                            const share = scheduledBOQTotal > 0 ? Math.round((val / scheduledBOQTotal) * 100) : 0;
+                            const val = Math.max(0, Number(item.plannedQty) || 0) * Math.max(0, Number(item.unitRate) || 0);
+                            const share = scheduledBOQTotal > 0 ? Math.min(100, Math.max(0, Math.round((val / scheduledBOQTotal) * 100))) : 0;
 
                             return (
                               <div key={item.id} className="space-y-1 text-xs">
@@ -2389,14 +2480,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               {/* ============================================================= */}
               {!isOverview && activeTab === "billing" && (
                 <div className="space-y-4 min-w-0 max-w-full">
-                  <ProjectCompletionPanel
-                    projectId={selectedProject.id}
-                    projectStatus={selectedProject.status}
-                    completionStatus={selectedProject.completionStatus}
-                    finalBillInvoiceId={selectedProject.finalBillInvoiceId}
-                    onRefresh={() => loadData(selectedProject.id)}
-                    showToast={showToast}
-                  />
+                  {/* Legacy completion panel removed (audit C1): completion
+                      runs through Completion & Audit only. */}
                   <ProjectBillingTab
                     projectId={selectedProject.id}
                   projectNumber={selectedProject.projectNumber}
@@ -2474,8 +2559,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               {!isOverview && activeTab === "revisions" && (<div className="min-w-0 max-w-full"><ProjectBoqRevisionsTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
               {!isOverview && activeTab === "trackControl" && (<div className="min-w-0 max-w-full"><ProjectTrackControlTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
               {!isOverview && activeTab === "pettyCash" && (<div className="min-w-0 max-w-full"><ProjectPettyCashTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
-              {!isOverview && activeTab === "material" && (<div className="min-w-0 max-w-full"><ProjectMaterialTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
-              {!isOverview && activeTab === "dailyProgress" && (<div className="min-w-0 max-w-full"><ProjectDailyProgressTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {!isOverview && activeTab === "material" && (<div className="min-w-0 max-w-full"><ProjectMaterialTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isSupervisor={!!activeUser?.linkedEmployee?.id && activeUser.linkedEmployee.id === selectedProject.supervisorId} isProjectManager={!!activeUser?.linkedEmployee?.id && activeUser.linkedEmployee.id === selectedProject.managerId} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {!isOverview && activeTab === "dailyProgress" && (<div className="min-w-0 max-w-full"><ProjectDailyProgressTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isSupervisor={!!activeUser?.linkedEmployee?.id && activeUser.linkedEmployee.id === selectedProject.supervisorId} isProjectManager={!!activeUser?.linkedEmployee?.id && activeUser.linkedEmployee.id === selectedProject.managerId} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
               {!isOverview && activeTab === "completionAudit" && (<div className="min-w-0 max-w-full"><ProjectCompletionAuditTab projectId={selectedProject.id} documents={selectedProject.documents || []} projectStatus={selectedProject.status} stage={(selectedProject as any).stage} completionStatus={selectedProject.completionStatus} auditStatus={(selectedProject as any).auditStatus} finalBillInvoiceId={selectedProject.finalBillInvoiceId} contractValue={selectedProject.contractValue} invoicedAmount={selectedProject.invoicedAmount} paidAmount={selectedProject.paidAmount} advanceAmount={(selectedProject as any).advanceAmount} retentionPercent={selectedProject.retentionPercent} retentionAmount={(selectedProject as any).retentionAmount} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
             </>
           ) : (
@@ -2485,14 +2570,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               <p className="text-xs text-[#71717A] mt-1 max-w-sm mx-auto">
                 Select a commercial project above or from the Overview directory, or create a new project contract to begin.
               </p>
-              <button
+              {canManageProjects && (<button
                 type="button"
                 onClick={handleOpenCreateProject}
                 className="mt-4 px-4 py-2 rounded-lg bg-[#0D7A5F] text-white text-xs font-bold hover:bg-[#0A624C] transition inline-flex items-center gap-1.5"
               >
                 <Plus className="w-4 h-4" />
                 Create New Project
-              </button>
+              </button>)}
             </div>
           )}
         </div>
@@ -3441,6 +3526,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         }}
         showToast={showToast}
       />
+      </>
+      )}
     </div>
   );
 }

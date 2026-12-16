@@ -84,8 +84,14 @@ export async function POST(request: NextRequest) {
   const link = await linkOrCreateEmployeeForUser(tx, user);
   return { user, link };
   });
-  if (link.action === "created") await HrmService.initEmployeeLeaveBalances(link.employee.id).catch(() => null);
+  let leaveBalanceWarning: string | undefined;
+  if (link.action === "created") {
+    await HrmService.initEmployeeLeaveBalances(link.employee.id).catch((err) => {
+      console.error("[users] leave-balance init failed for", link.employee.id, err);
+      leaveBalanceWarning = "User created, but leave balances could not be initialised — check HRM leave setup.";
+    });
+  }
   await logAdminChange(ctx, `Created user @${user.username} with role '${role}' (HR employee ${link.action === "created" ? "created" : "linked"}: ${link.employee.name})`, `ErpUser:${user.id}`);
   const full = await prisma.erpUser.findUniqueOrThrow({ where: { id: user.id }, include: { employee: { select: LINKED_EMPLOYEE_SELECT } } });
-  return NextResponse.json({ user: withEmployee(full), employeeLink: link.action }, { status: 201 });
+  return NextResponse.json({ user: withEmployee(full), employeeLink: link.action, ...(leaveBalanceWarning ? { warning: leaveBalanceWarning } : {}) }, { status: 201 });
 }

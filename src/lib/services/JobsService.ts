@@ -1,4 +1,4 @@
-import { isJobPhotoRef, jobPhotoRefExists, readJobPhotoMeta } from "@/lib/jobPhotos";
+import { isJobPhotoRef, jobPhotoRefExists, readJobPhotoMeta, sniffImageMime } from "@/lib/jobPhotos";
 import {
   isExternalPhotoUrl,
   jobLineError,
@@ -42,6 +42,37 @@ import {
 
 /** Interactive transaction options: remote Postgres (Vercel) needs more than Prisma's 5s default. */
 const TX_OPTS = { maxWait: 10000, timeout: 30000 } as const;
+
+/**
+ * Relation whitelists for job payloads that leave the API (deep audit
+ * 2026-12-16, jobs J-06): mutation/queue responses used
+ * `assignedTechnician: true, customer: true`, shipping the full Employee
+ * row (salary, CNIC, bank, faceEmbedding, mobilePasswordHash, live
+ * lat/lng) and the full Customer row (CNIC, NTN, credit limit) to
+ * whoever performed the action. These selects carry only what the ERP
+ * and field app render from those responses.
+ */
+const JOB_CUSTOMER_SELECT = {
+  id: true,
+  name: true,
+  phone: true,
+  email: true,
+  addressText: true,
+  lat: true,
+  lng: true,
+  // TaxSettingsService.forJob reads customer.taxExempt off job rows.
+  taxExempt: true,
+} as const;
+const JOB_TECHNICIAN_SELECT = {
+  id: true,
+  name: true,
+  phone: true,
+  designation: true,
+  department: true,
+  role: true,
+  status: true,
+  active: true,
+} as const;
 
 /**
  * Tax fields stored on an invoice when it is raised. A split invoice (services + goods rates) keeps
@@ -184,7 +215,15 @@ export class JobsService {
 
     const employees = await prisma.employee.findMany({
       where: { id: { in: ids } },
-      select: { id: true, name: true, active: true, status: true },
+      select: {
+        id: true,
+        name: true,
+        active: true,
+        status: true,
+        role: true,
+        designation: true,
+        department: true,
+      },
     });
 
     const found = new Set(employees.map((e) => e.id));
@@ -204,6 +243,26 @@ export class JobsService {
         `Cannot assign job: technician is inactive (${inactive
           .map((e) => e.name || e.id)
           .join(", ")}). Reactivate the employee in HR before assigning work.`
+      );
+    }
+    // Assignable = field staff (deep audit 2026-12-16, jobs J-10): an
+    // accountant-role employee could be assigned as a job technician.
+    // The rule mirrors the /api/technicians picker exactly — technician
+    // role, a technician designation, or the Operations department — so
+    // everyone the UI offers stays assignable and nobody else is.
+    const notFieldStaff = employees.filter(
+      (e) =>
+        !(
+          String(e.role || "").toLowerCase() === "technician" ||
+          String(e.designation || "").toLowerCase().includes("technician") ||
+          String(e.department || "").toLowerCase() === "operations"
+        )
+    );
+    if (notFieldStaff.length > 0) {
+      throw new Error(
+        `Cannot assign job: ${notFieldStaff
+          .map((e) => `${e.name || e.id} (${e.role || "no role"})`)
+          .join(", ")} is not a technician. Only field staff (technician role/designation or Operations department) can be assigned to jobs.`
       );
     }
   }
@@ -245,7 +304,7 @@ export class JobsService {
     }
     const updated = (await prisma.job.findUnique({
       where: { id: jobId },
-      include: { assignedTechnician: true, customer: true, assignments: true },
+      include: { assignedTechnician: { select: JOB_TECHNICIAN_SELECT }, customer: { select: JOB_CUSTOMER_SELECT }, assignments: true },
     })) as any;
 
     await prisma.jobAssignment.upsert({
@@ -352,9 +411,6 @@ export class JobsService {
     if (job.status === "TechnicianReassigned") {
       throw new Error("This job was reassigned to another work order. Open the successor job instead.");
     }
-    if (job.status !== "Assigned") {
-      throw new Error(`Cannot accept job with status '${job.status}'. Must be 'Assigned'.`);
-    }
 
     const isPrimary = job.assignedTechnicianId === technicianId;
     const assignment = (job.assignments || []).find(
@@ -363,10 +419,25 @@ export class JobsService {
     if (!isPrimary && !assignment) {
       throw new Error("You are not assigned to this job.");
     }
+    const isPrimaryAcceptor = isPrimary || assignment?.role === "primary" || !job.assignedTechnicianId;
+    if (isPrimaryAcceptor) {
+      if (job.status !== "Assigned") {
+        throw new Error(`Cannot accept job with status '${job.status}'. Must be 'Assigned'.`);
+      }
+    } else if (!["Assigned", "Accepted", "InProgress", "Paused"].includes(job.status)) {
+      // Assistant accept (deep audit 2026-12-16, jobs J-09): the status
+      // gate used to run before the assistant branch, so once the
+      // primary accepted (job -> Accepted) an assistant could never
+      // record acceptance. Assistants may accept while the job is
+      // active; only their assignment row changes.
+      throw new Error(
+        `Cannot accept job with status '${job.status}'. Assistant acceptance is only open while the job is active.`
+      );
+    }
 
     // Primary accept moves job to Accepted; assistant accept only updates their assignment row
     let updated = job;
-    if (isPrimary || assignment?.role === "primary" || !job.assignedTechnicianId) {
+    if (isPrimaryAcceptor) {
       // Status-scoped claim: a concurrent cancel/reassign that moved the job
       // out of Assigned wins; this accept then fails instead of overwriting it.
       const claimed = await prisma.job.updateMany({
@@ -381,7 +452,7 @@ export class JobsService {
       }
       updated = (await prisma.job.findUnique({
         where: { id: jobId },
-        include: { assignments: true, assignedTechnician: true, customer: true, items: true },
+        include: { assignments: true, assignedTechnician: { select: JOB_TECHNICIAN_SELECT }, customer: { select: JOB_CUSTOMER_SELECT }, items: true },
       })) as any;
       await this.logStatusChange(jobId, "Assigned", "Accepted", technicianId);
     } else {
@@ -391,7 +462,7 @@ export class JobsService {
       });
       updated = (await prisma.job.findUnique({
         where: { id: jobId },
-        include: { assignments: true, assignedTechnician: true, customer: true, items: true },
+        include: { assignments: true, assignedTechnician: { select: JOB_TECHNICIAN_SELECT }, customer: { select: JOB_CUSTOMER_SELECT }, items: true },
       })) as any;
     }
 
@@ -510,9 +581,12 @@ export class JobsService {
         status: nextStatus,
       },
       include: {
-        assignedTechnician: true,
-        customer: true,
-        assignments: { where: { status: { not: "Removed" } }, include: { technician: true } },
+        assignedTechnician: { select: JOB_TECHNICIAN_SELECT },
+        customer: { select: JOB_CUSTOMER_SELECT },
+        assignments: {
+          where: { status: { not: "Removed" } },
+          include: { technician: { select: JOB_TECHNICIAN_SELECT } },
+        },
         items: true,
       },
     });
@@ -617,6 +691,20 @@ export class JobsService {
           assignedTechnicianId: newTechnicianId,
           parentJobId: job.id,
           reassignedFromJobId: job.id,
+          // Billing identity carries to the successor (deep audit
+          // 2026-12-16, jobs J-03): dropping isFoc/paymentCollectionMode
+          // turned an FOC, office-collected job into a customer-billable
+          // job the new technician was told to collect cash on, and
+          // finalize would have booked customer AR instead of care-of AR.
+          isFoc: job.isFoc,
+          focReason: job.focReason,
+          focApprovedBy: job.focApprovedBy,
+          focApprovedAt: job.focApprovedAt,
+          focAmountReceived: job.focAmountReceived,
+          focPaymentReceivedAt: job.focPaymentReceivedAt,
+          focPaymentRef: job.focPaymentRef,
+          paymentCollectionMode: job.paymentCollectionMode,
+          projectId: job.projectId,
           discountAmount: job.discountAmount || 0,
           discountReason: job.discountReason,
           ...(copyItems && job.items.length > 0
@@ -649,8 +737,8 @@ export class JobsService {
           },
         },
         include: {
-          customer: true,
-          assignedTechnician: true,
+          customer: { select: JOB_CUSTOMER_SELECT },
+          assignedTechnician: { select: JOB_TECHNICIAN_SELECT },
           items: true,
           assignments: true,
         },
@@ -758,7 +846,7 @@ export class JobsService {
     return {
       oldJob: await prisma.job.findUnique({
         where: { id: job.id },
-        include: { assignedTechnician: true, statusHistory: { orderBy: { changedAt: "desc" }, take: 3 } },
+        include: { assignedTechnician: { select: JOB_TECHNICIAN_SELECT }, statusHistory: { orderBy: { changedAt: "desc" }, take: 3 } },
       }),
       newJob,
     };
@@ -1034,6 +1122,22 @@ export class JobsService {
     if (completionDetails?.paymentMeans && !allowedPaymentMeans.has(completionDetails.paymentMeans)) {
       throw new Error("Cannot complete: Payment means must be cash, online, cheque, or unmarked.");
     }
+    // Declared cash must be traceable (deep audit 2026-12-16, jobs J-08):
+    // paymentMeans "unmarked" (or missing) with an amount completed the
+    // job and silently discarded the money — no settlement, no trace.
+    // An amount needs a real means; a real means needs an amount.
+    const declaredAmount = Number(completionDetails?.paymentAmount) || 0;
+    const declaredMeans = completionDetails?.paymentMeans;
+    if (declaredAmount > 0 && (!declaredMeans || declaredMeans === "unmarked")) {
+      throw new Error(
+        `Cannot complete: PKR ${declaredAmount.toLocaleString()} was declared collected but no payment means (cash/online/cheque) was marked. Mark how the money was taken, or submit with no payment collected.`
+      );
+    }
+    if (declaredMeans && declaredMeans !== "unmarked" && !(declaredAmount > 0)) {
+      throw new Error(
+        "Cannot complete: a payment means was marked but no collected amount was entered. Enter the amount collected, or mark the job unmarked/unpaid."
+      );
+    }
 
     // FOC jobs and office-collected jobs: the technician must not take any money.
     const technicianCollects = JobsService.technicianCollectsPayment(job);
@@ -1060,21 +1164,52 @@ export class JobsService {
     // plus legacy inline data:image payloads from older app builds (the
     // photo itself, captured on device, not an external reference).
     const rawPhotos = completionDetails?.photos ?? [];
+    if (!Array.isArray(rawPhotos) || rawPhotos.some((p) => typeof p !== "string" || !p)) {
+      throw new Error("Cannot complete: proof photos must be uploaded photo references.");
+    }
+    if (rawPhotos.length > 4) {
+      throw new Error(
+        `Cannot complete: at most 4 proof photos can be attached (${rawPhotos.length} were sent). Remove the extras and retry.`
+      );
+    }
     if (rawPhotos.some((p) => isExternalPhotoUrl(p))) {
       throw new Error(
         "Cannot complete: proof photos must be uploaded from the app. External photo URLs are not accepted."
       );
     }
-    const photos = rawPhotos
-      .filter(
-        (p) =>
-          typeof p === "string" && (/^data:image\//i.test(p) || isJobPhotoRef(p))
-      )
-      .slice(0, 4);
-    if (photos.length === 0) {
+    const photos = rawPhotos.filter(
+      (p) => /^data:image\//i.test(p) || isJobPhotoRef(p)
+    );
+    if (photos.length !== rawPhotos.length || photos.length === 0) {
       throw new Error(
         "Cannot complete: at least one proof-of-work photo is required (uploaded photo or data:image/...)."
       );
+    }
+    // Legacy inline data URLs get the same magic-byte sniff as uploads
+    // (deep audit 2026-12-16, jobs J-08): "data:image/png;base64,AAAA"
+    // (3 garbage bytes) was accepted as proof-of-work. The declared
+    // type must match the sniffed type and the payload must decode.
+    for (const photo of photos) {
+      if (!/^data:image\//i.test(photo)) continue;
+      const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(photo);
+      if (!match) {
+        throw new Error(
+          "Cannot complete: a proof photo is not a valid JPEG/PNG/WebP image. Re-take the photo and retry."
+        );
+      }
+      let decoded: Buffer;
+      try {
+        decoded = Buffer.from(match[2].replace(/\s/g, ""), "base64");
+      } catch {
+        throw new Error(
+          "Cannot complete: a proof photo could not be decoded. Re-take the photo and retry."
+        );
+      }
+      if (decoded.length < 32 || sniffImageMime(decoded) !== match[1].toLowerCase()) {
+        throw new Error(
+          "Cannot complete: a proof photo is not a real image (its contents do not match its type). Re-take the photo and retry."
+        );
+      }
     }
     for (const photo of photos) {
       if (!isJobPhotoRef(photo)) continue;
@@ -2074,7 +2209,7 @@ export class JobsService {
 
     const job = await prisma.job.findUnique({ where: { id: jobId }, include: { items: true } });
     if (!job) throw new Error("Job not found");
-    if (job.finalizedAt || ["Finalized", "Verified", "Cancelled"].includes(job.status)) {
+    if (job.finalizedAt || ["Finalized", "Verified", "Cancelled", "Canceled", "TechnicianReassigned", "Closed"].includes(job.status)) {
       throw new Error(`Rates cannot be changed on a job in status '${job.status}'.`);
     }
     const item = job.items.find((it) => it.id === jobItemId);
@@ -2147,7 +2282,7 @@ export class JobsService {
         return { job, request, appliedRate: null as number | null };
       }
 
-      if (job.finalizedAt || ["Finalized", "Verified", "Cancelled"].includes(job.status)) {
+      if (job.finalizedAt || ["Finalized", "Verified", "Cancelled", "Canceled", "TechnicianReassigned", "Closed"].includes(job.status)) {
         throw new Error("Job is finalized and locked; its rates can no longer be changed.");
       }
       const item = job.items.find((it) => it.id === request.jobItemId);
@@ -2720,6 +2855,19 @@ export class JobsService {
     adminName: string,
     checklist: { workConfirmed: boolean; paymentReconciled: boolean; inventoryReturned: boolean }
   ) {
+    // A missing/malformed checklist is a caller error (400), not a 500
+    // with internals (deep audit 2026-12-16, jobs J-11).
+    if (
+      !checklist ||
+      typeof checklist !== "object" ||
+      typeof checklist.workConfirmed !== "boolean" ||
+      typeof checklist.paymentReconciled !== "boolean" ||
+      typeof checklist.inventoryReturned !== "boolean"
+    ) {
+      throw new Error(
+        "Verification checklist is required: confirm workConfirmed, paymentReconciled and inventoryReturned (true/false) to verify the job."
+      );
+    }
     const job = await prisma.job.findUnique({ where: { id: jobId } });
     if (!job) throw new Error("Job not found");
 
@@ -2909,7 +3057,22 @@ export class JobsService {
       ],
     };
     if (!opts?.includeSentBack) {
-      where.qualityFlag = { notIn: ["sent_back"] };
+      // NULL-safe (deep audit 2026-12-16, jobs J-01): qualityFlag is
+      // NULL until verify/send-back, and `NULL NOT IN (...)` is NULL in
+      // Postgres — the old filter hid every normal job (35 awaiting,
+      // queue showed 0). Send-back actually sets "disputed", so exclude
+      // both markers while keeping NULL rows visible. The status OR
+      // must AND with the flag OR, not replace it.
+      where.AND = [
+        { OR: [{ status: "CompletedPendingVerification" }, { status: "Finalized" }] },
+        {
+          OR: [
+            { qualityFlag: null },
+            { qualityFlag: { notIn: ["sent_back", "disputed"] } },
+          ],
+        },
+      ];
+      delete where.OR;
     }
     if (opts?.search) {
       const q = opts.search;
@@ -2918,17 +3081,36 @@ export class JobsService {
         { remarks: { contains: q, mode: "insensitive" } },
         { customer: { name: { contains: q, mode: "insensitive" } } },
       ];
-      where.AND = [{ OR: searchClause }];
+      where.AND = [...(where.AND || []), { OR: searchClause }];
     }
 
     return prisma.job.findMany({
       where,
       include: {
-        customer: true,
-        careOfParty: true,
-        assignedTechnician: true,
+        // Whitelists (J-06): the queue shipped the full Employee row
+        // (salary/CNIC/bank/face/password hash/location), full Customer
+        // row and claim receipt photos to any jobs.verify holder.
+        customer: { select: JOB_CUSTOMER_SELECT },
+        careOfParty: {
+          select: { id: true, companyName: true, personName: true, phone: true },
+        },
+        assignedTechnician: { select: JOB_TECHNICIAN_SELECT },
         items: true,
-        expenseClaims: true,
+        expenseClaims: {
+          select: {
+            id: true,
+            jobId: true,
+            technicianId: true,
+            amount: true,
+            paidAmount: true,
+            note: true,
+            category: true,
+            status: true,
+            source: true,
+            expenseDate: true,
+            createdAt: true,
+          },
+        },
         inventoryRequests: true,
         stockReturns: true,
         hisaabSettlements: true,
@@ -2944,11 +3126,22 @@ export class JobsService {
   static async countPendingVerifications() {
     return prisma.job.count({
       where: {
-        OR: [
-          { status: "CompletedPendingVerification" },
-          { status: "Finalized" },
+        AND: [
+          {
+            OR: [
+              { status: "CompletedPendingVerification" },
+              { status: "Finalized" },
+            ],
+          },
+          // Same NULL-safe flag rule as getVerificationQueue (J-01) so
+          // the badge count matches the queue it labels.
+          {
+            OR: [
+              { qualityFlag: null },
+              { qualityFlag: { notIn: ["sent_back", "disputed"] } },
+            ],
+          },
         ],
-        qualityFlag: { notIn: ["sent_back"] },
       },
     });
   }
@@ -2983,6 +3176,29 @@ export class JobsService {
    *  (OBS-1 partial payments, 2026-12-02): amount − paid-to-date. */
   static claimRemaining(claim: { amount: number; paidAmount?: number | null }): number {
     return Math.max(0, Math.round((claim.amount - (claim.paidAmount || 0)) * 100) / 100);
+  }
+
+  /**
+   * Pay-now validation (deep audit 2026-12-16, expenses H1): a PRESENT
+   * amountToPay must be finite and > 0. Negative / zero / NaN used to
+   * fall through to "pay the full remaining balance" in clearExpense,
+   * planClaimPayments, clear_technician and hisaab — amountToPay: -5
+   * or "abc" disbursed in full with a success response. Absent
+   * (undefined/null) still means "pay everything outstanding".
+   * Returns the validated amount, or undefined when absent.
+   */
+  static assertPayNowAmount(amountToPay?: number | null): number | undefined {
+    if (amountToPay === undefined || amountToPay === null) return undefined;
+    const value = Number(amountToPay);
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(
+        "Pay-now amount must be greater than zero. Leave it blank to pay the full remaining balance."
+      );
+    }
+    if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-8) {
+      throw new Error("Pay-now amount can have at most two decimal places.");
+    }
+    return Math.round(value * 100) / 100;
   }
 
   /**
@@ -3070,6 +3286,9 @@ export class JobsService {
     });
     if (!claim) throw new Error("Expense claim not found");
     if (!claim.lateAdjustment) throw new Error("This claim is not a late-adjustment claim; it needs no approval.");
+    if (claim.status === "partially_paid") {
+      throw new Error("This claim is already partially paid; late approval can no longer be recorded for it.");
+    }
     if (claim.status !== "pending") throw new Error(`Claim is already ${claim.status}.`);
     if (claim.approvedAt) throw new Error("This late claim was already approved.");
 
@@ -3109,6 +3328,11 @@ export class JobsService {
     if (!claim) throw new Error("Expense claim not found");
     if (claim.status === "paid") throw new Error("A paid claim cannot be voided.");
     if (claim.status === "voided") throw new Error("Claim is already voided.");
+    if (claim.status === "partially_paid") {
+      throw new Error(
+        "A partially-paid claim cannot be voided — money has already been disbursed against it. Send the voucher back through auditor confirmation to reverse the payment first."
+      );
+    }
     if (claim.accruedAt) {
       throw new Error(
         "This claim was already accrued at hisaab (its GL has posted). Settle or reverse it through the hisaab flow instead of voiding."
@@ -3287,23 +3511,63 @@ export class JobsService {
       } catch { /* unparseable legacy meta — ignore */ }
     }
 
-    const outstanding: Array<{ itemId: string; description: string; qty: number }> = [];
-    for (const it of job.items || []) {
+    // Return/misplaced credits are allocated to ONE line each, best
+    // match first (deep audit 2026-12-16, expenses M1): substring
+    // matching let a return for "Pipe" credit "Copper Pipe 1/2" AND
+    // "Pipe Insulation" at once, and over-returns on one line masked
+    // a real shortage on another. Exact cleaned-text matches win;
+    // containment is the fallback; each credit row is consumed once
+    // and capped at the line's outstanding quantity.
+    const physicalLines = (job.items || []).filter((it) => {
       const desc = this.cleanStockDescription(it.description);
-      if (!desc || desc.includes("[Discount Requested:")) continue;
-      if (isServiceItem(it)) continue;
+      return desc && !desc.includes("[Discount Requested:") && !isServiceItem(it);
+    });
+    type Credit = { text: string; qty: number; used: boolean };
+    const credits: Credit[] = [
+      ...(job.stockReturns || [])
+        .filter((r) => r.acknowledgedAt)
+        .map((r) => ({
+          text: this.cleanStockDescription(String(r.item || "")),
+          qty: Number(r.qtyReturned) || 0,
+          used: false,
+        })),
+      ...misplacedMetas.map((m) => ({
+        text: this.cleanStockDescription(m.item),
+        qty: m.qty,
+        used: false,
+      })),
+    ].filter((c) => c.text && c.qty > 0);
+
+    const outstanding: Array<{ itemId: string; description: string; qty: number }> = [];
+    for (const it of physicalLines) {
+      const desc = this.cleanStockDescription(it.description);
       const issued = Number(it.quantityPlanned) || 0;
+      // Usage never recorded (quantityActual NULL) means the issued
+      // stock is unaccounted, not consumed (M1): used = 0, so the
+      // line blocks clearance until usage is saved or the stock is
+      // returned/reported. Service lines never reach here, and
+      // completeJob requires actuals on physical lines, so a NULL on
+      // a completed job is exactly the unaccounted case.
       const used =
         it.quantityActual !== null && it.quantityActual !== undefined
           ? Number(it.quantityActual)
-          : issued;
-      const returned = (job.stockReturns || [])
-        .filter((r) => r.acknowledgedAt && this.stockTextMatches(String(r.item || ""), desc))
-        .reduce((s, r) => s + (Number(r.qtyReturned) || 0), 0);
-      const misplaced = misplacedMetas
-        .filter((m) => this.stockTextMatches(m.item, desc))
-        .reduce((s, m) => s + m.qty, 0);
-      const qty = Math.round((issued - used - returned - misplaced) * 100) / 100;
+          : 0;
+      let qty = Math.round((issued - used) * 100) / 100;
+      if (qty > 0.001) {
+        const exact = credits.filter(
+          (c) => !c.used && c.text.toLowerCase() === desc.toLowerCase()
+        );
+        const fuzzy = credits.filter(
+          (c) => !c.used && !exact.includes(c) && this.stockTextMatches(c.text, desc)
+        );
+        for (const credit of [...exact, ...fuzzy]) {
+          if (qty <= 0.001) break;
+          const applied = Math.min(credit.qty, qty);
+          credit.qty = Math.round((credit.qty - applied) * 100) / 100;
+          if (credit.qty <= 0.001) credit.used = true;
+          qty = Math.round((qty - applied) * 100) / 100;
+        }
+      }
       if (qty > 0.001) outstanding.push({ itemId: it.id, description: desc, qty });
     }
     return { blocked: outstanding.length > 0, outstanding };
@@ -3431,7 +3695,7 @@ export class JobsService {
       throw lateError;
     }
     const remainingPreview = this.claimRemaining(claimPreview);
-    const requestedPreview = Number(amountToPay);
+    const requestedPreview = this.assertPayNowAmount(amountToPay) ?? NaN;
     // Pay-now must be > 0 and ≤ remaining (OBS-1 design): an amount
     // ABOVE the remaining balance is a mis-keyed figure — refuse it
     // loudly instead of silently capping (the hisaab/bulk planner,
@@ -3447,9 +3711,7 @@ export class JobsService {
       );
     }
     const plannedPayNow = Math.round(
-      (amountToPay !== undefined && amountToPay !== null && requestedPreview > 0
-        ? requestedPreview
-        : remainingPreview) * 100
+      (Number.isFinite(requestedPreview) ? requestedPreview : remainingPreview) * 100
     ) / 100;
     if (!Number.isFinite(plannedPayNow) || plannedPayNow <= 0) {
       throw new Error("Disbursement amount must be greater than 0");
@@ -3480,12 +3742,13 @@ export class JobsService {
         }
 
         const remainingBalance0 = this.claimRemaining(claim);
-        const requested = Number(amountToPay);
-        const paidNow = Math.round(
-          (amountToPay !== undefined && amountToPay !== null && requested > 0
-            ? Math.min(requested, remainingBalance0)
-            : remainingBalance0) * 100
-        ) / 100;
+        const requested = this.assertPayNowAmount(amountToPay);
+        if (requested !== undefined && requested > remainingBalance0 + 0.005) {
+          throw new Error(
+            `Pay-now amount PKR ${requested} exceeds the remaining balance PKR ${remainingBalance0} of this claim.`
+          );
+        }
+        const paidNow = Math.round((requested ?? remainingBalance0) * 100) / 100;
         if (!Number.isFinite(paidNow) || paidNow <= 0) throw new Error("Disbursement amount must be greater than 0");
 
         const applied = await this.applyClaimInstalment(tx, claim, paidNow, {
@@ -3782,8 +4045,11 @@ export class JobsService {
       for (const claim of claims) {
         const raw = claimPayments[claim.id];
         if (raw === undefined || raw === null) continue;
-        const amt = Math.round(Number(raw) * 100) / 100;
-        if (!Number.isFinite(amt) || amt <= 0) continue; // pay-now 0 = skip the claim
+        // Per-claim pay-now 0 = skip the claim (the panel sends 0 for
+        // unticked rows); negative/NaN is a caller error, never a skip
+        // and never "pay in full" (H1).
+        if (Number(raw) === 0) continue;
+        const amt = this.assertPayNowAmount(Number(raw)) as number;
         const remaining = this.claimRemaining(claim);
         if (amt > remaining + 0.005) {
           throw new Error(
@@ -3795,12 +4061,13 @@ export class JobsService {
       return plan;
     }
     const totalRemaining = Math.round(claims.reduce((s, c) => s + this.claimRemaining(c), 0) * 100) / 100;
-    const requested = Number(amountToPay);
-    let pot = Math.round(
-      (amountToPay !== undefined && amountToPay !== null && requested > 0
-        ? Math.min(requested, totalRemaining)
-        : totalRemaining) * 100
-    ) / 100;
+    const requested = this.assertPayNowAmount(amountToPay);
+    if (requested !== undefined && requested > totalRemaining + 0.005) {
+      throw new Error(
+        `Pay-now amount PKR ${requested.toLocaleString()} exceeds the total remaining balance PKR ${totalRemaining.toLocaleString()} of these claims.`
+      );
+    }
+    let pot = Math.round((requested ?? totalRemaining) * 100) / 100;
     for (const claim of claims) {
       if (pot <= 0) break;
       const remaining = this.claimRemaining(claim);
@@ -4347,7 +4614,7 @@ export class JobsService {
     // stays billed for the returned material. The auditor send-back is the
     // only reopening path. (acknowledgeStockReturn enforces the same rule
     // for returns filed before the lock.)
-    if (job.finalizedAt || ["Finalized", "Verified", "Cancelled"].includes(job.status)) {
+    if (job.finalizedAt || ["Finalized", "Verified", "Cancelled", "Canceled", "TechnicianReassigned", "Closed"].includes(job.status)) {
       throw new Error(
         `Stock returns cannot be recorded on Job ${job.jobNumber} in status '${job.status}'. The job's billing is locked.`
       );
@@ -5108,23 +5375,70 @@ export class JobsService {
   ) {
     const job = await prisma.job.findUnique({
       where: { id: jobId },
-      include: { items: true, hisaabSettlements: true, customer: true },
+      include: {
+        items: true,
+        hisaabSettlements: true,
+        customer: { select: JOB_CUSTOMER_SELECT },
+        assignments: {
+          where: { status: { not: "Removed" } },
+          select: { technicianId: true },
+        },
+      },
     });
     if (!job) throw new Error("Job not found");
 
-    const amount = Number(amountReceived) || 0;
-    if (amount <= 0) {
+    const amount = Math.round(Number(amountReceived) * 100) / 100;
+    if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Amount received must be greater than zero.");
+    }
+    if (amount > MAX_JOB_PAYMENT) {
+      throw new Error(
+        `Amount received exceeds the maximum of PKR ${MAX_JOB_PAYMENT.toLocaleString()}. Check the amount and retry.`
+      );
     }
     if (!isJobCompleted(job)) {
       throw new Error(
         `Job ${job.jobNumber} is not completed. Technician cash payments cannot be collected before the work order is completed.`
       );
     }
-    if (!job.isFoc && job.paymentCollectionMode === "office") {
+    // FOC and office-collected jobs: the technician holds no customer
+    // cash (deep audit 2026-12-16, jobs J-04 — FOC was not refused).
+    if (job.isFoc) {
+      throw new Error(
+        `Job ${job.jobNumber} is FOC: the technician collects nothing. Record the referring company's payment with 'Record FOC payment' instead.`
+      );
+    }
+    if (job.paymentCollectionMode === "office") {
       throw new Error(
         `Job ${job.jobNumber} is office-collected: the technician holds no cash for it. Record the customer receipt via Accounts (office receipt) instead.`
       );
+    }
+    // Cap at the amount actually due, computed server-side (J-04): a
+    // handover of PKR 6,000 on a PKR 1,000 job posted to GL when notes
+    // explained the excess — notes no longer waive the cap. The invoice
+    // amount wins once finalized; otherwise lines - discount + tax,
+    // the same formula completeJob/hisaab use. Genuine extra money
+    // (tip, advance for another job) is recorded through Accounts.
+    const invoice = await prisma.invoice.findFirst({
+      where: { jobId, status: { not: "cancelled" } },
+      orderBy: { createdAt: "desc" },
+      select: { amount: true, invoiceNumber: true },
+    });
+    const totals = JobsService.computeJobTotals(job);
+    const amountDue = invoice
+      ? Math.round(invoice.amount * 100) / 100
+      : (await TaxSettingsService.forJob(job, totals.gross, totals.discount)).total;
+    if (amount > amountDue + 0.005) {
+      throw new Error(
+        `Amount handed over (PKR ${amount.toLocaleString()}) exceeds the amount due on Job ${job.jobNumber} (PKR ${amountDue.toLocaleString()}${invoice ? `, invoice ${invoice.invoiceNumber}` : ""}). Record any excess separately through Accounts.`
+      );
+    }
+    if (
+      options?.technicianId &&
+      options.technicianId !== job.assignedTechnicianId &&
+      !job.assignments.some((a) => a.technicianId === options.technicianId)
+    ) {
+      throw new Error("The named technician is not assigned to this job.");
     }
 
     const depositAccount = options?.depositAccount || "Cash on Hand (Office Safe)";
@@ -5183,6 +5497,17 @@ export class JobsService {
         });
       }
 
+      // Excess over the technician's reported collection needs
+      // explanatory notes (checked BEFORE any GL posts; the amount-due
+      // cap above applies regardless of notes).
+      if (target && amount > target.amountCollected + 0.005) {
+        if (!options?.notes || options.notes.trim().length < 5) {
+          throw new Error(
+            `Amount handed over (PKR ${amount.toLocaleString()}) exceeds the technician's reported collection (PKR ${target.amountCollected.toLocaleString()}). Please provide detailed receipt notes explaining this excess.`
+          );
+        }
+      }
+
       let saved;
       if (target) {
         const wasFieldReported = isFieldReportedSettlement(target);
@@ -5200,8 +5525,9 @@ export class JobsService {
           },
         });
       } else {
-        const t = JobsService.computeJobTotals(job);
-        const expected = options?.amountExpected || (await TaxSettingsService.forJob(job, t.gross, t.discount, tx)).total;
+        // Expected is server-computed (J-04): the client-supplied
+        // amountExpected was trusted when no settlement existed.
+        const expected = amountDue;
         const techId = options?.technicianId || job.assignedTechnicianId || "technician";
         saved = await tx.hisaabSettlement.create({
           data: {
@@ -5241,14 +5567,6 @@ export class JobsService {
         memo: `Technician cash surrendered to ${depositAccount} (received by ${actor}) for Job ${job.jobNumber}`,
         vaultAccountOverrideId: surrenderAccountOverrideId,
       });
-
-      if (target && amount > target.amountCollected) {
-        if (!options?.notes || options.notes.trim().length < 5) {
-          throw new Error(
-            `Amount handed over (PKR ${amount.toLocaleString()}) exceeds the technician's reported collection (PKR ${target.amountCollected.toLocaleString()}). Please provide detailed receipt notes explaining this excess.`
-          );
-        }
-      }
 
       if (saved.technicianId && gl.delta !== 0) {
         await tx.technicianLedgerEntry.create({

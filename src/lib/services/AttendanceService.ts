@@ -1,5 +1,5 @@
 import { prisma } from "@/lib/prisma";
-import { pktParts, pktStartOfDay, pktEndOfDay } from "@/lib/pktTime";
+import { pktParts, pktStartOfDay, pktEndOfDay, pktDateString } from "@/lib/pktTime";
 
 export interface AttendanceSubmissionPayload {
   employeeId: string;
@@ -38,6 +38,44 @@ export interface AttendanceVerificationResult {
     radiusMeters: number;
     distanceMeters: number;
   } | null;
+}
+
+/**
+ * Face-gate thresholds (app audit 2026-12-16). The server has no face
+ * engine, so it cannot verify the image/embedding itself — that residual
+ * trust in the on-device match remains and is flagged in the audit. What
+ * the server CAN check, it now enforces for every non-backup punch:
+ * the employee is actually face-enrolled (flag + stored embedding), a
+ * liveness score is present and at/above threshold, and the match score
+ * is present, in bounds, and at/above threshold. Previously liveness was
+ * stored unenforced and enrollment was never checked, so any valid token
+ * could punch with a claimed score and no face at all.
+ * Scores arrive as cosine 0-1 or percent 0-100 from older clients.
+ */
+export const FACE_MATCH_MIN = 0.5;
+export const LIVENESS_MIN = 0.5;
+/** Offline punches may replay up to this old (capture-time semantics). */
+export const MAX_OFFLINE_PUNCH_AGE_MS = 24 * 60 * 60 * 1000;
+/** Within this skew a punch is "live"; older is an offline replay. */
+export const LIVE_PUNCH_SKEW_MS = 2 * 60 * 1000;
+
+function normalizeScore01(value: number | undefined): number | null {
+  if (value === undefined || value === null || !Number.isFinite(value)) return null;
+  return value > 1 ? value / 100 : value;
+}
+
+/**
+ * Strip client-supplied punch-type prefixes from notes (app audit
+ * 2026-12-16): the stored prefix is how punch type is read back, so a
+ * CHECK_IN carrying notes "[CHECK_OUT] x" used to close the shift and
+ * block further punches. The server always writes its own prefix.
+ */
+export function stripPunchTypePrefixes(notes: string): string {
+  let out = notes.trim();
+  while (/^\[(CHECK_IN|CHECK_OUT)\]\s*/i.test(out)) {
+    out = out.replace(/^\[(CHECK_IN|CHECK_OUT)\]\s*/i, "").trim();
+  }
+  return out;
 }
 
 export class AttendanceService {
@@ -136,24 +174,65 @@ export class AttendanceService {
       };
     }
 
-    // 1b. One punch pair per day — re-punches are not allowed. Persisted
-    // logs encode the punch type only in the notes prefix
-    // ([CHECK_IN] / [CHECK_OUT]), so classify today's logs by that prefix
-    // using PKT day bounds (the VPS clock is not PKT; server-local bounds
-    // misfiled punches between midnight and ~05:00 PKT into the wrong day).
-    const { year, month, day } = pktParts(serverReceiptTime);
+    // 1a. Capture time (app audit 2026-12-16): a punch taken offline is
+    // judged at its CAPTURE time, like telemetry backfill, instead of
+    // being rejected STALE_PAYLOAD and lost. Live punches (<=2 min skew)
+    // behave exactly as before; older captures replay within 24 h and
+    // are flagged as offline replays; future-dated (>2 min) and ancient
+    // (>24 h) payloads are still rejected.
+    let captureTime = serverReceiptTime;
+    let offlineReplay = false;
+    if (clientTimestamp) {
+      const parsedClientTime = new Date(clientTimestamp).getTime();
+      if (isNaN(parsedClientTime)) {
+        return {
+          status: "rejected",
+          code: "INVALID_TIMESTAMP",
+          message: "Provided timestamp is not a valid ISO 8601 date string.",
+        };
+      }
+      const diffMs = serverReceiptTime.getTime() - parsedClientTime;
+      if (diffMs < -LIVE_PUNCH_SKEW_MS) {
+        return {
+          status: "rejected",
+          code: "FUTURE_TIMESTAMP",
+          message: `Submission rejected: Client timestamp is ${Math.round(
+            Math.abs(diffMs) / 1000
+          )} seconds in the future. Check device system clock.`,
+        };
+      }
+      if (diffMs > MAX_OFFLINE_PUNCH_AGE_MS) {
+        return {
+          status: "rejected",
+          code: "STALE_PAYLOAD",
+          message:
+            "Submission rejected: punch was captured more than 24 hours ago and can no longer be synced. Ask HR to record it manually.",
+        };
+      }
+      captureTime = new Date(Math.min(parsedClientTime, serverReceiptTime.getTime()));
+      offlineReplay = diffMs > LIVE_PUNCH_SKEW_MS;
+    }
+
+    // 1b. One punch pair per day — re-punches are not allowed. Judged on
+    // the CAPTURE day (PKT), so an offline check-in synced next morning
+    // still lands on the day it was taken. Persisted logs encode the
+    // punch type in the notes prefix ([CHECK_IN] / [CHECK_OUT]) and, for
+    // new rows, the punchType column; classify by either. The unique
+    // (employeeId, punchDay, punchType) constraint is the race-proof
+    // backstop for this read-then-insert guard.
+    const { year, month, day } = pktParts(captureTime);
     const dayStart = pktStartOfDay(year, month, day);
     const dayEnd = pktEndOfDay(year, month, day);
     const todaysLogs = await prisma.attendanceLog.findMany({
       where: { employeeId, timestamp: { gte: dayStart, lte: dayEnd } },
       orderBy: { timestamp: "asc" },
-      select: { notes: true },
+      select: { notes: true, punchType: true },
     });
     const typedToday = todaysLogs
       .map((l) =>
-        l.notes?.startsWith("[CHECK_OUT]")
+        l.punchType === "CHECK_OUT" || l.notes?.startsWith("[CHECK_OUT]")
           ? ("CHECK_OUT" as const)
-          : l.notes?.startsWith("[CHECK_IN]")
+          : l.punchType === "CHECK_IN" || l.notes?.startsWith("[CHECK_IN]")
             ? ("CHECK_IN" as const)
             : null
       )
@@ -173,42 +252,6 @@ export class AttendanceService {
         message:
           "Already checked in today. A second check-in is not allowed — check out when your shift ends.",
       };
-    }
-
-    // 2. Stale / Replayed Payload Protection (Reject if > 2 minutes difference)
-    if (clientTimestamp) {
-      const parsedClientTime = new Date(clientTimestamp).getTime();
-      if (isNaN(parsedClientTime)) {
-        return {
-          status: "rejected",
-          code: "INVALID_TIMESTAMP",
-          message: "Provided timestamp is not a valid ISO 8601 date string.",
-        };
-      }
-
-      const diffMs = serverReceiptTime.getTime() - parsedClientTime;
-      const MAX_SKEW_MS = 2 * 60 * 1000; // 2 minutes (120,000 ms)
-
-      if (diffMs > MAX_SKEW_MS) {
-        return {
-          status: "rejected",
-          code: "STALE_PAYLOAD",
-          message: `Submission rejected: Client timestamp is ${Math.round(
-            diffMs / 1000
-          )} seconds older than server receipt time (max allowed: 120s). Stale or replayed submission.`,
-        };
-      }
-
-      // Reject if timestamp is in the future by more than 2 minutes (clock tampering)
-      if (diffMs < -MAX_SKEW_MS) {
-        return {
-          status: "rejected",
-          code: "FUTURE_TIMESTAMP",
-          message: `Submission rejected: Client timestamp is ${Math.round(
-            Math.abs(diffMs) / 1000
-          )} seconds in the future. Check device system clock.`,
-        };
-      }
     }
 
     // 3. Geofence — prefer staff-assigned sites; never trust client withinGeofence
@@ -273,8 +316,13 @@ export class AttendanceService {
     let calculatedSpeedKmH: number | null = null;
     let jumpReason: string | null = null;
 
-    if (priorLog && priorLog.lat !== null && priorLog.lng !== null) {
-      const timeDiffMs = Math.abs(serverReceiptTime.getTime() - priorLog.timestamp.getTime());
+    if (
+      priorLog &&
+      priorLog.lat !== null &&
+      priorLog.lng !== null &&
+      priorLog.timestamp.getTime() <= captureTime.getTime()
+    ) {
+      const timeDiffMs = captureTime.getTime() - priorLog.timestamp.getTime();
       const distanceMeters = this.calculateDistance(lat, lng, priorLog.lat, priorLog.lng);
       const distanceKm = distanceMeters / 1000;
 
@@ -312,6 +360,15 @@ export class AttendanceService {
       );
     }
 
+    if (offlineReplay) {
+      flaggedForReview = true;
+      flagReasons.push(
+        `Offline punch replayed ${Math.round(
+          (serverReceiptTime.getTime() - captureTime.getTime()) / 60000
+        )} min after capture — recorded at capture time.`
+      );
+    }
+
     if (jumpDetected && jumpReason) {
       flaggedForReview = true;
       flagReasons.push(jumpReason);
@@ -337,19 +394,38 @@ export class AttendanceService {
       );
     }
 
-    // Liveness is enforced on-device (blink challenge). ERP only stores the score —
-    // do not reject punches on MiniFASNet thresholds here.
-    const match = Number(faceMatchScore);
-
     if (!backupVerified) {
-      // Accept either cosine (0–1) or percent (0–100) from older clients
-      const match01 = match > 1 ? match / 100 : match;
-      if (Number.isNaN(match01) || match01 < 0.5) {
+      // Enrolled: a face punch for an employee with no enrolled template
+      // can never have matched anything — reject instead of trusting the
+      // claimed score. The work-password backup path stays available.
+      const embedding = (employee as any).faceEmbedding as number[] | undefined;
+      if (!employee.faceEnrolled || !embedding || embedding.length === 0) {
+        return {
+          status: "rejected",
+          code: "FACE_NOT_ENROLLED",
+          message:
+            "Attendance rejected: no face is enrolled for this employee. Enroll the face or use the work-password backup.",
+        };
+      }
+      const match01 = normalizeScore01(faceMatchScore);
+      if (match01 === null || match01 < FACE_MATCH_MIN || match01 > 1) {
         return {
           status: "rejected",
           code: "FACE_MATCH_FAILED",
           message:
             "Attendance rejected: face did not match the enrolled employee profile.",
+        };
+      }
+      // Liveness: presence + threshold are server-checkable, so enforce
+      // them (previously stored only). A missing score means the build
+      // did not run the blink/anti-spoof check at all.
+      const liveness01 = normalizeScore01(livenessScore);
+      if (liveness01 === null || liveness01 < LIVENESS_MIN || liveness01 > 1) {
+        return {
+          status: "rejected",
+          code: "LIVENESS_FAILED",
+          message:
+            "Attendance rejected: liveness check did not pass. Face the camera and blink when prompted, or use the work-password backup.",
         };
       }
     } else {
@@ -359,19 +435,22 @@ export class AttendanceService {
 
     const flagReasonStr = flagReasons.length > 0 ? flagReasons.join(" | ") : null;
     const punchTypePrefix = punchType === "CHECK_OUT" ? "[CHECK_OUT]" : "[CHECK_IN]";
-    let resolvedNotes = notes ? notes.trim() : "";
-    if (!resolvedNotes.startsWith("[CHECK_IN]") && !resolvedNotes.startsWith("[CHECK_OUT]")) {
-      resolvedNotes = resolvedNotes ? `${punchTypePrefix} ${resolvedNotes}` : punchTypePrefix;
-    }
+    const clientNotes = notes ? stripPunchTypePrefixes(String(notes)) : "";
+    let resolvedNotes = clientNotes ? `${punchTypePrefix} ${clientNotes}` : punchTypePrefix;
     if (flagReasonStr) {
       resolvedNotes += ` [Flag: ${flagReasonStr}]`;
     }
 
-    // 6. Persist AttendanceLog with complete audit attributes
-    const log = await prisma.attendanceLog.create({
+    // 6. Persist AttendanceLog with complete audit attributes. The
+    // (employeeId, punchDay, punchType) unique constraint closes the
+    // duplicate-punch race: a concurrent second punch surfaces as P2002
+    // and is answered as DUPLICATE_PUNCH, not a 500.
+    let log;
+    try {
+      log = await prisma.attendanceLog.create({
       data: {
         employeeId,
-        faceMatchScore: Number(faceMatchScore),
+        faceMatchScore: Number.isFinite(Number(faceMatchScore)) ? Number(faceMatchScore) : 0,
         livenessScore: livenessScore !== undefined && livenessScore !== null ? Number(livenessScore) : null,
         lat,
         lng,
@@ -382,7 +461,9 @@ export class AttendanceService {
         flagReason: flagReasonStr,
         result: flaggedForReview ? "flagged" : "pass",
         notes: resolvedNotes,
-        timestamp: clientTimestamp ? new Date(clientTimestamp) : serverReceiptTime,
+        punchType,
+        punchDay: pktDateString(captureTime),
+        timestamp: captureTime,
       },
       include: {
         employee: {
@@ -397,21 +478,36 @@ export class AttendanceService {
         },
         geofenceZone: true,
       },
-    });
-
-    // Update employee's last ping coordinates and status
-    const employeeUpdateData: any = {
-      lat,
-      lng,
-      lastPingAt: serverReceiptTime,
-    };
-    if (punchType === "CHECK_IN" && employee.status === "On Leave") {
-      employeeUpdateData.status = "Active";
+      });
+    } catch (err: any) {
+      if (err?.code === "P2002") {
+        return {
+          status: "rejected",
+          code: "DUPLICATE_PUNCH",
+          message:
+            "This punch has already been recorded for today. No further punch of this type is allowed today.",
+        };
+      }
+      throw err;
     }
-    await prisma.employee.update({
-      where: { id: employeeId },
-      data: employeeUpdateData,
-    });
+
+    // Update employee's last ping coordinates and status — never move the
+    // pin backwards for an offline replay synced after newer pings.
+    const lastPingAt = (employee as any).lastPingAt as Date | null | undefined;
+    if (!lastPingAt || captureTime.getTime() >= new Date(lastPingAt).getTime()) {
+      const employeeUpdateData: any = {
+        lat,
+        lng,
+        lastPingAt: captureTime,
+      };
+      if (punchType === "CHECK_IN" && employee.status === "On Leave" && !offlineReplay) {
+        employeeUpdateData.status = "Active";
+      }
+      await prisma.employee.update({
+        where: { id: employeeId },
+        data: employeeUpdateData,
+      });
+    }
 
     // 7. Format structured return payload
     if (flaggedForReview) {

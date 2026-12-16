@@ -51,6 +51,23 @@ export function canSeeCustomerContact(actor: ErpActor): boolean {
   );
 }
 
+/**
+ * Proof-of-work photos (client-site images): auditor verification, the
+ * money roles who finalize/collect against the job, and feedback staff
+ * who discuss the finished work with the customer. A plain
+ * view_directory role (storekeeper, purchasing, creator, dispatcher…)
+ * does not get them (deep audit 2026-12-16, jobs J-06). An assigned
+ * technician opening their OWN job is handled by the caller.
+ */
+export function canSeeJobProofPhotos(actor: ErpActor): boolean {
+  return (
+    actorHasPermission(actor, "jobs.verify") ||
+    actorHasPermission(actor, "jobs.view_financials") ||
+    actorHasPermission(actor, "jobs.finalize") ||
+    actorHasPermission(actor, "jobs.feedback")
+  );
+}
+
 /** Job money (invoice, discount, FOC amounts, billing summary). */
 export function canSeeJobFinancials(actor: ErpActor): boolean {
   return actorHasPermission(actor, "jobs.view_financials");
@@ -108,11 +125,32 @@ export function stripEmployeeSecrets<T>(employee: T): T {
   return copy as T;
 }
 
-/** Customer row with contact fields blanked (name/id kept for pickers). */
-export function stripCustomerContact<T>(customer: T): T {
+/**
+ * Customer identity/tax/credit fields blanked, contact kept. CNIC,
+ * NTN/STRN and credit terms are billing-office data: roles that may see
+ * a customer's phone/address to visit or create jobs (creator,
+ * call_center, dispatcher) must not receive them (deep audit
+ * 2026-12-16, jobs J-06 — job detail shipped cnic + creditLimit to a
+ * storekeeper). Callers with jobs.view_financials keep the full row.
+ */
+export function stripCustomerIdentity<T>(customer: T): T {
   if (!customer || typeof customer !== "object") return customer;
   return {
     ...(customer as Record<string, unknown>),
+    cnic: null,
+    ntnNumber: null,
+    strnNumber: null,
+    creditApproved: false,
+    creditLimit: 0,
+    creditTermsDays: 0,
+  } as T;
+}
+
+/** Customer row with contact AND identity fields blanked (name/id kept). */
+export function stripCustomerContact<T>(customer: T): T {
+  if (!customer || typeof customer !== "object") return customer;
+  return {
+    ...(stripCustomerIdentity(customer) as Record<string, unknown>),
     phone: "",
     email: null,
     addressText: "",

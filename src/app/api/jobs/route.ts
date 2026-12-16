@@ -88,16 +88,15 @@ export async function GET(req: NextRequest) {
     // GET /api/jobs/[id], which the app's detail screen already uses.
     // expenseClaims is deliberately kept: the app's Expenses tab reads
     // claims straight off the list payload and has no other data source.
-    // Items and claims are field-whitelisted too (app audit E2,
-    // 2026-12-08): a claim's receiptUrls array duplicates every receipt
-    // photo (the primary is already in receiptUrl) as base64 data-URLs,
-    // which multiplied the list payload on every poll — the list keeps
-    // the primary photo only; the full set stays on the job detail and
-    // the ERP's B4 gallery endpoints. Office-only claim bookkeeping
-    // (approvals, void and accrual stamps) is not selected either.
-    // Supports limit + cursor pagination and updatedSince. NOTE: Job has
-    // no updatedAt column in the schema, so updatedSince filters on
-    // createdAt (the closest durable timestamp) rather than failing.
+    // Items and claims are field-whitelisted (app audit E2, 2026-12-08),
+    // and since the 2026-12-16 audit the list ships NO receipt photo
+    // bodies at all: receiptUrl base64 (avg 449 KB, max 1 MB in prod)
+    // rode every poll. Claims carry `hasReceipt` instead; the photo is
+    // fetched on demand via GET /api/jobs/expenses?receiptFor=<claimId>
+    // (or the job detail). Nested collections are capped so one job
+    // cannot bloat the page. Supports limit + cursor pagination and
+    // updatedSince, which filters on Job.updatedAt (added 2026-12-16)
+    // so status/assignment changes to older jobs reach incremental sync.
     if (searchParams.get("view") === "mobile") {
       const LITE_ITEM_SELECT = {
         id: true,
@@ -115,6 +114,8 @@ export async function GET(req: NextRequest) {
         note: true,
         category: true,
         allocationGroupId: true,
+        // Selected only to derive hasReceipt below; stripped before the
+        // response is built so no base64 body ships in the list.
         receiptUrl: true,
         status: true,
         paidAt: true,
@@ -131,7 +132,7 @@ export async function GET(req: NextRequest) {
       if (updatedSince) {
         const since = new Date(updatedSince);
         if (!isNaN(since.getTime())) {
-          where.createdAt = { gte: since };
+          where.updatedAt = { gte: since };
         }
       }
 
@@ -162,6 +163,7 @@ export async function GET(req: NextRequest) {
           qualityFlag: true,
           verifiedChecklist: true,
           createdAt: true,
+          updatedAt: true,
           finalizedAt: true,
           verifiedAt: true,
           customer: {
@@ -179,6 +181,7 @@ export async function GET(req: NextRequest) {
           },
           assignments: {
             where: { status: { not: "Removed" } },
+            take: 20,
             select: {
               id: true,
               jobId: true,
@@ -192,8 +195,12 @@ export async function GET(req: NextRequest) {
               technician: { select: { id: true, name: true, phone: true } },
             },
           },
-          items: { select: LITE_ITEM_SELECT },
-          expenseClaims: { select: LITE_CLAIM_SELECT },
+          items: { select: LITE_ITEM_SELECT, take: 100 },
+          expenseClaims: {
+            select: LITE_CLAIM_SELECT,
+            orderBy: { createdAt: "desc" },
+            take: 50,
+          },
         },
         take: limit + 1,
         ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
@@ -201,7 +208,37 @@ export async function GET(req: NextRequest) {
       });
 
       const hasMore = page.length > limit;
-      const liteJobs = hasMore ? page.slice(0, limit) : page;
+      const stripReceipt = <T extends { receiptUrl?: string | null }>(claim: T) => {
+        const { receiptUrl, ...rest } = claim;
+        return { ...rest, hasReceipt: Boolean(receiptUrl) };
+      };
+      const litePage = hasMore ? page.slice(0, limit) : page;
+      const liteIsTechnician = gate.actor.role === "technician";
+      const liteSeeContact = liteIsTechnician || canSeeCustomerContact(gate.actor);
+      const liteSeePhone = liteIsTechnician || canSeeTechnicianPhone(gate.actor);
+      const liteSeeMoney = liteIsTechnician || canSeeJobFinancials(gate.actor);
+      const liteJobs =
+        !liteSeeContact || !liteSeePhone || !liteSeeMoney
+          ? litePage.map((j: any) => ({
+              ...j,
+              ...(liteSeeMoney ? {} : { discountAmount: null, focAmountReceived: null }),
+              customer: liteSeeContact ? j.customer : stripCustomerContact(j.customer),
+              assignedTechnician: j.assignedTechnician
+                ? { ...j.assignedTechnician, phone: liteSeePhone ? j.assignedTechnician.phone : "" }
+                : j.assignedTechnician,
+              assignments: (j.assignments || []).map((a: any) => ({
+                ...a,
+                technician: a.technician
+                  ? { ...a.technician, phone: liteSeePhone ? a.technician.phone : "" }
+                  : a.technician,
+              })),
+              items: liteSeeMoney ? j.items : (j.items || []).map((it: any) => ({ ...it, unitRate: null })),
+              expenseClaims: liteSeeMoney ? (j.expenseClaims || []).map(stripReceipt) : [],
+            }))
+          : litePage.map((job: any) => ({
+              ...job,
+              expenseClaims: (job.expenseClaims || []).map(stripReceipt),
+            }));
 
       // Unallocated expense claims (2026-12-01): a present technician's
       // auto food/petrol for a day with NO eligible job is one claim
@@ -216,14 +253,18 @@ export async function GET(req: NextRequest) {
       // trigger later than before — never lost, just not forced by a
       // list read.
       let unallocatedExpenseClaims: unknown[] = [];
-      if (technicianId) {
+      // Only the technician themselves (their Expenses tab) or a
+      // financials role may read another technician's unallocated
+      // claims; receipt photos stay with the owner (J-02).
+      if (technicianId && (liteIsTechnician || liteSeeMoney)) {
         try {
-          unallocatedExpenseClaims = await prisma.jobExpenseClaim.findMany({
+          const rows = await prisma.jobExpenseClaim.findMany({
             where: { technicianId, jobId: null },
             select: LITE_CLAIM_SELECT,
             orderBy: { createdAt: "desc" },
             take: 50,
           });
+          unallocatedExpenseClaims = rows.map(stripReceipt);
         } catch (err) {
           console.error("Unallocated expense claims fetch failed:", err);
           unallocatedExpenseClaims = [];
@@ -598,6 +639,50 @@ async function postJobs(req: NextRequest) {
         { status: 400 }
       );
     }
+    // Job type must be a configured type (deep audit 2026-12-16, jobs
+    // J-10): free text let a bogus/typo type through, and downstream
+    // revenue-account routing keys off jobType, so a typo silently
+    // changed GL mapping. Allowed = the standard list plus the
+    // client-configured custom_job_types setting (Settings → Job
+    // Types); matching is case-insensitive and the configured
+    // spelling is stored.
+    const STANDARD_JOB_TYPES = [
+      "Installation & Commissioning",
+      "Emergency Repair & Breakdown",
+      "Preventive Maintenance Service",
+      "AC Gas Recharge & Leakage Repair",
+      "Duct Cleaning & Sanitization",
+      "Compressor Overhaul & Replacement",
+      "System Inspection & Thermostat Audit",
+      "Annual Maintenance Contract (AMC)",
+    ];
+    let configuredJobTypes: string[] = [];
+    try {
+      const setting = await prisma.appSetting.findUnique({
+        where: { key: "custom_job_types" },
+        select: { value: true },
+      });
+      if (Array.isArray(setting?.value)) {
+        configuredJobTypes = setting.value.filter(
+          (v): v is string => typeof v === "string" && Boolean(v.trim())
+        );
+      }
+    } catch {
+      configuredJobTypes = [];
+    }
+    const allowedJobTypes = [...STANDARD_JOB_TYPES, ...configuredJobTypes];
+    const canonicalJobType = allowedJobTypes.find(
+      (t) => t.toLowerCase() === jobType.trim().toLowerCase()
+    );
+    if (!canonicalJobType) {
+      return NextResponse.json(
+        {
+          error: `Job type '${jobType.trim()}' is not a configured job type. Pick one from the job type list, or add it in Settings → Job Types first.`,
+          code: "INVALID_JOB_TYPE",
+        },
+        { status: 400 }
+      );
+    }
     if (remarks !== undefined && remarks !== null && typeof remarks !== "string") {
       return NextResponse.json({ error: "Remarks must be text." }, { status: 400 });
     }
@@ -764,7 +849,7 @@ async function postJobs(req: NextRequest) {
         focApprovedBy: wantsFoc ? createGate.actor.name || null : null,
         focApprovedAt: wantsFoc ? new Date() : null,
         paymentCollectionMode: collectionMode,
-        jobType,
+        jobType: canonicalJobType,
         remarks: remarks || "",
         status: effectivePrimaryId ? "Assigned" : "Created",
         assignedTechnicianId: effectivePrimaryId || null,
@@ -781,7 +866,7 @@ async function postJobs(req: NextRequest) {
           : {}),
       },
       include: {
-        customer: true,
+        customer: { select: { id: true, name: true } },
         items: true,
       },
     });
@@ -883,7 +968,9 @@ async function postJobs(req: NextRequest) {
     const fresh = await prisma.job.findUnique({
       where: { id: job.id },
       include: {
-        customer: true,
+        customer: {
+          select: { id: true, name: true, phone: true, email: true, addressText: true, lat: true, lng: true },
+        },
         items: true,
         assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true } },
         assignments: { where: { status: { not: "Removed" } }, include: { technician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true } } } },

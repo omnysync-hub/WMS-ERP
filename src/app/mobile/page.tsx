@@ -52,8 +52,17 @@ import { pktDateString } from "@/lib/pktTime";
 import { logActivity } from "@/lib/telemetry";
 import { parseJobRemarks } from "@/components/jobs/JobRemarksCard";
 import DateField from "@/components/ui/DateField";
+import { useRole } from "@/contexts/RoleContext";
+import Link from "next/link";
 
 export default function MobileCompanionPage() {
+  // Admin-only simulator gate (deep audit D-05): this screen posts REAL
+  // attendance/job records with a simulated face score and fixed GPS, so it
+  // must never be reachable by technicians/other roles via direct URL.
+  // RoleProvider only mounts children after the real session is loaded, so
+  // activeRole here is the signed-in role, not the bootstrap default.
+  const { activeRole } = useRole();
+  const isAdminSimulator = activeRole === "admin";
   const [activeTab, setActiveTab] = useState<
     "dashboard" | "jobs" | "expenses" | "attendance" | "leaves" | "profile"
   >("dashboard");
@@ -308,8 +317,9 @@ export default function MobileCompanionPage() {
   }
 
   useEffect(() => {
-    loadMobileData();
-  }, []);
+    if (isAdminSimulator) loadMobileData();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdminSimulator]);
 
   // Real-time synchronization bus listener + zero-refresh polling for field updates
   useEffect(() => {
@@ -1158,6 +1168,24 @@ export default function MobileCompanionPage() {
       setIsCapturingFace(false);
     }
   };
+
+  if (!isAdminSimulator) {
+    return (
+      <div className="min-h-screen bg-[#0A0B0E] text-white flex items-center justify-center p-6">
+        <div className="max-w-md text-center space-y-3">
+          <h1 className="text-base font-bold">Field simulator is admin-only</h1>
+          <p className="text-xs text-[#A1A1AA] leading-relaxed">
+            This screen simulates a technician phone and writes real attendance
+            and job records, so it is restricted to administrators. Technicians
+            use the Workman Field Companion app.
+          </p>
+          <Link href="/jobs" className="inline-block rounded-lg bg-[#0D7A5F] px-4 py-2 text-xs font-bold text-white">
+            Return to Work Orders
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#0A0B0E] text-white flex flex-col items-center justify-start py-4 px-2 sm:px-4 font-sans select-none overflow-x-hidden relative">

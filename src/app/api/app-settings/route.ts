@@ -19,6 +19,26 @@ function validate(key: string, value: unknown): string | null {
   if (!Array.isArray(value)) return "Value must be a list.";
   if (value.length > MAX_ITEMS) return `A list can have at most ${MAX_ITEMS} entries.`;
   if (JSON.stringify(value).length > MAX_BYTES) return "This list is too large.";
+  if (key === "workman_warehouse_branches") {
+    if (value.length > 100) return "At most 100 warehouse branches can be registered.";
+    const names: string[] = [];
+    for (const b of value as any[]) {
+      if (!b || typeof b !== "object") return "Each branch must be an object.";
+      if (typeof b.name !== "string" || !b.name.trim() || b.name.length > 120) return "Each branch needs a name (max 120 characters).";
+      if (typeof b.city !== "string" || !b.city.trim() || b.city.length > 80) return `Branch '${b.name}' needs a city/region.`;
+      for (const field of ["type", "badge", "address", "incharge", "contact"]) {
+        if (b[field] !== undefined && (typeof b[field] !== "string" || b[field].length > 200)) {
+          return `Branch '${b.name}': ${field} must be text (max 200 characters).`;
+        }
+      }
+      if (b.locations !== undefined && (!Array.isArray(b.locations) || b.locations.length > 100 || b.locations.some((l: any) => typeof l !== "string" || l.length > 120))) {
+        return `Branch '${b.name}': locations must be a list of bin names.`;
+      }
+      names.push(b.name.trim().toLowerCase());
+    }
+    if (new Set(names).size !== names.length) return "Branch names must be unique.";
+    return null;
+  }
   if (key === "workman_stock_units") {
     for (const u of value) {
       if (!u || typeof u !== "object" || typeof (u as any).name !== "string" || !(u as any).name.trim()) {
@@ -65,6 +85,9 @@ export async function GET(req: NextRequest) {
     tech_commission_rates: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
     food_expense_per_day: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
     petrol_rate_per_km: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
+    petrol_max_km_per_day: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
+    petrol_max_amount_per_day: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
+    food_max_per_day: ["settings.accounting", "jobs.manage", "hrm.payroll", "audit.view_logs"],
   };
   const visible = rows.filter((r) => {
     const needed = SENSITIVE_READ_PERMISSIONS[r.key];
@@ -86,15 +109,46 @@ function validateScalar(key: string, value: unknown): string | null {
       return "Enter a phone number (digits, spaces, dashes, leading + only).";
     }
   }
-  if (key === "food_expense_per_day" || key === "petrol_rate_per_km") {
-    if (!trimmed) return null; // empty clears the setting (feature off)
+  if (
+    key === "food_expense_per_day" ||
+    key === "petrol_rate_per_km" ||
+    key === "petrol_max_km_per_day" ||
+    key === "petrol_max_amount_per_day" ||
+    key === "food_max_per_day"
+  ) {
+    if (!trimmed) return null; // empty clears (feature off / default cap)
     const amount = Number(trimmed);
     if (!Number.isFinite(amount) || amount < 0) return "Enter an amount of 0 or more.";
     if (Math.abs(amount * 100 - Math.round(amount * 100)) > 1e-8) {
       return "Amounts can have at most two decimal places.";
     }
-    const max = key === "food_expense_per_day" ? 100_000 : 10_000;
+    const max =
+      key === "food_expense_per_day" || key === "food_max_per_day"
+        ? 100_000
+        : key === "petrol_max_amount_per_day"
+          ? 1_000_000
+          : key === "petrol_max_km_per_day"
+            ? 100_000
+            : 10_000;
     if (amount > max) return `That amount is too large (max ${max.toLocaleString()}).`;
+  }
+  if (key === "mobile_min_version" || key === "mobile_latest_version") {
+    if (!trimmed) return null; // empty clears (no version gate)
+    if (!/^\d+(\.\d+){0,3}$/.test(trimmed)) {
+      return "Enter a version like 1.0.14.";
+    }
+  }
+  if (key === "mobile_latest_build") {
+    if (!trimmed) return null;
+    if (!/^\d+$/.test(trimmed) || Number(trimmed) <= 0) {
+      return "Enter a build number like 16.";
+    }
+  }
+  if (key === "mobile_update_url") {
+    if (!trimmed) return null; // empty = default APK path
+    if (trimmed.length > 500 || !/^(https:\/\/|\/)/.test(trimmed)) {
+      return "Enter an https URL or a site path like /download/workman-mobile.apk.";
+    }
   }
   if (key === "deposit_into_posting") {
     if (!trimmed) return null; // empty clears back to the default

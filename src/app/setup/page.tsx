@@ -579,7 +579,7 @@ export default function SetupWizardPage() {
                   Codes must be unique. Only active level-4 (leaf) accounts can be mapped in the next step.
                 </p>
                 <p className="font-mono text-[10px] text-sky-900">
-                  Example: 1115,Client Operating Bank,asset,1110,true
+                  Example: 11115,Client Operating Bank,asset,1110,true
                 </p>
               </div>
 
@@ -612,7 +612,7 @@ export default function SetupWizardPage() {
                   value={coaCsvText}
                   onChange={(e) => setCoaCsvText(e.target.value)}
                   rows={8}
-                  placeholder={"code,name,type,parentCode,isActive\n1115,Client Operating Bank,asset,1110,true"}
+                  placeholder={"code,name,type,parentCode,isActive\n11115,Client Operating Bank,asset,1110,true"}
                   className="w-full bg-[#F9FAFB] border border-[#D4D4D8] rounded-xl p-3 font-mono text-[11px] outline-hidden"
                 />
                 <button

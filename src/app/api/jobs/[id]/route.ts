@@ -8,8 +8,10 @@ import { actorHasPermission, requireJobsPermission, resolveJobsActor } from "@/l
 import {
   canSeeCustomerContact,
   canSeeJobFinancials,
+  canSeeJobProofPhotos,
   canSeeTechnicianPhone,
   stripCustomerContact,
+  stripCustomerIdentity,
   stripEmployeeSecrets,
 } from "@/lib/auth/exposure";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
@@ -26,14 +28,21 @@ export async function GET(
     if (gate.error) return gate.error;
     const resolved = await resolveJobsActor(req);
     if (resolved.error) return resolved.error;
-    // Technicians may only open jobs they are (or were) assigned to.
+    // Technicians may only open jobs they are currently assigned to.
+    // A Removed assignment grants nothing (deep audit 2026-12-16,
+    // jobs code-only observation: "are (or were) assigned" let a
+    // removed technician keep opening the job and its photos).
     if ((gate.actor.role || "").toLowerCase() === "technician") {
       const owned = await prisma.job.findFirst({
         where: {
           id: params.id,
           OR: [
             { assignedTechnicianId: gate.actor.id },
-            { assignments: { some: { technicianId: gate.actor.id } } },
+            {
+              assignments: {
+                some: { technicianId: gate.actor.id, status: { not: "Removed" } },
+              },
+            },
           ],
         },
         select: { id: true },
@@ -180,6 +189,12 @@ export async function GET(
     const seeContact = isTechnician || canSeeCustomerContact(gate.actor);
     const seePhone = isTechnician || canSeeTechnicianPhone(gate.actor);
     const seeMoney = isTechnician || canSeeJobFinancials(gate.actor);
+    // Proof photos + customer CNIC/NTN/credit (J-06): detail shipped
+    // completionPhotos and the full customer row to any
+    // view_directory role. Photos need a verify/financials/finalize/
+    // feedback right (or be the assigned technician); identity fields
+    // need view_financials.
+    const seePhotos = isTechnician || canSeeJobProofPhotos(gate.actor);
     const safeAssignedTechnician = job.assignedTechnician
       ? {
           ...stripEmployeeSecrets(job.assignedTechnician),
@@ -189,7 +204,12 @@ export async function GET(
     return NextResponse.json({
       ...job,
       ...(seeMoney ? {} : { discountAmount: null, focAmountReceived: null }),
-      customer: seeContact ? job.customer : stripCustomerContact(job.customer),
+      ...(seePhotos ? {} : { completionPhotos: null }),
+      customer: !seeContact
+        ? stripCustomerContact(job.customer)
+        : seeMoney
+          ? job.customer
+          : stripCustomerIdentity(job.customer),
       careOfParty:
         seeContact || !job.careOfParty ? job.careOfParty : { ...job.careOfParty, phone: null },
       assignedTechnician: safeAssignedTechnician,
@@ -330,9 +350,25 @@ export async function PATCH(
   const action = await peekBodyAction(req);
   if (action && IDEMPOTENT_JOB_ACTIONS.has(action)) {
     const { id } = await context.params;
-    return withClientIdempotency(req, `PATCH /api/jobs/${id}:${action}`, null, () =>
-      patchJob(req, context)
-    );
+    // Authenticate + authorize BEFORE any replay and bind the key to
+    // this actor (deep audit 2026-12-16, jobs J-05): the wrapper used
+    // to pass actorId=null and replay before the handler's permission
+    // and ownership checks, so any authenticated caller who learned a
+    // key received another actor's stored response. patchJob re-runs
+    // the same gate before executing.
+    const permission = ACTION_PERMISSION[action];
+    if (permission) {
+      const gate = await requireJobsPermission(
+        req,
+        action === "record_foc_payment"
+          ? ["jobs.approve_foc", "accounts.general_ledger"]
+          : permission
+      );
+      if (gate.error) return gate.error;
+      return withClientIdempotency(req, `PATCH /api/jobs/${id}:${action}`, gate.actor.id || null, () =>
+        patchJob(req, context)
+      );
+    }
   }
   return patchJob(req, context);
 }
@@ -361,8 +397,11 @@ async function patchJob(
     );
     if (gate.error) return gate.error;
 
-    // History label: explicit body actor (legacy UI/mobile send a display name) or resolved actor
-    const actor: string = body.actor || gate.actor.name || "User";
+    // History/audit actor is ALWAYS the authenticated gate actor
+    // (deep audit 2026-12-16, jobs J-07): body.actor let any caller
+    // forge status-history attribution ("SPOOFED-MANAGER"). The field
+    // is ignored now; legacy clients sending it are unaffected.
+    const actor: string = gate.actor.name || "User";
 
     // Mobile technician sessions: identity comes from the verified token, and field actions
     // are restricted to jobs the technician is actually assigned to.

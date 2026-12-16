@@ -11,19 +11,10 @@ import {
 
 export const runtime = "nodejs";
 
-const CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, x-actor-role, x-actor-name, x-actor-id, *",
-  "Access-Control-Max-Age": "86400",
-};
-
-function withCors<T extends NextResponse>(response: T): T {
-  for (const [key, value] of Object.entries(CORS_HEADERS)) {
-    response.headers.set(key, value);
-  }
-  return response;
-}
+// CORS (app audit 2026-12-16): no more wildcard-with-Authorization.
+// Same-origin and CORS_ALLOWED_ORIGINS origins only; native apps send no
+// Origin and are unaffected. See src/lib/cors.ts. withCors is bound per
+// request inside middleware() below.
 
 const PUBLIC_PATHS = ["/login", "/api/auth/login"];
 
@@ -32,6 +23,9 @@ function isPublic(request: NextRequest) {
   // Only the credential exchange is public. Every other mobile endpoint must
   // pass through the signed Bearer-token/session validation below.
   if (pathname === "/api/mobile/auth" && request.method === "POST") return true;
+  // Version check must work before login / on a dead session so an
+  // outdated build can be told to update (app audit 2026-12-16).
+  if (pathname === "/api/mobile/version" && request.method === "GET") return true;
   // Session refresh must be reachable with an AGED token (the age check
   // below would reject exactly the tokens refresh exists for). The route
   // itself verifies the HMAC signature and requires the token's sessionId
@@ -47,6 +41,8 @@ function isPublic(request: NextRequest) {
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  const { applyCors, corsHeadersFor } = await import("@/lib/cors");
+  const withCors = <T extends NextResponse>(response: T): T => applyCors(response, request);
 
   // Clean JSON 413 for oversized job/photo bodies on every host (Jobs QA
   // 2026-12-14): the public edge used to 413 while a direct Next.js hit
@@ -68,7 +64,7 @@ export async function middleware(request: NextRequest) {
   if (pathname.startsWith("/api/") && request.method === "OPTIONS") {
     return new NextResponse(null, {
       status: 204,
-      headers: CORS_HEADERS,
+      headers: corsHeadersFor(request),
     });
   }
 
@@ -117,6 +113,37 @@ export async function middleware(request: NextRequest) {
         return withCors(
           NextResponse.json({ error: "Invalid or expired mobile session." }, { status: 401 })
         );
+      }
+      // Min-version gate (app audit 2026-12-16): refuse builds below the
+      // admin-set minimum. Only when the app identifies its version —
+      // older builds that send no x-app-version cannot be told apart and
+      // keep working until they update. The version endpoint itself is
+      // public above, so a refused build can still learn where to update.
+      const appVersion = request.headers.get("x-app-version");
+      if (appVersion && pathname !== "/api/mobile/version") {
+        try {
+          const { getMobileVersionPolicy, isBelowMinVersion } = await import(
+            "@/lib/mobileVersion"
+          );
+          const policy = await getMobileVersionPolicy();
+          if (isBelowMinVersion(appVersion, policy)) {
+            return withCors(
+              NextResponse.json(
+                {
+                  error:
+                    "This version of the app is no longer supported. Please update to continue.",
+                  code: "APP_UPDATE_REQUIRED",
+                  minVersion: policy.minVersion,
+                  latestVersion: policy.latestVersion,
+                  updateUrl: policy.updateUrl,
+                },
+                { status: 426 }
+              )
+            );
+          }
+        } catch {
+          // Policy unreadable: never lock the fleet out on a settings read.
+        }
       }
       const res = NextResponse.next({ request: { headers } });
       withCors(res);

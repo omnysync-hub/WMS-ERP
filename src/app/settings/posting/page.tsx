@@ -34,6 +34,7 @@ export default function PostingSettingsPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [loadError, setLoadError] = useState("");
 
   useEffect(() => {
     (async () => {
@@ -43,6 +44,7 @@ export default function PostingSettingsPage() {
           fetch("/api/accounts?view=chart", { cache: "no-store" }),
         ]);
         const settingsData = await settingsRes.json().catch(() => ({}));
+        if (!settingsRes.ok) throw new Error(settingsData.error || `Load failed (${settingsRes.status})`);
         const settings = settingsData?.settings || {};
         if (settings[DEPOSIT_KEY] === "selected_account") setDepositMode("selected_account");
         if (settings[MISPLACED_FINALIZED_KEY] === "block") setMisplacedFinalized("block");
@@ -56,8 +58,8 @@ export default function PostingSettingsPage() {
             .filter((a) => a && a.code && (a.level === undefined || a.level >= 4) && a.isActive !== false)
             .sort((a, b) => a.code.localeCompare(b.code))
         );
-      } catch {
-        // Leave defaults — saving still works and reports errors properly.
+      } catch (err: any) {
+        setLoadError(err?.message || "network error");
       } finally {
         setLoading(false);
       }
@@ -75,6 +77,7 @@ export default function PostingSettingsPage() {
   }
 
   async function handleSave() {
+    if (loadError) return notify.error("Settings did not load — retry before saving.");
     setSaving(true);
     setSaved(false);
     try {
@@ -104,6 +107,12 @@ export default function PostingSettingsPage() {
         subtitle="How cash handovers, misplaced items and recoveries are posted in the ledger."
       />
 
+      {loadError && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2" role="alert">
+          <span>Could not load the saved settings ({loadError}). The values below are defaults, NOT your saved policy — saving is disabled so they cannot overwrite it.</span>
+          <button type="button" onClick={() => window.location.reload()} className="rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-bold text-white">Retry</button>
+        </div>
+      )}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-6 max-w-xl space-y-6">
         <div className="flex items-start gap-3">
           <div className="w-10 h-10 rounded-lg bg-[#0D7A5F]/10 flex items-center justify-center shrink-0">
@@ -131,7 +140,7 @@ export default function PostingSettingsPage() {
                 className="mt-0.5 accent-[#0D7A5F]"
                 checked={depositMode === "cash_on_hand"}
                 onChange={() => setDepositMode("cash_on_hand")}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Always post to Cash in Hand</span>
@@ -149,7 +158,7 @@ export default function PostingSettingsPage() {
                 className="mt-0.5 accent-[#0D7A5F]"
                 checked={depositMode === "selected_account"}
                 onChange={() => setDepositMode("selected_account")}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Post to the account staff select in Deposit Into</span>
@@ -177,7 +186,7 @@ export default function PostingSettingsPage() {
                 className="mt-0.5 accent-[#0D7A5F]"
                 checked={misplacedFinalized === "allow"}
                 onChange={() => setMisplacedFinalized("allow")}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Allow (default)</span>
@@ -194,7 +203,7 @@ export default function PostingSettingsPage() {
                 className="mt-0.5 accent-[#0D7A5F]"
                 checked={misplacedFinalized === "block"}
                 onChange={() => setMisplacedFinalized("block")}
-                disabled={loading}
+                disabled={loading || !!loadError}
               />
               <span>
                 <span className="block text-xs font-bold text-[#18181B]">Block once a job is finalized</span>
@@ -215,7 +224,7 @@ export default function PostingSettingsPage() {
           <select
             value={misplacedAccount}
             onChange={(e) => setMisplacedAccount(e.target.value)}
-            disabled={loading}
+            disabled={loading || !!loadError}
             className={selectCls}
           >
             <option value="">Not selected — credit the customer&apos;s receivable (11201), as today</option>
@@ -240,7 +249,7 @@ export default function PostingSettingsPage() {
           <button
             type="button"
             onClick={handleSave}
-            disabled={loading || saving}
+            disabled={loading || saving || !!loadError}
             className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
           >
             {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
