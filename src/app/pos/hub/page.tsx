@@ -828,7 +828,7 @@ function PriceTab({ products, customers, flash, fail, reload }: any) {
             const val = (k: string) => (e[k] !== undefined ? e[k] : p[k]);
             return (
               <tr key={p.id}><Td className="min-w-[220px]"><div className="font-medium">{p.name}</div><div className="text-xs text-slate-500">{p.sku} · {p.unit}</div></Td>
-                <Td><input className="w-44 rounded-lg border border-slate-300 px-2 py-1" value={val("category") || ""} placeholder="HVAC Units…" onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, category: ev.target.value } })} /></Td>
+                <Td className="min-w-[11rem]"><input className="w-44 shrink-0 rounded-lg border border-slate-300 px-2 py-1" value={val("category") || ""} placeholder="Category" title={val("category") || "Category, e.g. HVAC Units"} onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, category: ev.target.value } })} /></Td>
                 <Td>{p.availableQty} <span className="text-xs text-slate-500">(stock {p.stockQuantity}, reserved {p.reservedQty})</span></Td>
                 {["unitPrice", "minPrice", "costPrice"].map((k) => (
                   <Td key={k}><input type="number" className={`w-32 rounded-lg border px-2 py-1 ${k === "unitPrice" && !(val(k) > 0) ? "border-red-400 bg-red-50" : "border-slate-300"}`} value={val(k)} onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, [k]: Number(ev.target.value) } })} /></Td>
