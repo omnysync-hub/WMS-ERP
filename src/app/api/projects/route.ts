@@ -1405,6 +1405,16 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
+      // Projects flow (2026-12-16): once the audit checklist exists it must be
+      // cleared before the final bill. Legacy projects (auditStatus "none" +
+      // auditor_approved via audit_completion) keep their old behaviour.
+      const auditStatus = (project as any).auditStatus as string | undefined;
+      if (auditStatus && auditStatus !== "none" && auditStatus !== "cleared") {
+        return NextResponse.json(
+          { error: `Final bill requires a cleared project audit (current audit status: '${auditStatus}'). Clear the audit checklist first.` },
+          { status: 400 }
+        );
+      }
       const remaining = Math.round(((Number(project.contractValue) || 0) - (Number(project.invoicedAmount) || 0)) * 100) / 100;
       if (remaining <= 0) {
         return NextResponse.json({ error: "Nothing left to bill: the full contract value has already been invoiced." }, { status: 400 });
@@ -1418,8 +1428,18 @@ export async function POST(req: NextRequest) {
       if ("errorResponse" in result) return result.errorResponse;
       const updated = await prisma.project.update({
         where: { id: projectId },
-        data: { completionStatus: "billed", finalBillInvoiceId: result.invoice.id, status: "completed" },
+        // stage:"billed" is the Projects-flow field (2026-12-16); cast keeps
+        // this compiling before/after that schema lands.
+        data: { completionStatus: "billed", finalBillInvoiceId: result.invoice.id, status: "completed", stage: "billed" } as any,
       });
+      // Stage event for the flow timeline (best-effort; model is flow schema).
+      try {
+        await (prisma as any).projectStageEvent?.create({
+          data: { projectId, stage: "billed", action: "create_final_bill", actor: actor.name, notes: `Final bill ${result.invoice.invoiceNumber}` },
+        });
+      } catch {
+        /* timeline must never break billing */
+      }
       return NextResponse.json({ invoice: result.invoice, project: updated, message: "Final bill generated successfully" }, { status: 201 });
     }
 

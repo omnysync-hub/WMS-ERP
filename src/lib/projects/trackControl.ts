@@ -1,0 +1,532 @@
+/**
+ * Track & Control (Projects module, 2026-12-16) — pure cost-control math.
+ *
+ * For every BOQ item, budget head and the project total this compares:
+ *   quoted (BOQ sale + quoted cost) vs budget (approved heads)
+ *   vs committed (approved/issued/purchased material + PR/PO amounts)
+ *   vs actual (BOQ actualCost + delivered/installed material + petty
+ *   entries + project expenses). No manual sheet: actuals feed from the
+ *   flow records automatically.
+ *
+ * Conventions (read before rendering):
+ * - exposure = actual + committed. Status and variance are judged on
+ *   exposure, so a commitment that will bust the quote warns BEFORE the
+ *   money is spent, not after.
+ * - variance = basis - exposure. Positive = still under (favourable),
+ *   negative = over. variancePercent = variance / basis * 100
+ *   (basis 0: 0 when exposure is 0, -100 when anything is spent).
+ * - Item basis = quoted cost (plannedQty * costRate). Head/total basis =
+ *   budget when a budget exists (> 0), else quoted cost.
+ * - status: exposure > basis -> "exceeding"; exposure >= warnPercent% of
+ *   basis (default 90) -> "approaching"; otherwise "within". Spending
+ *   against a zero basis is always "exceeding".
+ * - marginPercent is markup ON COST: unitRate = costRate *
+ *   (1 + marginPercent/100). When costRate is 0 it is derived back from
+ *   unitRate + marginPercent; with neither, cost = sale (margin 0).
+ * - forecast (final cost): with partial completion, actual unit cost is
+ *   projected over the full quoted qty; never below exposure, and never
+ *   below quoted cost while work remains. Completed items forecast at
+ *   exposure, so a locked-in saving stays visible.
+ * - ProjectExpense kind "petty_topup" is funding, not spend, and is
+ *   excluded from actuals. "petty_spend" counts under petty_cash.
+ *
+ * Double-count note for callers: BOQItem.actualCost, delivered material,
+ * petty entries and expenses are SUMMED. Do not also write material or
+ * petty amounts into BOQItem.actualCost, or they will count twice.
+ *
+ * This file is pure (no Prisma import) so it unit-tests standalone.
+ * Settings are read by trackControlSettings.ts.
+ */
+
+export const PROJECT_OVERRUN_WARN_PERCENT_KEY = "project_overrun_warn_percent";
+export const PROJECT_OVERRUN_MODE_KEY = "project_overrun_mode";
+export const DEFAULT_OVERRUN_WARN_PERCENT = 90;
+
+export type OverrunMode = "warn_approval" | "block";
+export type TrackStatus = "within" | "approaching" | "exceeding";
+
+export interface TrackControlSettings {
+  warnPercent: number;
+  overrunMode: OverrunMode;
+}
+
+export const DEFAULT_TRACK_CONTROL_SETTINGS: TrackControlSettings = {
+  warnPercent: DEFAULT_OVERRUN_WARN_PERCENT,
+  overrunMode: "warn_approval",
+};
+
+/**
+ * Fail-safe settings normaliser: accepts whatever AppSetting JSON holds
+ * (number, numeric string, mode string, garbage) and always returns a
+ * usable setting. An invalid warn percent falls back to 90 rather than
+ * silently disabling the warning.
+ */
+export function normalizeTrackControlSettings(
+  rawWarnPercent: unknown,
+  rawMode: unknown
+): TrackControlSettings {
+  const parsed =
+    typeof rawWarnPercent === "number"
+      ? rawWarnPercent
+      : typeof rawWarnPercent === "string"
+        ? Number(rawWarnPercent)
+        : NaN;
+  const warnPercent =
+    Number.isFinite(parsed) && parsed > 0 && parsed <= 100
+      ? parsed
+      : DEFAULT_OVERRUN_WARN_PERCENT;
+  return {
+    warnPercent,
+    overrunMode: rawMode === "block" ? "block" : "warn_approval",
+  };
+}
+
+export const BUDGET_HEADS = [
+  "material",
+  "labour",
+  "petty_cash",
+  "transport",
+  "other",
+] as const;
+export type BudgetHead = (typeof BUDGET_HEADS)[number];
+
+/** BOQ category / expense category -> budget head. Unknown -> "other". */
+export function headForCategory(category: string | null | undefined): BudgetHead {
+  switch ((category ?? "").trim().toLowerCase()) {
+    case "material":
+      return "material";
+    case "labour":
+    case "labor":
+      return "labour";
+    case "petty_cash":
+    case "petty cash":
+    case "petty":
+      return "petty_cash";
+    case "transport":
+      return "transport";
+    default:
+      return "other";
+  }
+}
+
+function normalizeHead(head: string | null | undefined): BudgetHead {
+  const h = (head ?? "").trim().toLowerCase();
+  return (BUDGET_HEADS as readonly string[]).includes(h)
+    ? (h as BudgetHead)
+    : headForCategory(h);
+}
+
+// ---------------------------------------------------------------- inputs
+
+export interface TrackBoqItemInput {
+  id: string;
+  itemCode?: string | null;
+  description?: string | null;
+  category?: string | null;
+  plannedQty: number;
+  unitRate: number;
+  costRate?: number | null;
+  marginPercent?: number | null;
+  actualCost?: number | null;
+  completedQty?: number | null;
+}
+
+export interface TrackBudgetHeadInput {
+  head: string;
+  amount: number;
+  status?: string | null;
+}
+
+export interface TrackMaterialRequestInput {
+  boqItemId?: string | null;
+  qty: number;
+  estimatedRate?: number | null;
+  actualRate?: number | null;
+  status: string;
+}
+
+export interface TrackPettyEntryInput {
+  boqItemId?: string | null;
+  head?: string | null;
+  amount: number;
+}
+
+export interface TrackExpenseInput {
+  boqItemId?: string | null;
+  kind?: string | null;
+  category?: string | null;
+  amount: number;
+}
+
+/** Generic committed amount: a PR, a PO, or any approved commitment. */
+export interface TrackCommittedInput {
+  boqItemId?: string | null;
+  head?: string | null;
+  amount?: number | null;
+  totalAmount?: number | null;
+  status?: string | null;
+}
+
+export interface TrackControlInput {
+  boqItems?: TrackBoqItemInput[] | null;
+  budgetHeads?: TrackBudgetHeadInput[] | null;
+  materialRequests?: TrackMaterialRequestInput[] | null;
+  pettyEntries?: TrackPettyEntryInput[] | null;
+  expenses?: TrackExpenseInput[] | null;
+  /** Committed amounts not already in materialRequests (PR/PO totals). */
+  committed?: TrackCommittedInput[] | null;
+  requisitions?: TrackCommittedInput[] | null;
+  purchaseOrders?: TrackCommittedInput[] | null;
+  settings?: Partial<TrackControlSettings> | null;
+}
+
+// ---------------------------------------------------------------- outputs
+
+export interface TrackItemResult {
+  boqItemId: string;
+  itemCode: string;
+  description: string;
+  category: string;
+  head: BudgetHead;
+  quotedQty: number;
+  quotedRate: number;
+  quotedAmount: number;
+  costRate: number;
+  costQuoted: number;
+  committed: number;
+  actual: number;
+  exposure: number;
+  variance: number;
+  variancePercent: number;
+  status: TrackStatus;
+  forecast: number;
+  marginQuoted: number;
+  marginForecast: number;
+  marginErosion: number;
+}
+
+export interface TrackHeadResult {
+  head: BudgetHead;
+  budget: number;
+  quoted: number;
+  committed: number;
+  actual: number;
+  exposure: number;
+  variance: number;
+  variancePercent: number;
+  status: TrackStatus;
+}
+
+export interface TrackTotals {
+  quotedSale: number;
+  quotedCost: number;
+  budget: number;
+  committed: number;
+  actual: number;
+  exposure: number;
+  variance: number;
+  variancePercent: number;
+  status: TrackStatus;
+  forecastFinalCost: number;
+  marginQuoted: number;
+  marginForecast: number;
+  marginErosion: number;
+  /** Exceeding items + exceeding heads. */
+  overrunCount: number;
+  /** Approaching items + approaching heads. */
+  approachingCount: number;
+  itemOverrunCount: number;
+  itemApproachingCount: number;
+  headOverrunCount: number;
+  headApproachingCount: number;
+}
+
+export interface TrackControlResult {
+  perItem: TrackItemResult[];
+  perHead: TrackHeadResult[];
+  totals: TrackTotals;
+  settings: TrackControlSettings;
+}
+
+// ---------------------------------------------------------------- helpers
+
+function num(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function round2(value: number): number {
+  const rounded = Math.round((value + Number.EPSILON) * 100) / 100;
+  return rounded === 0 ? 0 : rounded; // never surface -0
+}
+
+/** Status for an exposure against a basis. Exported for the API overrun gate. */
+export function statusForExposure(
+  basis: number,
+  exposure: number,
+  warnPercent: number = DEFAULT_OVERRUN_WARN_PERCENT
+): TrackStatus {
+  if (exposure <= 0) return "within";
+  if (basis <= 0) return "exceeding";
+  if (exposure > basis) return "exceeding";
+  if (exposure >= (basis * warnPercent) / 100) return "approaching";
+  return "within";
+}
+
+function varianceOf(basis: number, exposure: number): {
+  variance: number;
+  variancePercent: number;
+} {
+  const variance = basis - exposure;
+  const variancePercent =
+    basis > 0 ? (variance / basis) * 100 : exposure > 0 ? -100 : 0;
+  return { variance: round2(variance), variancePercent: round2(variancePercent) };
+}
+
+const MATERIAL_COMMITTED_STATUSES = new Set(["pm_approved", "issued", "purchased"]);
+const MATERIAL_ACTUAL_STATUSES = new Set(["delivered", "installed"]);
+const COMMITTED_EXCLUDED_STATUSES = new Set([
+  "draft",
+  "rejected",
+  "cancelled",
+  "canceled",
+]);
+
+function materialAmount(req: TrackMaterialRequestInput): number {
+  const rate = num(req.actualRate) > 0 ? num(req.actualRate) : num(req.estimatedRate);
+  return num(req.qty) * rate;
+}
+
+// ---------------------------------------------------------------- core
+
+export function computeTrackControl(input: TrackControlInput): TrackControlResult {
+  const settings = normalizeTrackControlSettings(
+    input.settings?.warnPercent ?? DEFAULT_OVERRUN_WARN_PERCENT,
+    input.settings?.overrunMode ?? "warn_approval"
+  );
+  const warn = settings.warnPercent;
+
+  const boqItems = input.boqItems ?? [];
+  const itemById = new Map<string, TrackBoqItemInput>();
+  for (const item of boqItems) itemById.set(item.id, item);
+
+  // Per-item and per-head accumulators.
+  const itemActual = new Map<string, number>();
+  const itemCommitted = new Map<string, number>();
+  const headActual = new Map<BudgetHead, number>();
+  const headCommitted = new Map<BudgetHead, number>();
+  let unlinkedActual = 0;
+  let unlinkedCommitted = 0;
+
+  const addActual = (boqItemId: string | null | undefined, head: BudgetHead, amount: number) => {
+    headActual.set(head, (headActual.get(head) ?? 0) + amount);
+    if (boqItemId && itemById.has(boqItemId)) {
+      itemActual.set(boqItemId, (itemActual.get(boqItemId) ?? 0) + amount);
+    } else {
+      unlinkedActual += amount;
+    }
+  };
+  const addCommitted = (
+    boqItemId: string | null | undefined,
+    head: BudgetHead,
+    amount: number
+  ) => {
+    headCommitted.set(head, (headCommitted.get(head) ?? 0) + amount);
+    if (boqItemId && itemById.has(boqItemId)) {
+      itemCommitted.set(boqItemId, (itemCommitted.get(boqItemId) ?? 0) + amount);
+    } else {
+      unlinkedCommitted += amount;
+    }
+  };
+  const headForItem = (boqItemId: string | null | undefined, fallback: BudgetHead): BudgetHead => {
+    const item = boqItemId ? itemById.get(boqItemId) : undefined;
+    return item ? headForCategory(item.category) : fallback;
+  };
+
+  // BOQ actualCost feeds its own item + category head.
+  for (const item of boqItems) {
+    const actualCost = num(item.actualCost);
+    if (actualCost !== 0) addActual(item.id, headForCategory(item.category), actualCost);
+  }
+
+  // Material requests: approved/issued/purchased = committed,
+  // delivered/installed = actual, pending/rejected/returned = neither.
+  for (const req of input.materialRequests ?? []) {
+    const status = (req.status ?? "").trim().toLowerCase();
+    const amount = materialAmount(req);
+    if (amount === 0) continue;
+    const head = headForItem(req.boqItemId, "material");
+    if (MATERIAL_ACTUAL_STATUSES.has(status)) addActual(req.boqItemId, head, amount);
+    else if (MATERIAL_COMMITTED_STATUSES.has(status)) addCommitted(req.boqItemId, head, amount);
+  }
+
+  // Petty entries are actual spend under their head.
+  for (const entry of input.pettyEntries ?? []) {
+    const amount = num(entry.amount);
+    if (amount === 0) continue;
+    addActual(entry.boqItemId, normalizeHead(entry.head ?? "petty_cash"), amount);
+  }
+
+  // Project expenses: petty_topup is funding (excluded); petty_spend is
+  // petty_cash; other expenses follow their category.
+  for (const expense of input.expenses ?? []) {
+    const kind = (expense.kind ?? "expense").trim().toLowerCase();
+    if (kind === "petty_topup") continue;
+    const amount = num(expense.amount);
+    if (amount === 0) continue;
+    const head =
+      kind === "petty_spend" ? "petty_cash" : headForCategory(expense.category);
+    addActual(expense.boqItemId, head, amount);
+  }
+
+  // PR/PO committed amounts (draft/rejected/cancelled excluded).
+  const committedInputs = [
+    ...(input.committed ?? []),
+    ...(input.requisitions ?? []),
+    ...(input.purchaseOrders ?? []),
+  ];
+  for (const entry of committedInputs) {
+    const status = (entry.status ?? "").trim().toLowerCase();
+    if (COMMITTED_EXCLUDED_STATUSES.has(status)) continue;
+    const amount = num(entry.amount) !== 0 ? num(entry.amount) : num(entry.totalAmount);
+    if (amount === 0) continue;
+    const head = entry.head
+      ? normalizeHead(entry.head)
+      : headForItem(entry.boqItemId, "material");
+    addCommitted(entry.boqItemId, head, amount);
+  }
+
+  // ---- per item
+  const perItem: TrackItemResult[] = boqItems.map((item) => {
+    const quotedQty = num(item.plannedQty);
+    const quotedRate = num(item.unitRate);
+    const quotedAmount = quotedQty * quotedRate;
+    const marginPercent = num(item.marginPercent);
+    const costRate =
+      num(item.costRate) > 0
+        ? num(item.costRate)
+        : marginPercent > 0
+          ? quotedRate / (1 + marginPercent / 100)
+          : quotedRate;
+    const costQuoted = quotedQty * costRate;
+    const actual = itemActual.get(item.id) ?? 0;
+    const committed = itemCommitted.get(item.id) ?? 0;
+    const exposure = actual + committed;
+    const { variance, variancePercent } = varianceOf(costQuoted, exposure);
+
+    const completedQty = num(item.completedQty);
+    let forecast: number;
+    if (quotedQty > 0 && completedQty >= quotedQty) {
+      forecast = exposure; // work done: final cost is what was spent/committed
+    } else if (completedQty > 0 && actual > 0 && quotedQty > 0) {
+      // Project the achieved unit cost over the full quoted quantity.
+      forecast = Math.max((actual / completedQty) * quotedQty, exposure, costQuoted);
+    } else {
+      forecast = Math.max(costQuoted, exposure);
+    }
+
+    const marginQuoted = quotedAmount - costQuoted;
+    const marginForecast = quotedAmount - forecast;
+    return {
+      boqItemId: item.id,
+      itemCode: item.itemCode ?? "",
+      description: item.description ?? "",
+      category: item.category ?? "material",
+      head: headForCategory(item.category),
+      quotedQty: round2(quotedQty),
+      quotedRate: round2(quotedRate),
+      quotedAmount: round2(quotedAmount),
+      costRate: round2(costRate),
+      costQuoted: round2(costQuoted),
+      committed: round2(committed),
+      actual: round2(actual),
+      exposure: round2(exposure),
+      variance,
+      variancePercent,
+      status: statusForExposure(costQuoted, exposure, warn),
+      forecast: round2(forecast),
+      marginQuoted: round2(marginQuoted),
+      marginForecast: round2(marginForecast),
+      marginErosion: round2(marginQuoted - marginForecast),
+    };
+  });
+
+  // ---- per head (all five canonical heads always present)
+  const headBudget = new Map<BudgetHead, number>();
+  for (const head of input.budgetHeads ?? []) {
+    const key = normalizeHead(head.head);
+    headBudget.set(key, (headBudget.get(key) ?? 0) + num(head.amount));
+  }
+  const headQuoted = new Map<BudgetHead, number>();
+  for (const item of perItem) {
+    headQuoted.set(item.head, (headQuoted.get(item.head) ?? 0) + item.costQuoted);
+  }
+
+  const perHead: TrackHeadResult[] = BUDGET_HEADS.map((head) => {
+    const budget = headBudget.get(head) ?? 0;
+    const quoted = headQuoted.get(head) ?? 0;
+    const actual = headActual.get(head) ?? 0;
+    const committed = headCommitted.get(head) ?? 0;
+    const exposure = actual + committed;
+    const basis = budget > 0 ? budget : quoted;
+    const { variance, variancePercent } = varianceOf(basis, exposure);
+    return {
+      head,
+      budget: round2(budget),
+      quoted: round2(quoted),
+      committed: round2(committed),
+      actual: round2(actual),
+      exposure: round2(exposure),
+      variance,
+      variancePercent,
+      status: statusForExposure(basis, exposure, warn),
+    };
+  });
+
+  // ---- totals
+  const quotedSale = perItem.reduce((sum, i) => sum + i.quotedAmount, 0);
+  const quotedCost = perItem.reduce((sum, i) => sum + i.costQuoted, 0);
+  const budget = perHead.reduce((sum, h) => sum + h.budget, 0);
+  const actual = perHead.reduce((sum, h) => sum + h.actual, 0);
+  const committed = perHead.reduce((sum, h) => sum + h.committed, 0);
+  const exposure = actual + committed;
+  const basis = budget > 0 ? budget : quotedCost;
+  const { variance, variancePercent } = varianceOf(basis, exposure);
+  // Item forecasts already carry linked actual/committed; unlinked spend
+  // (petty/expense/material with no BOQ line) rides on top.
+  const forecastFinalCost =
+    perItem.reduce((sum, i) => sum + i.forecast, 0) + unlinkedActual + unlinkedCommitted;
+  const marginQuoted = quotedSale - quotedCost;
+  const marginForecast = quotedSale - forecastFinalCost;
+
+  const itemOverrunCount = perItem.filter((i) => i.status === "exceeding").length;
+  const itemApproachingCount = perItem.filter((i) => i.status === "approaching").length;
+  const headOverrunCount = perHead.filter((h) => h.status === "exceeding").length;
+  const headApproachingCount = perHead.filter((h) => h.status === "approaching").length;
+
+  return {
+    perItem,
+    perHead,
+    totals: {
+      quotedSale: round2(quotedSale),
+      quotedCost: round2(quotedCost),
+      budget: round2(budget),
+      committed: round2(committed),
+      actual: round2(actual),
+      exposure: round2(exposure),
+      variance,
+      variancePercent,
+      status: statusForExposure(basis, exposure, warn),
+      forecastFinalCost: round2(forecastFinalCost),
+      marginQuoted: round2(marginQuoted),
+      marginForecast: round2(marginForecast),
+      marginErosion: round2(marginQuoted - marginForecast),
+      overrunCount: itemOverrunCount + headOverrunCount,
+      approachingCount: itemApproachingCount + headApproachingCount,
+      itemOverrunCount,
+      itemApproachingCount,
+      headOverrunCount,
+      headApproachingCount,
+    },
+    settings,
+  };
+}

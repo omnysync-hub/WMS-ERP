@@ -19,6 +19,14 @@ import ProjectDocumentsTab, {
 } from "@/components/projects/ProjectDocumentsTab";
 import ProjectExpensesTab, { ProjectExpense } from "@/components/projects/ProjectExpensesTab";
 import ProjectCompletionPanel from "@/components/projects/ProjectCompletionPanel";
+import ProjectFlowTab from "@/components/projects/ProjectFlowTab";
+import ProjectBoqRevisionsTab from "@/components/projects/ProjectBoqRevisionsTab";
+import ProjectTrackControlTab from "@/components/projects/ProjectTrackControlTab";
+import ProjectsOverrunList from "@/components/projects/ProjectsOverrunList";
+import ProjectPettyCashTab from "@/components/projects/ProjectPettyCashTab";
+import ProjectMaterialTab from "@/components/projects/ProjectMaterialTab";
+import ProjectDailyProgressTab from "@/components/projects/ProjectDailyProgressTab";
+import ProjectCompletionAuditTab from "@/components/projects/ProjectCompletionAuditTab";
 import { useRole } from "@/contexts/RoleContext";
 import { formatCurrency, formatDate, formatDateTime, cn } from "@/lib/utils";
 import toastNotify from "@/lib/toast";
@@ -252,7 +260,14 @@ export default function ProjectsPage() {
     | "team"
     | "documents"
     | "expenses"
-  >("boq");
+    | "flow"
+    | "revisions"
+    | "trackControl"
+    | "pettyCash"
+    | "material"
+    | "dailyProgress"
+    | "completionAudit"
+  >("flow");
   const [boqSearch, setBoqSearch] = useState("");
   const [taskStatusFilter, setTaskStatusFilter] = useState<string>("ALL");
 
@@ -1109,6 +1124,8 @@ export default function ProjectsPage() {
         }
       />
 
+      <ProjectsOverrunList hideWhenEmpty showToast={showToast} onSelectProject={(id) => { setSelectedProjectId(id); setActiveTab("trackControl"); }} />
+
       {/* High-Level Executive KPI Stat Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between">
@@ -1680,6 +1697,14 @@ export default function ProjectsPage() {
                       {selectedProject.expenses?.length || 0}
                     </span>
                   </button>
+
+                  <button type="button" onClick={() => setActiveTab("flow")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "flow" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><GitBranch className="w-4 h-4" /><span>Project Flow</span></button>
+                  <button type="button" onClick={() => setActiveTab("revisions")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "revisions" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><FileText className="w-4 h-4" /><span>BOQ Revisions R0/R1</span></button>
+                  <button type="button" onClick={() => setActiveTab("trackControl")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "trackControl" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><AlertTriangle className="w-4 h-4" /><span>Track &amp; Control</span></button>
+                  <button type="button" onClick={() => setActiveTab("pettyCash")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "pettyCash" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><Wallet className="w-4 h-4" /><span>Petty Cash Daily</span></button>
+                  <button type="button" onClick={() => setActiveTab("material")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "material" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><ShoppingCart className="w-4 h-4" /><span>Material Requests</span></button>
+                  <button type="button" onClick={() => setActiveTab("dailyProgress")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "dailyProgress" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><TrendingUp className="w-4 h-4" /><span>Daily Progress</span></button>
+                  <button type="button" onClick={() => setActiveTab("completionAudit")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "completionAudit" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><CheckCircle2 className="w-4 h-4" /><span>Completion &amp; Audit</span></button>
 
                   <button
                     type="button"
@@ -2468,6 +2493,13 @@ export default function ProjectsPage() {
                   showToast={showToast}
                 />
               )}
+              {activeTab === "flow" && (<ProjectFlowTab projectId={selectedProject.id} project={selectedProject as any} fallbackEmployees={technicians as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
+              {activeTab === "revisions" && (<ProjectBoqRevisionsTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
+              {activeTab === "trackControl" && (<ProjectTrackControlTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
+              {activeTab === "pettyCash" && (<ProjectPettyCashTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
+              {activeTab === "material" && (<ProjectMaterialTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
+              {activeTab === "dailyProgress" && (<ProjectDailyProgressTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
+              {activeTab === "completionAudit" && (<ProjectCompletionAuditTab projectId={selectedProject.id} documents={selectedProject.documents || []} projectStatus={selectedProject.status} stage={(selectedProject as any).stage} completionStatus={selectedProject.completionStatus} auditStatus={(selectedProject as any).auditStatus} finalBillInvoiceId={selectedProject.finalBillInvoiceId} contractValue={selectedProject.contractValue} invoicedAmount={selectedProject.invoicedAmount} paidAmount={selectedProject.paidAmount} advanceAmount={(selectedProject as any).advanceAmount} retentionPercent={selectedProject.retentionPercent} retentionAmount={(selectedProject as any).retentionAmount} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
             </>
           ) : (
             <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-xs text-[#71717A] shadow-xs">

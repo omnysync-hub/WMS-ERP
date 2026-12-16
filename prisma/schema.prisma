@@ -277,6 +277,9 @@ model Job {
   assignments           JobAssignment[]
   discountRequests      JobDiscountRequest[]
   rateChangeRequests    JobRateChangeRequest[]
+  // Projects module (2026-12-16): warranty/complain jobs link back to their project
+  projectId             String?
+  project               Project?                 @relation(fields: [projectId], references: [id], onDelete: SetNull)
 
   // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
   // already in production (or fixes/indexes.sql for the new ones), so
@@ -287,6 +290,7 @@ model Job {
   @@index([assignedTechnicianId], map: "idx_job_assigned_technician")
   @@index([careOfPartyId], map: "idx_job_care_of_party")
   @@index([parentJobId], map: "idx_job_parent")
+  @@index([projectId], map: "Job_projectId_idx")
 }
 
 /// Technician (mobile) discount request -> manager/accountant approval (jobs.approve_discount).
@@ -2104,7 +2108,41 @@ model Project {
   completionAuditedBy   String?
   completionAuditedAt   DateTime?
   finalBillInvoiceId    String?
+  // Projects module + Track & Control (2026-12-16): 14-stage flow fields
+  stage            String             @default("inquiry") // inquiry, boq, drawings, assigned, in_execution, work_completed, audit, billed, closed, warranty
+  siteAddress      String?
+  scope            String?
+  contactName      String?
+  contactPhone     String?
+  surveyDate       DateTime?
+  surveyNotes      String?
+  drawingsRequired Boolean            @default(false)
+  clientPoNumber   String?
+  workOrderRef     String?
+  advanceAmount    Float              @default(0)
+  advanceReceivedAt DateTime?
+  supervisorId     String? // Employee id of the single site supervisor
+  assistantManagerId String? // Employee id of the Assistant Manager
+  budgetStatus     String             @default("none") // none, draft, waiting_approval, approved
+  auditStatus      String             @default("none") // none, in_progress, cleared, returned
+  retentionAmount  Float              @default(0)
+  defectPeriodEnd  DateTime?
+  warrantyUntil    DateTime?
+  feedbackRating   Int?
+  feedbackNotes    String?
+  feedbackAt       DateTime?
   boqItems         BOQItem[]
+  jobs             Job[]
+  boqRevisions     ProjectBoqRevision[]
+  budgetHeads      ProjectBudgetHead[]
+  stageEvents      ProjectStageEvent[]
+  pettyCashDays    ProjectPettyCashDay[]
+  pettyCashEntries ProjectPettyCashEntry[]
+  materialRequests ProjectMaterialRequest[]
+  dailyProgress    ProjectDailyProgress[]
+  assetCustody     ProjectAssetCustody[]
+  overrunIssues    ProjectOverrunIssue[]
+  auditChecks      ProjectAuditCheck[]
   tasks            ProjectTask[]
   changeOrders     BOQChangeOrder[]
   milestones       ProjectMilestone[]
@@ -2145,6 +2183,9 @@ model ProjectDocument {
   approvedBy   String?
   signedByName String? // site owner / manager sign-off for WCC & MIR
   signedAt     DateTime?
+  // Projects module (2026-12-16): BOQ revision / flow stage this document belongs to
+  revisionNo   Int       @default(0)
+  stage        String?
   createdAt    DateTime  @default(now())
 }
 
@@ -2185,6 +2226,9 @@ model BOQItem {
   unit           String
   plannedQty     Float
   unitRate       Float
+  // Track & Control (2026-12-16): quoted cost rate + markup % on cost (unitRate = costRate * (1 + marginPercent/100))
+  costRate       Float         @default(0)
+  marginPercent  Float         @default(0)
   category       String        @default("material") // material, labor, subcontract, equipment
   actualQty      Float         @default(0)
   actualCost     Float         @default(0)
@@ -2249,6 +2293,194 @@ model ProjectMilestone {
   invoiceNumber String?
   billedAt      DateTime?
   createdAt     DateTime  @default(now())
+}
+
+// ==========================================
+// PROJECTS MODULE + TRACK & CONTROL (2026-12-16)
+// Additive models for the 14-stage project flow. Status fields are
+// plain strings (house style); gates are enforced API-side.
+// ==========================================
+
+model ProjectBoqRevision {
+  id                String    @id @default(uuid())
+  projectId         String
+  project           Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  revisionNo        Int
+  status            String    @default("draft") // draft, waiting_approval, manager_approved, client_approved, contract, rejected, superseded
+  items             Json // snapshot [{ itemCode, description, unit, plannedQty, costRate, unitRate, marginPercent, category }]
+  totalCost         Float     @default(0)
+  totalSale         Float     @default(0)
+  notes             String?
+  createdBy         String?
+  managerApprovedBy String?
+  managerApprovedAt DateTime?
+  clientApprovedBy  String?
+  clientApprovedAt  DateTime?
+  createdAt         DateTime  @default(now())
+
+  @@unique([projectId, revisionNo])
+  @@index([projectId, status])
+}
+
+model ProjectBudgetHead {
+  id        String  @id @default(uuid())
+  projectId String
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  head      String // material, labour, petty_cash, transport, other
+  amount    Float   @default(0)
+  status    String  @default("draft") // draft, waiting_approval, approved
+
+  @@unique([projectId, head])
+  @@index([projectId])
+}
+
+model ProjectStageEvent {
+  id        String   @id @default(uuid())
+  projectId String
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  stage     String
+  action    String
+  actor     String?
+  notes     String?
+  createdAt DateTime @default(now())
+
+  @@index([projectId, createdAt])
+}
+
+model ProjectPettyCashDay {
+  id           String                 @id @default(uuid())
+  projectId    String
+  project      Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  supervisorId String?
+  date         DateTime
+  mode         String                 @default("petty") // petty, own_pocket
+  opening      Float                  @default(0)
+  issued       Float                  @default(0)
+  status       String                 @default("open") // open, closed, pm_approved, cleared, claim_submitted, claim_paid
+  submittedBy  String?
+  approvedBy   String?
+  clearedBy    String?
+  notes        String?
+  entries      ProjectPettyCashEntry[]
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @default(now()) @updatedAt
+
+  @@index([projectId, status])
+  @@index([projectId, date])
+}
+
+model ProjectPettyCashEntry {
+  id         String            @id @default(uuid())
+  dayId      String
+  day        ProjectPettyCashDay @relation(fields: [dayId], references: [id], onDelete: Cascade)
+  projectId  String
+  project    Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  boqItemId  String?
+  title      String
+  head       String            @default("petty_cash") // material, labour, petty_cash, transport, other
+  amount     Float
+  receiptUrl String?
+  createdBy  String?
+  createdAt  DateTime          @default(now())
+
+  @@index([dayId])
+  @@index([projectId])
+}
+
+model ProjectMaterialRequest {
+  id            String   @id @default(uuid())
+  projectId     String
+  project       Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  boqItemId     String?
+  title         String
+  qty           Float
+  unit          String   @default("unit")
+  estimatedRate Float    @default(0)
+  actualRate    Float    @default(0)
+  status        String   @default("pending_pm") // pending_pm, pm_approved, rejected, issued, purchased, delivered, installed, returned
+  requestedBy   String?
+  approvedBy    String?
+  dcNumber      String?
+  signedDcUrl   String?
+  mirStatus     String   @default("pending") // pending, approved, rejected
+  mirSignedUrl  String?
+  returnNote    String?
+  prId          String? // linked PurchaseRequisition id, when raised through procurement
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  @@index([projectId, status])
+  @@index([boqItemId])
+}
+
+model ProjectDailyProgress {
+  id                String   @id @default(uuid())
+  projectId         String
+  project           Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  date              DateTime
+  boqItemId         String?
+  workDone          String
+  completionPercent Float    @default(0)
+  teamPresent       Json? // [{ employeeId, name }] or free-form team snapshot
+  problems          String?
+  photos            Json? // [url, ...]
+  wirStatus         String   @default("none") // none, requested, approved, rejected
+  wirNotes          String?
+  postedBy          String?
+  createdAt         DateTime @default(now())
+
+  @@index([projectId, date])
+}
+
+model ProjectAssetCustody {
+  id             String    @id @default(uuid())
+  projectId      String
+  project        Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  assetName      String
+  issuedToId     String?
+  issuedToName   String?
+  issuedBy       String?
+  issuedAt       DateTime  @default(now())
+  returnedAt     DateTime?
+  conditionNotes String?
+  status         String    @default("issued") // issued, returned
+
+  @@index([projectId, status])
+}
+
+model ProjectOverrunIssue {
+  id           String   @id @default(uuid())
+  projectId    String
+  project      Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  boqItemId    String?
+  head         String? // material, labour, petty_cash, transport, other
+  title        String
+  reason       String
+  quotedAmount Float    @default(0)
+  actualAmount Float    @default(0)
+  status       String   @default("open") // open, approved, rejected, resolved
+  requestedBy  String?
+  approvedBy   String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @default(now()) @updatedAt
+
+  @@index([projectId, status])
+}
+
+model ProjectAuditCheck {
+  id        String   @id @default(uuid())
+  projectId String
+  project   Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  checkKey  String
+  label     String
+  status    String   @default("pending") // pending, cleared, returned
+  notes     String?
+  checkedBy String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@unique([projectId, checkKey])
+  @@index([projectId, status])
 }
 
 // ==========================================
