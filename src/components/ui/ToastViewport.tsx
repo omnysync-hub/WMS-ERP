@@ -304,7 +304,7 @@ export default function ToastViewport() {
 
   return (
     <aside
-      className="fixed top-4 right-4 sm:top-5 sm:right-5 z-[99999] flex w-[min(26rem,calc(100vw-2rem))] flex-col gap-2.5 pointer-events-none"
+      className="fixed bottom-20 right-4 sm:right-5 xl:bottom-5 z-[99999] flex w-[min(26rem,calc(100vw-2rem))] flex-col gap-2.5 pointer-events-none"
       aria-label="Notifications and alerts"
       aria-live="polite"
     >

@@ -5,7 +5,7 @@
  * installation job -> warranty -> returns/credit note -> recoveries ->
  * Z close/variance/deposit. Existing counter terminal stays at /pos.
  */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import DateField from "@/components/ui/DateField";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -40,6 +40,12 @@ function printDoc(title: string, html: string, refId?: string, number?: string) 
 
 export default function PosHubPage() {
   const [tab, setTab] = useState<string>("overview");
+  const tabBarRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const bar = tabBarRef.current;
+    const active = bar?.querySelector<HTMLElement>("[data-active-tab]");
+    if (bar && active) bar.scrollTo({ left: Math.max(0, active.offsetLeft - 16), behavior: "smooth" });
+  }, [tab]);
   const [msg, setMsg] = useState("");
   const [errMsg, setErrMsg] = useState("");
   const [overview, setOverview] = useState<any>(null);
@@ -83,9 +89,9 @@ export default function PosHubPage() {
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap gap-1.5">
+        <div ref={tabBarRef} className="mt-4 flex flex-nowrap gap-1 overflow-x-auto pb-1 [scrollbar-width:thin]" role="tablist" aria-label="AC Hub sections">
           {TABS.map(([key, label]) => (
-            <button key={key} onClick={() => setTab(key)} className={`rounded-lg px-3 py-2 text-sm font-medium ${tab === key ? "bg-slate-900 text-white" : "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"}`}>{label}</button>
+            <button key={key} data-active-tab={tab === key || undefined} onClick={() => setTab(key)} className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-[13px] font-medium ${tab === key ? "bg-slate-900 text-white" : "bg-white text-slate-700 border border-slate-200 hover:bg-slate-100"}`}>{label}</button>
           ))}
         </div>
 
@@ -125,12 +131,24 @@ const btn2Cls = "rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm f
 function Table({ head, children }: any) {
   return <div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr>{head.map((h: string) => <th key={h} className="border-b border-slate-200 px-2 py-2 text-left text-xs uppercase tracking-wide text-slate-500">{h}</th>)}</tr></thead><tbody>{children}</tbody></table></div>;
 }
-const Td = ({ children, className = "" }: any) => <td className={`border-b border-slate-100 px-2 py-2 align-top text-slate-800 ${className}`}>{children}</td>;
+const Td = ({ children, className = "", title }: any) => <td title={title} className={`border-b border-slate-100 px-2 py-2 align-top text-slate-800 ${className}`}>{children}</td>;
 function Badge({ v }: any) {
   const tone = /approved|delivered|completed|active|available|deposited|installed/.test(String(v)) ? "bg-emerald-100 text-emerald-800"
     : /pending|reserved|partial|sold/.test(String(v)) ? "bg-amber-100 text-amber-800"
     : /rejected|cancelled|void|damaged|expired/.test(String(v)) ? "bg-red-100 text-red-800" : "bg-slate-100 text-slate-700";
   return <span className={`inline-block rounded-full px-2 py-0.5 text-xs font-semibold ${tone}`}>{String(v || "—")}</span>;
+}
+
+function Pager({ page, setPage, total, pageSize }: any) {
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  if (total <= pageSize) return <div className="mt-2 text-xs text-slate-500">{total} item(s)</div>;
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+      <button className={btn2Cls} disabled={page <= 0} onClick={() => setPage(page - 1)}>← Prev</button>
+      <span className="text-slate-600">Page {page + 1} of {pages} · showing {page * pageSize + 1}–{Math.min(total, (page + 1) * pageSize)} of {total}</span>
+      <button className={btn2Cls} disabled={page >= pages - 1} onClick={() => setPage(page + 1)}>Next →</button>
+    </div>
+  );
 }
 
 function Overview({ data, go }: any) {
@@ -521,7 +539,9 @@ function SerialsTab({ serials, productOptions, locations, flash, fail, reload }:
   const [addToStock, setAddToStock] = useState(false);
   const [pairsText, setPairsText] = useState("");
   const [q, setQ] = useState("");
+  const [page, setPage] = useState(0);
   const filtered = serials.filter((s: any) => !q || `${s.indoorSerial} ${s.outdoorSerial} ${s.customerName || ""} ${s.product?.name}`.toLowerCase().includes(q.toLowerCase()));
+  const pageRows = filtered.slice(page * 50, page * 50 + 50);
   const byLocation: Record<string, number> = {};
   for (const s of serials) byLocation[`${s.location} · ${s.status}`] = (byLocation[`${s.location} · ${s.status}`] || 0) + 1;
   return (
@@ -546,14 +566,15 @@ function SerialsTab({ serials, productOptions, locations, flash, fail, reload }:
       </Card>
       <Card title="Serial register & stock by location">
         <div className="mb-3 flex flex-wrap gap-2 text-sm">{Object.entries(byLocation).map(([k, v]) => <span key={k} className="rounded-full bg-slate-100 px-3 py-1 font-medium">{k}: {v}</span>)}</div>
-        <input className={`${inputCls} mb-3 max-w-md`} placeholder="Search serial / customer / model…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className={`${inputCls} mb-3 max-w-md`} placeholder="Search serial / customer / model…" value={q} onChange={(e) => { setQ(e.target.value); setPage(0); }} />
         <Table head={["Model", "Indoor", "Outdoor", "Status", "Location", "Customer", "Delivered", "Installed", "Transfer to"]}>
-          {filtered.map((s: any) => (
-            <tr key={s.id}><Td>{s.product?.name}</Td><Td className="font-mono text-xs">{s.indoorSerial}</Td><Td className="font-mono text-xs">{s.outdoorSerial}</Td><Td><Badge v={s.status} /></Td><Td>{s.location}</Td><Td>{s.customerName || "—"}</Td><Td>{dmy(s.deliveredAt)}</Td><Td>{dmy(s.installedAt)}</Td>
-              <Td>{["available", "reserved"].includes(s.status) && <SearchableSelect options={locations} value="" placeholder="Transfer…" onChange={async (v: string) => { try { await api("transfer_serial", { serialId: s.id, toLocation: v }); flash(`Unit transferred to ${v} (transfer, not sale)`); reload(); } catch (e) { fail(e); } }} />}</Td></tr>
+          {pageRows.map((s: any) => (
+            <tr key={s.id}><Td className="max-w-[200px] truncate font-medium" title={s.product?.name}>{s.product?.name}</Td><Td className="whitespace-nowrap font-mono text-xs">{s.indoorSerial}</Td><Td className="whitespace-nowrap font-mono text-xs">{s.outdoorSerial}</Td><Td><Badge v={s.status} /></Td><Td>{s.location}</Td><Td>{s.customerName || "—"}</Td><Td>{dmy(s.deliveredAt)}</Td><Td>{dmy(s.installedAt)}</Td>
+              <Td className="min-w-[150px]">{["available", "reserved"].includes(s.status) && <SearchableSelect options={locations} value="" placeholder="Transfer…" onChange={async (v: string) => { try { await api("transfer_serial", { serialId: s.id, toLocation: v }); flash(`Unit transferred to ${v} (transfer, not sale)`); reload(); } catch (e) { fail(e); } }} />}</Td></tr>
           ))}
           {!filtered.length && <tr><Td>No serial units yet — register GRN pairs above. Opening stock/serials are client data, not invented.</Td></tr>}
         </Table>
+        <Pager page={page} setPage={setPage} total={filtered.length} pageSize={50} />
       </Card>
     </div>
   );
@@ -611,7 +632,7 @@ function WarrantyTab({ warranties, flash, fail, reload }: any) {
       <Card title="Warranty register">
         <Table head={["Model", "Indoor / Outdoor", "Customer", "Invoice", "Start", "Warranty end", "Status", "Claims"]}>
           {warranties.map((w: any) => (
-            <tr key={w.id}><Td>{w.serial?.product?.name}</Td><Td className="font-mono text-xs">{w.serial?.indoorSerial} / {w.serial?.outdoorSerial}</Td><Td>{w.customerName}</Td><Td>{w.invoiceNumber}</Td><Td>{dmy(w.startDate)}</Td><Td>{dmy(w.endDate)}</Td><Td><Badge v={new Date(w.endDate) < new Date() && w.status === "active" ? "expired" : w.status} /></Td><Td>{w.claims?.map((c: any) => `${c.partDescription} x${c.quantity} (${c.claimStatus})`).join("; ") || "—"}</Td></tr>
+            <tr key={w.id}><Td className="max-w-[200px] truncate font-medium" title={w.serial?.product?.name}>{w.serial?.product?.name}</Td><Td className="font-mono text-xs">{w.serial?.indoorSerial} / {w.serial?.outdoorSerial}</Td><Td>{w.customerName}</Td><Td>{w.invoiceNumber}</Td><Td>{dmy(w.startDate)}</Td><Td>{dmy(w.endDate)}</Td><Td><Badge v={new Date(w.endDate) < new Date() && w.status === "active" ? "expired" : w.status} /></Td><Td>{w.claims?.map((c: any) => `${c.partDescription} x${c.quantity} (${c.claimStatus})`).join("; ") || "—"}</Td></tr>
           ))}
           {!warranties.length && <tr><Td>No warranties yet — they register automatically on delivery.</Td></tr>}
         </Table>
@@ -789,6 +810,9 @@ function ApprovalsTab({ approvals, flash, fail, reload }: any) {
 
 function PriceTab({ products, customers, flash, fail, reload }: any) {
   const [q, setQ] = useState("");
+  const [page, setPage] = useState(0);
+  const [creditQ, setCreditQ] = useState("");
+  const [creditPage, setCreditPage] = useState(0);
   const [edits, setEdits] = useState<Record<string, any>>({});
   const [credit, setCredit] = useState<Record<string, any>>({});
   const filtered = products.filter((p: any) => !q || `${p.name} ${p.sku} ${p.category || ""}`.toLowerCase().includes(q.toLowerCase()));
@@ -797,17 +821,17 @@ function PriceTab({ products, customers, flash, fail, reload }: any) {
     <div className="space-y-4">
       <Card title="Price list — sale / minimum / cost (Head of Accounts)">
         <p className="mb-2 text-sm text-slate-600">{zeroPriced} item(s) at PKR 0 are unsellable until priced here. Below minimum price needs Manager approval. Price list and opening stock are client data — not invented.</p>
-        <input className={`${inputCls} mb-3 max-w-md`} placeholder="Search item / SKU / category…" value={q} onChange={(e) => setQ(e.target.value)} />
+        <input className={`${inputCls} mb-3 max-w-md`} placeholder="Search item / SKU / category…" value={q} onChange={(e) => { setQ(e.target.value); setPage(0); }} />
         <Table head={["Item", "Category", "Stock avail", "Sale price", "Minimum", "Cost", "Serial unit?", "Warranty months", ""]}>
-          {filtered.slice(0, 120).map((p: any) => {
+          {filtered.slice(page * 25, page * 25 + 25).map((p: any) => {
             const e = edits[p.id] || {};
             const val = (k: string) => (e[k] !== undefined ? e[k] : p[k]);
             return (
-              <tr key={p.id}><Td><div className="font-medium">{p.name}</div><div className="text-xs text-slate-500">{p.sku} · {p.unit}</div></Td>
-                <Td><input className="w-32 rounded-lg border border-slate-300 px-2 py-1" value={val("category") || ""} placeholder="HVAC Units…" onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, category: ev.target.value } })} /></Td>
+              <tr key={p.id}><Td className="min-w-[220px]"><div className="font-medium">{p.name}</div><div className="text-xs text-slate-500">{p.sku} · {p.unit}</div></Td>
+                <Td><input className="w-44 rounded-lg border border-slate-300 px-2 py-1" value={val("category") || ""} placeholder="HVAC Units…" onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, category: ev.target.value } })} /></Td>
                 <Td>{p.availableQty} <span className="text-xs text-slate-500">(stock {p.stockQuantity}, reserved {p.reservedQty})</span></Td>
                 {["unitPrice", "minPrice", "costPrice"].map((k) => (
-                  <Td key={k}><input type="number" className={`w-28 rounded-lg border px-2 py-1 ${k === "unitPrice" && !(val(k) > 0) ? "border-red-400 bg-red-50" : "border-slate-300"}`} value={val(k)} onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, [k]: Number(ev.target.value) } })} /></Td>
+                  <Td key={k}><input type="number" className={`w-32 rounded-lg border px-2 py-1 ${k === "unitPrice" && !(val(k) > 0) ? "border-red-400 bg-red-50" : "border-slate-300"}`} value={val(k)} onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, [k]: Number(ev.target.value) } })} /></Td>
                 ))}
                 <Td><input type="checkbox" checked={!!val("isSerialized")} onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, isSerialized: ev.target.checked } })} /></Td>
                 <Td><input type="number" className="w-20 rounded-lg border border-slate-300 px-2 py-1" value={val("warrantyMonths")} onChange={(ev) => setEdits({ ...edits, [p.id]: { ...e, warrantyMonths: Number(ev.target.value) } })} /></Td>
@@ -815,10 +839,12 @@ function PriceTab({ products, customers, flash, fail, reload }: any) {
             );
           })}
         </Table>
+        <Pager page={page} setPage={setPage} total={filtered.length} pageSize={25} />
       </Card>
       <Card title="Customer credit limits (Head of Accounts)">
+        <input className={`${inputCls} mb-3 max-w-md`} placeholder="Search customer / phone…" value={creditQ} onChange={(e) => { setCreditQ(e.target.value); setCreditPage(0); }} />
         <Table head={["Customer", "Phone", "Credit approved", "Credit limit", "Terms days", "Tax-inclusive", ""]}>
-          {(customers || []).slice(0, 80).map((c: any) => {
+          {(customers || []).filter((c: any) => !creditQ || `${c.name} ${c.phone}`.toLowerCase().includes(creditQ.toLowerCase())).slice(creditPage * 25, creditPage * 25 + 25).map((c: any) => {
             const e = credit[c.id] || {};
             const val = (k: string) => (e[k] !== undefined ? e[k] : c[k]);
             return (
@@ -831,6 +857,7 @@ function PriceTab({ products, customers, flash, fail, reload }: any) {
             );
           })}
         </Table>
+        <Pager page={creditPage} setPage={setCreditPage} total={(customers || []).filter((c: any) => !creditQ || `${c.name} ${c.phone}`.toLowerCase().includes(creditQ.toLowerCase())).length} pageSize={25} />
       </Card>
     </div>
   );
