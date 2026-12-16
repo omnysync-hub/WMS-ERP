@@ -4,6 +4,18 @@ import { prisma } from "@/lib/prisma";
 import { requireJobsPermission, requireOfficePermission } from "@/lib/auth/erpActor";
 import { canSeeCustomerContact, stripCustomerContact } from "@/lib/auth/exposure";
 import { AuditService } from "@/lib/services/AuditService";
+import {
+  branchScopeOrError,
+  branchWhere,
+} from "@/app/api/dashboards/_branchScope";
+
+/**
+ * Multi-branch decision (contract default, configurable): customers are
+ * SHARED company-wide — one customer record serves every branch, so the
+ * directory itself carries NO branch filter and creates stamp nothing.
+ * Only the branch-owned counts hanging off each customer (jobs,
+ * projects, ledger entries) are restricted to the selected branch.
+ */
 
 /**
  * Duplicate-phone matching key: the LAST 10 digits of a number.
@@ -38,6 +50,9 @@ export async function GET(req: NextRequest) {
     // sees customer contact only on jobs assigned to them (jobs APIs).
     const gate = await requireOfficePermission(req, "jobs.view_directory");
     if (gate.error) return gate.error;
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
+    const bw = branchWhere(scope);
     const { searchParams } = new URL(req.url);
     const search = searchParams.get("search");
 
@@ -64,7 +79,11 @@ export async function GET(req: NextRequest) {
         where,
         include: {
           _count: {
-            select: { jobs: true, projects: true, customerLedgerEntries: true },
+            select: {
+              jobs: { where: bw },
+              projects: { where: bw },
+              customerLedgerEntries: { where: bw },
+            },
           },
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],

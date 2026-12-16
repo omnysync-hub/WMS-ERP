@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { readSignedActor } from "@/lib/auth/actorHeaders";
+import { isMissingBranchColumnError } from "@/lib/auth/webAuth";
 
 /**
  * Maximum failed attempts before brute-force account lockout.
@@ -113,6 +114,10 @@ export interface AuthenticatedCaller {
   isAdminOrHr: boolean;
   /** App the current mobile session was opened from ("main" | "bikes" | "hvac"), when known. */
   app?: string;
+  /** Home branch (Employee.branchId, or the signed web actor's); null = none/legacy Main. */
+  branchId?: string | null;
+  /** True only for an `admin` with no home branch. */
+  isSuperAdmin?: boolean;
 }
 
 /**
@@ -267,18 +272,31 @@ export async function resolveCaller(
   async function loadCallerEmployee(id: string) {
     const existing = inFlightCallerLookups.get(id);
     if (existing) return existing;
-    const promise = prisma.employee.findUnique({
-      where: { id },
-      select: {
-        id: true,
-        name: true,
-        role: true,
-        active: true,
-        mobileLoginActive: true,
-        mobileSessionId: true,
-        mobileSessionApp: true,
-      },
-    });
+    const query = (withBranch: boolean) =>
+      prisma.employee.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          name: true,
+          role: true,
+          active: true,
+          mobileLoginActive: true,
+          mobileSessionId: true,
+          mobileSessionApp: true,
+          // Home branch (multi-branch). Cast + fallback below: compiles
+          // before/after the schema lands and survives a DB where the
+          // column does not exist yet (branchId then reads as null).
+          ...(withBranch ? ({ branchId: true } as Record<string, boolean>) : {}),
+        },
+      } as any);
+    const promise = (async () => {
+      try {
+        return await query(true);
+      } catch (err) {
+        if (!isMissingBranchColumnError(err)) throw err;
+        return query(false);
+      }
+    })();
     inFlightCallerLookups.set(id, promise);
     try {
       return await promise;
@@ -298,6 +316,8 @@ export async function resolveCaller(
         role: callerRole,
         name: actorName,
         isAdminOrHr: true,
+        branchId: signedActor?.branchId ?? null,
+        isSuperAdmin: signedActor?.isSuperAdmin ?? false,
       };
     }
     // QA 2026-12-14 (P3): a signed-in WEB user whose ErpUser id has no
@@ -321,6 +341,8 @@ export async function resolveCaller(
           role: callerRole,
           name: linked.name || actorName,
           isAdminOrHr: ADMIN_HR_ROLES.includes(callerRole),
+          branchId: signedActor.branchId,
+          isSuperAdmin: signedActor.isSuperAdmin,
         };
       }
       return {
@@ -328,6 +350,8 @@ export async function resolveCaller(
         role: callerRole,
         name: actorName,
         isAdminOrHr: false,
+        branchId: signedActor.branchId,
+        isSuperAdmin: signedActor.isSuperAdmin,
       };
     }
     return null;
@@ -353,11 +377,15 @@ export async function resolveCaller(
   // Authoritative role from database
   const authoritativeRole = (callerEmp.role || "").toLowerCase();
 
+  const branchId =
+    typeof callerEmp.branchId === "string" && callerEmp.branchId ? callerEmp.branchId : null;
   return {
     id: callerEmp.id,
     role: authoritativeRole,
     name: callerEmp.name,
     isAdminOrHr: ADMIN_HR_ROLES.includes(authoritativeRole),
     app: callerEmp.mobileSessionApp || undefined,
+    branchId,
+    isSuperAdmin: authoritativeRole === "admin" && !branchId,
   };
 }

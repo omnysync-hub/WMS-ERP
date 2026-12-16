@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { HrmService } from "@/lib/services/HrmService";
 import { resolveJobsActor, actorHasPermission } from "@/lib/auth/erpActor";
+import { branchLabel, branchLabelMap, canAccessBranchId, scopeFor } from "@/app/api/hrm/_branchScope";
 
 export async function GET(req: NextRequest) {
   try {
@@ -64,8 +65,21 @@ export async function GET(req: NextRequest) {
     if (!employee) {
       return NextResponse.json({ error: "Employee profile not found" }, { status: 404 });
     }
+    const isOwn = targetEmployeeId === actor.id || (employee as any).erpUserId === actor.id;
+    if (!isOwn) {
+      const scoped = await scopeFor(req, actor);
+      if (scoped.error) return scoped.error;
+      if (!(await canAccessBranchId(scoped.scope, (employee as any).branchId))) {
+        return NextResponse.json(
+          { error: "This employee belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+          { status: 403 }
+        );
+      }
+    }
 
-    return NextResponse.json({ employee });
+    return NextResponse.json({
+      employee: { ...employee, branch: branchLabel(await branchLabelMap(), (employee as any).branchId) },
+    });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }

@@ -4,6 +4,11 @@ import { prisma } from "@/lib/prisma";
 import { resolveErpActorFromRequest } from "@/lib/auth/erpActor";
 import { pktTodayStart, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
+import {
+  branchScopeOrError,
+  branchWhere,
+  filterByAuditStampedBranch,
+} from "@/app/api/dashboards/_branchScope";
 
 // In-flight coalescing (scaling fix 2026-12-14): this endpoint runs ~25
 // parallel queries and contains money / attendance / job-state figures, so
@@ -23,7 +28,12 @@ const inFlightStats = new Map<string, Promise<NextResponse>>();
 export async function GET(req: NextRequest) {
   const actor = resolveErpActorFromRequest(req);
   const range = new URL(req.url).searchParams.get("range") || "this_month";
-  const key = `${actor.role}:${range}`;
+  // Branch-scoped figures: never share a computation across actors or
+  // branch selections (a branch admin must not receive the consolidated
+  // numbers a super admin just requested, or vice versa).
+  const branchSelection =
+    req.headers.get("x-branch-id") || req.cookies.get("wms_branch")?.value || "";
+  const key = `${actor.id}:${actor.role}:${range}:${branchSelection}`;
   const existing = inFlightStats.get(key);
   if (existing) {
     const shared = await existing;
@@ -46,12 +56,21 @@ async function computeDashboardStats(req: NextRequest) {
     // PR/PO/payroll and holds financial_reports, but the dashboard was
     // admin-only. Manager = all operational rights (role spec), so the
     // dashboard opens to admin + manager; other roles stay out.
-    if (actor.role !== "admin" && actor.role !== "manager") {
+    if (actor.role !== "admin" && actor.role !== "manager" && actor.role !== "branch_admin") {
       return NextResponse.json(
         { error: "Forbidden: Dashboards are restricted to Administrators and Managers.", code: "FORBIDDEN" },
         { status: 403 }
       );
     }
+
+    // Multi-branch: every aggregate below is restricted to the selected
+    // branch; Super Admin "all" stays consolidated (branchWhere = {}).
+    // Customers are SHARED company-wide (chosen default), so the customer
+    // count is deliberately unfiltered. The product catalogue is shared
+    // too; branch stock comes from the branch-scoped StockLedger.
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+    const bw = branchWhere(scope);
 
     const { searchParams } = new URL(req.url);
     const range = searchParams.get("range") || "this_month";
@@ -77,7 +96,7 @@ async function computeDashboardStats(req: NextRequest) {
     }
 
     const dateFilter = startDate ? { gte: startDate } : undefined;
-    const jobWhere = dateFilter ? { createdAt: dateFilter } : {};
+    const jobWhere = { ...(dateFilter ? { createdAt: dateFilter } : {}), ...bw };
 
     const todayStart = pktTodayStart(); // PKT midnight (server runs in UTC)
 
@@ -146,9 +165,9 @@ async function computeDashboardStats(req: NextRequest) {
         },
         orderBy: { createdAt: "desc" },
       }),
-      prisma.customer.count(),
+      prisma.customer.count(), // SHARED customers: no branch filter (see above)
       prisma.employee.findMany({
-        where: { role: "technician", active: true },
+        where: { role: "technician", active: true, ...bw },
         select: {
           id: true,
           name: true,
@@ -157,7 +176,7 @@ async function computeDashboardStats(req: NextRequest) {
           // status of each active job are read — not the full job rows.
           // "Paused" is included to mirror /api/technicians' active set.
           jobs: {
-            where: { status: { in: ["InProgress", "Assigned", "Accepted", "Paused"] } },
+            where: { status: { in: ["InProgress", "Assigned", "Accepted", "Paused"] }, ...bw },
             select: { id: true, status: true },
           },
         },
@@ -166,18 +185,18 @@ async function computeDashboardStats(req: NextRequest) {
       // shipping every active employee row to count them here.
       prisma.employee.groupBy({
         by: ["department"],
-        where: { active: true },
+        where: { active: true, ...bw },
         _count: { _all: true },
       }),
       prisma.invoice.findMany({
-        where: dateFilter ? { createdAt: dateFilter } : {},
+        where: { ...(dateFilter ? { createdAt: dateFilter } : {}), ...bw },
         select: { id: true, amount: true, status: true, createdAt: true, discountAmount: true },
       }),
-      prisma.account.count(),
+      prisma.account.count({ where: bw }),
       // Recent journal entries = journal vouchers only, same rule as the
       // General Journal list (system postings flooded this before).
       prisma.journalEntry.findMany({
-        where: { refType: "manual_journal" },
+        where: { refType: "manual_journal", ...bw },
         take: 8,
         orderBy: { createdAt: "desc" },
         // Only id/date/memo/refType + line debits are read below; the old
@@ -211,30 +230,33 @@ async function computeDashboardStats(req: NextRequest) {
       prisma.inventoryRequest.count({
         where: {
           ...(dateFilter ? { createdAt: dateFilter } : {}),
+          ...bw,
           status: { in: ["pending", "partially_issued"] },
         },
       }),
       prisma.stockReturn.count({
         where: {
           ...(dateFilter ? { createdAt: dateFilter } : {}),
+          ...bw,
           acknowledgedAt: null,
         },
       }),
       prisma.attendanceLog.findMany({
         where: {
           timestamp: { gte: todayStart },
+          ...bw,
         },
         select: { employeeId: true, result: true, notes: true, timestamp: true },
       }),
       prisma.leaveRequest.count({
-        where: { status: "pending" },
+        where: { status: "pending", ...bw },
       }),
       prisma.employeeAdvance.aggregate({
-        where: { status: "approved" },
+        where: { status: "approved", ...bw },
         _sum: { amount: true },
       }),
       prisma.feedbackCall.findMany({
-        where: dateFilter ? { calledAt: dateFilter } : {},
+        where: { ...(dateFilter ? { calledAt: dateFilter } : {}), ...bw },
         select: {
           id: true,
           outcome: true,
@@ -251,6 +273,7 @@ async function computeDashboardStats(req: NextRequest) {
         orderBy: { calledAt: "desc" },
       }),
       prisma.project.findMany({
+        where: bw,
         select: {
           id: true,
           name: true,
@@ -266,6 +289,7 @@ async function computeDashboardStats(req: NextRequest) {
         _sum: { amount: true },
       }),
       prisma.workshopJobCard.findMany({
+        where: bw,
         // Select whitelist (scaling fix 2026-12-14): the old deep include
         // shipped the full Customer + assigned Employee (incl.
         // faceEmbedding) + every requisition's Product + scrap/tool-issue
@@ -375,6 +399,7 @@ async function computeDashboardStats(req: NextRequest) {
         orderBy: { toolCode: "asc" },
       }),
       prisma.workshopScrapItem.findMany({
+        where: Object.keys(bw).length ? { jobCard: bw } : {},
         select: {
           id: true,
           jobCardId: true,
@@ -395,22 +420,22 @@ async function computeDashboardStats(req: NextRequest) {
       // formula — status exactly "Finalized", no tax — that disagreed with
       // billing, and the trend series was fabricated from multipliers).
       prisma.invoice.findMany({
-        where: { createdAt: { gte: lastMonthStart }, status: { not: "cancelled" } },
+        where: { createdAt: { gte: lastMonthStart }, status: { not: "cancelled" }, ...bw },
         select: { amount: true, createdAt: true },
       }),
       prisma.invoice.findMany({
-        where: { createdAt: { gte: pktStartOfDay(pNow.year, pNow.month - 5, 1) }, status: { not: "cancelled" } },
+        where: { createdAt: { gte: pktStartOfDay(pNow.year, pNow.month - 5, 1) }, status: { not: "cancelled" }, ...bw },
         select: { amount: true, createdAt: true },
       }),
       prisma.job.findMany({
-        where: { createdAt: { gte: pktStartOfDay(pNow.year, pNow.month - 5, 1) } },
+        where: { createdAt: { gte: pktStartOfDay(pNow.year, pNow.month - 5, 1) }, ...bw },
         select: { createdAt: true },
       }),
       // AR paid-to-date per invoice, from the AR account's own journal
       // lines (same measure as CustomerReceiptService.paidToDate).
       prisma.journalLine.findMany({
         where: {
-          journalEntry: { refType: "customer_payment", status: "posted" },
+          journalEntry: { refType: "customer_payment", status: "posted", ...bw },
           accountId: arAccountForStats?.id || "__none__",
         },
         select: {
@@ -424,19 +449,28 @@ async function computeDashboardStats(req: NextRequest) {
       // not the Product counter.
       prisma.stockLedger.groupBy({
         by: ["productId", "direction"],
+        where: bw,
         _sum: { qty: true },
       }),
       // REAL customer ratings (FIX-ALL #9): every FeedbackCall that carries
       // a 1–5 customer rating, attributed to the job's technician. All-time
       // (a technician's rating is not a range metric).
       prisma.feedbackCall.findMany({
-        where: { rating: { not: null } },
+        where: { rating: { not: null }, ...bw },
         select: {
           rating: true,
           job: { select: { assignedTechnicianId: true } },
         },
       }),
     ]);
+
+    // WorkshopTool has no branchId column: ownership comes from the
+    // audit stamp written when the tool was created (legacy = Main).
+    const scopedWorkshopTools = await filterByAuditStampedBranch(
+      scope,
+      "WorkshopTool",
+      workshopTools || []
+    );
 
     const ledgerStockByProduct = new Map<string, number>();
     for (const row of ledgerStockBalances || []) {
@@ -716,6 +750,7 @@ async function computeDashboardStats(req: NextRequest) {
       revLastMonth > 0 ? Math.round(((Math.max(0, revThisMonth) - revLastMonth) / revLastMonth) * 1000) / 10 : null;
 
     return NextResponse.json({
+      branch: { mode: scope.mode, branchId: scope.branchId },
       overview: {
         totalRevenue: Math.round(netRevenue),
         revenueMomPct,
@@ -816,8 +851,8 @@ async function computeDashboardStats(req: NextRequest) {
         totalMaterialCost: Math.round(
           (workshopJobs || []).reduce((acc: number, j: any) => acc + Number(j.totalMaterialCost || 0), 0)
         ),
-        toolsTotal: (workshopTools || []).length,
-        toolsIssued: (workshopTools || []).reduce((acc: number, t: any) => acc + (t.issues?.length || 0), 0),
+        toolsTotal: scopedWorkshopTools.length,
+        toolsIssued: scopedWorkshopTools.reduce((acc: number, t: any) => acc + (t.issues?.length || 0), 0),
         scrapItemsCount: (workshopScrap || []).length,
         scrapSalesRevenue: Math.round(
           (workshopScrap || [])
@@ -825,7 +860,7 @@ async function computeDashboardStats(req: NextRequest) {
             .reduce((acc: number, s: any) => acc + Number(s.disposalValue || 0), 0)
         ),
         jobsList: workshopJobs || [],
-        toolsList: workshopTools || [],
+        toolsList: scopedWorkshopTools,
         scrapList: workshopScrap || [],
       },
     });

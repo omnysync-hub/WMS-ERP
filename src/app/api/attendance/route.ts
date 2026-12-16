@@ -7,6 +7,12 @@ import { comparePassword, resolveCaller } from "@/lib/auth/mobileAuth";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { pktDateString } from "@/lib/pktTime";
+import {
+  branchAccessResponse,
+  scopeForActor,
+  withBranch,
+  type BranchScope,
+} from "@/lib/payrollBranchScope";
 
 const BACKUP_VERIFY_MAX_ATTEMPTS = 5;
 const BACKUP_VERIFY_LOCK_MS = 15 * 60 * 1000;
@@ -33,9 +39,18 @@ export async function GET(req: NextRequest) {
     if (isMobile && !caller) {
       return NextResponse.json({ error: "Valid session required." }, { status: 401 });
     }
+    let scope: BranchScope | null = null;
     if (!isMobile) {
       const gate = requirePermission(req, "hrm.attendance");
       if (gate.error) return gate.error;
+      const scoped = await scopeForActor(req, gate.actor as never);
+      if (scoped.error) return scoped.error;
+      scope = scoped.scope;
+    } else if (caller?.isAdminOrHr && (caller as any).branchId) {
+      // Mobile admin/HR locked to a branch sees only that branch.
+      const scoped = await scopeForActor(req, caller as never);
+      if (scoped.error) return scoped.error;
+      scope = scoped.scope;
     }
     if (isMobile && caller && !caller.isAdminOrHr) {
       if (employeeId && employeeId !== caller.id) {
@@ -47,10 +62,11 @@ export async function GET(req: NextRequest) {
     const where: any = {};
     if (employeeId) where.employeeId = employeeId;
     if (flaggedOnly) where.flaggedForReview = true;
+    const logWhere = scope ? withBranch(where, scope) : where;
 
     const [logs, flaggedCount, zones, employees] = await Promise.all([
       prisma.attendanceLog.findMany({
-        where,
+        where: logWhere,
         include: {
           employee: {
             select: {
@@ -68,13 +84,24 @@ export async function GET(req: NextRequest) {
         take: limit,
       }),
       prisma.attendanceLog.count({
-        where: { flaggedForReview: true, ...(employeeId ? { employeeId } : {}) },
+        where: scope
+          ? withBranch(
+              { flaggedForReview: true, ...(employeeId ? { employeeId } : {}) },
+              scope
+            )
+          : { flaggedForReview: true, ...(employeeId ? { employeeId } : {}) },
       }),
       prisma.geofenceZone.findMany({
+        where: scope ? withBranch({}, scope) : undefined,
         orderBy: { name: "asc" },
       }),
       prisma.employee.findMany({
-        where: { active: true, ...(isMobile && caller && !caller.isAdminOrHr ? { id: caller.id } : {}) },
+        where: scope
+          ? withBranch(
+              { active: true, ...(isMobile && caller && !caller.isAdminOrHr ? { id: caller.id } : {}) },
+              scope
+            )
+          : { active: true, ...(isMobile && caller && !caller.isAdminOrHr ? { id: caller.id } : {}) },
         select: {
           id: true,
           name: true,
@@ -94,7 +121,12 @@ export async function GET(req: NextRequest) {
     let historyLogs: any[] = logs;
     if (!flaggedOnly) {
       const devicePunches = await prisma.devicePunch.findMany({
-        where: { employeeId: employeeId ? employeeId : { not: null } },
+        where: scope
+          ? withBranch(
+              { employeeId: employeeId ? employeeId : { not: null } },
+              scope
+            )
+          : { employeeId: employeeId ? employeeId : { not: null } },
         orderBy: { punchTime: "desc" },
         take: limit,
       });
@@ -111,7 +143,10 @@ export async function GET(req: NextRequest) {
       employees,
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return (
+      branchAccessResponse(err) ??
+      NextResponse.json({ error: err.message }, { status: 500 })
+    );
   }
 }
 
@@ -126,6 +161,8 @@ export async function POST(req: NextRequest) {
     if (body?.action === "approve" || body?.action === "dismiss") {
       const gate = requirePermission(req, "hrm.attendance");
       if (gate.error) return gate.error;
+      const scoped = await scopeForActor(req, gate.actor as never);
+      if (scoped.error) return scoped.error;
       const logId = body.logId || body.id;
       if (!logId) {
         return NextResponse.json(
@@ -138,6 +175,7 @@ export async function POST(req: NextRequest) {
         resolvedBy: gate.actor.name,
         notes: body.notes,
         action: body.action === "dismiss" ? "dismiss" : "approve",
+        scope: scoped.scope,
       });
       return NextResponse.json({
         success: true,
@@ -318,6 +356,8 @@ export async function PATCH(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
     const body = await req.json();
     const { logId, notes, action = "approve" } = body;
 
@@ -333,6 +373,7 @@ export async function PATCH(req: NextRequest) {
       resolvedBy: gate.actor.name,
       notes,
       action: action === "dismiss" ? "dismiss" : "approve",
+      scope: scoped.scope,
     });
 
     return NextResponse.json({
@@ -341,6 +382,9 @@ export async function PATCH(req: NextRequest) {
       log: updated,
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 400 });
+    return (
+      branchAccessResponse(err) ??
+      NextResponse.json({ error: err.message }, { status: 400 })
+    );
   }
 }

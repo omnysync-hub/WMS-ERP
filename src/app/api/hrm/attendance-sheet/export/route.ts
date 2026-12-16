@@ -98,7 +98,14 @@ function safeSheetName(raw: string, used: Set<string>): string {
 async function fetchSheetJson(req: NextRequest, params: Record<string, string>): Promise<any> {
   const qs = new URLSearchParams(params).toString();
   const path = `/api/hrm/attendance-sheet?${qs}`;
-  const headers = { cookie: req.headers.get("cookie") || "" };
+  // Forward the branch selection too (cookie carries wms_branch; the
+  // header wins in resolveBranchScope) so the export is scoped exactly
+  // like the sheet the user is looking at.
+  const headers: Record<string, string> = {
+    cookie: req.headers.get("cookie") || "",
+  };
+  const branchHeader = req.headers.get("x-branch-id");
+  if (branchHeader) headers["x-branch-id"] = branchHeader;
   // The request origin first; the app's own loopback port as fallback —
   // inside the PM2/Next runtime the public-origin self-call can fail at
   // the network layer ("fetch failed") even though the same URL answers

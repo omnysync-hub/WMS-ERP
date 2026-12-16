@@ -40,7 +40,7 @@ export function workshopRoleFor(role: string | undefined, designation?: string |
   // QA 2026-12-14 (P2): an ERP "manager" login computed to workshop
   // "mechanic" (only admin/designation counted), so the manager could
   // not create a workshop job despite the spec's supervisor/manager gate.
-  if (r === "admin" || r === "manager" || d.includes("manager")) return "manager";
+  if (r === "admin" || r === "branch_admin" || r === "manager" || d.includes("manager")) return "manager";
   if (d.includes("supervisor")) return "supervisor";
   if (r === "storekeeper" || d.includes("store")) return "storekeeper";
   return "mechanic";
@@ -57,7 +57,7 @@ export interface WorkshopIdentity {
   isWorkshopStaff: boolean;
 }
 
-const FIELD_ERP_ROLES = new Set(["technician", "storekeeper", "manager", "admin"]);
+const FIELD_ERP_ROLES = new Set(["technician", "storekeeper", "manager", "admin", "branch_admin"]);
 
 function hasWorkshopDesignation(designation?: string | null): boolean {
   const d = (designation || "").toLowerCase();
@@ -142,7 +142,7 @@ export async function workshopActionGate(
 }
 
 /** ERP roles that participate in the workshops module at all. */
-const WORKSHOP_PARTICIPANT_ERP_ROLES = ["admin", "manager", "storekeeper", "technician", "dispatcher", "hr"];
+const WORKSHOP_PARTICIPANT_ERP_ROLES = ["admin", "branch_admin", "manager", "storekeeper", "technician", "dispatcher", "hr"];
 
 /**
  * Gate the workshop read endpoints (job / tool / scrap lists and details,
@@ -176,6 +176,7 @@ export function workshopReportsGate(actor: ErpActor): NextResponse | null {
   const erpRole = (actor?.role || "").toLowerCase();
   if (
     erpRole === "admin" ||
+    erpRole === "branch_admin" ||
     erpRole === "manager" ||
     erpRole === "auditor" ||
     (actorHasPermission(actor, "jobs.reports") &&

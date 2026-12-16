@@ -39,6 +39,10 @@ export type AuthenticatedErpUser = {
   createdAt: string;
   lastLoginAt: string | null;
   isDemo: boolean;
+  /** Home branch (ErpUser.branchId); null = Super Admin / central / legacy Main Branch user. */
+  branchId: string | null;
+  /** True only for an `admin` with no home branch (multi-branch contract). */
+  isSuperAdmin: boolean;
   linkedEmployee?: {
     id: string;
     name: string;
@@ -124,6 +128,8 @@ export function publicErpUser(user: {
   lastLoginAt: Date | null;
   isDemo: boolean;
   phone?: string | null;
+  /** Present once the multi-branch schema lands; absent on legacy rows/queries. */
+  branchId?: string | null;
   employee?: {
     id: string;
     name: string;
@@ -161,6 +167,14 @@ export function publicErpUser(user: {
     lastLoginAt: user.lastLoginAt?.toISOString() || null,
     isDemo: user.isDemo,
     phone: user.phone || "",
+    // Home branch comes from ErpUser.branchId only. The linked Employee's
+    // branch is deliberately NOT a fallback: a central user (branchId null)
+    // linked to a branch employee must not become branch-locked, and a
+    // branch user must be assigned on the ErpUser record itself.
+    branchId: typeof user.branchId === "string" && user.branchId ? user.branchId : null,
+    isSuperAdmin:
+      (user.role || "").toLowerCase() === "admin" &&
+      !(typeof user.branchId === "string" && user.branchId),
     linkedEmployee: user.employee
       ? {
           id: user.employee.id,
@@ -279,48 +293,77 @@ export async function authenticateErpRequest(request: NextRequest) {
   }
 }
 
+/**
+ * True when a Prisma error means the multi-branch column is not there yet
+ * (schema/client or DB migration still rolling out). Only then may the
+ * session lookup retry without branchId; every other error must propagate
+ * so middleware answers its retryable 503 instead of signing people out.
+ */
+export function isMissingBranchColumnError(err: unknown): boolean {
+  const e = err as { code?: string; message?: string } | null;
+  if (!e) return false;
+  if (e.code === "P2022" || e.code === "P2021") return true;
+  return /branchId/.test(String(e.message || "")) &&
+    /unknown|does not exist|column/i.test(String(e.message || ""));
+}
+
 async function loadErpSession(token: string, hash: string) {
-  const session = await prisma.erpSession.findUnique({
-    where: { tokenHash: hash },
-    select: {
-      id: true,
-      expiresAt: true,
-      revokedAt: true,
-      user: {
-        // Only the fields publicErpUser + the checks below read; the old
-        // include also loaded passwordHash and lockout bookkeeping on
-        // every request.
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          username: true,
-          role: true,
-          designation: true,
-          department: true,
-          status: true,
-          avatar: true,
-          badgeColor: true,
-          permissionOverrides: true,
-          mustChangePassword: true,
-          createdAt: true,
-          lastLoginAt: true,
-          isDemo: true,
-          phone: true,
-          employee: {
-            select: {
-              id: true,
-              name: true,
-              designation: true,
-              department: true,
-              status: true,
-              active: true,
+  const querySession = (withBranch: boolean) =>
+    prisma.erpSession.findUnique({
+      where: { tokenHash: hash },
+      select: {
+        id: true,
+        expiresAt: true,
+        revokedAt: true,
+        user: {
+          // Only the fields publicErpUser + the checks below read; the old
+          // include also loaded passwordHash and lockout bookkeeping on
+          // every request.
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            username: true,
+            role: true,
+            designation: true,
+            department: true,
+            status: true,
+            avatar: true,
+            badgeColor: true,
+            permissionOverrides: true,
+            mustChangePassword: true,
+            createdAt: true,
+            lastLoginAt: true,
+            isDemo: true,
+            phone: true,
+            // Home branch for the signed actor headers. Cast: compiles
+            // before and after the multi-branch schema lands; the retry
+            // below covers a DB where the column does not exist yet
+            // (deploys run no migrations, so code can arrive first).
+            ...(withBranch ? ({ branchId: true } as Record<string, boolean>) : {}),
+            employee: {
+              select: {
+                id: true,
+                name: true,
+                designation: true,
+                department: true,
+                status: true,
+                active: true,
+              },
             },
           },
         },
       },
-    },
-  });
+    } as any);
+  let session: any;
+  try {
+    session = await querySession(true);
+  } catch (err) {
+    if (!isMissingBranchColumnError(err)) throw err;
+    // Pre-migration database: everyone reads as branchId=null (legacy Main
+    // Branch; admin = Super Admin), exactly the pre-multi-branch behaviour.
+    session = await querySession(false);
+  }
   // expiresAt is non-nullable in the Prisma schema, but the production table
   // was created by hand (deploys run no migrations): a NULL there would make
   // .getTime() throw on EVERY request for that session, surfacing as the
@@ -413,6 +456,8 @@ export async function verifyErpLogin(login: string, password: string) {
       },
     },
   });
+  // publicErpUser stamps branchId/isSuperAdmin from the user row, so the
+  // login response and every later session check agree on the home branch.
   return { user: publicErpUser(updated) };
 }
 

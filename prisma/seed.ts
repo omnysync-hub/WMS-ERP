@@ -11,9 +11,9 @@ async function main() {
   // The ONLY chart of accounts is the client's "Updated Chart of Accounts" (groups first, then posting accounts).
   const ordered = [...STANDARD_COA_DEFINITIONS].sort((a, b) => a.level - b.level);
   for (const def of ordered) {
-    const existing = await prisma.account.findUnique({ where: { code: def.code } });
+    const existing = await prisma.account.findFirst({ where: { code: def.code, branchId: null } });
     if (existing) continue;
-    const parent = def.parentCode ? await prisma.account.findUnique({ where: { code: def.parentCode } }) : null;
+    const parent = def.parentCode ? await prisma.account.findFirst({ where: { code: def.parentCode, branchId: null } }) : null;
     await prisma.account.create({
       data: {
         code: def.code,

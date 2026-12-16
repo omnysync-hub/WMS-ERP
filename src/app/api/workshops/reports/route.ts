@@ -4,6 +4,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { WorkshopService } from "@/lib/services/WorkshopService";
 import { resolveJobsActor } from "@/lib/auth/erpActor";
 import { workshopReportsGate } from "@/lib/auth/workshopGate";
+import {
+  branchErrorResponse,
+  branchFragment,
+  branchScopeOrError,
+  rowInSelectedBranch,
+} from "@/app/api/dashboards/_branchScope";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -33,13 +39,35 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const data = await WorkshopService.getReports(reportType, {
+    const { scope, error: branchError } = await branchScopeOrError(req, resolved.actor);
+    if (branchError) return branchError;
+
+    // Pass the branch fragment through for when WorkshopService honours
+    // it, and post-filter rows that carry a branch (job cards / scrap
+    // via jobCard) so a branch user never sees another branch's rows.
+    // Aggregate rows without a branch (e.g. mechanic productivity) rely
+    // on the service honouring branchWhere — see slice report.
+    const rawData: any = await WorkshopService.getReports(reportType, {
       workshopType,
       search,
-    });
+      branchWhere: branchFragment(scope),
+      branchId: scope.branchId,
+    } as any);
+    const data =
+      scope.mode === "all" || !Array.isArray(rawData)
+        ? rawData
+        : rawData.filter((row: any) => {
+            const rowBranch =
+              row?.branchId ?? row?.jobCard?.branchId ?? undefined;
+            return rowBranch === undefined
+              ? true
+              : rowInSelectedBranch(scope, rowBranch);
+          });
 
     return NextResponse.json({ success: true, reportType, count: Array.isArray(data) ? data.length : 1, data });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("GET /api/workshops/reports error:", err);
     return NextResponse.json({ error: err.message || "Failed to generate workshop report" }, { status: 500 });
   }

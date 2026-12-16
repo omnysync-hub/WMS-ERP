@@ -13,7 +13,7 @@ datasource db {
 
 model Account {
   id               String                @id @default(uuid())
-  code             String                @unique // NOTE: per-company @@unique([companyId, code]) deferred — single-company DEFAULT polish; changing would need careful data migration
+  code             String                // unique per branch: @@unique([branchId, code]) below (multi-branch 2026-12-15)
   name             String
   type             String // asset, contra_asset, liability, equity, revenue, contra_revenue, expense, contra_expense
   description      String?
@@ -37,6 +37,19 @@ model Account {
   @@index([level])
   @@index([parentId])
   @@index([companyId])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+  /// Core account (cash/bank/receivables/payables/inter-branch): identical
+  /// code in every branch, locked against rename/delete (multi-branch).
+  isCoreLocked Boolean @default(false)
+
+  @@index([branchId])
+  @@unique([branchId, code])
+  branchTransfersFrom       BranchTransfer[] @relation("BranchTransferFromAccount")
+  branchTransfersTo         BranchTransfer[] @relation("BranchTransferToAccount")
 }
 
 model AccountMapping {
@@ -103,6 +116,13 @@ model JournalEntry {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([date(sort: Desc)], map: "idx_journalentry_date")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model JournalLine {
@@ -155,6 +175,13 @@ model Invoice {
   @@index([createdAt(sort: Desc)], map: "idx_invoice_created")
   @@index([jobId], map: "idx_invoice_job")
   @@index([status, createdAt], map: "idx_invoice_status_created")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model Quotation {
@@ -165,6 +192,13 @@ model Quotation {
   status          String   @default("draft") // draft, sent, approved, rejected
   remarks         String?
   createdAt       DateTime @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // ==========================================
@@ -279,6 +313,13 @@ model Job {
   @@index([assignedTechnicianId], map: "idx_job_assigned_technician")
   @@index([careOfPartyId], map: "idx_job_care_of_party")
   @@index([parentJobId], map: "idx_job_parent")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 /// Technician (mobile) discount request -> manager/accountant approval (jobs.approve_discount).
@@ -404,6 +445,13 @@ model InventoryRequest {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([jobId], map: "idx_invreq_job")
   @@index([status, createdAt(sort: Desc)], map: "idx_invreq_status_created")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model StockReturn {
@@ -423,6 +471,13 @@ model StockReturn {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([jobId], map: "idx_stockreturn_job")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model JobExpenseClaim {
@@ -490,6 +545,13 @@ model JobExpenseClaim {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([jobId], map: "idx_claim_job")
   @@index([status, createdAt], map: "idx_claim_status_created")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 /// One instalment paid against a JobExpenseClaim (OBS-1 partial payments,
@@ -544,6 +606,13 @@ model HisaabSettlement {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([jobId], map: "idx_hisaab_job")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // ==========================================
@@ -593,6 +662,7 @@ model Product {
   supplierInvoiceItems SupplierInvoiceItem[]
   workshopRequisitions WorkshopMaterialRequisition[]
   createdAt            DateTime                  @default(now())
+  branchTransferItems  BranchTransferItem[]
 }
 
 model StockLedger {
@@ -610,6 +680,13 @@ model StockLedger {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([productId, direction], map: "idx_stockledger_product_direction")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 /// Branch stock transfer with a RECEIVING leg (FIX-ALL #2, 2026-12-01).
@@ -649,6 +726,13 @@ model StockTransfer {
 
   @@index([status])
   @@index([productId])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 /// Client-supplied idempotency for money/stock POST endpoints (FIX-ALL #7,
@@ -704,6 +788,13 @@ model PurchaseRequisition {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([status], map: "idx_pr_status")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model PurchaseRequisitionItem {
@@ -741,6 +832,13 @@ model RequestForQuotation {
   purchaseOrders PurchaseOrder[]
   createdAt      DateTime             @default(now())
   updatedAt      DateTime             @default(now()) @updatedAt
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model RfqItem {
@@ -837,6 +935,13 @@ model PurchaseOrder {
   @@index([status], map: "idx_po_status")
   @@index([prId], map: "idx_po_pr")
   @@index([vendorId], map: "idx_po_vendor")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model PurchaseOrderItem {
@@ -888,6 +993,13 @@ model GoodsReceipt {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([poId], map: "idx_grn_po")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model GoodsReceiptItem {
@@ -954,6 +1066,13 @@ model SupplierInvoice {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([poId], map: "idx_supplierinvoice_po")
   @@index([vendorId], map: "idx_supplierinvoice_vendor")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model SupplierInvoiceItem {
@@ -994,6 +1113,13 @@ model SupplierPayment {
   journalEntryId    String?
   notes             String?
   createdAt         DateTime        @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model PosSale {
@@ -1016,6 +1142,13 @@ model PosSale {
   cardAmount     Float? // card/transfer part of the tender (split sales)
   items          PosSaleItem[]
   createdAt      DateTime      @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model PosSaleItem {
@@ -1051,6 +1184,17 @@ model PosRegisterSession {
   openedAt         DateTime  @default(now())
   closedAt         DateTime?
   notes            String?
+
+  /// Multi-branch scope (2026-12-15, integration A). Null = Main Branch
+  /// (pre-migration legacy rows); backfilled to MAIN by
+  /// scripts/multi-branch/backfill-main.sql. Slices that resolved this
+  /// model's branch via the audit-stamp fallback (ActivityLog stamps)
+  /// keep working unchanged: the column is nullable and additive, and
+  /// the stamp remains authoritative until a slice reads the column.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // ==========================================
@@ -1068,6 +1212,13 @@ model FiscalPeriod {
   closedBy     String?
   closedAt     DateTime?
   createdAt    DateTime  @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model Vendor {
@@ -1120,6 +1271,13 @@ model CustomerLedgerEntry {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([customerId], map: "idx_customerledger_customer")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model VendorLedgerEntry {
@@ -1140,6 +1298,13 @@ model VendorLedgerEntry {
   isFullyCleared Boolean   @default(false)
   notes          String?
   createdAt      DateTime  @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model BankStatementLine {
@@ -1166,6 +1331,13 @@ model BankStatementLine {
 
   @@unique([bankAccountId, importHash])
   @@index([bankAccountId, status])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model FixedAsset {
@@ -1187,6 +1359,13 @@ model FixedAsset {
   lastDepreciationPeriod  String? // e.g. "2026-09"
   status                  String   @default("active") // active, fully_depreciated, disposed
   createdAt               DateTime @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model CompanySettings {
@@ -1237,6 +1416,13 @@ model FinancialAccount {
   updatedAt           DateTime @updatedAt
 
   @@index([kind, isActive])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model PartyOpeningBalance {
@@ -1288,6 +1474,16 @@ model ErpUser {
   employee            Employee?    @relation("ErpUserEmployee")
 
   @@index([role, status])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
+  branchAccesses            UserBranchAccess[]
+  requestedBranchTransfers  BranchTransfer[]   @relation("BranchTransferRequestedBy")
+  approvedBranchTransfers   BranchTransfer[]   @relation("BranchTransferApprovedBy")
 }
 
 /// Role definitions managed from Settings > Users & Roles.
@@ -1449,6 +1645,13 @@ model Employee {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([role, active], map: "idx_employee_role_active")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model GeofenceZone {
@@ -1463,6 +1666,13 @@ model GeofenceZone {
   logs         AttendanceLog[]
   assignments  EmployeeGeofenceAssignment[]
   createdAt    DateTime                     @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 /// Staff may be assigned to one or more attendance sites; punch geofence
@@ -1516,6 +1726,13 @@ model AttendanceLog {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([employeeId, timestamp(sort: Desc)], map: "idx_attendance_emp_ts")
   @@index([timestamp], map: "idx_attendance_timestamp")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // Attendance correction requests (2026-12-01, B3): an employee asks HR to
@@ -1579,6 +1796,13 @@ model DevicePunch {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([importedAt(sort: Desc)], map: "idx_devicepunch_imported_at")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // One-time HR mapping between a ZKBio emp_code and an ERP employee.
@@ -1617,6 +1841,13 @@ model EmployeeAdvance {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([employeeId], map: "idx_advance_employee")
   @@index([status], map: "idx_advance_status")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 /// Staff fine (client ask 2026-12-10): a fixed PKR amount HR records
@@ -1642,6 +1873,13 @@ model EmployeeFine {
 
   @@index([employeeId, status])
   @@index([status, fineDate])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model PayrollRun {
@@ -1665,6 +1903,13 @@ model PayrollRun {
   paidAt          DateTime?
   payslips        Payslip[]
   createdAt       DateTime  @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model Payslip {
@@ -1710,6 +1955,13 @@ model Payslip {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([employeeId], map: "idx_payslip_employee")
   @@index([payrollRunId], map: "idx_payslip_run")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // ==========================================
@@ -1759,6 +2011,13 @@ model Project {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([customerId], map: "idx_project_customer")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model ProjectTeamMember {
@@ -1803,6 +2062,13 @@ model ProjectExpense {
   notes       String?
   createdBy   String?
   createdAt   DateTime @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model ProjectDeliveryOrder {
@@ -1916,6 +2182,13 @@ model FeedbackCall {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([jobId], map: "idx_feedback_job")
   @@index([calledAt(sort: Desc)], map: "idx_feedback_called")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // ==========================================
@@ -1933,6 +2206,17 @@ model JobRequisition {
   approvedBy        String?
   candidates        Candidate[]
   createdAt         DateTime    @default(now())
+
+  /// Multi-branch scope (2026-12-15, integration A). Null = Main Branch
+  /// (pre-migration legacy rows); backfilled to MAIN by
+  /// scripts/multi-branch/backfill-main.sql. Slices that resolved this
+  /// model's branch via the audit-stamp fallback (ActivityLog stamps)
+  /// keep working unchanged: the column is nullable and additive, and
+  /// the stamp remains authoritative until a slice reads the column.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model Candidate {
@@ -1948,6 +2232,13 @@ model Candidate {
   interviews    CandidateInterview[]
   offers        Offer[]
   createdAt     DateTime             @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model CandidateInterview {
@@ -2064,6 +2355,13 @@ model LeaveRequest {
   approvedBy  String?
   approvedAt  DateTime?
   createdAt   DateTime  @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model CompanyHoliday {
@@ -2093,6 +2391,13 @@ model Asset {
   currentEmployeeId String?
   assignments       AssetAssignment[]
   createdAt         DateTime          @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model AssetAssignment {
@@ -2161,6 +2466,13 @@ model ActivityLog {
   metadata  String? // JSON string of additional context
   ipAddress String?  @default("127.0.0.1 (Local Session)")
   createdAt DateTime @default(now())
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // Per-user read state for the web notification bell (GET /api/notifications).
@@ -2254,6 +2566,17 @@ model MobileAppRequest {
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([recipientId, createdAt(sort: Desc)], map: "idx_apprequest_recipient_created")
   @@index([recipientId, actionStatus], map: "idx_apprequest_recipient_status")
+
+  /// Multi-branch scope (2026-12-15, integration A). Null = Main Branch
+  /// (pre-migration legacy rows); backfilled to MAIN by
+  /// scripts/multi-branch/backfill-main.sql. Slices that resolved this
+  /// model's branch via the audit-stamp fallback (ActivityLog stamps)
+  /// keep working unchanged: the column is nullable and additive, and
+  /// the stamp remains authoritative until a slice reads the column.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // ==========================================
@@ -2282,6 +2605,13 @@ model TechnicianLocationPing {
   @@index([employeeId, timestamp])
   @@index([timestamp])
   @@index([activeJobId])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model TechnicianConsentRecord {
@@ -2297,6 +2627,17 @@ model TechnicianConsentRecord {
   deviceModel    String?
 
   @@index([employeeId, consentType])
+
+  /// Multi-branch scope (2026-12-15, integration A). Null = Main Branch
+  /// (pre-migration legacy rows); backfilled to MAIN by
+  /// scripts/multi-branch/backfill-main.sql. Slices that resolved this
+  /// model's branch via the audit-stamp fallback (ActivityLog stamps)
+  /// keep working unchanged: the column is nullable and additive, and
+  /// the stamp remains authoritative until a slice reads the column.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model OfflineGapLog {
@@ -2315,6 +2656,17 @@ model OfflineGapLog {
   createdAt        DateTime  @default(now())
 
   @@index([employeeId, gapStartAt])
+
+  /// Multi-branch scope (2026-12-15, integration A). Null = Main Branch
+  /// (pre-migration legacy rows); backfilled to MAIN by
+  /// scripts/multi-branch/backfill-main.sql. Slices that resolved this
+  /// model's branch via the audit-stamp fallback (ActivityLog stamps)
+  /// keep working unchanged: the column is nullable and additive, and
+  /// the stamp remains authoritative until a slice reads the column.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 // ============================================================================
@@ -2420,6 +2772,13 @@ model WorkshopJobCard {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([customerId], map: "idx_workshopjob_customer")
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model WorkshopMaterialRequisition {
@@ -2469,6 +2828,17 @@ model WorkshopTool {
   issues            WorkshopToolIssue[]
 
   @@index([workshopType, condition])
+
+  /// Multi-branch scope (2026-12-15, integration A). Null = Main Branch
+  /// (pre-migration legacy rows); backfilled to MAIN by
+  /// scripts/multi-branch/backfill-main.sql. Slices that resolved this
+  /// model's branch via the audit-stamp fallback (ActivityLog stamps)
+  /// keep working unchanged: the column is nullable and additive, and
+  /// the stamp remains authoritative until a slice reads the column.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 model WorkshopToolIssue {
@@ -2550,6 +2920,17 @@ model WorkshopToolCount {
   updatedAt         DateTime @updatedAt
 
   @@index([workshopType, auditMonth])
+
+  /// Multi-branch scope (2026-12-15, integration A). Null = Main Branch
+  /// (pre-migration legacy rows); backfilled to MAIN by
+  /// scripts/multi-branch/backfill-main.sql. Slices that resolved this
+  /// model's branch via the audit-stamp fallback (ActivityLog stamps)
+  /// keep working unchanged: the column is nullable and additive, and
+  /// the stamp remains authoritative until a slice reads the column.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
 }
 
 /// Daily fuel-meter readings for company fleet bikes (Bikes workshop app).
@@ -2573,4 +2954,169 @@ model BikeMeterReading {
   @@unique([bikeRegNo, readingDate, period])
   @@index([readingDate])
   @@index([employeeId, readingDate])
+
+  /// Multi-branch scope (2026-12-15). Null = Main Branch (pre-migration
+  /// legacy rows); backfilled to MAIN by scripts/multi-branch/backfill-main.sql.
+  branchId String?
+  branch   Branch? @relation(fields: [branchId], references: [id], onDelete: Restrict)
+
+  @@index([branchId])
+}
+
+// ==========================================
+// MULTI-BRANCH (2026-12-15)
+// ==========================================
+// One database, many branches. Scoped models carry a nullable branchId:
+// null = Main Branch (legacy rows from before this migration). The SQL in
+// prisma/migrations-manual/2026-12-15-multi-branch.sql creates these tables
+// and columns; scripts/multi-branch/backfill-main.sql stamps legacy rows
+// with the MAIN branch id. Customers and vendors stay SHARED across
+// branches (no branchId on Customer/Vendor) per the build contract.
+
+/// A physical branch / depot. Exactly one row has isMain = true (code MAIN);
+/// it owns every pre-multi-branch legacy record.
+model Branch {
+  id          String   @id @default(uuid())
+  code        String   @unique // e.g. MAIN, LHR-01 — stable, used in transfer numbers
+  name        String
+  address     String?
+  phone       String?
+  managerName String?
+  isMain      Boolean  @default(false)
+  isActive    Boolean  @default(true)
+  settings    Json?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @default(now()) @updatedAt
+
+  userAccesses             UserBranchAccess[]
+  transfersFrom            BranchTransfer[]   @relation("BranchTransferFrom")
+  transfersTo              BranchTransfer[]   @relation("BranchTransferTo")
+  users                    ErpUser[]
+  employees                Employee[]
+  jobs                     Job[]
+  jobExpenseClaims         JobExpenseClaim[]
+  hisaabSettlements        HisaabSettlement[]
+  stockLedgerEntries       StockLedger[]
+  stockTransfers           StockTransfer[]
+  inventoryRequests        InventoryRequest[]
+  stockReturns             StockReturn[]
+  purchaseRequisitions     PurchaseRequisition[]
+  requestsForQuotation     RequestForQuotation[]
+  purchaseOrders           PurchaseOrder[]
+  goodsReceipts            GoodsReceipt[]
+  supplierInvoices         SupplierInvoice[]
+  supplierPayments         SupplierPayment[]
+  accounts                 Account[]
+  journalEntries           JournalEntry[]
+  invoices                 Invoice[]
+  quotations               Quotation[]
+  financialAccounts        FinancialAccount[]
+  bankStatementLines       BankStatementLine[]
+  attendanceLogs           AttendanceLog[]
+  devicePunches            DevicePunch[]
+  payrollRuns              PayrollRun[]
+  payslips                 Payslip[]
+  employeeAdvances         EmployeeAdvance[]
+  employeeFines            EmployeeFine[]
+  leaveRequests            LeaveRequest[]
+  projects                 Project[]
+  projectExpenses          ProjectExpense[]
+  feedbackCalls            FeedbackCall[]
+  posSales                 PosSale[]
+  workshopJobCards         WorkshopJobCard[]
+  bikeMeterReadings        BikeMeterReading[]
+  assets                   Asset[]
+  candidates               Candidate[]
+  activityLogs             ActivityLog[]
+  technicianLocationPings  TechnicianLocationPing[]
+  geofenceZones            GeofenceZone[]
+  fiscalPeriods            FiscalPeriod[]
+  fixedAssets              FixedAsset[]
+  customerLedgerEntries    CustomerLedgerEntry[]
+  vendorLedgerEntries      VendorLedgerEntry[]
+  posRegisterSessions      PosRegisterSession[]
+  workshopTools            WorkshopTool[]
+  workshopToolCounts       WorkshopToolCount[]
+  jobRequisitions          JobRequisition[]
+  offlineGapLogs           OfflineGapLog[]
+  technicianConsentRecords TechnicianConsentRecord[]
+  mobileAppRequests        MobileAppRequest[]
+
+  @@index([isActive])
+}
+
+/// Explicit grant letting a user work in a branch other than their home
+/// branch (ErpUser.branchId). Super admins (role admin, branchId null)
+/// need no rows here; branch_admin / branch users are locked to their home
+/// branch plus any branches granted here.
+model UserBranchAccess {
+  id          String   @id @default(uuid())
+  userId      String
+  user        ErpUser  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branchId    String
+  branch      Branch   @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  grantedById String?
+  createdAt   DateTime @default(now())
+
+  @@unique([userId, branchId])
+  @@index([branchId])
+}
+
+/// Inter-branch transfer of stock or cash. Approval mode comes from the
+/// AppSetting key `branch_transfer_approval`
+/// ({stock:{mode,limit},cash:{mode,limit}}; modes sending_admin |
+/// receiving_admin | super_admin | mixed_limit, default mixed_limit).
+/// Stock transfers carry BranchTransferItem lines and are received in
+/// quantities (partial receipt / shortage supported); cash transfers carry
+/// `amount` between the two branches' cash/bank accounts.
+model BranchTransfer {
+  id            String    @id @default(uuid())
+  transferNo    String    @unique // e.g. BTR-2026-0001 (PKT year)
+  type          String // stock | cash
+  fromBranchId  String
+  fromBranch    Branch    @relation("BranchTransferFrom", fields: [fromBranchId], references: [id], onDelete: Restrict)
+  toBranchId    String
+  toBranch      Branch    @relation("BranchTransferTo", fields: [toBranchId], references: [id], onDelete: Restrict)
+  status        String    @default("draft") // draft | pending_approval | approved | in_transit | partially_received | received | rejected | cancelled
+  amount        Decimal? // cash transfers only
+  fromAccountId String? // cash: sending branch cash/bank account
+  fromAccount   Account?  @relation("BranchTransferFromAccount", fields: [fromAccountId], references: [id], onDelete: Restrict)
+  toAccountId   String? // cash: receiving branch cash/bank account
+  toAccount     Account?  @relation("BranchTransferToAccount", fields: [toAccountId], references: [id], onDelete: Restrict)
+  requestedById String
+  requestedBy   ErpUser   @relation("BranchTransferRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  approvedById  String?
+  approvedBy    ErpUser?  @relation("BranchTransferApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  approvedAt    DateTime?
+  dispatchedAt  DateTime?
+  receivedAt    DateTime?
+  notes         String?
+  items         BranchTransferItem[]
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @default(now()) @updatedAt
+
+  @@index([fromBranchId, status])
+  @@index([toBranchId, status])
+  @@index([type, status])
+  @@index([requestedById])
+}
+
+/// One stock line on a BranchTransfer. receivedQty is what the receiving
+/// branch actually confirmed; shortQty = quantity - receivedQty once the
+/// transfer is closed short (never silently absorbed).
+model BranchTransferItem {
+  id          String         @id @default(uuid())
+  transferId  String
+  transfer    BranchTransfer @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  productId   String
+  product     Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  quantity    Float
+  receivedQty Float          @default(0)
+  shortQty    Float          @default(0)
+  unitCost    Decimal        @default(0)
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @default(now()) @updatedAt
+
+  @@index([transferId])
+  @@index([productId])
 }

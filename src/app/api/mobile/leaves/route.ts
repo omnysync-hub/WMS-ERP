@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { HrmService } from "@/lib/services/HrmService";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { callerCanAccessEmployee } from "../_branch";
 
 /**
  * Mobile Leave Management API
@@ -34,6 +35,12 @@ export async function GET(req: NextRequest) {
     if (caller.id !== employeeId && !caller.isAdminOrHr) {
       return NextResponse.json(
         { error: "Forbidden: You are not authorized to view leave balances for another employee." },
+        { status: 403 }
+      );
+    }
+    if (!(await callerCanAccessEmployee(caller, employeeId))) {
+      return NextResponse.json(
+        { error: "Forbidden: This employee belongs to another branch." },
         { status: 403 }
       );
     }
@@ -98,6 +105,12 @@ export async function POST(req: NextRequest) {
     if (caller.id !== employeeId && !caller.isAdminOrHr) {
       return NextResponse.json(
         { error: "Forbidden: You are not authorized to submit a leave request for another employee." },
+        { status: 403 }
+      );
+    }
+    if (!(await callerCanAccessEmployee(caller, employeeId))) {
+      return NextResponse.json(
+        { error: "Forbidden: This employee belongs to another branch." },
         { status: 403 }
       );
     }

@@ -9,6 +9,13 @@ import {
   pktStartOfDay,
   PKT_OFFSET_MS,
 } from "@/lib/pktTime";
+import {
+  branchAccessResponse,
+  employeeInScope,
+  scopeForActor,
+  stampForEmployee,
+  withBranch,
+} from "@/lib/payrollBranchScope";
 
 /**
  * Manual attendance (client ask 2026-12-10: "How can I add attendance
@@ -35,10 +42,13 @@ export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
 
     const [entries, employees] = await Promise.all([
       prisma.attendanceLog.findMany({
-        where: { source: "manual" },
+        where: withBranch({ source: "manual" }, scope),
         include: {
           employee: {
             select: { id: true, name: true, role: true, designation: true, department: true },
@@ -48,7 +58,7 @@ export async function GET(req: NextRequest) {
         take: 200,
       }),
       prisma.employee.findMany({
-        where: { active: true },
+        where: withBranch({ active: true }, scope),
         select: { id: true, name: true, role: true, designation: true, department: true },
         orderBy: { name: "asc" },
       }),
@@ -56,7 +66,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ entries, employees });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return branchAccessResponse(err) ?? NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
 
@@ -64,6 +74,8 @@ export async function POST(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
     const body = await req.json();
     const employeeId = String(body.employeeId || "");
     const day = pktDayFromString(String(body.date || ""));
@@ -102,11 +114,13 @@ export async function POST(req: NextRequest) {
 
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, name: true },
+      select: { id: true, name: true, branchId: true },
     });
     if (!employee) {
       return NextResponse.json({ error: "Employee not found." }, { status: 404 });
     }
+    const scopeError = await employeeInScope(scoped.scope, employee);
+    if (scopeError) return scopeError;
 
     // Duplicate guard: a second manual entry for the same employee + day
     // must be deliberate (split shift etc.), never an accident.
@@ -135,6 +149,7 @@ export async function POST(req: NextRequest) {
     }
 
     const base = {
+      branchId: await stampForEmployee(employee!.branchId),
       employeeId,
       faceMatchScore: 0,
       lat: 0,
@@ -162,7 +177,7 @@ export async function POST(req: NextRequest) {
       { status: 201 }
     );
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return branchAccessResponse(err) ?? NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
 
@@ -170,14 +185,24 @@ export async function DELETE(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
     const id = new URL(req.url).searchParams.get("id") || "";
     if (!id) {
       return NextResponse.json({ error: "Entry id is required." }, { status: 400 });
     }
-    const log = await prisma.attendanceLog.findUnique({ where: { id } });
+    const log = await prisma.attendanceLog.findUnique({
+      where: { id },
+      include: { employee: { select: { branchId: true } } },
+    });
     if (!log) {
       return NextResponse.json({ error: "Entry not found." }, { status: 404 });
     }
+    const scopeError = await employeeInScope(scoped.scope, {
+      id: log.employeeId,
+      branchId: (log as any).branchId ?? log.employee?.branchId,
+    });
+    if (scopeError) return scopeError;
     if (log.source !== "manual") {
       return NextResponse.json(
         { error: "Only manual (HR-entered) attendance can be deleted here." },
@@ -187,6 +212,6 @@ export async function DELETE(req: NextRequest) {
     await prisma.attendanceLog.delete({ where: { id } });
     return NextResponse.json({ success: true, deletedId: id });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return branchAccessResponse(err) ?? NextResponse.json({ error: err.message }, { status: 500 });
   }
 }

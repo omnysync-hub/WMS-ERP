@@ -12,6 +12,148 @@ import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AuditService } from "@/lib/services/AuditService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import type { Prisma } from "@prisma/client";
+import {
+  resolveBranchScope,
+  branchWhere,
+  stampBranchId,
+  assertCanAccessBranch,
+  getMainBranchId,
+  BranchAccessError,
+  type BranchScope,
+} from "@/lib/branch/branchContext";
+import {
+  aggregateBranchQuantities,
+  scopedQuantity,
+  totalQuantity,
+  visibleBranchQuantities,
+} from "@/lib/inventory/branchStock";
+
+/**
+ * Multi-branch stock scoping (slice 08). Products are shared; quantities,
+ * ledger rows, store issues/returns and inventory requests are per branch.
+ * `branchId: null` on a stock row means Main Branch (pre-migration legacy),
+ * which `branchWhere` already encodes. The `as any` casts on branchId
+ * fragments are deliberate: this slice was written against CONTRACT.md
+ * while the schema slice adding the columns lands in parallel, so the
+ * route must typecheck before and after that schema change.
+ */
+const bw = (scope: BranchScope, field = "branchId"): any => branchWhere(scope, field) as any;
+const branchIdSelect = { branchId: true } as const;
+const branchIdData = (branchId: string | null | undefined): any =>
+  branchId ? { branchId } : {};
+
+async function scopeFor(
+  req: NextRequest,
+  actor: any
+): Promise<{ scope: BranchScope; error?: undefined } | { scope?: undefined; error: NextResponse }> {
+  try {
+    return { scope: await resolveBranchScope(req, actor) };
+  } catch (err: any) {
+    if (err instanceof BranchAccessError || err?.name === "BranchAccessError") {
+      return {
+        error: NextResponse.json(
+          { error: err.message || "You do not have access to this branch.", code: "BRANCH_ACCESS_DENIED" },
+          { status: 403 }
+        ),
+      };
+    }
+    throw err;
+  }
+}
+
+/** stampBranchId, tolerating a not-yet-seeded Branch table (legacy null). */
+function stampOrNull(scope: BranchScope, requested?: string | null): string | null {
+  try {
+    return stampBranchId(scope, requested);
+  } catch (err: any) {
+    if (err instanceof BranchAccessError && err.status === 400 && !scope.mainBranchId) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function mainBranchIdSafe(): Promise<string | null> {
+  try {
+    return (await getMainBranchId()) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function isMainBranch(branchId: string | null | undefined): Promise<boolean> {
+  if (!branchId) return false;
+  if ((await mainBranchIdSafe()) === branchId) return true;
+  try {
+    const branch: any = await (prisma as any).branch.findUnique({
+      where: { id: branchId },
+      select: { isMain: true },
+    });
+    return Boolean(branch?.isMain);
+  } catch {
+    return false;
+  }
+}
+
+/** Ledger balance of one product in one branch (legacy null rows = main). */
+async function branchLedgerBalance(
+  db: Prisma.TransactionClient | typeof prisma,
+  productId: string,
+  branchId: string
+): Promise<number> {
+  const branchIsMain = await isMainBranch(branchId);
+  const rows: any[] = await (db.stockLedger.groupBy as any)({
+    by: ["direction"],
+    where: {
+      productId,
+      OR: [{ branchId }, ...(branchIsMain ? [{ branchId: null }] : [])],
+    },
+    _sum: { qty: true },
+  });
+  let balance = 0;
+  for (const row of rows) {
+    balance += (Number(row._sum?.qty) || 0) * (row.direction === "out" ? -1 : 1);
+  }
+  return Math.round(balance * 1000) / 1000;
+}
+
+/**
+ * Refuse an outflow the acting branch cannot cover, even when another
+ * branch holds the stock. The global claimStockOut lock still guards the
+ * company-wide total; this guards the branch's own quantity.
+ */
+async function assertBranchStock(
+  db: Prisma.TransactionClient | typeof prisma,
+  productId: string,
+  qty: number,
+  branchId: string | null | undefined,
+  purpose: string
+): Promise<void> {
+  if (!branchId) return;
+  const available = await branchLedgerBalance(db, productId, branchId);
+  if (available < qty - 1e-9) {
+    const err: any = new Error(
+      `Insufficient stock in your branch for ${purpose}. Available in branch: ${available}, Requested: ${qty}. Transfer stock from another branch first.`
+    );
+    err.code = "INSUFFICIENT_BRANCH_STOCK";
+    throw err;
+  }
+}
+
+/**
+ * Stamp branchId on a row a shared service created without one (services
+ * are outside this slice). Only ever fills a null branchId, never moves a
+ * row between branches; a stamp failure must not fail a stock move that
+ * already committed, so it is logged, not thrown.
+ */
+async function stampRowBranch(delegate: any, id: string | null | undefined, branchId: string | null | undefined) {
+  if (!id || !branchId) return;
+  try {
+    await delegate.updateMany({ where: { id, branchId: null }, data: { branchId } });
+  } catch (err) {
+    console.error("inventory branch stamp failed", err);
+  }
+}
 
 /**
  * Post the GL side of a stock count adjustment / workshop use valued at the product's cost price.
@@ -30,12 +172,13 @@ async function postStockValueChange(
     refId: string;
     postedBy: string;
     product?: { forDirectSale?: boolean | null } | null;
+    branchId?: string | null;
   }
 ) {
   const value = Math.round(params.value * 100) / 100;
   if (value <= 0) return;
-  const adjAcc = await AccountMappingService.resolveAccount({ transactionType: "inventory_adjustment_expense", prismaClient: tx });
-  const stockAcc = await InventoryService.stockAccountFor(tx, params.product, "inventory_cogs_asset");
+  const adjAcc = await AccountMappingService.resolveAccount({ transactionType: "inventory_adjustment_expense", prismaClient: tx, branchId: params.branchId });
+  const stockAcc = await InventoryService.stockAccountFor(tx, params.product, "inventory_cogs_asset", params.branchId);
   const [debitAcc, creditAcc] = params.direction === "out" ? [adjAcc, stockAcc] : [stockAcc, adjAcc];
   await AccountsPostingService.post({
     memo: params.memo,
@@ -48,6 +191,29 @@ async function postStockValueChange(
     ],
     tx,
   });
+}
+
+/**
+ * StockTransfer carries one branchId (the sending branch); the receiving
+ * branch is on the linked BranchTransfer (same transfer number). A branch
+ * sees transfers it sent plus transfers addressed to it.
+ */
+async function transferVisibilityWhere(scope: BranchScope): Promise<any> {
+  if (scope.mode === "all" || !scope.branchId) return undefined;
+  let addressedNos: string[] = [];
+  try {
+    const addressed: any[] = await (prisma as any).branchTransfer.findMany({
+      where: { type: "stock", toBranchId: scope.branchId },
+      select: { transferNo: true },
+      take: 500,
+    });
+    addressedNos = addressed.map((t) => t.transferNo);
+  } catch {
+    addressedNos = [];
+  }
+  return {
+    OR: [bw(scope), ...(addressedNos.length ? [{ transferNumber: { in: addressedNos } }] : [])],
+  };
 }
 
 export async function GET(req: NextRequest) {
@@ -63,6 +229,9 @@ export async function GET(req: NextRequest) {
   // call_center despite inventory.view_costs=false. Mask on every view
   // below (list, single, transfers, movements) unless the actor holds a
   // costs permission — same policy workshops/options already applied.
+  const scoped = await scopeFor(req, gate.actor);
+  if (scoped.error) return scoped.error;
+  const scope = scoped.scope;
   const seeCosts = canSeeCosts(gate.actor);
   const maskCost = <T extends { costPrice?: unknown }>(row: T): T =>
     seeCosts ? row : { ...row, costPrice: null };
@@ -78,7 +247,9 @@ export async function GET(req: NextRequest) {
       // full include shipped the whole job row (incl. completionPhotos
       // base64, ~99% of the payload) and the whole customer row.
       const requests = await prisma.inventoryRequest.findMany({
+        where: bw(scope),
         select: {
+          ...branchIdSelect,
           id: true,
           jobId: true,
           technicianId: true,
@@ -151,7 +322,9 @@ export async function GET(req: NextRequest) {
       // inventory page's returns tab) read the return scalars plus
       // job.jobNumber / job.customer.name — not the whole job + customer rows.
       const returns = await prisma.stockReturn.findMany({
+        where: bw(scope),
         select: {
+          ...branchIdSelect,
           id: true,
           jobId: true,
           technicianId: true,
@@ -200,6 +373,7 @@ export async function GET(req: NextRequest) {
       let assets = await prisma.asset.findMany({
         where: {
           category: { in: ["HVAC Gauges", "Hand Tools", "Vacuum Pump", "Equipment", "Recovery Unit", "Brazing Kit"] },
+          ...bw(scope),
         },
         include: {
           assignments: {
@@ -210,8 +384,9 @@ export async function GET(req: NextRequest) {
         orderBy: { createdAt: "desc" },
       });
 
-      // Auto-seed default HVAC field equipment if none found
-      if (assets.length === 0) {
+      // Auto-seed default HVAC field equipment if none found anywhere
+      // (a branch with no equipment must not re-seed the global defaults).
+      if (assets.length === 0 && (await prisma.asset.count()) === 0) {
         const seedItems = [
           { tag: "EQ-VP-01", name: "Value 2-Stage Vacuum Pump 1/2 HP", category: "Vacuum Pump", status: "In Storage" },
           { tag: "EQ-VP-02", name: "Yellow Jacket SuperEvac Vacuum Pump", category: "Vacuum Pump", status: "In Storage" },
@@ -220,11 +395,12 @@ export async function GET(req: NextRequest) {
           { tag: "EQ-BZ-01", name: "Oxygen/Acetylene Portable Brazing Torch Kit", category: "Brazing Kit", status: "In Storage" },
         ];
         for (const item of seedItems) {
-          await prisma.asset.create({ data: item });
+          await prisma.asset.create({ data: { ...item, ...branchIdData(scope.branchId) } as any });
         }
         assets = await prisma.asset.findMany({
           where: {
             category: { in: ["HVAC Gauges", "Hand Tools", "Vacuum Pump", "Equipment", "Recovery Unit", "Brazing Kit"] },
+            ...bw(scope),
           },
           include: {
             assignments: {
@@ -244,6 +420,7 @@ export async function GET(req: NextRequest) {
       // dispatch leg has always existed; this list is what the receiving
       // flow works from — open transfers first, newest first.
       const transfers = await prisma.stockTransfer.findMany({
+        where: await transferVisibilityWhere(scope),
         include: {
           product: { select: { id: true, name: true, sku: true, unit: true, costPrice: true } },
         },
@@ -261,6 +438,7 @@ export async function GET(req: NextRequest) {
       const movements = await prisma.stockLedger.findMany({
         where: {
           refType: { in: ["branch_transfer", "stock_adjustment", "workshop_consumption"] },
+          ...bw(scope),
         },
         include: { product: true },
         orderBy: { createdAt: "desc" },
@@ -309,6 +487,7 @@ export async function GET(req: NextRequest) {
         status: {
           notIn: ["Finalized", "Verified"],
         },
+        ...bw(scope),
       },
       select: {
         id: true,
@@ -324,37 +503,70 @@ export async function GET(req: NextRequest) {
 
     const [consumptionLedgers, returnLedgers, ledgerBalances] = await Promise.all([
       prisma.stockLedger.findMany({
-        where: { refType: "job_consumption", direction: "out" },
+        where: { refType: "job_consumption", direction: "out", ...bw(scope) },
         select: { productId: true, qty: true, refId: true },
       }),
       prisma.stockLedger.findMany({
-        where: { refType: "stock_return", direction: "in" },
+        where: { refType: "stock_return", direction: "in", ...bw(scope) },
         select: { productId: true, qty: true, refId: true },
       }),
-      prisma.stockLedger.groupBy({
-        by: ["productId", "direction"],
+      // Per-branch balances: grouped by branch as well as direction so the
+      // response can carry each branch's quantity. Filtered to the scope
+      // below — a branch user never receives other branches' quantities.
+      (prisma.stockLedger.groupBy as any)({
+        by: ["productId", "direction", "branchId"],
         _sum: { qty: true },
       }),
     ]);
 
+    const branchQuantitiesByProduct = aggregateBranchQuantities(
+      (ledgerBalances as any[]).map((row) => ({
+        productId: row.productId,
+        direction: row.direction,
+        branchId: row.branchId ?? null,
+        qty: Number(row._sum?.qty) || 0,
+      }))
+    );
+    const mainBranchId = scope.mainBranchId ?? (await mainBranchIdSafe());
+    const scopedBranchIsMain =
+      scope.mode === "one" &&
+      (scope.isMainBranch ?? scope.branchId === mainBranchId);
+    // Scoped ledger quantity: all branches for super admin "all", the one
+    // branch otherwise (legacy null rows count toward main only).
     const ledgerBalanceByProduct = new Map<string, number>();
-    for (const row of ledgerBalances) {
-      const signed = (Number(row._sum.qty) || 0) * (row.direction === "out" ? -1 : 1);
+    for (const [productIdKey, byBranch] of branchQuantitiesByProduct) {
       ledgerBalanceByProduct.set(
-        row.productId,
-        Math.round(((ledgerBalanceByProduct.get(row.productId) || 0) + signed) * 1000) / 1000
+        productIdKey,
+        scopedQuantity(byBranch, scope, scopedBranchIsMain)
       );
     }
     const ledgerFieldsFor = (product: any) => {
+      const byBranch = branchQuantitiesByProduct.get(product.id);
       const ledgerStockQuantity = ledgerBalanceByProduct.get(product.id) ?? 0;
+      const allBranchesQuantity = totalQuantity(byBranch);
       const counterStockQuantity = Number(product.stockQuantity) || 0;
       return {
-        // Decision-grade warehouse stock = ledger-derived (FIX-ALL #1).
+        // Decision-grade branch stock = ledger-derived (FIX-ALL #1),
+        // scoped to the acting branch. Products stay shared.
         stockQuantity: ledgerStockQuantity,
-        counterStockQuantity,
+        // Product.stockQuantity is a company-wide counter, so it (and the
+        // drift variance against it) is only meaningful in "all" mode; in
+        // one-branch mode the branch ledger quantity stands on its own.
+        counterStockQuantity:
+          scope.mode === "all" ? counterStockQuantity : ledgerStockQuantity,
         ledgerStockQuantity,
         stockVariance:
-          Math.round((counterStockQuantity - ledgerStockQuantity) * 1000) / 1000,
+          scope.mode === "all"
+            ? Math.round((counterStockQuantity - allBranchesQuantity) * 1000) / 1000
+            : 0,
+        branchQuantities: visibleBranchQuantities(
+          byBranch,
+          scope,
+          mainBranchId,
+          scopedBranchIsMain
+        ),
+        branchId: scope.branchId,
+        branchScopeMode: scope.mode,
       };
     };
 
@@ -414,8 +626,9 @@ export async function GET(req: NextRequest) {
         where: { id: productId },
         include: {
           stockEntries: {
+            where: bw(scope),
             orderBy: { createdAt: "desc" },
-          },
+          } as any,
         },
       });
       if (!product) {
@@ -503,17 +716,47 @@ async function postInventory(req: NextRequest) {
     if (!required) return NextResponse.json({ error: `Unknown inventory action: ${action}` }, { status: 400 });
     const actionGate = await requireJobsPermission(req, required);
     if (actionGate.error) return actionGate.error;
+    const scoped = await scopeFor(req, actionGate.actor);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
 
     switch (action) {
       case "acknowledge_return": {
         const gate = await requireJobsPermission(req, ["jobs.stock_return", "inventory.storekeeper_queue"]);
         if (gate.error) return gate.error;
-        const result = await InventoryService.acknowledgeStockReturn(
+        // Only the branch the return belongs to (legacy null = main) may
+        // acknowledge it; another branch's return is invisible here.
+        const scopedReturn: any = payload.stockReturnId
+          ? await prisma.stockReturn.findFirst({
+              where: { id: payload.stockReturnId, ...bw(scope) },
+              select: { id: true, jobId: true, ...branchIdSelect },
+            } as any)
+          : null;
+        if (!scopedReturn) {
+          return NextResponse.json(
+            { error: "Stock return not found in your branch.", code: "BRANCH_ACCESS_DENIED" },
+            { status: 404 }
+          );
+        }
+        const result: any = await InventoryService.acknowledgeStockReturn(
           payload.stockReturnId,
           payload.storeKeeperName || gate.actor.name || "Storekeeper",
-          { productId: payload.productId || null }
+          {
+            productId: payload.productId || null,
+            branchId: (scopedReturn as any).branchId ?? scope.branchId ?? null,
+          }
         );
-        return NextResponse.json(result);
+        // Restock lands in the return's own branch (scope branch when the
+        // return is a legacy null row): stamp the return + its ledger row.
+        const returnBranchId = scopedReturn.branchId ?? scope.branchId ?? null;
+        await stampRowBranch(prisma.stockReturn, scopedReturn.id, returnBranchId);
+        const returnLedger = await prisma.stockLedger.findFirst({
+          where: { refType: "stock_return", refId: scopedReturn.jobId },
+          orderBy: { createdAt: "desc" },
+          select: { id: true },
+        });
+        await stampRowBranch(prisma.stockLedger, returnLedger?.id, returnBranchId);
+        return NextResponse.json({ ...result, branchId: returnBranchId });
       }
 
       case "fulfill_request": {
@@ -542,6 +785,20 @@ async function postInventory(req: NextRequest) {
             { status: 400 }
           );
         }
+        // Store issues are branch-scoped: a request raised in another
+        // branch cannot be fulfilled from this branch's stock.
+        const scopedRequest = await prisma.inventoryRequest.findFirst({
+          where: { id: requestId, ...bw(scope) },
+          select: { id: true, ...branchIdSelect },
+        } as any);
+        if (!scopedRequest) {
+          return NextResponse.json(
+            { error: "This inventory request belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+            { status: 403 }
+          );
+        }
+        const issueBranchId: string | null =
+          (scopedRequest as any).branchId ?? scope.branchId ?? null;
         if (existingRequest.status === "issued") {
           return NextResponse.json(
             { error: "This inventory request has already been fulfilled." },
@@ -643,24 +900,27 @@ async function postInventory(req: NextRequest) {
                 );
               }
 
+              await assertBranchStock(tx, productId, qty, issueBranchId, "store issue");
               const stockLedger = await InventoryService.consumeStock(
                 productId,
                 qty,
                 "job_consumption",
                 requestId,
                 `Fulfilled tech request`,
-                tx
+                { tx, branchId: issueBranchId }
               );
 
               // Record how much has now been issued and settle the status:
               // fully covered -> issued, otherwise it stays partially_issued
               // with an accurate qtyIssued (previously qtyIssued was never
               // updated on this path, so a partial issue looked untouched).
+              await stampRowBranch(tx.stockLedger, stockLedger?.id, issueBranchId);
               const newQtyIssued =
                 Math.round((Number(existingRequest.qtyIssued) + qty) * 1000) / 1000;
               await tx.inventoryRequest.update({
                 where: { id: requestId },
                 data: {
+                  ...branchIdData(issueBranchId),
                   qtyIssued: newQtyIssued,
                   status:
                     newQtyIssued >= Number(existingRequest.qtyRequested)
@@ -774,36 +1034,45 @@ async function postInventory(req: NextRequest) {
             journalEntryId: cogsJournal?.id || null,
           },
           canRollback: true,
+          metadata: { branchId: issueBranchId },
         });
 
-        return NextResponse.json({ success: true, request: invReq });
+        return NextResponse.json({ success: true, request: invReq, branchId: issueBranchId });
       }
 
 
 
       case "add_stock": {
         const { productId, quantity, unitCost, notes, source, paidFromAccountCode } = payload;
-        const result = await InventoryService.addStock({
+        const branchId = stampOrNull(scope, payload.branchId);
+        if (branchId) await assertCanAccessBranch(scope, branchId);
+        const result: any = await InventoryService.addStock({
           productId,
           quantity: Number(quantity),
           unitCost: unitCost !== undefined ? Number(unitCost) : undefined,
           notes,
           source,
           paidFromAccountCode: paidFromAccountCode || null,
+          branchId,
         });
-        return NextResponse.json(result, { status: 200 });
+        await stampRowBranch(prisma.stockLedger, result?.ledger?.id, branchId);
+        return NextResponse.json({ ...result, branchId }, { status: 200 });
       }
 
       case "set_opening_stock": {
         const { productId, quantity, unitCost, notes, openingDate } = payload;
-        const result = await InventoryService.setOpeningStock({
+        const branchId = stampOrNull(scope, payload.branchId);
+        if (branchId) await assertCanAccessBranch(scope, branchId);
+        const result: any = await InventoryService.setOpeningStock({
           productId,
           quantity: Number(quantity),
           unitCost: Number(unitCost),
           notes,
           openingDate,
+          branchId,
         });
-        return NextResponse.json(result, { status: 200 });
+        await stampRowBranch(prisma.stockLedger, result?.ledger?.id, branchId);
+        return NextResponse.json({ ...result, branchId }, { status: 200 });
       }
 
       case "create_product": {
@@ -837,7 +1106,9 @@ async function postInventory(req: NextRequest) {
           (payload.sku && (payload.sku.startsWith("SRV-") || payload.sku.startsWith("SVC-"))) ||
           ["service", "visit", "job", "hr", "hour"].includes((payload.unit || "").toLowerCase());
 
-        const product = await InventoryService.createProduct({
+        const branchId = stampOrNull(scope, payload.branchId);
+        if (branchId) await assertCanAccessBranch(scope, branchId);
+        const product: any = await InventoryService.createProduct({
           sku,
           name,
           unit: payload.unit || (isService ? "service" : "unit"),
@@ -847,8 +1118,18 @@ async function postInventory(req: NextRequest) {
           reorderLevel: isService ? 0 : Number(payload.reorderLevel) || 5,
           notes: payload.notes || (isService ? "Predefined billable service" : "Inventory product setup"),
           forDirectSale: !isService && Boolean(payload.forDirectSale),
+          branchId,
         });
-        return NextResponse.json(product, { status: 201 });
+        // Product is shared; only its opening-stock ledger row is branched.
+        if (!isService && Number(payload.stockQuantity) > 0) {
+          const openingLedger = await prisma.stockLedger.findFirst({
+            where: { productId: product.id, refType: "opening_stock" },
+            orderBy: { createdAt: "desc" },
+            select: { id: true },
+          });
+          await stampRowBranch(prisma.stockLedger, openingLedger?.id, branchId);
+        }
+        return NextResponse.json({ ...product, branchId }, { status: 201 });
       }
 
       case "update_product": {
@@ -909,10 +1190,53 @@ async function postInventory(req: NextRequest) {
       }
 
       case "branch_transfer": {
-        const { productId, quantity, fromBranch, toBranch, challanNumber, notes } = payload;
+        const { productId, quantity, challanNumber, notes } = payload;
         const qtyNum = Number(quantity);
         if (!qtyNum || qtyNum <= 0) {
           return NextResponse.json({ error: "Transfer quantity must be greater than zero." }, { status: 400 });
+        }
+        // Branch-aware transfer: ids are authoritative when supplied (the
+        // legacy free-text names are kept for display/back-compat). A
+        // branch user can only dispatch from their own branch; super admin
+        // picks the source or defaults to main via stampBranchId.
+        const fromBranchId: string | null =
+          payload.fromBranchId || (stampOrNull(scope, payload.fromBranchId)) || null;
+        const toBranchId: string | null = payload.toBranchId || null;
+        if (fromBranchId) await assertCanAccessBranch(scope, fromBranchId);
+        if (fromBranchId && toBranchId && fromBranchId === toBranchId) {
+          return NextResponse.json(
+            { error: "Source and destination branch cannot be the same." },
+            { status: 400 }
+          );
+        }
+        let fromBranch = payload.fromBranch || "Central Warehouse";
+        let toBranch = payload.toBranch || "Branch Depot";
+        const branchIds = [fromBranchId, toBranchId].filter(Boolean) as string[];
+        if (branchIds.length) {
+          const branches: any[] = await (prisma as any).branch.findMany({
+            where: { id: { in: branchIds } },
+            select: { id: true, name: true, isActive: true },
+          });
+          const byId = new Map(branches.map((b) => [b.id, b]));
+          for (const id of branchIds) {
+            if (!byId.has(id)) {
+              return NextResponse.json({ error: `Branch '${id}' not found.` }, { status: 400 });
+            }
+            if (byId.get(id).isActive === false) {
+              return NextResponse.json(
+                { error: `Branch '${byId.get(id).name}' is inactive.` },
+                { status: 400 }
+              );
+            }
+          }
+          if (fromBranchId) fromBranch = byId.get(fromBranchId).name;
+          if (toBranchId) toBranch = byId.get(toBranchId).name;
+        }
+        if (fromBranch === toBranch && !toBranchId) {
+          return NextResponse.json(
+            { error: "Source and destination branch cannot be the same." },
+            { status: 400 }
+          );
         }
 
         const result = await prisma.$transaction(async (tx) => {
@@ -921,10 +1245,11 @@ async function postInventory(req: NextRequest) {
 
           // Resolve accounts first: if the GL entry cannot be posted, no stock is moved.
           const transferVal = Math.round(qtyNum * (product.costPrice || 0) * 100) / 100;
-          const invAssetAcc = await InventoryService.stockAccountFor(tx, product, "inventory_cogs_asset"); // 1200 or 1210
+          const invAssetAcc = await InventoryService.stockAccountFor(tx, product, "inventory_cogs_asset", fromBranchId); // 1200 or 1210
           const transitAcc = await AccountMappingService.resolveAccount({
             transactionType: "inventory_in_transit",
             prismaClient: tx,
+            branchId: fromBranchId,
           });
           if (invAssetAcc.id === transitAcc.id) {
             throw new Error("Stock-in-transit account must differ from the stock account. Fix it in Accounts > Account Mapping.");
@@ -932,7 +1257,8 @@ async function postInventory(req: NextRequest) {
 
           // Availability decided on the LEDGER balance under a row lock
           // (FIX-ALL #1); the counter is decremented in the same tx.
-          await InventoryService.claimStockOut(tx, productId, qtyNum, "branch transfer");
+          await assertBranchStock(tx, productId, qtyNum, fromBranchId, "branch transfer");
+          await InventoryService.claimStockOut(tx, productId, qtyNum, "branch transfer", fromBranchId);
 
           // The transfer record the RECEIVING leg works against (FIX-ALL
           // #2): until it is received, the units sit in the in-transit
@@ -944,13 +1270,14 @@ async function postInventory(req: NextRequest) {
               transferNumber,
               productId,
               quantitySent: qtyNum,
-              fromBranch: fromBranch || "Central Warehouse",
-              toBranch: toBranch || "Branch Depot",
+              ...branchIdData(fromBranchId),
+              fromBranch,
+              toBranch,
               challanNumber: challanNumber || null,
               status: "in_transit",
               sentBy: actionGate.actor.name || "Storekeeper",
               notes: notes || null,
-            },
+            } as any,
           });
 
           const ledger = await tx.stockLedger.create({
@@ -960,8 +1287,9 @@ async function postInventory(req: NextRequest) {
               direction: "out",
               refType: "branch_transfer",
               refId: transfer.id,
-              notes: `[Transfer ${transferNumber}: ${fromBranch || "Central Warehouse"} ➔ ${toBranch || "Branch Depot"}] Challan #${challanNumber || transferNumber}: ${notes || ""}`.trim(),
-            },
+              ...branchIdData(fromBranchId),
+              notes: `[Transfer ${transferNumber}: ${fromBranch} ➔ ${toBranch}] Challan #${challanNumber || transferNumber}: ${notes || ""}`.trim(),
+            } as any,
           });
           await tx.stockTransfer.update({
             where: { id: transfer.id },
@@ -971,7 +1299,7 @@ async function postInventory(req: NextRequest) {
           // Dr Stock in Transit / Cr Inventory (1200 or 1210). Failure rolls back the stock move.
           if (transferVal > 0) {
             await AccountsPostingService.post({
-              memo: `Branch Stock Transfer ${transferNumber}: ${product.name} (${qtyNum} units) [${fromBranch || "Central"} -> ${toBranch || "Branch"}]`,
+              memo: `Branch Stock Transfer ${transferNumber}: ${product.name} (${qtyNum} units) [${fromBranch} -> ${toBranch}]`,
               refType: "branch_transfer",
               refId: transfer.id,
               lines: [
@@ -1017,6 +1345,36 @@ async function postInventory(req: NextRequest) {
             { status: 400 }
           );
         }
+        // Only the receiving branch (or super admin) may receive: stock
+        // must land in the branch it was sent to, not wherever the
+        // receiver happens to be scoped.
+        const scopedTransfer: any = await prisma.stockTransfer.findUnique({
+          where: { id: transferId },
+        });
+        if (!scopedTransfer) {
+          return NextResponse.json({ error: "Transfer not found" }, { status: 404 });
+        }
+        const linkedTransfer: any = await (prisma as any).branchTransfer
+          .findUnique({
+            where: { transferNo: scopedTransfer.transferNumber },
+            select: { id: true, fromBranchId: true, toBranchId: true },
+          })
+          .catch(() => null);
+        if (scope.mode === "one") {
+          const destId = linkedTransfer?.toBranchId ?? null;
+          const mayReceive = destId
+            ? destId === scope.branchId
+            : scopedTransfer.branchId === scope.branchId ||
+              Boolean(scope.isMainBranch);
+          if (!mayReceive) {
+            return NextResponse.json(
+              { error: "This transfer is addressed to another branch.", code: "BRANCH_ACCESS_DENIED" },
+              { status: 403 }
+            );
+          }
+        }
+        const receiveBranchId: string | null =
+          linkedTransfer?.toBranchId ?? scope.branchId ?? null;
 
         const updated = await prisma.$transaction(async (tx) => {
           const transfer = await tx.stockTransfer.findUnique({
@@ -1037,10 +1395,11 @@ async function postInventory(req: NextRequest) {
 
           const product = transfer.product;
           const costPrice = Number(product.costPrice) || 0;
-          const invAssetAcc = await InventoryService.stockAccountFor(tx, product, "inventory_cogs_asset");
+          const invAssetAcc = await InventoryService.stockAccountFor(tx, product, "inventory_cogs_asset", receiveBranchId);
           const transitAcc = await AccountMappingService.resolveAccount({
             transactionType: "inventory_in_transit",
             prismaClient: tx,
+            branchId: receiveBranchId,
           });
 
           const newReceived = Math.round((alreadyReceived + recvQty) * 1000) / 1000;
@@ -1067,7 +1426,7 @@ async function postInventory(req: NextRequest) {
                     closedShortAt: new Date(),
                   }
                 : {}),
-            },
+            } as any,
           });
           if (claimed.count === 0) {
             throw new Error("Transfer changed while it was being received. Refresh and retry.");
@@ -1085,8 +1444,9 @@ async function postInventory(req: NextRequest) {
                 direction: "in",
                 refType: "branch_transfer",
                 refId: transfer.id,
+                ...branchIdData(receiveBranchId),
                 notes: `[Transfer ${transfer.transferNumber} received at ${transfer.toBranch}] ${recvQty} of ${transfer.quantitySent} units`.trim(),
-              },
+              } as any,
             });
             // Dr Inventory / Cr Stock in Transit for the received value.
             const receivedVal = Math.round(recvQty * costPrice * 100) / 100;
@@ -1149,6 +1509,7 @@ async function postInventory(req: NextRequest) {
             discrepancyQty: updated?.discrepancyQty,
           },
           canRollback: false,
+          metadata: { branchId: receiveBranchId },
         });
 
         return NextResponse.json({ success: true, transfer: updated });
@@ -1156,6 +1517,8 @@ async function postInventory(req: NextRequest) {
 
       case "stock_adjustment": {
         const { productId, quantity, type, reason, notes } = payload;
+        const branchId = stampOrNull(scope, payload.branchId);
+        if (branchId) await assertCanAccessBranch(scope, branchId);
         const product = await prisma.product.findUnique({ where: { id: productId } });
         if (!product) throw new Error("Product not found");
         // Validate strictly: type must be explicit (anything else used to
@@ -1175,8 +1538,9 @@ async function postInventory(req: NextRequest) {
         // Quantity, stock ledger and the inventory value in the GL change together.
         const ledger = await prisma.$transaction(async (tx) => {
           if (direction === "out") {
+            await assertBranchStock(tx, productId, qtyNum, branchId, "stock adjustment");
             // Ledger-decided availability under a row lock (FIX-ALL #1).
-            await InventoryService.claimStockOut(tx, productId, qtyNum, "stock adjustment (reduce below zero is not allowed)");
+            await InventoryService.claimStockOut(tx, productId, qtyNum, "stock adjustment (reduce below zero is not allowed)", branchId);
           } else {
             await tx.product.update({
               where: { id: productId },
@@ -1189,8 +1553,9 @@ async function postInventory(req: NextRequest) {
               qty: qtyNum,
               direction,
               refType: "stock_adjustment",
+              ...branchIdData(branchId),
               notes: `[Audit Adjustment (${type === "increase" ? "+" : "-"}${qtyNum}): ${reason || "Variance"}] ${notes || ""}`.trim(),
-            },
+            } as any,
           });
           await postStockValueChange(tx, {
             direction,
@@ -1200,6 +1565,7 @@ async function postInventory(req: NextRequest) {
             refId: row.id,
             postedBy: actionGate.actor.name || "Storekeeper",
             product,
+            branchId,
           });
           return row;
         });
@@ -1208,6 +1574,8 @@ async function postInventory(req: NextRequest) {
 
       case "workshop_consumption": {
         const { productId, quantity, workshopUnit, technicianName, notes } = payload;
+        const branchId = stampOrNull(scope, payload.branchId);
+        if (branchId) await assertCanAccessBranch(scope, branchId);
         const product = await prisma.product.findUnique({ where: { id: productId } });
         if (!product) throw new Error("Product not found");
         // A negative quantity passed the old check (stock < negative is
@@ -1219,15 +1587,17 @@ async function postInventory(req: NextRequest) {
         }
         const ledger = await prisma.$transaction(async (tx) => {
           // Ledger-decided availability under a row lock (FIX-ALL #1).
-          await InventoryService.claimStockOut(tx, productId, qtyNum, "workshop consumption");
+          await assertBranchStock(tx, productId, qtyNum, branchId, "workshop consumption");
+          await InventoryService.claimStockOut(tx, productId, qtyNum, "workshop consumption", branchId);
           const row = await tx.stockLedger.create({
             data: {
               productId,
               qty: qtyNum,
               direction: "out",
               refType: "workshop_consumption",
+              ...branchIdData(branchId),
               notes: `[Workshop Internal: ${workshopUnit || "Fabrication Bench"}] Tech: ${technicianName || "Shop Tech"}. ${notes || ""}`.trim(),
-            },
+            } as any,
           });
           await postStockValueChange(tx, {
             direction: "out",
@@ -1237,6 +1607,7 @@ async function postInventory(req: NextRequest) {
             refId: row.id,
             postedBy: actionGate.actor.name || "Storekeeper",
             product,
+            branchId,
           });
           return row;
         });
@@ -1245,6 +1616,16 @@ async function postInventory(req: NextRequest) {
 
       case "checkout_equipment": {
         const { assetId, employeeId, assignedBy, conditionNotes } = payload;
+        const scopedAsset = await prisma.asset.findFirst({
+          where: { id: assetId, ...bw(scope) },
+          select: { id: true },
+        });
+        if (!scopedAsset) {
+          return NextResponse.json(
+            { error: "Equipment not found in your branch.", code: "BRANCH_ACCESS_DENIED" },
+            { status: 404 }
+          );
+        }
         const assignment = await prisma.assetAssignment.create({
           data: {
             assetId,
@@ -1265,6 +1646,16 @@ async function postInventory(req: NextRequest) {
 
       case "return_equipment": {
         const { assetId, assignmentId, conditionNotes } = payload;
+        const scopedAsset = await prisma.asset.findFirst({
+          where: { id: assetId, ...bw(scope) },
+          select: { id: true },
+        });
+        if (!scopedAsset) {
+          return NextResponse.json(
+            { error: "Equipment not found in your branch.", code: "BRANCH_ACCESS_DENIED" },
+            { status: 404 }
+          );
+        }
         if (assignmentId) {
           await prisma.assetAssignment.update({
             where: { id: assignmentId },

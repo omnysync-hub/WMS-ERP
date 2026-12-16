@@ -67,6 +67,16 @@ export interface PostEntryParams {
   actorRole?: string;
   /** Explicit voucher series override; default derives from refType. */
   voucherPrefix?: VoucherPrefix | null;
+  /**
+   * Multi-branch scope (2026-12-15): branch this entry belongs to. Every
+   * line account must belong to that branch (a null-branch legacy account
+   * counts as Main Branch only). When omitted, the branch is derived from
+   * the line accounts: a uniform non-null branch is stamped, all-legacy
+   * lines stamp null (= Main), and lines spanning two branches are
+   * rejected — an entry never mixes branches (inter-branch movements post
+   * one entry per branch against the inter-branch clearing account).
+   */
+  branchId?: string | null;
   /** When provided, the entry is written inside the caller's interactive transaction. */
   tx?: Prisma.TransactionClient;
 }
@@ -103,6 +113,7 @@ export class AccountsPostingService {
       idempotencyKey,
       actorRole,
       voucherPrefix,
+      branchId,
       tx: outerTx,
     } = params;
     const db: DbClient = outerTx ?? prisma;
@@ -211,6 +222,7 @@ export class AccountsPostingService {
     }
 
     // 2. Validate Account Existence
+    const lineAccounts: { id: string; code: string; name: string; branchId: string | null }[] = [];
     for (const line of normalizedLines) {
       const account = await db.account.findUnique({
         where: { id: line.accountId },
@@ -228,6 +240,42 @@ export class AccountsPostingService {
           `Posting rejected: '${account.name}' (${account.code}) is a group account with ${childCount} sub-account(s). Post to one of its sub-accounts.`
         );
       }
+      lineAccounts.push(account);
+    }
+
+    // 2a. Branch scope: stamp the entry with its branch and refuse lines
+    // drawn from another branch's chart of accounts. A null account
+    // branchId is pre-migration legacy = Main Branch, so it is only valid
+    // on a Main Branch entry.
+    const accountBranchIds = Array.from(
+      new Set(lineAccounts.map((a) => a.branchId).filter(Boolean) as string[])
+    );
+    let entryBranchId: string | null = branchId ?? null;
+    if (entryBranchId) {
+      const needsMainCheck = lineAccounts.some((a) => !a.branchId);
+      const entryBranchIsMain = needsMainCheck
+        ? Boolean(
+            (await db.branch.findUnique({
+              where: { id: entryBranchId },
+              select: { isMain: true },
+            }))?.isMain
+          )
+        : false;
+      for (const account of lineAccounts) {
+        const belongs =
+          account.branchId === entryBranchId || (!account.branchId && entryBranchIsMain);
+        if (!belongs) {
+          throw new Error(
+            `Posting rejected: account '${account.name}' (${account.code}) does not belong to this branch's chart of accounts. Choose the same account from this branch.`
+          );
+        }
+      }
+    } else if (accountBranchIds.length > 1) {
+      throw new Error(
+        "Posting rejected: journal lines span more than one branch. Post one entry per branch (use the inter-branch clearing account for movements between branches)."
+      );
+    } else {
+      entryBranchId = accountBranchIds[0] ?? null;
     }
 
     // 2b. No cash / bank account may go below zero (petty cash, vault, banks, wallets). Checked on
@@ -283,6 +331,7 @@ export class AccountsPostingService {
           approvedBy: approvedBy || null,
           approvedAt: approvedBy ? new Date() : null,
           fiscalPeriodId: targetFiscalPeriodId,
+          branchId: entryBranchId,
           idempotencyKey: idempotencyKey || null,
           lines: {
             create: normalizedLines.map((l) => ({
@@ -315,6 +364,7 @@ export class AccountsPostingService {
             totalAmount: roundedDebit,
             linesCount: lines.length,
             status,
+            branchId: entryBranchId,
           }),
           userName: postedBy,
           userRole: actorRole || "accountant",
@@ -415,6 +465,7 @@ export class AccountsPostingService {
           postedAt: new Date(),
           status: "reversal",
           reversalOfId: originalEntry.id,
+          branchId: originalEntry.branchId ?? null,
           fiscalPeriodId: activePeriod?.id || null,
           lines: {
             create: reversedLines.map((l) => ({
@@ -690,14 +741,36 @@ export class AccountsPostingService {
    * probe for existence (e.g. setup checks) may pass
    * { requirePostingAccount: false } to opt out explicitly.
    */
+  /**
+   * Where-clause fragment restricting an account lookup to one branch's
+   * chart. Null-branch legacy accounts belong to Main Branch, so they only
+   * match when the requested branch is Main. No branchId = unscoped legacy
+   * lookup (first match) — callers posting for a branch must pass it,
+   * because account codes repeat across branches.
+   */
+  static async branchAccountClause(
+    db: DbClient,
+    branchId?: string | null
+  ): Promise<any> {
+    if (!branchId) return {};
+    const branch = await db.branch.findUnique({
+      where: { id: branchId },
+      select: { isMain: true },
+    });
+    return branch?.isMain
+      ? { OR: [{ branchId }, { branchId: null }] }
+      : { branchId };
+  }
+
   static async getAccountByCode(
     code: string,
     db: DbClient = prisma,
-    options?: { requirePostingAccount?: boolean }
+    options?: { requirePostingAccount?: boolean; branchId?: string | null }
   ) {
+    const branchClause = await AccountsPostingService.branchAccountClause(db, options?.branchId);
     const account =
-      (await db.account.findUnique({ where: { code } })) ||
-      (await db.account.findUnique({ where: { code: currentAccountCode(code) } }));
+      (await db.account.findFirst({ where: { code, ...branchClause } })) ||
+      (await db.account.findFirst({ where: { code: currentAccountCode(code), ...branchClause } }));
     if (!account) {
       throw new Error(`Account with code '${code}' not found in Chart of Accounts.`);
     }
@@ -719,15 +792,20 @@ export class AccountsPostingService {
    * posting account under the "Cash & Bank" group (1110) or linked to a Financial Account,
    * so receipts / payments can never be booked against revenue, expense or AR by mistake.
    */
-  static async getCashBankAccountByCode(code: string, db: DbClient = prisma) {
+  static async getCashBankAccountByCode(
+    code: string,
+    db: DbClient = prisma,
+    branchId?: string | null
+  ) {
+    const branchClause = await AccountsPostingService.branchAccountClause(db, branchId);
     // Old 4-digit codes (e.g. "1000", "1010") still sent by older clients resolve to the 5-digit ledger.
     const account =
-      (await db.account.findUnique({
-        where: { code },
+      (await db.account.findFirst({
+        where: { code, ...branchClause },
         include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
       })) ||
-      (await db.account.findUnique({
-        where: { code: currentAccountCode(code) },
+      (await db.account.findFirst({
+        where: { code: currentAccountCode(code), ...branchClause },
         include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
       }));
     if (!account) throw new Error(`Account with code '${code}' not found in Chart of Accounts.`);

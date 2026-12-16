@@ -26,7 +26,7 @@ async function main() {
   const cust = await prisma.customer.findFirst();
   const tech = await prisma.employee.findFirst({ where: { role: "technician" } });
   const stamp = Date.now().toString().slice(-6);
-  const co = await prisma.careOfParty.create({ data: { companyName: `E2E Co ${stamp}`, personName: "x", ledgerAccountId: (await prisma.account.findUnique({ where: { code: "1100" } }))!.id } });
+  const co = await prisma.careOfParty.create({ data: { companyName: `E2E Co ${stamp}`, personName: "x", ledgerAccountId: (await prisma.account.findFirst({ where: { code: "1100", branchId: null } }))!.id } });
 
   console.log("== FOC / care-of through 1100 AR");
   const job = await prisma.job.create({ data: { jobNumber: `E2E-FOC-${stamp}`, customerId: cust!.id, jobType: "repair", remarks: "e2e", status: "CompletedPendingVerification", assignedTechnicianId: tech!.id, isFoc: true, careOfPartyId: co.id,

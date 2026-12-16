@@ -300,7 +300,11 @@ export default function AccountsPage() {
   // Chart of Accounts Drilldown Drawer state & Level 4 Hierarchy
   const [accounts, setAccounts] = useState<any[]>([]);
   const [coaTree, setCoaTree] = useState<any[]>([]);
-  const [coaFlat, setCoaFlat] = useState<any[]>([]);  // COA Hierarchy Manager Modal
+  const [coaFlat, setCoaFlat] = useState<any[]>([]);
+  // Branch scope of the loaded chart (multi-branch): own branch, or
+  // consolidated across all branches for a super admin in "all" mode.
+  const [coaBranchLabel, setCoaBranchLabel] = useState<string>("");
+  // COA Hierarchy Manager Modal
   const [showCoaModal, setShowCoaModal] = useState(false);
   const [coaModalMode, setCoaModalMode] = useState<"create" | "edit" | "import">("create");
   const [selectedAccountToEdit, setSelectedAccountToEdit] = useState<any>(null);
@@ -515,6 +519,7 @@ export default function AccountsPage() {
     fetchChartShared()
       .then((data) => {
         if (data.rawAccounts) setAccounts(data.rawAccounts);
+        if (data.branchScope?.branchLabel) setCoaBranchLabel(data.branchScope.branchLabel);
         else if (Array.isArray(data)) setAccounts(data);
         if (data.flat) setCoaFlat(data.flat);
         if (data.tree) setCoaTree(data.tree);
@@ -638,6 +643,7 @@ export default function AccountsPage() {
         if (data.tree) setCoaTree(data.tree);
         if (data.flat) setCoaFlat(data.flat);
         if (data.rawAccounts) setAccounts(data.rawAccounts);
+        if (data.branchScope?.branchLabel) setCoaBranchLabel(data.branchScope.branchLabel);
         else if (Array.isArray(data)) setAccounts(data);
       } else if (activeTab === "cashbook") {
         setCashbookLoading(true);
@@ -2432,6 +2438,11 @@ export default function AccountsPage() {
                     </h3>
                     <p className="text-[11px] text-[#71717A]">
                       Tree-like hierarchy from broad financial elements down to granular Level 4 posting ledgers with automated reporting roll-up.
+                      {coaBranchLabel ? (
+                        <span className="ml-2 inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-[#0D7A5F]">
+                          {coaBranchLabel}
+                        </span>
+                      ) : null}
                     </p>
                   </div>
                 </div>

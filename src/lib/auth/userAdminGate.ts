@@ -7,6 +7,12 @@ import { resolveCaller } from "@/lib/auth/mobileAuth";
 export type UserAdminContext = {
   auth: NonNullable<Awaited<ReturnType<typeof authenticateErpRequest>>>;
   isAdmin: boolean;
+  /** True only for an admin with no home branch. Branch-scoped admins and
+   *  branch_admins must have their user/role administration scoped to
+   *  `branchId` by the calling route — this gate only checks permission. */
+  isSuperAdmin: boolean;
+  /** Caller's home branch; null for Super Admin / central users. */
+  branchId: string | null;
   /** The caller's own effective permissions (role + overrides). */
   actorMap: Record<string, boolean>;
 };
@@ -53,7 +59,12 @@ export async function requireUserAdmin(
     };
   }
   const role = (auth.user.role || "").toLowerCase();
-  const actorMap = effectivePermissionMap({ role, overrides });
+  const actorMap = effectivePermissionMap({
+    role,
+    overrides,
+    branchId: auth.user.branchId,
+    isSuperAdmin: auth.user.isSuperAdmin,
+  });
   const isAdmin = role === "admin";
   if (!isAdmin && !keys.some((k) => actorMap[k])) {
     return {
@@ -63,7 +74,9 @@ export async function requireUserAdmin(
       ),
     };
   }
-  return { ctx: { auth, isAdmin, actorMap } };
+  return {
+    ctx: { auth, isAdmin, isSuperAdmin: auth.user.isSuperAdmin, branchId: auth.user.branchId, actorMap },
+  };
 }
 
 export async function logAdminChange(ctx: UserAdminContext, action: string, target: string, metadata?: unknown) {

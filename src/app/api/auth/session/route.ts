@@ -26,7 +26,15 @@ export async function GET(request: NextRequest) {
   } catch {
     return NextResponse.json({ error: "Session check unavailable. Retry.", code: "SESSION_CHECK_UNAVAILABLE" }, { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "3" } });
   }
-  const effectivePermissions = effectivePermissionMap({ role: auth.user.role, overrides });
+  // Pass branch scope through: without it a branch-scoped admin would read
+  // as Super Admin and the UI would show super-admin-only keys
+  // (branches.create / branches.switch_all / reports.consolidated).
+  const effectivePermissions = effectivePermissionMap({
+    role: auth.user.role,
+    overrides,
+    branchId: auth.user.branchId,
+    isSuperAdmin: auth.user.isSuperAdmin,
+  });
   const response = NextResponse.json({
     user: auth.user,
     expiresAt: auth.session.expiresAt,

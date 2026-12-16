@@ -1,5 +1,6 @@
 import { prisma } from "../prisma";
 import { Account, Prisma, PrismaClient } from "@prisma/client";
+import { branchVariantOfAccount } from "@/lib/expenseCategoryAccount";
 
 export class AccountMappingError extends Error {
   constructor(message: string) {
@@ -13,6 +14,23 @@ export interface AccountResolutionParams {
   companyId?: string;
   categoryScope?: string | null;
   prismaClient?: PrismaClient | Prisma.TransactionClient;
+  /**
+   * Multi-branch (2026-12-15): resolve the mapped account's row in this
+   * branch (identical codes per branch, @@unique([branchId, code])).
+   * Omitting it keeps the legacy single-chart behaviour exactly.
+   */
+  branchId?: string | null;
+  /**
+   * Cash/bank roles: the branch must have its OWN row of the mapped code
+   * (a legacy null-branch row counts only for Main) — money must never
+   * silently move through another branch's cash. Throws a coded
+   * BRANCH_ACCOUNT_MISSING AccountMappingError when absent. Non-strict
+   * (expense / payable / revenue roles, the hisaab pattern) prefers the
+   * branch row, then a legacy null-branch row, and only then falls back
+   * to the mapped account itself — never another named branch's row when
+   * a branch row exists.
+   */
+  branchStrict?: boolean;
 }
 
 export interface TransactionTypeDefinition {
@@ -679,6 +697,8 @@ export class AccountMappingService {
       companyId = "DEFAULT",
       categoryScope = null,
       prismaClient = prisma,
+      branchId = null,
+      branchStrict = false,
     } = params;
 
     const db = (prismaClient as PrismaClient) || prisma;
@@ -742,7 +762,43 @@ export class AccountMappingService {
       );
     }
 
-    return mapping.account;
+    if (!branchId) return mapping.account;
+
+    // Branch variant of the mapped account: same code, this branch's row.
+    const variant = await branchVariantOfAccount(db, branchId, mapping.account, {
+      strict: branchStrict,
+    });
+    if (!variant) {
+      // Non-strict: branch has no row of this code yet (COA not copied) —
+      // fall back to the mapped account, exactly like the hisaab route's
+      // `branchVariantOfAccount(...) || mapped` pattern. Strict (cash)
+      // refuses instead of paying from another branch.
+      if (!branchStrict) return mapping.account;
+      const err = new AccountMappingError(
+        `This branch has no account ${mapping.account.code} (${mapping.account.name}) for "${transactionType}". Set up the branch chart of accounts first — money cannot move through another branch's account.`
+      );
+      (err as any).code = "BRANCH_ACCOUNT_MISSING";
+      throw err;
+    }
+    if (variant.id !== mapping.account.id) {
+      // The branch row must pass the same posting checks as the mapped row.
+      if (!variant.isActive) {
+        throw new AccountMappingError(
+          `[AccountMappingError] Account "${variant.code} — ${variant.name}" in this branch (mapped to transaction type "${transactionType}") is deactivated.`
+        );
+      }
+      if (!definition.allowedAccountTypes.includes(variant.type)) {
+        throw new AccountMappingError(
+          `[AccountMappingError] Account "${variant.code} — ${variant.name}" in this branch has type "${variant.type}", but transaction type "${transactionType}" requires ${definition.allowedAccountTypes.join(" or ")}. Posting blocked.`
+        );
+      }
+      if (variant.level < 4) {
+        throw new AccountMappingError(
+          `[AccountMappingError] Account "${variant.code} — ${variant.name}" in this branch is a summary/group account. Transaction mappings must point to a level-4 posting account.`
+        );
+      }
+    }
+    return variant;
   }
 
   /**

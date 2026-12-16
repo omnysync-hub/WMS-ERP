@@ -14,6 +14,13 @@ import {
   MOBILE_LOGIN_LOCKOUT_THRESHOLD,
   MOBILE_LOGIN_LOCKOUT_MINUTES,
 } from "@/lib/auth/mobileAuth";
+import {
+  actorBranchId,
+  branchForEmployee,
+  branchProfile,
+  branchWhere,
+  callerCanAccessEmployee,
+} from "../_branch";
 
 /**
  * Mobile Authentication & Profile Hydration API
@@ -278,6 +285,9 @@ export async function POST(req: NextRequest) {
 
     // Issue cryptographically signed mobile session token (HMAC-SHA256)
     const token = signMobileToken(employee.id, sessionStartedAt.getTime(), sessionId);
+    // Technician's own branch (main-branch default for legacy employees /
+    // old app versions, which simply ignore the additive field).
+    const branch = await branchForEmployee(employee.id);
 
     return NextResponse.json({
       success: true,
@@ -295,6 +305,7 @@ export async function POST(req: NextRequest) {
         faceEnrolled: employee.faceEnrolled,
         status: employee.status,
         reportingManagerId: employee.reportingManagerId,
+        branch: branchProfile(branch),
         appAccess: appAccessSummary(employee),
       },
     });
@@ -323,6 +334,13 @@ export async function GET(req: NextRequest) {
     if (caller.id !== employeeId && !caller.isAdminOrHr) {
       return NextResponse.json({ error: "You can only view your own mobile profile." }, { status: 403 });
     }
+    if (!(await callerCanAccessEmployee(caller, employeeId))) {
+      return NextResponse.json({ error: "This employee belongs to another branch." }, { status: 403 });
+    }
+    const branch = await branchForEmployee(
+      employeeId,
+      caller.id === employeeId ? actorBranchId(caller) : null
+    );
 
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
@@ -348,7 +366,8 @@ export async function GET(req: NextRequest) {
           where: {
             assignedTechnicianId: employee.id,
             status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] },
-          },
+            ...branchWhere(branch),
+          } as any,
         }),
         prisma.mobileAppRequest.count({
           where: {
@@ -371,7 +390,7 @@ export async function GET(req: NextRequest) {
     }
 
     const recentAttendance = await prisma.attendanceLog.findMany({
-      where: { employeeId: employee.id },
+      where: { employeeId: employee.id, ...branchWhere(branch) } as any,
       orderBy: { timestamp: "desc" },
       take: 7,
     });
@@ -390,6 +409,7 @@ export async function GET(req: NextRequest) {
         faceEnrolled: employee.faceEnrolled,
         status: employee.status,
         joinDate: employee.joinDate,
+        branch: branchProfile(branch),
         reportingManager: employee.reportingManager,
       },
       leaveBalances: employee.leaveBalances,

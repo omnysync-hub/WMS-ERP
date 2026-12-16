@@ -104,6 +104,46 @@ export default function EmployeeProfilePage() {
   >([]);
   const [isSettling, setIsSettling] = useState(false);
 
+  // Multi-branch: branch assignment. Only a Super Admin may move an
+  // employee to another branch (server enforces); everyone else sees the
+  // branch as a read-only label.
+  const [branchOptions, setBranchOptions] = useState<
+    Array<{ id: string; code: string; name: string; isMain?: boolean; isActive?: boolean }>
+  >([]);
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
+  const [targetBranchId, setTargetBranchId] = useState("");
+  const [isMovingBranch, setIsMovingBranch] = useState(false);
+  useEffect(() => {
+    fetch("/api/branches", { headers: { Accept: "application/json" } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!d) return;
+        setBranchOptions((d.branches || []).filter((b: any) => b.isActive !== false));
+        setIsSuperAdmin(Boolean(d.isSuperAdmin));
+      })
+      .catch(() => {});
+  }, []);
+  const handleMoveBranch = async () => {
+    if (!targetBranchId) return;
+    setIsMovingBranch(true);
+    try {
+      const res = await fetch(`/api/hrm/employees/${employeeId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branchId: targetBranchId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not move this employee to another branch.");
+      setNotification("Employee moved to the selected branch. Their linked login moved with them.");
+      setTargetBranchId("");
+      loadEmployee();
+    } catch (e: any) {
+      alert(e.message);
+    } finally {
+      setIsMovingBranch(false);
+    }
+  };
+
   async function loadEmployee() {
     try {
       setLoading(true);
@@ -634,7 +674,7 @@ export default function EmployeeProfilePage() {
           { label: employee.name },
         ]}
         title={employee.name}
-        subtitle={`${employee.designation || employee.role} • ${employee.department} Department`}
+        subtitle={`${employee.designation || employee.role} • ${employee.department} Department • ${employee.branch ? `${employee.branch.name} (${employee.branch.code})` : "Main Branch"}`}
         actions={
           <div className="flex items-center gap-2">
             <button
@@ -1367,6 +1407,41 @@ export default function EmployeeProfilePage() {
                 <div>
                   <span className="text-[#71717A] block">Department</span>
                   <p className="font-semibold text-[#18181B] mt-0.5">{employee.department}</p>
+                </div>
+                <div>
+                  <span className="text-[#71717A] block">Branch</span>
+                  <p className="font-semibold text-[#18181B] mt-0.5">
+                    {employee.branch
+                      ? `${employee.branch.name} (${employee.branch.code})`
+                      : "Main Branch"}
+                  </p>
+                  {isSuperAdmin && branchOptions.length > 1 && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <select
+                        value={targetBranchId}
+                        onChange={(e) => setTargetBranchId(e.target.value)}
+                        className="bg-white border border-[#D4D4D8] rounded-lg px-2 py-1.5 text-xs text-[#18181B] outline-none"
+                        aria-label="Move employee to branch"
+                      >
+                        <option value="">Move to branch…</option>
+                        {branchOptions
+                          .filter((b) => b.id !== employee.branchId)
+                          .map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.name} ({b.code})
+                            </option>
+                          ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!targetBranchId || isMovingBranch}
+                        onClick={handleMoveBranch}
+                        className="px-2.5 py-1.5 text-xs font-semibold text-white bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-50 rounded-lg transition"
+                      >
+                        {isMovingBranch ? "Moving…" : "Move"}
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div>
                   <span className="text-[#71717A] block">Employment Classification</span>

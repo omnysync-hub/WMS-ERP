@@ -5,6 +5,12 @@ import { prisma } from "@/lib/prisma";
 import { MobilePushService } from "@/lib/services/MobilePushService";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
 import { requireOfficePermission } from "@/lib/auth/erpActor";
+import {
+  actorBranchId,
+  actorIsSuperAdmin,
+  branchForEmployee,
+  callerCanAccessEmployee,
+} from "../_branch";
 
 export async function GET(req: NextRequest) {
   try {
@@ -35,6 +41,12 @@ export async function GET(req: NextRequest) {
     if (caller.id !== technicianId && !caller.isAdminOrHr) {
       return NextResponse.json(
         { error: "Forbidden: You are not authorized to view dispatch requests for another technician." },
+        { status: 403 }
+      );
+    }
+    if (!(await callerCanAccessEmployee(caller, technicianId))) {
+      return NextResponse.json(
+        { error: "Forbidden: This technician belongs to another branch." },
         { status: 403 }
       );
     }
@@ -94,6 +106,37 @@ export async function POST(req: NextRequest) {
         { error: "Missing required fields: recipientId, title, body, and type are required." },
         { status: 400 }
       );
+    }
+
+    // Branch lock: a branch-locked dispatcher may only push requests to
+    // technicians of their own branch (super admin unrestricted). A
+    // JOB_DISPATCH payload must also reference an own-branch job.
+    if (!actorIsSuperAdmin(gate.actor) && actorBranchId(gate.actor)) {
+      const senderBranch = await branchForEmployee(gate.actor.id, actorBranchId(gate.actor));
+      const recipientBranch = await branchForEmployee(String(recipientId));
+      if (senderBranch.resolved && recipientBranch.resolved && senderBranch.id !== recipientBranch.id) {
+        return NextResponse.json(
+          { error: "This technician belongs to another branch." },
+          { status: 403 }
+        );
+      }
+      const payloadJobId = (payload as any)?.jobId;
+      if (payloadJobId && senderBranch.resolved) {
+        const job = await (prisma as any).job.findUnique({
+          where: { id: String(payloadJobId) },
+          select: { branchId: true },
+        }).catch(() => null);
+        const jobBranchId = job?.branchId ?? null;
+        const jobInBranch = senderBranch.isMain
+          ? jobBranchId === null || jobBranchId === senderBranch.id
+          : jobBranchId === senderBranch.id;
+        if (job && !jobInBranch) {
+          return NextResponse.json(
+            { error: "This job belongs to another branch." },
+            { status: 403 }
+          );
+        }
+      }
     }
 
     const request = await MobilePushService.sendAppRequest({

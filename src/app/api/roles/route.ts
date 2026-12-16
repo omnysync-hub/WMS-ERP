@@ -13,20 +13,37 @@ import {
   sanitizePermissionMap,
 } from "@/lib/auth/roleStore";
 import { logAdminChange, requireUserAdmin } from "@/lib/auth/userAdminGate";
+import { branchWhere, scopeFor } from "@/app/api/hrm/_branchScope";
 
 export async function GET(request: NextRequest) {
   const gate = await requireUserAdmin(request, ["settings.manage_roles", "settings.manage_users"]);
   if (gate.error) return gate.error;
+  const scoped = await scopeFor(request, gate.ctx.auth.user);
+  if (scoped.error) return scoped.error;
+  const { scope } = scoped;
   const [roles, counts] = await Promise.all([
     listRoleDefinitions(),
-    prisma.erpUser.groupBy({ by: ["role"], _count: { _all: true } }),
+    // User counts follow the branch scope: a Branch Admin sees only their
+    // own branch's headcount per role, never other branches or Super Admins.
+    prisma.erpUser.groupBy({
+      by: ["role"],
+      where: {
+        AND: [branchWhere(scope), ...(scope.isSuperAdmin ? [] : [{ NOT: { role: "admin", branchId: null } }])],
+      },
+      _count: { _all: true },
+    }),
   ]);
-  const userCounts = Object.fromEntries(counts.map((c) => [c.role, c._count._all]));
+  const userCounts = Object.fromEntries(counts.map((c) => [c.role, (c._count as { _all?: number })._all || 0]));
   return NextResponse.json(
     {
       roles: roles.map((r) => ({ ...r, userCount: userCounts[r.key] || 0 })),
       groups: PERMISSION_GROUPS,
-      canManageRoles: gate.ctx.isAdmin || gate.ctx.actorMap["settings.manage_roles"] === true,
+      // Role definitions are global: a branch-locked admin may view and
+      // assign roles in their branch, but only a Super Admin (or an
+      // un-locked roles manager) may create/edit/delete definitions.
+      canManageRoles:
+        scope.isSuperAdmin ||
+        (!scope.homeBranchId && gate.ctx.actorMap["settings.manage_roles"] === true),
       actorPermissions: gate.ctx.actorMap,
     },
     { headers: { "Cache-Control": "no-store" } }
@@ -37,6 +54,14 @@ export async function POST(request: NextRequest) {
   const gate = await requireUserAdmin(request, ["settings.manage_roles"]);
   if (gate.error) return gate.error;
   const { ctx } = gate;
+  const scoped = await scopeFor(request, ctx.auth.user);
+  if (scoped.error) return scoped.error;
+  if (!scoped.scope.isSuperAdmin && scoped.scope.homeBranchId) {
+    return NextResponse.json(
+      { error: "Role definitions apply to every branch. Only a Super Admin can create roles.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
   const body = await request.json().catch(() => ({}));
   const key = String(body.key || "")
     .trim()

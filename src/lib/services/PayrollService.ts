@@ -20,7 +20,17 @@ import {
   computeMonthlyTax,
   effectivePayrollSettings,
 } from "@/lib/payrollSettings";
-import { getPayrollSettings } from "@/lib/payrollSettingsServer";
+import {
+  getBranchAbsentSettingsMap,
+  getPayrollSettings,
+} from "@/lib/payrollSettingsServer";
+import {
+  assertBranchAccess,
+  canAccessBranchId,
+  stampForEmployee,
+  withBranch,
+  type BranchScope,
+} from "@/lib/payrollBranchScope";
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
@@ -40,6 +50,7 @@ export const PAYROLL_EMPLOYEE_SELECT = {
   monthlyIncomeTax: true,
   eobiEmployeeShare: true,
   eobiEmployerShare: true,
+  branchId: true,
 } as const;
 
 export interface PayrollDraftRow {
@@ -103,7 +114,8 @@ export class PayrollService {
    */
   static async computeDraft(
     period: PayrollPeriod,
-    options?: PayrollRunOptions | null
+    options?: PayrollRunOptions | null,
+    scope?: BranchScope | null
   ): Promise<{
     period: PayrollPeriod;
     settings: PayrollSettings;
@@ -112,9 +124,20 @@ export class PayrollService {
     totals: { totalGross: number; totalDeductions: number; totalNet: number };
   }> {
     // Settings → Payroll defaults, merged with generation-time overrides.
-    const settings = effectivePayrollSettings(await getPayrollSettings(), options);
+    // Absent-deduction policy may be overridden per branch
+    // (Branch.settings.payroll); every other policy stays company-wide.
+    // A generation-time absent toggle still wins over the branch policy
+    // for this run only, exactly as it wins over the company default.
+    const companySettings = await getPayrollSettings();
+    const settings = effectivePayrollSettings(companySettings, options);
+    const branchAbsentMap = await getBranchAbsentSettingsMap(companySettings);
+    const absentSettingsFor = (branchId: string | null | undefined) =>
+      effectivePayrollSettings(
+        branchAbsentMap.get(branchId ?? null) ?? companySettings,
+        options
+      );
     const allActive = await prisma.employee.findMany({
-      where: { active: true },
+      where: scope ? withBranch({ active: true }, scope) : { active: true },
       select: PAYROLL_EMPLOYEE_SELECT,
       orderBy: { name: "asc" },
     });
@@ -234,7 +257,7 @@ export class PayrollService {
           absentDays: snapshot.absentDays,
           leaveDays: snapshot.leaveDays,
           daysInMonth: period.daysInMonth,
-          settings,
+          settings: absentSettingsFor(emp.branchId),
         });
 
       // Statutory deductions (Accounts Linking #3): WHT on salary (Sec 149)
@@ -307,25 +330,40 @@ export class PayrollService {
       });
     }
 
-    return { period, settings, rows, excluded, totals: computeRunTotals(rows) };
+    return {
+      period,
+      // Preview shows the selected branch's effective absent policy;
+      // a consolidated (all-branch) preview shows the company policy
+      // and each row was still computed with its own branch's policy.
+      settings:
+        scope?.mode === "one" ? absentSettingsFor(scope.branchId) : settings,
+      rows,
+      excluded,
+      totals: computeRunTotals(rows),
+    };
   }
 
   /** Preview payload for the create-draft drawer (nothing persisted). */
   static async previewDraft(
     input: { year?: number; month?: number; period?: string },
-    options?: PayrollRunOptions | null
+    options?: PayrollRunOptions | null,
+    scope?: BranchScope | null
   ) {
     const period = this.resolvePeriod(input);
-    const { rows, excluded, totals, settings } = await this.computeDraft(period, options);
-    const existing = await prisma.payrollRun.findFirst({
-      where: { period: period.label },
-      select: { id: true, status: true },
-    });
+    const { rows, excluded, totals, settings } = await this.computeDraft(
+      period,
+      options,
+      scope
+    );
+    const existing = await this.findOverlappingRun(period.label, scope);
     return {
       period: period.label,
       periodStart: period.start,
       periodEnd: period.end,
-      existingRun: existing,
+      existingRun: existing
+        ? { id: existing.id, status: existing.status, branchId: existing.branchId }
+        : null,
+      branchId: scope?.mode === "one" ? scope.branchId : null,
       settings,
       effectiveOptions: {
         absentDeductionEnabled: settings.absentDeductionEnabled,
@@ -340,20 +378,91 @@ export class PayrollService {
   }
 
   /**
+   * The existing run for a period that overlaps this scope, if any.
+   * Payroll is per branch: each branch may hold its own run for the
+   * same period, and a Super Admin "all" run is one consolidated run
+   * (branchId null) covering every branch. A consolidated/legacy run
+   * overlaps a branch scope when it contains that branch's payslips;
+   * an "all" scope overlaps every run for the period (generating a
+   * consolidated draft on top of branch drafts would double-pay).
+   */
+  static async findOverlappingRun(
+    periodLabel: string,
+    scope?: BranchScope | null
+  ) {
+    const runs = await prisma.payrollRun.findMany({
+      where: { period: periodLabel },
+      include: {
+        payslips: {
+          select: {
+            branchId: true,
+            employee: { select: { branchId: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: "asc" },
+    });
+    if (!scope || scope.mode === "all") return runs[0] ?? null;
+    for (const run of runs) {
+      if (run.branchId === scope.branchId) return run;
+      if (
+        run.branchId === null &&
+        run.payslips.some((slip) =>
+          canAccessBranchId(scope, slip.branchId ?? slip.employee.branchId)
+        )
+      ) {
+        return run;
+      }
+    }
+    return null;
+  }
+
+  /** Branch stamp for a run created in this scope (null = consolidated). */
+  private static runBranchId(scope?: BranchScope | null): string | null {
+    return scope?.mode === "one" ? scope.branchId : null;
+  }
+
+  /**
+   * Run-level mutations (approve / disburse / delete) require the WHOLE
+   * run to be inside the actor's branches: a branch admin must never
+   * approve or pay a consolidated run containing other branches' slips.
+   */
+  private static assertRunInScope(
+    scope: BranchScope | null | undefined,
+    run: {
+      branchId?: string | null;
+      payslips?: Array<{
+        branchId?: string | null;
+        employee?: { branchId?: string | null } | null;
+      }>;
+    }
+  ) {
+    if (!scope || scope.mode === "all") return;
+    if (run.branchId) assertBranchAccess(scope, run.branchId, "This payroll run");
+    for (const slip of run.payslips ?? []) {
+      assertBranchAccess(
+        scope,
+        slip.branchId ?? slip.employee?.branchId,
+        "This payroll run (it contains another branch's payslips)"
+      );
+    }
+  }
+
+  /**
    * Calculate a draft payroll run for a calendar month, freezing the
    * attendance snapshot + fine deduction on every payslip.
    */
   static async createDraftRun(
     input: { year?: number; month?: number; period?: string } | string,
     overwrite = false,
-    options?: PayrollRunOptions | null
+    options?: PayrollRunOptions | null,
+    scope?: BranchScope | null
   ) {
     const period = this.resolvePeriod(
       typeof input === "string" ? { period: input } : input
     );
-    const existing = await prisma.payrollRun.findFirst({
-      where: { period: period.label },
-    });
+    const runBranchId = this.runBranchId(scope);
+    const existing = await this.findOverlappingRun(period.label, scope);
     if (existing) {
       if (existing.status !== "Draft") {
         throw new Error(`Payroll run for period '${period.label}' already exists with status '${existing.status}'.`);
@@ -361,12 +470,42 @@ export class PayrollService {
       if (!overwrite) {
         throw new Error(`A draft payroll run for '${period.label}' already exists. You can review it or delete it to recalculate.`);
       }
+      // Only this scope's own draft may be overwritten: a consolidated
+      // draft (branchId null, other branches' slips inside) or another
+      // branch's draft must be discarded by its owner / Super Admin.
+      const ownDraft =
+        existing.branchId === runBranchId &&
+        (!scope ||
+          scope.mode === "all" ||
+          existing.payslips.every((slip) =>
+            canAccessBranchId(scope, slip.branchId ?? slip.employee.branchId)
+          ));
+      if (!ownDraft) {
+        throw new Error(
+          `A draft payroll run for '${period.label}' already exists for another branch (or as a consolidated run). Discard that draft first, then recalculate.`
+        );
+      }
       // Clean up previous draft run (fines/advances are untouched: they
       // only flip at disbursement, so recalculating is always safe).
       await prisma.payrollRun.delete({ where: { id: existing.id } });
     }
 
-    const { rows, totals, settings } = await this.computeDraft(period, options);
+    const { rows, totals, settings } = await this.computeDraft(
+      period,
+      options,
+      scope
+    );
+    // Payslip branch stamp = the employee's own branch (Main fallback
+    // for legacy employees), never the viewer's selected branch.
+    const slipBranchByEmployee = new Map<string, string | null>();
+    for (const row of rows) {
+      if (!slipBranchByEmployee.has(row.employee.id)) {
+        slipBranchByEmployee.set(
+          row.employee.id,
+          (await stampForEmployee(row.employee.branchId)) ?? runBranchId
+        );
+      }
+    }
     const errored = rows.filter((r) => r.error);
     if (errored.length > 0) {
       throw new Error(errored.map((r) => r.error).join(" "));
@@ -374,18 +513,20 @@ export class PayrollService {
 
     const run = await prisma.payrollRun.create({
       data: {
+        branchId: runBranchId,
         period: period.label,
         periodStart: period.start,
         periodEnd: period.end,
         // Effective options snapshot: this run stays explainable even if
         // Settings change later.
-        options: settings as any,
+        options: { ...settings, branchId: runBranchId } as any,
         status: "Draft",
         totalGross: totals.totalGross,
         totalDeductions: totals.totalDeductions,
         totalNet: totals.totalNet,
         payslips: {
           create: rows.map((row) => ({
+            branchId: slipBranchByEmployee.get(row.employee.id) ?? runBranchId,
             employeeId: row.employee.id,
             grossSalary: row.grossSalary,
             advanceDeduction: row.advanceDeduction,
@@ -435,13 +576,22 @@ export class PayrollService {
       eobiDeduction?: number;
       expenseAdjustment?: number;
       note?: string | null;
-    }
+    },
+    scope?: BranchScope | null
   ) {
     const slip = await prisma.payslip.findUnique({
       where: { id: payslipId },
-      include: { payrollRun: { select: { id: true, status: true } } },
+      include: {
+        payrollRun: { select: { id: true, status: true, branchId: true } },
+        employee: { select: { branchId: true } },
+      },
     });
     if (!slip) throw new Error("Payslip not found");
+    assertBranchAccess(
+      scope,
+      slip.branchId ?? slip.employee.branchId,
+      "This payslip"
+    );
     if (slip.payrollRun.status !== "Draft") {
       throw new Error(
         `This payroll is ${slip.payrollRun.status} and locked. Only Draft slips can be edited — discard and regenerate, or adjust in the next cycle.`
@@ -515,7 +665,8 @@ export class PayrollService {
       monthlyIncomeTax?: number;
       eobiEmployeeShare?: number;
       eobiEmployerShare?: number;
-    }>
+    }>,
+    scope?: BranchScope | null
   ) {
     if (!Array.isArray(rows) || rows.length === 0) {
       throw new Error("No payroll setup rows to save.");
@@ -535,6 +686,18 @@ export class PayrollService {
         eobiEmployerShare: num(row.eobiEmployerShare, "EOBI employer share"),
       };
     });
+    if (scope && scope.mode === "one") {
+      const targets = await prisma.employee.findMany({
+        where: { id: { in: clean.map((r) => r.employeeId) } },
+        select: { id: true, branchId: true },
+      });
+      if (targets.length !== new Set(clean.map((r) => r.employeeId)).size) {
+        throw new Error("One or more employees were not found.");
+      }
+      for (const target of targets) {
+        assertBranchAccess(scope, target.branchId, "This employee");
+      }
+    }
     await prisma.$transaction(
       clean.map((row) =>
         prisma.employee.update({
@@ -555,7 +718,7 @@ export class PayrollService {
       )
     );
     return prisma.employee.findMany({
-      where: { active: true },
+      where: scope ? withBranch({ active: true }, scope) : { active: true },
       select: PAYROLL_EMPLOYEE_SELECT,
       orderBy: { name: "asc" },
     });
@@ -564,31 +727,38 @@ export class PayrollService {
   /**
    * Approve payroll run
    */
-  static async approveRun(payrollRunId: string, approverName: string) {
+  static async approveRun(payrollRunId: string, approverName: string, scope?: BranchScope | null) {
     const run = await prisma.payrollRun.findUnique({
       where: { id: payrollRunId },
       include: { payslips: { include: { employee: true } } },
     });
     if (!run) throw new Error("Payroll run not found");
+    this.assertRunInScope(scope, run);
     if (run.status !== "Draft") {
       throw new Error(`Only Draft runs can be approved. Current status: ${run.status}`);
     }
 
-    // Step 1 (Payroll Run): the salary cost is booked and the net pay becomes a liability.
-    const lines = await this.buildAccrualLines(run.payslips);
+    // Step 1 (Payroll Run): the salary cost is booked and the net pay
+    // becomes a liability — one accrual journal per branch (a journal
+    // never mixes branches; each branch's lines resolve in its own COA).
+    const accrualByBranch = await this.buildAccrualLinesByBranch(run.payslips, run.branchId);
     return prisma.$transaction(async (tx) => {
       const claimed = await tx.payrollRun.updateMany({
         where: { id: payrollRunId, status: "Draft" },
         data: { status: "Approved", approvedBy: approverName, approvedAt: new Date() },
       });
       if (claimed.count === 0) throw new Error("Payroll run is no longer a Draft. Refresh and retry.");
-      if (lines.length >= 2) {
+      for (const [branchId, lines] of accrualByBranch) {
+        if (lines.length < 2) continue;
         await AccountsPostingService.post({
           memo: `Payroll run ${run.period}: salaries accrued to Salaries Payable`,
           refType: "payroll_accrual",
           refId: run.id,
           postedBy: approverName,
-          idempotencyKey: `payroll_accrual:${run.id}`,
+          idempotencyKey:
+            accrualByBranch.size === 1
+              ? `payroll_accrual:${run.id}`
+              : `payroll_accrual:${run.id}:${branchId ?? "main"}`,
           lines,
           tx,
         });
@@ -608,6 +778,31 @@ export class PayrollService {
    *     Cr 11202 Advances           advance recovered
    *     Cr 42103 Staff Fine Income  fines deducted (2026-12-10)
    */
+  /**
+   * Accrual lines grouped by payslip branch (slip stamp, else employee
+   * branch, else the run branch). A single-branch run yields one group —
+   * identical to the legacy single journal. A consolidated run yields one
+   * balanced group per branch, each resolving accounts in that branch.
+   */
+  private static async buildAccrualLinesByBranch(
+    payslips: Array<any>,
+    runBranchId?: string | null
+  ): Promise<Map<string | null, Awaited<ReturnType<typeof PayrollService.buildAccrualLines>>>> {
+    const groups = new Map<string | null, any[]>();
+    for (const slip of payslips) {
+      const branchId: string | null =
+        slip.branchId ?? slip.employee?.branchId ?? runBranchId ?? null;
+      const group = groups.get(branchId) ?? [];
+      group.push(slip);
+      groups.set(branchId, group);
+    }
+    const result = new Map<string | null, Awaited<ReturnType<typeof PayrollService.buildAccrualLines>>>();
+    for (const [branchId, slips] of groups) {
+      result.set(branchId, await this.buildAccrualLines(slips, branchId));
+    }
+    return result;
+  }
+
   private static async buildAccrualLines(
     payslips: Array<{
       employeeId: string;
@@ -622,7 +817,8 @@ export class PayrollService {
       expenseAdjustment: number;
       netSalary: number;
       employee?: { role?: string | null } | null;
-    }>
+    }>,
+    branchId?: string | null
   ) {
     type Slip = (typeof payslips)[number];
     const sum = (f: (s: Slip) => number, only?: (s: Slip) => boolean) =>
@@ -641,7 +837,8 @@ export class PayrollService {
     const wht = sum((s) => s.taxDeduction);
     const eobi = r2(sum((s) => s.eobiDeduction) + employerEobi);
 
-    const role = (transactionType: string) => AccountMappingService.resolveAccount({ transactionType });
+    const role = (transactionType: string) =>
+      AccountMappingService.resolveAccount({ transactionType, branchId });
     const lines: { accountId: string; debit: number; credit: number; partyType?: string; partyId?: string }[] = [];
     if (techGross > 0) lines.push({ accountId: (await role("payroll_technician_wages_expense")).id, debit: techGross, credit: 0 });
     if (officeGross > 0) lines.push({ accountId: (await role("payroll_salaries_expense")).id, debit: officeGross, credit: 0 });
@@ -680,11 +877,17 @@ export class PayrollService {
    * Delete / discard a Draft payroll run. Advances and fines are untouched
    * (they only flip at disbursement), so discarding is always safe.
    */
-  static async deleteDraftRun(payrollRunId: string) {
+  static async deleteDraftRun(payrollRunId: string, scope?: BranchScope | null) {
     const run = await prisma.payrollRun.findUnique({
       where: { id: payrollRunId },
+      include: {
+        payslips: {
+          select: { branchId: true, employee: { select: { branchId: true } } },
+        },
+      },
     });
     if (!run) throw new Error("Payroll run not found");
+    this.assertRunInScope(scope, run);
     if (run.status !== "Draft") {
       throw new Error(`Only Draft runs can be discarded. Current status: ${run.status}`);
     }
@@ -700,27 +903,54 @@ export class PayrollService {
    * Debit Salary Expense, Debit Tech Payable (expenseAdj), Credit Cash/Bank, Credit Advance Recovery
    * Journal lines are balanced explicitly: debits == credits.
    */
-  static async disburseRun(payrollRunId: string, opts?: { paidFromAccountCode?: string | null; paidBy?: string }) {
+  static async disburseRun(payrollRunId: string, opts?: { paidFromAccountCode?: string | null; paidBy?: string }, scope?: BranchScope | null) {
     const run = await prisma.payrollRun.findUnique({
       where: { id: payrollRunId },
       include: { payslips: { include: { employee: true } } },
     });
     if (!run) throw new Error("Payroll run not found");
+    this.assertRunInScope(scope, run);
     if (run.status !== "Approved") {
       throw new Error(`Payroll must be 'Approved' before disbursement. Current status: ${run.status}`);
     }
 
     // Step 2 (Payroll Payment): Dr 21106 Salaries Payable / Cr Bank or Cash.
-    const salariesPayable = await AccountMappingService.resolveAccount({ transactionType: "payroll_salaries_payable" });
+    // Single-branch run (or all slips in one branch): payable + disbursing
+    // cash resolve in that branch, cash strict. A consolidated run paid
+    // centrally keeps the legacy mapped accounts — splitting its payment
+    // per branch needs inter-branch clearing (not built; see report).
+    const slipBranches = Array.from(
+      new Set(
+        run.payslips
+          .map((slip: any) => slip.branchId ?? slip.employee?.branchId ?? null)
+          .filter(Boolean) as string[]
+      )
+    );
+    const disburseBranchId =
+      run.branchId ?? (slipBranches.length === 1 ? slipBranches[0] : null);
+    const salariesPayable = await AccountMappingService.resolveAccount({
+      transactionType: "payroll_salaries_payable",
+      branchId: disburseBranchId,
+    });
     const bankAccount = opts?.paidFromAccountCode
-      ? await AccountsPostingService.getCashBankAccountByCode(String(opts.paidFromAccountCode))
-      : await AccountMappingService.resolveAccount({ transactionType: "payroll_net_disbursing" });
+      ? await AccountsPostingService.getCashBankAccountByCode(
+          String(opts.paidFromAccountCode),
+          prisma,
+          disburseBranchId
+        )
+      : await AccountMappingService.resolveAccount({
+          transactionType: "payroll_net_disbursing",
+          branchId: disburseBranchId,
+          branchStrict: Boolean(disburseBranchId),
+        });
     // Runs approved before the two-step flow have no accrual yet: post Step 1 first.
     const accrual = await prisma.journalEntry.findFirst({
       where: { refType: "payroll_accrual", refId: run.id, status: "posted" },
       select: { id: true },
     });
-    const accrualLines = accrual ? null : await this.buildAccrualLines(run.payslips);
+    const accrualByBranch = accrual
+      ? null
+      : await this.buildAccrualLinesByBranch(run.payslips, run.branchId);
 
     return prisma.$transaction(async (tx) => {
       // Conditional claim prevents a double-click/retry from creating a second payroll journal.
@@ -732,16 +962,22 @@ export class PayrollService {
         throw new Error("Payroll run is no longer Approved (it may already be disbursed). Refresh and retry.");
       }
 
-      if (accrualLines && accrualLines.length >= 2) {
-        await AccountsPostingService.post({
-          memo: `Payroll run ${run.period}: salaries accrued to Salaries Payable`,
-          refType: "payroll_accrual",
-          refId: run.id,
-          postedBy: opts?.paidBy || run.approvedBy || "System",
-          idempotencyKey: `payroll_accrual:${run.id}`,
-          lines: accrualLines,
-          tx,
-        });
+      if (accrualByBranch) {
+        for (const [branchId, lines] of accrualByBranch) {
+          if (lines.length < 2) continue;
+          await AccountsPostingService.post({
+            memo: `Payroll run ${run.period}: salaries accrued to Salaries Payable`,
+            refType: "payroll_accrual",
+            refId: run.id,
+            postedBy: opts?.paidBy || run.approvedBy || "System",
+            idempotencyKey:
+              accrualByBranch.size === 1
+                ? `payroll_accrual:${run.id}`
+                : `payroll_accrual:${run.id}:${branchId ?? "main"}`,
+            lines,
+            tx,
+          });
+        }
       }
       if (run.totalNet > 0) {
         await AccountsPostingService.post({
@@ -836,6 +1072,7 @@ export class PayrollService {
               });
               await tx.employeeAdvance.create({
                 data: {
+                  branchId: adv.branchId ?? slip.branchId ?? null,
                   employeeId: adv.employeeId,
                   amount: remainderAmount,
                   status: "approved",
@@ -903,6 +1140,7 @@ export class PayrollService {
               });
               await tx.employeeFine.create({
                 data: {
+                  branchId: fine.branchId ?? slip.branchId ?? null,
                   employeeId: fine.employeeId,
                   amount: remainderAmount,
                   reason: fine.reason,

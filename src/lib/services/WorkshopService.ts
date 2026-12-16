@@ -44,6 +44,8 @@ export interface CreateWorkshopJobCardInput {
   // Initial assignment (optional)
   assignedStaffId?: string;
   assignedStaffName?: string;
+  /** Branch stamp for the job card (route resolves from actor scope). */
+  branchId?: string | null;
 }
 
 export class WorkshopService {
@@ -92,6 +94,7 @@ export class WorkshopService {
     const jobCard = await prisma.workshopJobCard.create({
       data: {
         jobNumber,
+        branchId: data.branchId ?? null,
         workshopType: data.workshopType,
         status: initialStatus,
         bikeRegNo: data.bikeRegNo?.trim().toUpperCase() || null,
@@ -383,7 +386,13 @@ export class WorkshopService {
 
           // Availability decided on the LEDGER balance under a row lock
           // (FIX-ALL #1), replacing the counter claim.
-          await InventoryService.claimStockOut(tx, prod.id, qty, `workshop issue of '${prod.name}'`);
+          await InventoryService.claimStockOut(
+            tx,
+            prod.id,
+            qty,
+            `workshop issue of '${prod.name}'`,
+            req.jobCard.branchId
+          );
 
           await tx.stockLedger.create({
             data: {
@@ -392,6 +401,7 @@ export class WorkshopService {
               direction: "out",
               refType: "workshop_consumption",
               refId: req.jobCard.jobNumber,
+              branchId: req.jobCard.branchId ?? null,
             },
           });
         }
@@ -471,6 +481,7 @@ export class WorkshopService {
             direction: "in",
             refType: "workshop_return",
             refId: req.jobCard.jobNumber,
+            branchId: req.jobCard.branchId ?? null,
           },
         });
       }
@@ -699,10 +710,13 @@ export class WorkshopService {
         const cashAccount = await AccountMappingService.resolveAccount({
           transactionType: "pos_sale_cash",
           prismaClient: tx,
+          branchId: scrap.jobCard.branchId,
+          branchStrict: Boolean(scrap.jobCard.branchId),
         });
         const scrapIncomeAccount = await AccountMappingService.resolveAccount({
           transactionType: "other_income",
           prismaClient: tx,
+          branchId: scrap.jobCard.branchId,
         });
         const journal = await AccountsPostingService.post({
           memo: `Workshop Scrap Sale (${scrap.workshopType.toUpperCase()} Job #${scrap.jobCard.jobNumber}): ${scrap.itemDescription} (${scrap.quantity} ${scrap.unit})`,

@@ -2,6 +2,27 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
+import {
+  branchAccessError,
+  branchErrorResponse,
+  branchScopeOrError,
+} from "@/app/api/dashboards/_branchScope";
+
+/** Load zone + assert branch access; returns zone or the error response. */
+async function zoneInScope(req: NextRequest, actor: any, id: string) {
+  const { scope, error } = await branchScopeOrError(req, actor);
+  if (error) return { error };
+  const zone = await prisma.geofenceZone.findUnique({
+    where: { id },
+    select: { id: true, branchId: true },
+  });
+  if (!zone) {
+    return { error: NextResponse.json({ error: "Zone not found" }, { status: 404 }) };
+  }
+  const denied = branchAccessError(scope, zone.branchId);
+  if (denied) return { error: denied };
+  return { scope, zone };
+}
 
 type Ctx = { params: Promise<{ id: string }> };
 
@@ -10,6 +31,8 @@ export async function GET(req: NextRequest, context: Ctx) {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
     const params = await context.params;
+    const scoped = await zoneInScope(req, gate.actor, params.id);
+    if (scoped.error) return scoped.error;
     const zone = await prisma.geofenceZone.findUnique({
       where: { id: params.id },
       include: {
@@ -36,6 +59,8 @@ export async function GET(req: NextRequest, context: Ctx) {
     }
     return NextResponse.json({ zone });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
@@ -45,6 +70,8 @@ export async function PATCH(req: NextRequest, context: Ctx) {
     const params = await context.params;
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await zoneInScope(req, gate.actor, params.id);
+    if (scoped.error) return scoped.error;
 
     const body = await req.json();
     const data: Record<string, unknown> = {};
@@ -89,6 +116,8 @@ export async function PATCH(req: NextRequest, context: Ctx) {
 
     return NextResponse.json({ success: true, zone });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 400 });
   }
 }
@@ -98,6 +127,8 @@ export async function DELETE(req: NextRequest, context: Ctx) {
     const params = await context.params;
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await zoneInScope(req, gate.actor, params.id);
+    if (scoped.error) return scoped.error;
 
     await prisma.employeeGeofenceAssignment.deleteMany({
       where: { zoneId: params.id },
@@ -105,6 +136,8 @@ export async function DELETE(req: NextRequest, context: Ctx) {
     await prisma.geofenceZone.delete({ where: { id: params.id } });
     return NextResponse.json({ success: true });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 400 });
   }
 }

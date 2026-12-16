@@ -9,7 +9,11 @@
  *   without each route needing a database lookup.
  */
 import { prisma } from "@/lib/prisma";
-import { ALL_PERMISSION_KEYS, DEFAULT_ROLE_PERMISSIONS } from "@/lib/permissions";
+import {
+  ALL_PERMISSION_KEYS,
+  DEFAULT_ROLE_PERMISSIONS,
+  SUPER_ADMIN_ONLY_PERMISSION_KEYS,
+} from "@/lib/permissions";
 import { ERP_ROLE_OPTIONS } from "@/lib/auth/erpRoles";
 import { actorHasPermission, type ErpActor } from "@/lib/auth/erpActor";
 
@@ -20,7 +24,7 @@ export const SYSTEM_ROLE_KEYS: string[] = Array.from(
 /** Roles whose permissions can never be edited (admin always has everything). */
 export const LOCKED_ROLE_KEYS = ["admin"];
 /** Keys that can never be used for a custom role. */
-export const RESERVED_ROLE_KEYS = ["admin", "technician", "anonymous", "system", "root", "superadmin"];
+export const RESERVED_ROLE_KEYS = ["admin", "branch_admin", "technician", "anonymous", "system", "root", "superadmin"];
 /** Roles that cannot be assigned to an ERP web user (technicians sign in through the mobile app). */
 export const NON_WEB_ROLE_KEYS = ["technician"];
 
@@ -117,6 +121,13 @@ function toDefinition(key: string, row: StoredRole | null): RoleDefinition {
     const stored = sanitizePermissionMap(row?.permissions);
     for (const k of ALL_PERMISSION_KEYS) permissions[k] = stored[k] === true;
   }
+  // Super-admin-only keys can never be held by a non-admin role, whatever a
+  // stored role edit says — show them off so Settings never promises them.
+  // (actorHasPermission hard-denies them regardless; this keeps the
+  // definition/escalation views honest too.)
+  if (!locked) {
+    for (const k of SUPER_ADMIN_ONLY_PERMISSION_KEYS) permissions[k] = false;
+  }
   return {
     key,
     label: row?.label || option?.label || (key === "technician" ? "Field Technician" : key),
@@ -162,6 +173,10 @@ export async function signedOverridesFor(roleKey: string, userOverrides?: unknow
   const key = String(roleKey || "").toLowerCase();
   const user = sanitizePermissionMap(userOverrides);
   if (key === "admin") return user;
+  // Never sign a super-admin-only grant for a non-admin role (branch_admin
+  // included): actorHasPermission would hard-deny it anyway, and keeping it
+  // out of the signed headers avoids any other consumer trusting it.
+  for (const k of SUPER_ADMIN_ONLY_PERMISSION_KEYS) delete user[k];
   const def = await getRoleDefinition(key);
   const base = defaultMap(key);
   const delta: Record<string, boolean> = {};
@@ -173,17 +188,33 @@ export async function signedOverridesFor(roleKey: string, userOverrides?: unknow
   return { ...delta, ...user };
 }
 
-/** Full effective permission map for an actor (role + overrides, alias-aware). */
-export function effectivePermissionMap(actor: Pick<ErpActor, "role" | "overrides">): Record<string, boolean> {
+/**
+ * Full effective permission map for an actor (role + overrides, alias-aware).
+ * Pass branchId/isSuperAdmin when known: without them a legacy
+ * `{ role: "admin" }` actor reads as Super Admin (super keys on), while a
+ * branch-scoped admin or branch_admin correctly reads them off.
+ */
+export function effectivePermissionMap(
+  actor: Pick<ErpActor, "role" | "overrides" | "branchId" | "isSuperAdmin">
+): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   for (const k of ALL_PERMISSION_KEYS) out[k] = actorHasPermission(actor, k);
   return out;
 }
 
 /** Effective permission map of a user record (used for escalation checks). */
-export async function effectiveMapForUser(user: { role: string; permissionOverrides?: unknown }) {
+export async function effectiveMapForUser(user: {
+  role: string;
+  permissionOverrides?: unknown;
+  branchId?: string | null;
+}) {
   const overrides = await signedOverridesFor(user.role, user.permissionOverrides);
-  return effectivePermissionMap({ role: user.role, overrides });
+  return effectivePermissionMap({
+    role: user.role,
+    overrides,
+    branchId: user.branchId ?? null,
+    isSuperAdmin: (user.role || "").toLowerCase() === "admin" && !user.branchId,
+  });
 }
 
 /** Keys granted in `wanted` that the actor does not hold themselves. */

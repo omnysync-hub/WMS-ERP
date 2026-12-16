@@ -89,6 +89,38 @@ async function assertProductsExist(db: any, ids: Array<string | undefined | null
 const PO_SPEND_STATUSES = ["approved", "sent", "sent_to_vendor", "partially_received", "fully_received", "closed"];
 
 /**
+ * Multi-branch document branch resolution (2026-12-15): a child document
+ * inherits its parent document's branch; an explicit branchId (the API
+ * route stamps it from the actor's scope) must agree with every parent,
+ * and parents from different branches can never combine into one
+ * document. Legacy null-branch parents are Main Branch documents — an
+ * explicit Main id agrees with them, and with no explicit id the stamp
+ * stays null (= Main, read-compatible). Returns the branchId to stamp
+ * inside the create transaction.
+ */
+function resolveDocBranch(
+  explicit: string | null | undefined,
+  parentBranchIds: Array<string | null | undefined>,
+  label: string
+): string | null {
+  const parents = Array.from(
+    new Set(parentBranchIds.filter((b): b is string => Boolean(b)))
+  );
+  if (parents.length > 1) {
+    throw badRequest(
+      `${label} from different branches cannot be combined into one document.`
+    );
+  }
+  const parent = parents[0] ?? null;
+  if (explicit && parent && explicit !== parent) {
+    throw badRequest(
+      `This document belongs to another branch and cannot be created in the selected branch.`
+    );
+  }
+  return explicit ?? parent;
+}
+
+/**
  * Best-effort activity trail for procurement documents (Activity Logs tab).
  * Writes to the shared ActivityLog with target "<Entity>:<id>"; a logging
  * failure never fails the business action.
@@ -202,6 +234,8 @@ export interface CreatePrInput {
   projectId?: string;
   /** Save & Submit: create straight into the manager's approval queue. */
   submit?: boolean;
+  /** Branch stamp (route resolves from actor scope); stamped in-tx. */
+  branchId?: string | null;
   actorName?: string;
   actorRole?: string;
   actorId?: string;
@@ -209,6 +243,8 @@ export interface CreatePrInput {
 
 export interface CreateRfqInput {
   actor?: ProcActor;
+  /** Branch stamp; must agree with linked documents' branch. */
+  branchId?: string | null;
   title: string;
   dueDate: string | Date;
   notes?: string;
@@ -272,6 +308,8 @@ export interface CreatePoInput {
   actorName?: string;
   actorId?: string;
   actorRole?: string;
+  /** Branch stamp; must agree with any linked PR's branch. */
+  branchId?: string | null;
   items: CreatePoItemInput[];
 }
 
@@ -293,6 +331,8 @@ export interface CreateGrnItemInput {
 
 export interface CreateGrnInput {
   poId: string;
+  /** Branch stamp; defaults to the PO's branch. */
+  branchId?: string | null;
   receivedBy: string;
   actorRole?: string;
   actorId?: string;
@@ -306,6 +346,8 @@ export interface CreateGrnInput {
 
 export interface CreateSupplierInvoiceInput {
   actor?: ProcActor;
+  /** Branch stamp; must agree with linked documents' branch. */
+  branchId?: string | null;
   invoiceNumber: string;
   vendorId: string;
   poId?: string;
@@ -336,6 +378,8 @@ export { computeSupplierBillTotals };
 
 export interface RecordPaymentInput {
   supplierInvoiceId: string;
+  /** Branch stamp; defaults to the supplier invoice's branch. */
+  branchId?: string | null;
   amount: number;
   paymentMethod?: "bank_transfer" | "cheque" | "cash";
   reference?: string;
@@ -575,10 +619,13 @@ export class ProcurementService {
       throw badRequest(`Invalid priority '${data.priority}'. Use Low, Normal, High, or Urgent.`);
     }
     const dateRequired = validDate(data.dateRequired, "Date required");
+    let projectBranchId: string | null = null;
     if (data.projectId) {
-      const project = await prisma.project.findUnique({ where: { id: data.projectId }, select: { id: true } });
+      const project = await prisma.project.findUnique({ where: { id: data.projectId }, select: { id: true, branchId: true } });
       if (!project) throw notFound("Project not found.");
+      projectBranchId = project.branchId ?? null;
     }
+    const prBranchId = resolveDocBranch(data.branchId, [projectBranchId], "Projects");
     const attachments = normalizePrAttachmentsInput(data.attachments);
     const itemsData = await this.buildPrItems(data.items, { projectId: data.projectId || null });
     // Requester is the signed actor, never a client-supplied name.
@@ -594,6 +641,7 @@ export class ProcurementService {
       return tx.purchaseRequisition.create({
         data: {
           prNumber, requestedBy,
+          branchId: prBranchId,
           department: data.department || "HVAC Operations",
           site: data.site || (data.targetName || "Central Store / General"),
           dateRequired,
@@ -624,6 +672,9 @@ export class ProcurementService {
   static async updatePurchaseRequisition(id: string, data: Partial<CreatePrInput>) {
     const existingPr = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { items: true } });
     if (!existingPr) throw notFound("Purchase requisition not found.");
+    if (data.branchId && existingPr.branchId && data.branchId !== existingPr.branchId) {
+      throw badRequest("A purchase requisition cannot be moved to another branch.");
+    }
     if (!canEditPr(existingPr.status)) {
       throw badRequest(`PR in '${existingPr.status}' status cannot be edited. Only Draft or Rejected PRs can be edited.`);
     }
@@ -736,7 +787,8 @@ export class ProcurementService {
 
   static async duplicatePurchaseRequisition(
     id: string,
-    actor: { name: string; role?: string; id?: string }
+    actor: { name: string; role?: string; id?: string },
+    branchId?: string | null
   ) {
     const source = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { items: true } });
     if (!source) throw notFound("Purchase requisition not found.");
@@ -747,6 +799,7 @@ export class ProcurementService {
       return tx.purchaseRequisition.create({
         data: {
           prNumber, requestedBy: actor.name,
+          branchId: resolveDocBranch(branchId, [source.branchId], "Purchase requisitions"),
           department: source.department, site: source.site,
           dateRequired: source.dateRequired, costCenter: source.costCenter,
           projectCode: source.projectCode, projectId: source.projectId,
@@ -902,11 +955,17 @@ export class ProcurementService {
         targetPrice: it.targetPrice === undefined || it.targetPrice === null ? null : money(it.targetPrice, `Line ${idx + 1} target price`),
       };
     });
+    const rfqBranchId = resolveDocBranch(
+      data.branchId,
+      linkedPrs.map((pr) => pr.branchId),
+      "Purchase requisitions"
+    );
     const rfq = await prisma.$transaction(async (tx) => {
       const rfqNumber = await generateRfqNumber(tx);
       return tx.requestForQuotation.create({
         data: {
           rfqNumber, title, dueDate, status: "sent", notes: data.notes || null,
+          branchId: rfqBranchId,
           items: { create: itemsData },
           vendors: { create: invited.map((vId) => ({ vendorId: vId, status: "invited", qualityScore: 85 })) },
           prLinks: { create: prIds.map((prId) => ({ prId })) },
@@ -1029,11 +1088,13 @@ export class ProcurementService {
       // ordered twice. Allocation matches RFQ lines to PR lines by product,
       // then description+unit; exceeding the approved remainder blocks award.
       const prIds = rfq.prLinks.map((l) => l.prId);
+      let awardBranchId: string | null = (rfq as any).branchId ?? null;
       const allocations: Array<{ rfqItemId: string; prItemId: string; prId: string; quantity: number }> = [];
       if (prIds.length) {
         for (const prId of [...prIds].sort()) await advisoryLock(tx, `proc-pr:${prId}`);
         const linkedPrs = await tx.purchaseRequisition.findMany({ where: { id: { in: prIds } }, include: { items: true } });
         if (linkedPrs.length !== prIds.length) throw notFound("Linked purchase requisition not found.");
+        awardBranchId = resolveDocBranch(awardBranchId, linkedPrs.map((pr) => pr.branchId), "Purchase requisitions");
         const ineligible = linkedPrs.filter((pr) => pr.status !== "approved" && pr.status !== "partially_converted");
         if (ineligible.length) {
           throw badRequest(`Linked purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} are not approved, so this RFQ cannot be awarded into a PO.`);
@@ -1101,6 +1162,7 @@ export class ProcurementService {
       const po = await tx.purchaseOrder.create({
         data: {
           poNumber, poType: "standard",
+          branchId: awardBranchId,
           vendorId: winner.vendorId, rfqId: rfq.id,
           prId: prIds[0] || null,
           supplierName: winner.vendor.name,
@@ -1226,6 +1288,7 @@ export class ProcurementService {
       };
     });
     const totalAmount = round2(lines.reduce((s, l) => s + l.lineTotal, 0));
+    let poBranchId: string | null = data.branchId ?? null;
     const po = await prisma.$transaction(async (tx) => {
       // Any PR linkage (header prId and/or line prItemIds) requires a
       // manager-approved requisition — direct PO creation must not bypass
@@ -1242,12 +1305,13 @@ export class ProcurementService {
       ]));
       for (const prId of [...involvedPrIds].sort()) await advisoryLock(tx, `proc-pr:${prId}`);
       if (involvedPrIds.length) {
-        const prs = await tx.purchaseRequisition.findMany({ where: { id: { in: involvedPrIds } }, select: { id: true, prNumber: true, status: true } });
+        const prs = await tx.purchaseRequisition.findMany({ where: { id: { in: involvedPrIds } }, select: { id: true, prNumber: true, status: true, branchId: true } });
         if (prs.length !== involvedPrIds.length) throw notFound("Linked purchase requisition not found.");
         const ineligible = prs.filter((pr) => pr.status !== "approved" && pr.status !== "partially_converted");
         if (ineligible.length) {
           throw badRequest(`Purchase requisition(s) ${ineligible.map((pr) => `${pr.prNumber} (${pr.status})`).join(", ")} cannot be converted to a PO. Only manager-approved requisitions can become purchase orders.`);
         }
+        poBranchId = resolveDocBranch(data.branchId, prs.map((pr) => pr.branchId), "Purchase requisitions");
         if (data.prId) {
           const foreign = prItems.filter((it) => it.prId !== data.prId);
           // Multi-PR conversion passes prId of the first PR with lines from
@@ -1275,6 +1339,7 @@ export class ProcurementService {
       const created = await tx.purchaseOrder.create({
         data: {
           poNumber, poType,
+          branchId: poBranchId,
           vendorId: vendor.id,
           // Supplier identity comes from the vendor master, not the request.
           supplierName: vendor.name,
@@ -1399,6 +1464,7 @@ export class ProcurementService {
   static async convertPrsToPo(params: {
     prIds: string[];
     vendorId: string;
+    branchId?: string | null;
     poType?: "standard" | "blanket" | "service";
     expectedDeliveryDate?: string | Date;
     items?: CreatePoItemInput[];
@@ -1454,6 +1520,7 @@ export class ProcurementService {
     // partial conversions).
     const createdPo = await this.createPurchaseOrder({
       poType: params.poType || "standard",
+      branchId: resolveDocBranch(params.branchId, prs.map((pr) => pr.branchId), "Purchase requisitions"),
       vendorId: vendor.id,
       supplierName: vendor.name,
       supplierEmail: vendor.email || "orders@vendor.pk",
@@ -1499,6 +1566,7 @@ export class ProcurementService {
       include: { items: { include: { product: true } }, vendor: true },
     });
     if (!po) throw notFound("Purchase order not found.");
+    const grnBranchId = resolveDocBranch(data.branchId, [po.branchId], "Purchase orders");
     if (!ProcurementService.GRN_RECEIVABLE_PO_STATUSES.includes(po.status)) {
       throw badRequest(
         `Goods cannot be received against PO ${po.poNumber} in status '${po.status}'. Allowed: approved, sent_to_vendor, partially_received.`
@@ -1620,12 +1688,12 @@ export class ProcurementService {
       const gi = grnItemsData[i];
       const val = gi.quantityAccepted * (unitCostByIndex[i] || 0);
       if (!(val > 0)) continue;
-      const acc = await InventoryService.stockAccountFor(prisma, gi.productId ? grnProductById.get(gi.productId) : null, "grn_receipt_asset");
+      const acc = await InventoryService.stockAccountFor(prisma, gi.productId ? grnProductById.get(gi.productId) : null, "grn_receipt_asset", grnBranchId);
       debitByAccount.set(acc.id, Math.round(((debitByAccount.get(acc.id) || 0) + val) * 100) / 100);
     }
     const debitTotal = Math.round(Array.from(debitByAccount.values()).reduce((a, b) => a + b, 0) * 100) / 100;
     const inventoryAccount = debitTotal > 0 ? true : null;
-    const grirAccount = debitTotal > 0 ? await AccountMappingService.resolveAccount({ transactionType: "grn_receipt_clearing" }) : null;
+    const grirAccount = debitTotal > 0 ? await AccountMappingService.resolveAccount({ transactionType: "grn_receipt_clearing", branchId: grnBranchId }) : null;
 
     // GRN + PO lines + PO status + stock movements + GL: all-or-nothing
     const createdGrn = await prisma.$transaction(
@@ -1659,6 +1727,7 @@ export class ProcurementService {
           data: {
             grnNumber,
             poId: po.id,
+            branchId: grnBranchId,
             receivedBy: data.receivedBy.trim(),
             receivedDate,
             warehouseLocation: data.warehouseLocation || "Central Warehouse",
@@ -1700,6 +1769,7 @@ export class ProcurementService {
                 direction: "in",
                 refType: "grn",
                 refId: grnNumber,
+                branchId: grnBranchId,
                 notes: `Inward GRN ${grnNumber} under PO ${po.poNumber} (${gi.qualityStatus})`,
               },
             });
@@ -1977,6 +2047,11 @@ export class ProcurementService {
       return tx.supplierInvoice.create({
         data: {
           invoiceNumber, referenceNumber,
+          branchId: resolveDocBranch(
+            data.branchId,
+            [po?.branchId, ...grnList.map((g) => g.branchId)],
+            "Purchase orders / goods receipts"
+          ),
           vendorId: vendorIdForBill,
           poId: po?.id || null,
           grnId: grnList[0]?.id || null,
@@ -2049,9 +2124,10 @@ export class ProcurementService {
               include: { vendor: true, items: true, payments: true },
             });
           }
-          const grirAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_bill_clearing", prismaClient: tx });
-          const apAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_bill_payable", prismaClient: tx });
-          const ppvAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_bill_ppv", prismaClient: tx });
+          const docBranchId = invoice.branchId ?? invoice.po?.branchId ?? null;
+          const grirAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_bill_clearing", prismaClient: tx, branchId: docBranchId });
+          const apAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_bill_payable", prismaClient: tx, branchId: docBranchId });
+          const ppvAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_bill_ppv", prismaClient: tx, branchId: docBranchId });
 
           const totalPayable = invoice.totalAmount;
           const supplierDiscount =
@@ -2059,7 +2135,7 @@ export class ProcurementService {
           // Without a mapped discount account the discount stays inside the variance (old behaviour).
           const discountAccount =
             supplierDiscount > 0.005
-              ? await AccountMappingService.resolveAccountOptional({ transactionType: "vendor_bill_discount_received", prismaClient: tx })
+              ? await AccountMappingService.resolveAccountOptional({ transactionType: "vendor_bill_discount_received", prismaClient: tx, branchId: docBranchId })
               : null;
           const discountCredit = discountAccount ? supplierDiscount : 0;
           const netPriceVariance = invoice.priceVariance; // Positive means invoice > PO (after discounts)
@@ -2072,6 +2148,7 @@ export class ProcurementService {
               ? await AccountMappingService.resolveAccount({
                   transactionType: taxPolicyForBill.procurement.recordInputTax ? "input_tax_receivable" : "vendor_bill_tax_cost",
                   prismaClient: tx,
+                  branchId: docBranchId,
                 })
               : null;
           const grirDebit = Math.round((totalPayable - billTax - netPriceVariance) * 100) / 100;
@@ -2119,6 +2196,7 @@ export class ProcurementService {
           await tx.vendorLedgerEntry.create({
             data: {
               vendorId: invoice.vendorId,
+              branchId: docBranchId,
               postingDate: now,
               entryType: "bill",
               documentNumber: invoice.referenceNumber,
@@ -2215,7 +2293,20 @@ export class ProcurementService {
     }
     const netDisbursed = Math.round((amountPaid - whtAmount) * 100) / 100;
 
-    const apAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_payment_payable" });
+    // GL resolves within the bill's branch; the payment stamps it in-tx.
+    const billForBranch = await prisma.supplierInvoice.findUnique({
+      where: { id: data.supplierInvoiceId },
+      select: { branchId: true, po: { select: { branchId: true } } },
+    });
+    const paymentBranchId = resolveDocBranch(
+      data.branchId,
+      [billForBranch?.branchId ?? billForBranch?.po?.branchId],
+      "Supplier invoices"
+    );
+    const apAccount = await AccountMappingService.resolveAccount({
+      transactionType: "vendor_payment_payable",
+      branchId: paymentBranchId,
+    });
     // A supplied bank account must exist and be a cash/bank ledger — never
     // silently disburse from the default account while storing a fake id.
     let bankAccount: any = null;
@@ -2225,15 +2316,20 @@ export class ProcurementService {
       });
       if (!found) throw badRequest(`Bank account '${data.bankAccountId}' not found. Choose an existing cash or bank account.`);
       try {
-        bankAccount = await AccountsPostingService.getCashBankAccountByCode(found.code);
+        // Same code exists per branch: pay from the bill branch's row.
+        bankAccount = await AccountsPostingService.getCashBankAccountByCode(found.code, prisma, paymentBranchId);
       } catch {
         throw badRequest(`Account ${found.code} (${found.name}) is not a cash or bank account. Choose a Cash & Bank account.`);
       }
     } else {
-      bankAccount = await AccountMappingService.resolveAccount({ transactionType: "vendor_payment_disbursing" });
+      bankAccount = await AccountMappingService.resolveAccount({
+        transactionType: "vendor_payment_disbursing",
+        branchId: paymentBranchId,
+        branchStrict: true,
+      });
     }
     const whtAccount = whtAmount > 0
-      ? await AccountMappingService.resolveAccount({ transactionType: "vendor_payment_wht" })
+      ? await AccountMappingService.resolveAccount({ transactionType: "vendor_payment_wht", branchId: paymentBranchId })
       : null;
     const fallbackBankCode = bankAccount.code;
 
@@ -2313,6 +2409,7 @@ export class ProcurementService {
       await tx.vendorLedgerEntry.create({
         data: {
           vendorId: invoice.vendorId,
+          branchId: paymentBranchId,
           postingDate: now,
           entryType: "payment",
           documentNumber: paymentNumber,
@@ -2328,6 +2425,7 @@ export class ProcurementService {
       const payment = await tx.supplierPayment.create({
         data: {
           paymentNumber,
+          branchId: paymentBranchId,
           supplierInvoiceId: invoice.id,
           vendorId: invoice.vendorId,
           paymentDate: now,

@@ -7,6 +7,7 @@ import { prisma } from "@/lib/prisma";
 import { validateReceiptUrl, validateReceiptPhotos } from "@/lib/receiptUrl";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { withClientIdempotency } from "@/lib/idempotency";
+import { actorBranchId, branchForEmployee, branchStamp, branchWhere } from "../_branch";
 
 const EXPENSE_CATEGORIES = [
   "Food",
@@ -118,6 +119,11 @@ async function postMobileExpense(req: NextRequest) {
       }
     }
 
+    // Own-branch only: eligible jobs are the technician's branch jobs
+    // (main branch includes legacy null-branch jobs), and every claim
+    // row is stamped with that branch. An office user filing for a
+    // technician stamps the technician's branch, not their own.
+    const branch = await branchForEmployee(technicianId, actorBranchId(gate.actor), true);
     const assignedToTechnician = {
       OR: [
         { assignedTechnicianId: technicianId },
@@ -125,8 +131,9 @@ async function postMobileExpense(req: NextRequest) {
       ],
     };
     const jobs = await prisma.job.findMany({
-      where: {
+      where: ({
         AND: [
+          branchWhere(branch),
           assignedToTechnician,
           { status: { notIn: ["Cancelled", "Canceled", "TechnicianReassigned"] } },
           {
@@ -146,7 +153,7 @@ async function postMobileExpense(req: NextRequest) {
             ],
           },
         ],
-      },
+      } as any),
       select: { id: true, jobNumber: true, status: true, finalizedAt: true },
       orderBy: { createdAt: "asc" },
     });
@@ -178,7 +185,8 @@ async function postMobileExpense(req: NextRequest) {
           job.finalizedAt || job.status === "Finalized" || job.status === "Verified"
         );
         return prisma.jobExpenseClaim.create({
-          data: {
+          data: ({
+            ...branchStamp(branch),
             jobId: job.id,
             technicianId,
             amount: (baseCents + (index < extraCents ? 1 : 0)) / 100,
@@ -190,7 +198,7 @@ async function postMobileExpense(req: NextRequest) {
             status: "pending",
             lateAdjustment: isLateAdjustment,
             expenseDate: day.value,
-          },
+          } as any),
         });
       })
     );
@@ -217,6 +225,7 @@ async function postMobileExpense(req: NextRequest) {
         note: cleanNote,
         expenseDate: day.value,
         status: "pending",
+        branch: { id: branch.id, code: branch.code, name: branch.name },
         allocationCount: claims.length,
         allocations: claims.map((claim, index) => ({
           claimId: claim.id,

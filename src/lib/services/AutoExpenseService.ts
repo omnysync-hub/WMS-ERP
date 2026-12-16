@@ -19,6 +19,7 @@ import {
   type CommissionRates,
 } from "@/lib/services/CommissionCalculator";
 import { isJobClearanceEligible, isJobCompleted } from "@/lib/jobStatus";
+import { getMainBranchId } from "@/lib/branch/branchContext";
 
 /**
  * AutoExpenseService — client batch 2026-11-30, items 2 & 3.
@@ -175,7 +176,7 @@ async function eligibleJobsForDay(technicianId: string, dateStr: string) {
         },
       ],
     },
-    select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true },
+    select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true, branchId: true },
     orderBy: { createdAt: "asc" },
   });
 }
@@ -243,6 +244,21 @@ async function reconcileAutoClaims(opts: {
       : [];
 
   const plan = planAutoAllocation(amountCents, jobs.map((j) => j.id));
+  // Branch stamp per allocation row: an allocated claim belongs to its
+  // job's branch; the unallocated daily claim belongs to the technician's
+  // own branch (Main fallback for legacy employees). Resolved once here
+  // so creates AND pending-row corrections stamp identically.
+  const jobBranchById = new Map(jobs.map((j) => [j.id, j.branchId ?? null]));
+  let unallocatedBranchId: string | null = null;
+  if (plan.some((row) => row.jobId === null)) {
+    const employee = await prisma.employee
+      .findUnique({ where: { id: opts.technicianId }, select: { branchId: true } })
+      .catch(() => null);
+    unallocatedBranchId =
+      employee?.branchId ?? (await getMainBranchId().catch(() => null));
+  }
+  const branchForJob = (jobId: string | null): string | null =>
+    jobId === null ? unallocatedBranchId : jobBranchById.get(jobId) ?? null;
   if (plan.length === 0) {
     if (existing.length > 0) {
       await prisma.jobExpenseClaim.deleteMany({
@@ -270,7 +286,8 @@ async function reconcileAutoClaims(opts: {
       Math.abs(claim.amount - target) > 1e-9 ||
       claim.category !== opts.category ||
       claim.note !== opts.note ||
-      claim.expenseDate !== opts.dateStr
+      claim.expenseDate !== opts.dateStr ||
+      (claim.branchId ?? null) !== branchForJob(claim.jobId)
     ) {
       ops.push(
         prisma.jobExpenseClaim.update({
@@ -280,6 +297,7 @@ async function reconcileAutoClaims(opts: {
             category: opts.category,
             note: opts.note,
             expenseDate: opts.dateStr,
+            branchId: branchForJob(claim.jobId),
           },
         })
       );
@@ -292,6 +310,7 @@ async function reconcileAutoClaims(opts: {
       prisma.jobExpenseClaim.create({
         data: {
           jobId,
+          branchId: branchForJob(jobId),
           technicianId: opts.technicianId,
           amount,
           category: opts.category,
@@ -397,6 +416,7 @@ async function reconcileCommissionClaim(opts: {
   technicianId: string;
   amount: number;
   note: string;
+  branchId?: string | null;
 }): Promise<{ created: number; updated: number; removed: number; locked: boolean }> {
   const sourceKey = `commission:${opts.jobId}`;
   const existing = await prisma.jobExpenseClaim.findMany({ where: { sourceKey } });
@@ -418,6 +438,7 @@ async function reconcileCommissionClaim(opts: {
     await prisma.jobExpenseClaim.create({
       data: {
         jobId: opts.jobId,
+        branchId: opts.branchId ?? null,
         technicianId: opts.technicianId,
         amount,
         category: COMMISSION_CATEGORY,
@@ -435,7 +456,8 @@ async function reconcileCommissionClaim(opts: {
     Math.abs(current.amount - amount) > 1e-9 ||
     current.category !== COMMISSION_CATEGORY ||
     current.note !== opts.note ||
-    current.technicianId !== opts.technicianId
+    current.technicianId !== opts.technicianId ||
+    (current.branchId ?? null) !== (opts.branchId ?? null)
   ) {
     await prisma.jobExpenseClaim.update({
       where: { id: current.id },
@@ -444,6 +466,7 @@ async function reconcileCommissionClaim(opts: {
         category: COMMISSION_CATEGORY,
         note: opts.note,
         technicianId: opts.technicianId,
+        branchId: opts.branchId ?? null,
       },
     });
     updated = 1;
@@ -825,6 +848,7 @@ export const AutoExpenseService = {
           technicianId: technicianId || "",
           amount: 0,
           note: "",
+          branchId: job.branchId ?? null,
         });
         return;
       }
@@ -835,6 +859,7 @@ export const AutoExpenseService = {
         technicianId,
         amount: result.total,
         note: result.total > 0 ? commissionClaimNote(result) : "",
+        branchId: job.branchId ?? null,
       });
     } catch (err) {
       console.error("AutoExpense commission sync failed:", err);

@@ -18,8 +18,8 @@ async function runSuggestionAgentTests() {
     await prisma.accountMappingAudit.deleteMany();
 
     // Reset mappings pointing to temporary test accounts back to baseline standard accounts
-    const acc6100 = await prisma.account.findUnique({ where: { code: "6100" } });
-    const acc5000 = await prisma.account.findUnique({ where: { code: "5000" } });
+    const acc6100 = await prisma.account.findFirst({ where: { code: "6100", branchId: null } });
+    const acc5000 = await prisma.account.findFirst({ where: { code: "5000", branchId: null } });
     if (acc6100) {
       await prisma.accountMapping.updateMany({
         where: { transactionType: { in: ["expense_reimbursement_expense", "tech_expense_settlement_expense"] } },
@@ -141,8 +141,8 @@ async function runSuggestionAgentTests() {
     // TEST 2: Deferred Auto-Provisioning (Point 4: Account MUST NOT exist before admin review)
     // -------------------------------------------------------------
     console.log("\nTest 2: Verifying proposed accounts DO NOT exist in database before admin review...");
-    const fuelPreCheck = await prisma.account.findUnique({ where: { code: "6110" } });
-    const transitPreCheck = await prisma.account.findUnique({ where: { code: "6120" } });
+    const fuelPreCheck = await prisma.account.findFirst({ where: { code: "6110", branchId: null } });
+    const transitPreCheck = await prisma.account.findFirst({ where: { code: "6120", branchId: null } });
     const pendingAudits = await prisma.accountMappingAudit.findMany({ where: { status: "pending" } });
 
     if (fuelPreCheck === null && transitPreCheck === null && pendingAudits.length > 0) {
@@ -190,8 +190,8 @@ async function runSuggestionAgentTests() {
       );
 
       // Verify Account 6110 now exists in database with level 4
-      const fuelPostCheck = await prisma.account.findUnique({
-        where: { code: "6110" },
+      const fuelPostCheck = await prisma.account.findFirst({
+        where: { code: "6110", branchId: null },
         include: { parent: true },
       });
 
@@ -235,7 +235,7 @@ async function runSuggestionAgentTests() {
         "Test Auditor"
       );
 
-      const transitPostCheck = await prisma.account.findUnique({ where: { code: "6120" } });
+      const transitPostCheck = await prisma.account.findFirst({ where: { code: "6120", branchId: null } });
       const auditCheck = await prisma.accountMappingAudit.findUnique({
         where: { id: transitSuggestion.id },
       });

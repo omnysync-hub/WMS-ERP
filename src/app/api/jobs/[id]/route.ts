@@ -15,6 +15,14 @@ import {
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { contentLengthTooLarge, MAX_JOB_JSON_BYTES, readJsonBodyLimited } from "@/lib/requestBody";
 import { jobLineError } from "@/lib/jobInputValidation";
+import {
+  applyBranchWhere,
+  assertClaimBranchAccess,
+  assertJobBranchAccess,
+  branchErrorResponse,
+  branchScopeOrError,
+  technicianBranchMismatch,
+} from "../_branch";
 
 export async function GET(
   req: NextRequest,
@@ -26,6 +34,11 @@ export async function GET(
     if (gate.error) return gate.error;
     const resolved = await resolveJobsActor(req);
     if (resolved.error) return resolved.error;
+    // Multi-branch: the job must belong to a branch the caller can access.
+    const branch = await branchScopeOrError(req, gate.actor);
+    if (branch.error) return branch.error;
+    const branchAccess = await assertJobBranchAccess(branch.scope, params.id);
+    if (branchAccess.error) return branchAccess.error;
     // Technicians may only open jobs they are (or were) assigned to.
     if ((gate.actor.role || "").toLowerCase() === "technician") {
       const owned = await prisma.job.findFirst({
@@ -110,14 +123,19 @@ export async function GET(
       }),
       showHistory
         ? prisma.job.findMany({
-            where: {
-              customerId: job.customerId,
-              id: { not: params.id },
-            },
+            where: (() => {
+              const historyWhere: any = {
+                customerId: job.customerId,
+                id: { not: params.id },
+              };
+              applyBranchWhere(historyWhere, branch.scope);
+              return historyWhere;
+            })(),
             orderBy: { createdAt: "desc" },
             take: 8,
             select: {
               id: true,
+              branchId: true,
               jobNumber: true,
               status: true,
               jobType: true,
@@ -231,6 +249,8 @@ export async function GET(
       feedbackGate,
     });
   } catch (err: any) {
+    const branchError = branchErrorResponse(err);
+    if (branchError) return branchError;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
@@ -361,6 +381,12 @@ async function patchJob(
     );
     if (gate.error) return gate.error;
 
+    // Multi-branch: no action may touch a job outside the caller's branch.
+    const branch = await branchScopeOrError(req, gate.actor);
+    if (branch.error) return branch.error;
+    const branchAccess = await assertJobBranchAccess(branch.scope, params.id);
+    if (branchAccess.error) return branchAccess.error;
+
     // History label: explicit body actor (legacy UI/mobile send a display name) or resolved actor
     const actor: string = body.actor || gate.actor.name || "User";
 
@@ -389,6 +415,35 @@ async function patchJob(
           );
         }
       }
+    }
+
+    // Multi-branch: technicians being assigned/reassigned must belong to
+    // the job's branch (primary and assistants alike).
+    if (action === "assign") {
+      const mismatch = await technicianBranchMismatch(branchAccess.branchId, [
+        payload.technicianId,
+      ]);
+      if (mismatch) return mismatch;
+    } else if (action === "assign_technicians" || action === "assign_multiple") {
+      const ids = payload.technicianIds || payload.technicians || [];
+      const mismatch = await technicianBranchMismatch(branchAccess.branchId, [
+        ...(Array.isArray(ids) ? ids : []),
+        payload.primaryTechnicianId || payload.primaryId,
+      ]);
+      if (mismatch) return mismatch;
+    } else if (action === "reassign") {
+      const assistants = payload.assistantTechnicianIds || payload.assistantIds;
+      const mismatch = await technicianBranchMismatch(branchAccess.branchId, [
+        payload.technicianId || payload.newTechnicianId,
+        ...(Array.isArray(assistants) ? assistants : []),
+      ]);
+      if (mismatch) return mismatch;
+    } else if (
+      (action === "clear_expense" || action === "clear_job_expenses") &&
+      payload.claimId
+    ) {
+      const claimAccess = await assertClaimBranchAccess(branch.scope, payload.claimId);
+      if (claimAccess.error) return claimAccess.error;
     }
 
     let result;
@@ -1030,6 +1085,8 @@ async function patchJob(
 
     return NextResponse.json(result);
   } catch (err: any) {
+    const branchError = branchErrorResponse(err);
+    if (branchError) return branchError;
     return apiErrorResponse(err, "PATCH /api/jobs/[id]");
   }
 }

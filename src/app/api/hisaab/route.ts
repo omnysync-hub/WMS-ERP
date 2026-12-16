@@ -1,5 +1,15 @@
 export const dynamic = "force-dynamic";
-import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
+import {
+  loadExpenseCategoryAccounts,
+  branchVariantOfAccount,
+} from "@/lib/expenseCategoryAccount";
+import {
+  resolveBranchScope,
+  branchWhere,
+  assertCanAccessBranch,
+  getMainBranchId,
+  BranchAccessError,
+} from "@/lib/branch/branchContext";
 import { NextRequest, NextResponse } from "next/server";
 import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
@@ -10,6 +20,18 @@ import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { isJobCompleted } from "@/lib/jobStatus";
 import { withClientIdempotency } from "@/lib/idempotency";
 
+// Multi-branch: a BranchAccessError from the branch-context helpers is a
+// 403 (actor locked to another branch), never a 500.
+function branchAccessResponse(err: any): NextResponse | null {
+  if (err instanceof BranchAccessError || err?.name === "BranchAccessError") {
+    return NextResponse.json(
+      { error: err.message || "You do not have access to this branch.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
+  return null;
+}
+
 export async function GET(req: NextRequest) {
   try {
     const gate = await requireJobsPermission(req, [
@@ -19,17 +41,25 @@ export async function GET(req: NextRequest) {
       "accounts.view_coa",
     ]);
     if (gate.error) return gate.error;
+    const scope = await resolveBranchScope(req, gate.actor);
 
-    // Jobs awaiting hisaab settlement: Paused or CompletedPendingVerification
+    // Jobs awaiting hisaab settlement: Paused or CompletedPendingVerification.
+    // Branch-scoped: a branch user only sees their branch's jobs (Main also
+    // matches legacy NULL-branch rows via branchWhere); super admin in
+    // "all" mode sees every branch.
     const pendingJobs = await prisma.job.findMany({
       where: {
         status: { in: ["CompletedPendingVerification", "AwaitingFeedback"] },
+        ...branchWhere(scope),
       },
       include: {
         customer: true,
         assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } },
         items: true,
         expenseClaims: {
+          // No nested branch filter: the job query above is branch-scoped,
+          // and an unstamped legacy claim/settlement on a scoped job must
+          // stay visible to that branch's accountant.
           where: { status: { in: ["pending", "partially_paid"] } },
         },
         stockReturns: {
@@ -56,7 +86,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(withStockClearance);
   } catch (err: any) {
-    return apiErrorResponse(err, "GET /api/hisaab");
+    return branchAccessResponse(err) || apiErrorResponse(err, "GET /api/hisaab");
   }
 }
 
@@ -75,6 +105,7 @@ async function postHisaab(req: NextRequest) {
   const gate = await requireJobsPermission(req, "jobs.collect_payment");
   if (gate.error) return gate.error;
   try {
+    const scope = await resolveBranchScope(req, gate.actor);
     const body = await req.json();
     const {
       jobId,
@@ -107,11 +138,17 @@ async function postHisaab(req: NextRequest) {
     // FOC and office-collected jobs: technician owes nothing — expected 0, no field collection allowed.
     const jobBilling = await prisma.job.findUnique({
       where: { id: jobId },
-      select: { isFoc: true, paymentCollectionMode: true, jobNumber: true, customerId: true, status: true, finalizedAt: true, verifiedAt: true },
+      select: { isFoc: true, paymentCollectionMode: true, jobNumber: true, customerId: true, status: true, finalizedAt: true, verifiedAt: true, branchId: true },
     });
     if (!jobBilling) {
       return NextResponse.json({ error: "Job not found" }, { status: 404 });
     }
+    // Multi-branch: the settlement, its claims and every account it posts
+    // to belong to the JOB's branch (legacy NULL = Main). A branch-locked
+    // actor settling another branch's job is refused before any mutation
+    // (access is checked against the actor's allowed branches).
+    const jobBranchId: string | null = jobBilling.branchId ?? (await getMainBranchId());
+    assertCanAccessBranch(scope, jobBranchId);
     if (!isJobCompleted(jobBilling)) {
       return NextResponse.json(
         { error: `Job ${jobBilling.jobNumber} must be completed before expenses or collections can be settled.` },
@@ -122,6 +159,25 @@ async function postHisaab(req: NextRequest) {
     // #4a) cannot be paid OR accrued at hisaab until a manager approves
     // them — checked before anything is created or posted.
     const requestedClaimIds = [...(paidExpenseClaimIds || []), ...(pendingExpenseClaimIds || [])];
+    // A claim stamped to a different branch than its job must never be
+    // paid/accrued from this job's branch cash — surface the data mismatch
+    // instead of silently dropping or cross-paying it. (Legacy NULL-branch
+    // claims on the job are Main-era rows and settle with the job.)
+    if (requestedClaimIds.length > 0) {
+      const mismatched = await prisma.jobExpenseClaim.findMany({
+        where: { id: { in: requestedClaimIds }, jobId, branchId: { not: null } },
+        select: { id: true, branchId: true },
+      });
+      if (mismatched.some((c) => c.branchId !== jobBranchId)) {
+        return NextResponse.json(
+          {
+            error: "One or more selected expense claims belong to a different branch than this job and cannot be settled here.",
+            code: "BRANCH_MISMATCH",
+          },
+          { status: 400 }
+        );
+      }
+    }
     if (requestedClaimIds.length > 0) {
       const unapprovedLate = await prisma.jobExpenseClaim.findMany({
         where: { id: { in: requestedClaimIds }, lateAdjustment: true, approvedAt: null, status: { in: ["pending", "partially_paid"] } },
@@ -200,6 +256,7 @@ async function postHisaab(req: NextRequest) {
         if (Number(adhoc.amount) > 0) {
           const claim = await prisma.jobExpenseClaim.create({
             data: {
+              branchId: jobBranchId,
               jobId,
               technicianId,
               amount: Number(adhoc.amount),
@@ -268,11 +325,29 @@ async function postHisaab(req: NextRequest) {
             stage = "accounts";
             // Default: paid out of the technician's field collection (Cr 11105). If he collected nothing,
             // the office pays him from petty cash (expense_reimbursement_disbursing) instead.
-            plannedDisbursingAccount = disbursingAccountCode
+            // Multi-branch: whichever code is chosen, the money leaves the
+            // JOB branch's own cash/bank row of that code — never another
+            // branch's (identical codes exist per branch). A branch with no
+            // such cash account is refused here, before anything posts.
+            const mappedDisbursing = disbursingAccountCode
               ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode)
               : await AccountMappingService.resolveAccount({
                   transactionType: collected > 0 ? "tech_expense_settlement_vault" : "expense_reimbursement_disbursing",
                 });
+            plannedDisbursingAccount = await branchVariantOfAccount(
+              prisma,
+              jobBranchId,
+              mappedDisbursing,
+              { strict: true }
+            );
+            if (!plannedDisbursingAccount) {
+              throw Object.assign(
+                new Error(
+                  `This branch has no cash/bank account ${mappedDisbursing.code} (${mappedDisbursing.name}) to pay expenses from. Set up the branch cash account first.`
+                ),
+                { code: "BRANCH_CASH_ACCOUNT_MISSING" }
+              );
+            }
             stage = "funds";
             await AccountsPostingService.assertSufficientFunds(plannedDisbursingAccount, plannedTotalPayout);
           }
@@ -282,7 +357,11 @@ async function postHisaab(req: NextRequest) {
           if (createdAdhocClaimIds.length > 0) {
             await prisma.jobExpenseClaim.deleteMany({ where: { id: { in: createdAdhocClaimIds } } });
           }
-          if (planErr?.code === "INSUFFICIENT_FUNDS" || stage === "plan") {
+          if (
+            planErr?.code === "INSUFFICIENT_FUNDS" ||
+            planErr?.code === "BRANCH_CASH_ACCOUNT_MISSING" ||
+            stage === "plan"
+          ) {
             return NextResponse.json(
               { error: planErr.message, ...(planErr?.code ? { code: planErr.code } : {}) },
               { status: 400 }
@@ -298,9 +377,22 @@ async function postHisaab(req: NextRequest) {
     // CONFIRMED/CONSUMED here (updated in place, status -> posted) instead of creating a
     // second settlement, and GL is synced to the confirmed amount exactly once (delta-only).
     // Field collection -> 11105 Cash with Technician (surrendered to the vault after expenses, step 4b).
-    const cashAccount = collected > 0
+    const mappedCashAccount = collected > 0
       ? await AccountMappingService.resolveAccount({ transactionType: "settlement_collection_vault" })
       : null;
+    // Field collection lands in the job branch's Cash-with-Technician row.
+    const cashAccount = mappedCashAccount
+      ? await branchVariantOfAccount(prisma, jobBranchId, mappedCashAccount, { strict: true })
+      : null;
+    if (mappedCashAccount && !cashAccount) {
+      return NextResponse.json(
+        {
+          error: `This branch has no cash account ${mappedCashAccount.code} (${mappedCashAccount.name}) to receive the field collection. Set up the branch cash account first.`,
+          code: "BRANCH_CASH_ACCOUNT_MISSING",
+        },
+        { status: 400 }
+      );
+    }
     const meansLabel = paymentMeans ? `via ${String(paymentMeans).toUpperCase()}` : "in cash";
 
     const settlement = await prisma.$transaction(async (tx) => {
@@ -317,6 +409,7 @@ async function postHisaab(req: NextRequest) {
         saved = await tx.hisaabSettlement.update({
           where: { id: primary.id },
           data: {
+            branchId: jobBranchId,
             amountExpected: expected,
             amountCollected: collected,
             isFull,
@@ -355,6 +448,7 @@ async function postHisaab(req: NextRequest) {
           saved = await tx.hisaabSettlement.update({
             where: { id: existingPosted.id },
             data: {
+              branchId: jobBranchId,
               amountExpected: expected,
               amountCollected: collected,
               isFull,
@@ -373,6 +467,7 @@ async function postHisaab(req: NextRequest) {
         } else {
           saved = await tx.hisaabSettlement.create({
             data: {
+              branchId: jobBranchId,
               jobId,
               technicianId,
               amountExpected: expected,
@@ -389,7 +484,7 @@ async function postHisaab(req: NextRequest) {
 
       if (cashAccount) {
         // Invoiced job -> Cr AR; not invoiced yet -> Cr 21105 Customer Advances.
-        const creditSide = await JobsService.collectionCreditAccount(tx, jobId);
+        const creditSide = await JobsService.collectionCreditAccount(tx, jobId, jobBranchId);
         const gl = await JobsService.syncSettlementCollectionGL(tx, {
           settlementId: saved.id,
           targetAmount: collected,
@@ -441,14 +536,18 @@ async function postHisaab(req: NextRequest) {
     // technician ledger entry commit together (all or nothing).
     if (payoutPlan && plannedTotalPayout > 0 && plannedDisbursingAccount) {
       const disbursingAccount = plannedDisbursingAccount;
-      const expenseCostingAccount = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_expense" });
+      const mappedExpenseCosting = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_expense" });
+      const expenseCostingAccount =
+        (await branchVariantOfAccount(prisma, jobBranchId, mappedExpenseCosting)) || mappedExpenseCosting;
 
       await prisma.$transaction(async (tx) => {
         // Each claim is posted to the account of ITS expense category (fuel, meals, ...).
-        const categoryAccountFor = await loadExpenseCategoryAccounts(tx);
+        const categoryAccountFor = await loadExpenseCategoryAccounts(tx, jobBranchId);
         const paidByAccount = new Map<string, number>();
         // Claims already expensed when carried forward (accruedAt) clear the 2100 payable instead.
-        const accruedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
+        const mappedAccruedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
+        const accruedPayable =
+          (await branchVariantOfAccount(tx, jobBranchId, mappedAccruedPayable)) || mappedAccruedPayable;
         const addPaid = (claimRow: { category: string | null; accruedAt?: Date | null }, amt: number) => {
           const acc = claimRow.accruedAt ? accruedPayable : categoryAccountFor(claimRow.category) || expenseCostingAccount;
           paidByAccount.set(acc.id, Math.round(((paidByAccount.get(acc.id) || 0) + amt) * 100) / 100);
@@ -462,6 +561,7 @@ async function postHisaab(req: NextRequest) {
             id: { in: allClaimsToPay },
             status: { in: ["pending", "partially_paid"] },
             jobId,
+            ...branchWhere(scope),
             ...(technicianId ? { technicianId } : {}),
           },
           orderBy: { createdAt: "asc" },
@@ -568,9 +668,11 @@ async function postHisaab(req: NextRequest) {
             data: { accruedAt: new Date() },
           });
           if (marked.count !== 1) return;
-          const categoryAccountFor = await loadExpenseCategoryAccounts(tx);
-          const fallback = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_expense", prismaClient: tx });
-          const payable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
+          const categoryAccountFor = await loadExpenseCategoryAccounts(tx, jobBranchId);
+          const mappedFallback = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_expense", prismaClient: tx });
+          const fallback = (await branchVariantOfAccount(tx, jobBranchId, mappedFallback)) || mappedFallback;
+          const mappedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
+          const payable = (await branchVariantOfAccount(tx, jobBranchId, mappedPayable)) || mappedPayable;
           const expenseAcc = categoryAccountFor(fresh.category) || fallback;
           if (accrueAmount > 0) {
             await AccountsPostingService.post({
@@ -609,6 +711,7 @@ async function postHisaab(req: NextRequest) {
             postedBy: settledBy,
             technicianId,
             memo: `Daily Hisaab: technician cash surrendered to vault for Job ${jobBilling.jobNumber}`,
+            branchId: jobBranchId,
           }),
         { maxWait: 10000, timeout: 30000 }
       );
@@ -627,6 +730,6 @@ async function postHisaab(req: NextRequest) {
       job: finalizedJob,
     });
   } catch (err: any) {
-    return apiErrorResponse(err, "POST /api/hisaab");
+    return branchAccessResponse(err) || apiErrorResponse(err, "POST /api/hisaab");
   }
 }

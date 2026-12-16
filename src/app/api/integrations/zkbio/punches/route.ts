@@ -3,7 +3,17 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
-import { checkSyncToken, mapPunchType } from "@/lib/integrations/zkbio";
+import {
+  branchIdForTerminal,
+  checkSyncToken,
+  mapPunchType,
+  type TerminalBranchRow,
+} from "@/lib/integrations/zkbio";
+import {
+  branchAccessResponse,
+  scopeForActor,
+  withBranch,
+} from "@/lib/payrollBranchScope";
 
 /**
  * /api/integrations/zkbio/punches
@@ -55,6 +65,8 @@ function normalizePunch(raw: any) {
       rawState !== null && rawState !== undefined ? String(rawState) : null,
     punchStateText: stateText,
     verifyType: str(raw?.verifyType ?? raw?.verify_type_display ?? raw?.verify_type),
+    // Optional per-machine branch sent by the poller (id or code).
+    branchRef: str(raw?.branchId ?? raw?.branchCode ?? raw?.branch),
     terminalSn: str(raw?.terminalSn ?? raw?.terminal_sn),
     terminalAlias: str(raw?.terminalAlias ?? raw?.terminal_alias),
   };
@@ -115,9 +127,42 @@ export async function POST(req: NextRequest) {
     const empCodes = [...new Set(valid.map((r) => r.empCode))];
     const maps = await prisma.zkbioEmployeeMap.findMany({
       where: { empCode: { in: empCodes } },
-      select: { empCode: true, employeeId: true },
+      select: {
+        empCode: true,
+        employeeId: true,
+        employee: { select: { branchId: true } },
+      },
     });
     const employeeByCode = new Map(maps.map((m) => [m.empCode, m.employeeId]));
+    const employeeBranchByCode = new Map(
+      maps.map((m) => [m.empCode, m.employee?.branchId ?? null])
+    );
+
+    // Machine-per-branch stamps (see lib/integrations/zkbio.ts for the
+    // resolution order). Fail-safe: pre-migration / no Branch table
+    // leaves stamps null = Main legacy, ingest never breaks.
+    let branches: TerminalBranchRow[] = [];
+    try {
+      branches = await (prisma as any).branch.findMany({
+        select: { id: true, code: true, isMain: true, settings: true },
+      });
+    } catch {
+      branches = [];
+    }
+    const mainBranchId = branches.find((b) => b.isMain)?.id ?? null;
+    const resolveBranchId = (r: (typeof valid)[number]): string | null => {
+      if (r.branchRef) {
+        const hit = branches.find(
+          (b) => b.id === r.branchRef || b.code === r.branchRef!.toUpperCase()
+        );
+        if (hit) return hit.id;
+      }
+      return (
+        employeeBranchByCode.get(r.empCode) ??
+        branchIdForTerminal(branches, r.terminalSn, r.terminalAlias) ??
+        mainBranchId
+      );
+    };
 
     // Which transaction ids are already stored (for exact reporting;
     // the insert itself also skips duplicates).
@@ -127,9 +172,10 @@ export async function POST(req: NextRequest) {
     });
     const existingIds = new Set(existing.map((e) => e.zkbioTxnId));
 
-    const rows = valid.map((r) => ({
+    const rows = valid.map(({ branchRef, ...r }) => ({
       ...r,
       employeeId: employeeByCode.get(r.empCode) ?? null,
+      branchId: resolveBranchId({ ...r, branchRef }),
     }));
 
     const result = await prisma.devicePunch.createMany({
@@ -173,6 +219,8 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    const scoped = await scopeForActor(req, caller as never);
+    if (scoped.error) return scoped.error;
     const q = req.nextUrl.searchParams;
     const where: any = {};
     const from = q.get("from");
@@ -188,11 +236,12 @@ export async function GET(req: NextRequest) {
       where.employeeId = null;
     }
     const limit = Math.min(Math.max(parseInt(q.get("limit") || "200", 10) || 200, 1), 1000);
+    const scopedWhere = withBranch(where, scoped.scope);
 
     const [total, punches] = await Promise.all([
-      prisma.devicePunch.count({ where }),
+      prisma.devicePunch.count({ where: scopedWhere }),
       prisma.devicePunch.findMany({
-        where,
+        where: scopedWhere,
         orderBy: { punchTime: "desc" },
         take: limit,
         include: { employee: { select: { id: true, name: true } } },

@@ -76,7 +76,7 @@ async function testAccountMappings() {
   // TEST 5: Category-scoped mapping overrides general mapping when provided
   try {
     // Temporarily create a scoped mapping for repair jobs to test scoping
-    const revAcc = await prisma.account.findUnique({ where: { code: "4000" } });
+    const revAcc = await prisma.account.findFirst({ where: { code: "4000", branchId: null } });
     if (revAcc) {
       await prisma.accountMapping.create({
         data: {

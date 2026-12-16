@@ -5,6 +5,11 @@ import { prisma } from "@/lib/prisma";
 import { actorHasPermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import { workshopParticipantGate } from "@/lib/auth/workshopGate";
 import { InventoryService } from "@/lib/services/InventoryService";
+import {
+  branchErrorResponse,
+  branchScopeOrError,
+  branchWhere,
+} from "@/app/api/dashboards/_branchScope";
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -25,11 +30,17 @@ export async function GET(req: NextRequest) {
     // Purchase costs stay masked unless the actor holds inventory.view_costs
     // (same masking policy as the rest of the ERP: storekeeper, technicians).
     const canViewCosts = actorHasPermission(resolved.actor, "inventory.view_costs");
+    const { scope, error: branchError } = await branchScopeOrError(req, resolved.actor);
+    if (branchError) return branchError;
+    // Staff pick-list is branch-scoped; products + customers are SHARED
+    // company-wide (chosen default), so they carry no branch filter.
+    const bw = branchWhere(scope);
 
     const [staff, products, customers] = await Promise.all([
       prisma.employee.findMany({
         where: {
           status: { equals: "Active", mode: "insensitive" },
+          ...bw,
         },
         select: {
           id: true,
@@ -90,6 +101,8 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("GET /api/workshops/options error:", err);
     return NextResponse.json({ error: err.message || "Failed to load options" }, { status: 500 });
   }

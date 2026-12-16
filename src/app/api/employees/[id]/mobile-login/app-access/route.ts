@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "@/lib/services/AuditService";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { callerEmployeeBranchError } from "@/app/api/hrm/_branchScope";
 import {
   normalizeAppId,
   APP_ACCESS_FIELDS,
@@ -62,6 +63,7 @@ export async function POST(
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
       select: {
+        branchId: true,
         id: true,
         name: true,
         active: true,
@@ -80,6 +82,8 @@ export async function POST(
         { status: 404 }
       );
     }
+    const branchError = await callerEmployeeBranchError(req, caller, employee.branchId, false);
+    if (branchError) return branchError;
 
     // 5. Apply the flag; ending the live session if it belongs to a now-disabled app
     const field = APP_ACCESS_FIELDS[app];

@@ -5,6 +5,27 @@ import { prisma } from "@/lib/prisma";
 import { WorkshopService } from "@/lib/services/WorkshopService";
 import { resolveJobsActor, workshopAuthGate, workshopRoleGate } from "@/lib/auth/erpActor";
 import { workshopActionGate, workshopParticipantGate } from "@/lib/auth/workshopGate";
+import {
+  auditStampedBranchId,
+  branchAccessError,
+  branchErrorResponse,
+  branchFragment,
+  branchScopeOrError,
+  filterByAuditStampedBranch,
+  safeStampBranchId,
+  stampRowBranchViaAudit,
+} from "@/app/api/dashboards/_branchScope";
+
+/**
+ * WorkshopTool / WorkshopToolCount have no branchId column in the schema
+ * slice, so tool ownership is recorded as a branch-scoped audit stamp at
+ * creation (legacy unstamped = Main Branch) and enforced from it here.
+ * Tool issues additionally scope through their job card when linked.
+ */
+async function toolBranchDenied(scope: any, toolId: string) {
+  const stamped = await auditStampedBranchId("WorkshopTool", toolId);
+  return branchAccessError(scope, stamped === undefined ? null : stamped);
+}
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -25,20 +46,33 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const workshopType = searchParams.get("workshopType") || "all";
     const view = searchParams.get("view");
+    const { scope, error: branchError } = await branchScopeOrError(req, resolved.actor);
+    if (branchError) return branchError;
 
     if (view === "audits") {
-      const audits = await prisma.workshopToolCount.findMany({
+      const allAudits = await prisma.workshopToolCount.findMany({
         where: workshopType !== "all" ? { workshopType } : undefined,
         orderBy: { createdAt: "desc" },
       });
+      const audits = await filterByAuditStampedBranch(
+        scope,
+        "WorkshopToolCount",
+        allAudits
+      );
       return NextResponse.json({ success: true, data: audits });
     }
 
     if (view === "issues") {
-      const issues = await prisma.workshopToolIssue.findMany({
+      const bw = branchFragment(scope);
+      const allIssues = await prisma.workshopToolIssue.findMany({
         where: {
           status: "issued",
           tool: workshopType !== "all" ? { workshopType: { in: [workshopType, "general"] } } : undefined,
+          // Issues linked to a job card scope through it; unlinked
+          // issues are filtered by their tool's audit stamp below.
+          ...(Object.keys(bw).length
+            ? { OR: [{ jobCard: bw }, { jobCardId: null }] }
+            : {}),
         },
         include: {
           tool: true,
@@ -46,12 +80,27 @@ export async function GET(req: NextRequest) {
         },
         orderBy: { issuedAt: "desc" },
       });
+      let issues = allIssues;
+      if (scope.mode === "one") {
+        const stampedTools = await filterByAuditStampedBranch(
+          scope,
+          "WorkshopTool",
+          [...new Map(allIssues.map((i: any) => [i.toolId, { id: i.toolId }])).values()]
+        );
+        const allowedToolIds = new Set(stampedTools.map((t) => t.id));
+        issues = allIssues.filter(
+          (i: any) => i.jobCardId || allowedToolIds.has(i.toolId)
+        );
+      }
       return NextResponse.json({ success: true, data: issues });
     }
 
-    const tools = await WorkshopService.listTools(workshopType);
+    const allTools = await WorkshopService.listTools(workshopType);
+    const tools = await filterByAuditStampedBranch(scope, "WorkshopTool", allTools);
     return NextResponse.json({ success: true, count: tools.length, data: tools });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("GET /api/workshops/tools error:", err);
     return NextResponse.json({ error: err.message || "Failed to fetch tools" }, { status: 500 });
   }
@@ -68,9 +117,40 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { action } = body;
 
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+    // Existing tool / issue / job card must belong to an accessible branch.
+    if (body?.toolId) {
+      const denied = await toolBranchDenied(scope, String(body.toolId));
+      if (denied) return denied;
+    }
+    if (body?.issueId) {
+      const issue = await prisma.workshopToolIssue.findUnique({
+        where: { id: String(body.issueId) },
+        select: { toolId: true, jobCard: { select: { branchId: true } } },
+      });
+      if (issue?.jobCard) {
+        const denied = branchAccessError(scope, issue.jobCard.branchId);
+        if (denied) return denied;
+      } else if (issue?.toolId) {
+        const denied = await toolBranchDenied(scope, issue.toolId);
+        if (denied) return denied;
+      }
+    }
+    if (body?.jobCardId) {
+      const job = await prisma.workshopJobCard.findUnique({
+        where: { id: String(body.jobCardId) },
+        select: { branchId: true },
+      });
+      if (job) {
+        const denied = branchAccessError(scope, job.branchId);
+        if (denied) return denied;
+      }
+    }
+
     switch (action) {
       case "create": {
-        const gate = workshopRoleGate(actor, ["admin", "manager", "storekeeper"]);
+        const gate = workshopRoleGate(actor, ["admin", "manager", "branch_admin", "storekeeper"]);
         if (gate) return gate;
         const { toolCode, name, category, workshopType, totalQuantity, location } = body;
         if (!toolCode || !name || !category) {
@@ -79,7 +159,8 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-        const tool = await WorkshopService.createTool({
+        const branchId = safeStampBranchId(scope, body.branchId);
+        const tool: any = await WorkshopService.createTool({
           toolCode,
           name,
           category,
@@ -87,6 +168,13 @@ export async function POST(req: NextRequest) {
           totalQuantity: Number(totalQuantity) || 1,
           location,
         });
+        await stampRowBranchViaAudit(
+          actor,
+          branchId,
+          "WorkshopTool",
+          tool.id,
+          `Tool ${tool.toolCode} added to branch register`
+        );
         return NextResponse.json({ success: true, message: "Tool added to register", data: tool });
       }
 
@@ -136,7 +224,7 @@ export async function POST(req: NextRequest) {
       }
 
       case "audit": {
-        const gate = workshopRoleGate(actor, ["admin", "manager", "storekeeper"]);
+        const gate = workshopRoleGate(actor, ["admin", "manager", "branch_admin", "storekeeper"]);
         if (gate) return gate;
         const { workshopType, auditMonth, totalToolsCounted, discrepancyCount, verifiedBy, notes } = body;
         if (!workshopType || !auditMonth) {
@@ -145,7 +233,8 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
-        const audit = await WorkshopService.recordToolAudit({
+        const branchId = safeStampBranchId(scope, body.branchId);
+        const audit: any = await WorkshopService.recordToolAudit({
           workshopType,
           auditMonth,
           countedBy: actorName,
@@ -154,6 +243,13 @@ export async function POST(req: NextRequest) {
           discrepancyCount: Number(discrepancyCount) || 0,
           notes,
         });
+        await stampRowBranchViaAudit(
+          actor,
+          branchId,
+          "WorkshopToolCount",
+          audit.id,
+          `Tool audit ${auditMonth} recorded for branch`
+        );
         return NextResponse.json({ success: true, message: "Tool audit recorded", data: audit });
       }
 
@@ -161,6 +257,8 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: `Invalid action '${action}'` }, { status: 400 });
     }
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("POST /api/workshops/tools error:", err);
     return NextResponse.json({ error: err.message || "Failed to process tool action" }, { status: 400 });
   }

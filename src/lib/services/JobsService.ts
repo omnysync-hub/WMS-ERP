@@ -602,6 +602,8 @@ export class JobsService {
       const created = await tx.job.create({
         data: {
           jobNumber,
+          // Successor stays in the original job's branch.
+          branchId: job.branchId ?? null,
           customerId: job.customerId,
           careOfPartyId: job.careOfPartyId,
           manualJobNumber: job.manualJobNumber,
@@ -2961,8 +2963,17 @@ export class JobsService {
    *  - Retains the remaining balance as a pending claim so it can be cleared afterwards
    *  - Or clears full claim if paying in full
    */
-  /** Resolve disbursing + expense accounts for technician expense payouts (read-only). */
-  private static async resolveExpensePayoutAccounts(disbursingAccountCode?: string) {
+  /**
+   * Resolve disbursing + expense accounts for technician expense payouts
+   * (read-only). Multi-branch: pass the job/claim branchId — the
+   * disbursing cash/bank row must be THAT branch's (strict: clearance
+   * never pays from another branch's cash), the expense costing account
+   * prefers the branch row with the legacy mapped fallback.
+   */
+  private static async resolveExpensePayoutAccounts(
+    disbursingAccountCode?: string,
+    branchId?: string | null
+  ) {
     // A caller-chosen disbursing account must be a real cash/bank account:
     // getCashBankAccountByCode enforces active + level-4 + cash/bank type.
     // Previously this used the lenient getAccountByCode (ANY active leaf —
@@ -2971,10 +2982,15 @@ export class JobsService {
     // invalid code the accountant typed was ignored and the money posted
     // out of a different account than the one selected, with no error shown.
     const disbursingAccount = disbursingAccountCode
-      ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode)
-      : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" });
+      ? await AccountsPostingService.getCashBankAccountByCode(disbursingAccountCode, prisma, branchId)
+      : await AccountMappingService.resolveAccount({
+          transactionType: "expense_reimbursement_disbursing",
+          branchId,
+          branchStrict: true,
+        });
     const expenseCostingAccount = await AccountMappingService.resolveAccount({
       transactionType: "expense_reimbursement_expense",
+      branchId,
     });
     return { disbursingAccount, expenseCostingAccount };
   }
@@ -3390,7 +3406,7 @@ export class JobsService {
     // GL as a job-linked claim. A job-linked claim keeps the full
     // job-exists + job-completed gate below.
     const job = jobId
-      ? await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } })
+      ? await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true, branchId: true } })
       : null;
     if (jobId && !job) throw new Error("Job not found");
     // Client rule 2026-12-12 (reversing the 2026-12-08 instruction that
@@ -3409,14 +3425,18 @@ export class JobsService {
     if (job) await this.assertJobStockReturnedForClearance(job);
     const jobLabel = job ? `Job ${job.jobNumber}` : "no job (daily auto expense)";
 
-    const { disbursingAccount, expenseCostingAccount } = await this.resolveExpensePayoutAccounts(disbursingAccountCode);
+    // Branch whose cash pays this claim: the job's branch, else the
+    // claim's own stamp (unallocated daily auto expense).
+    const claimPreview = await prisma.jobExpenseClaim.findUnique({ where: { id: claimId } });
+    if (!claimPreview) throw new Error("Expense claim not found");
+    const branchId = job?.branchId ?? claimPreview.branchId ?? null;
+    const { disbursingAccount, expenseCostingAccount } =
+      await this.resolveExpensePayoutAccounts(disbursingAccountCode, branchId);
     const paymentRefLabel = paymentNotes ? ` [Ref: ${paymentNotes}]` : "";
 
     // FUNDS CHECK FIRST + instalment planning (OBS-1, 2026-12-02): the
     // pay-now amount is computed against the claim's REMAINING balance and
     // the disbursing account's funds are validated before anything posts.
-    const claimPreview = await prisma.jobExpenseClaim.findUnique({ where: { id: claimId } });
-    if (!claimPreview) throw new Error("Expense claim not found");
     if (claimPreview.jobId !== jobId) throw new Error("Claim does not belong to this job");
     if (claimPreview.status === "paid") throw new Error("Expense claim is already cleared/paid");
     if (claimPreview.status === "voided") throw new Error("Expense claim was voided and cannot be cleared.");
@@ -3507,8 +3527,8 @@ export class JobsService {
 
         // A claim already expensed when carried forward at hisaab (accruedAt) settles the 2100 payable instead.
         const categoryAccount = claim.accruedAt
-          ? await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx })
-          : (await loadExpenseCategoryAccounts(tx))(claim.category) || expenseCostingAccount;
+          ? await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx, branchId })
+          : (await loadExpenseCategoryAccounts(tx, branchId))(claim.category) || expenseCostingAccount;
         if (claim.accruedAt) {
           await tx.technicianLedgerEntry.create({
             data: {
@@ -3592,7 +3612,7 @@ export class JobsService {
     paymentNotes?: string,
     claimPayments?: Record<string, number>
   ) {
-    const job = await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true } });
+    const job = await prisma.job.findUnique({ where: { id: jobId }, select: { id: true, jobNumber: true, status: true, finalizedAt: true, verifiedAt: true, branchId: true } });
     if (!job) throw new Error("Job not found");
     // Client rule 2026-12-12 — same stage gate as clearExpense above:
     // only completed/closed jobs come for clearance.
@@ -3600,7 +3620,8 @@ export class JobsService {
     // Client rule 2026-12-02: same leftover-stock gate as clearExpense.
     await this.assertJobStockReturnedForClearance(job);
 
-    const { disbursingAccount, expenseCostingAccount } = await this.resolveExpensePayoutAccounts(disbursingAccountCode);
+    const { disbursingAccount, expenseCostingAccount } =
+      await this.resolveExpensePayoutAccounts(disbursingAccountCode, job.branchId);
     const paymentRefLabel = paymentNotes ? ` [Ref: ${paymentNotes}]` : "";
 
     // Instalment planning (OBS-1, 2026-12-02): payable claims are the
@@ -3652,9 +3673,9 @@ export class JobsService {
         const plannedTotal = Math.round(plan.reduce((s, p) => s + p.amount, 0) * 100) / 100;
         if (plannedTotal <= 0) throw new Error("Disbursement amount must be greater than 0");
 
-        const categoryAccountFor = await loadExpenseCategoryAccounts(tx);
+        const categoryAccountFor = await loadExpenseCategoryAccounts(tx, job.branchId);
         const paidByAccount = new Map<string, number>();
-        const accruedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx });
+        const accruedPayable = await AccountMappingService.resolveAccount({ transactionType: "tech_expense_settlement_payable", prismaClient: tx, branchId: job.branchId });
         const accruedPaidByTech = new Map<string, number>();
         const claimById = new Map(pendingClaims.map((c) => [c.id, c]));
         const paymentRows: Array<{ id: string }> = [];
@@ -3840,7 +3861,7 @@ export class JobsService {
     // Early availability check on the LEDGER balance (source of truth,
     // FIX-ALL #1); the authoritative claim happens inside the transaction
     // via consumeStock → claimStockOut.
-    const ledgerAvailable = await InventoryService.ledgerBalance(prisma, productId);
+    const ledgerAvailable = await InventoryService.ledgerBalance(prisma, productId, job.branchId);
     if (ledgerAvailable < qty) {
       throw new Error(
         `Insufficient stock for '${product.name}'. Available in warehouse: ${ledgerAvailable}, Requested: ${qty}`
@@ -3978,7 +3999,7 @@ export class JobsService {
         "job_consumption",
         targetReq?.id || requestId || jobId,
         `Issued to Job ${job.jobNumber} by ${storekeeperName}`,
-        tx
+        { tx, branchId: job.branchId }
       );
 
       // 3. Attach the issue to the job's line items — WITHOUT duplicating a
@@ -4398,6 +4419,7 @@ export class JobsService {
       const record = await tx.stockReturn.create({
         data: {
           jobId,
+          branchId: job.branchId ?? null,
           technicianId: technicianId || job.assignedTechnicianId || "unknown",
           item,
           productId: product.id,
@@ -4408,6 +4430,7 @@ export class JobsService {
       const ack = await InventoryService.acknowledgeStockReturn(record.id, storekeeperName, {
         productId: product.id,
         tx,
+        branchId: job.branchId,
       });
 
       await tx.jobStatusHistory.create({
@@ -4617,10 +4640,12 @@ export class JobsService {
         // real cash/bank account — getCashBankAccountByCode enforces that (a
         // caller-chosen code previously only had to be any active leaf).
         const receivingAccount = cashCollection.accountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(cashCollection.accountCode, tx)
+          ? await AccountsPostingService.getCashBankAccountByCode(cashCollection.accountCode, tx, job.branchId)
           : await AccountMappingService.resolveAccount({
               transactionType: "settlement_collection_vault",
               prismaClient: tx,
+              branchId: job.branchId,
+              branchStrict: true,
             });
         receivedIntoAccountCode = receivingAccount.code;
 
@@ -4644,9 +4669,15 @@ export class JobsService {
         let creditAccount;
         let creditParty: { partyType: string; partyId: string } | Record<string, never> = {};
         if (recoveryAccountCode) {
-          creditAccount = await tx.account.findFirst({
+          // Settings code resolved inside the job's branch (codes repeat
+          // per branch); legacy null-branch row only matches for Main.
+          const branchRows = await tx.account.findMany({
             where: { code: recoveryAccountCode, isActive: true },
           });
+          creditAccount =
+            branchRows.find((a) => a.branchId === job.branchId) ||
+            branchRows.find((a) => a.branchId == null) ||
+            null;
           if (!creditAccount) {
             throw new Error(
               `The misplaced-item recovery account set in Settings (${recoveryAccountCode}) does not exist or is inactive. Fix it in Settings → Posting & Payments.`
@@ -4662,6 +4693,7 @@ export class JobsService {
           creditAccount = await AccountMappingService.resolveAccount({
             transactionType: "job_revenue_receivable",
             prismaClient: tx,
+            branchId: job.branchId,
           });
           creditParty = job.customerId ? { partyType: "customer", partyId: job.customerId } : {};
         }
@@ -4958,7 +4990,18 @@ export class JobsService {
    *   no invoice yet                          -> 21105 Customer Advances (adjusted when the invoice is raised)
    * ("Accounts Linking" #2: a payment before the invoice must never drive AR negative.)
    */
-  static async collectionCreditAccount(tx: Prisma.TransactionClient, jobId: string) {
+  static async collectionCreditAccount(
+    tx: Prisma.TransactionClient,
+    jobId: string,
+    branchId?: string | null
+  ) {
+    // AR / customer-advance credit lands in the JOB branch's chart.
+    // Callers that already know the branch pass it; otherwise it is read
+    // from the job row (legacy null = Main).
+    const jobBranchId =
+      branchId ??
+      (await tx.job.findUnique({ where: { id: jobId }, select: { branchId: true } }))?.branchId ??
+      null;
     const invoice = await tx.invoice.findFirst({
       where: { jobId, status: { not: "cancelled" } },
       orderBy: { createdAt: "desc" },
@@ -4966,12 +5009,20 @@ export class JobsService {
     });
     if (invoice) {
       return {
-        account: await AccountMappingService.resolveAccount({ transactionType: "settlement_collection_receivable", prismaClient: tx }),
+        account: await AccountMappingService.resolveAccount({
+          transactionType: "settlement_collection_receivable",
+          prismaClient: tx,
+          branchId: jobBranchId,
+        }),
         isAdvance: false,
       };
     }
     return {
-      account: await AccountMappingService.resolveAccount({ transactionType: "customer_advance_liability", prismaClient: tx }),
+      account: await AccountMappingService.resolveAccount({
+        transactionType: "customer_advance_liability",
+        prismaClient: tx,
+        branchId: jobBranchId,
+      }),
       isAdvance: true,
     };
   }
@@ -4994,12 +5045,38 @@ export class JobsService {
        *  (the one staff selected) instead of the settlement_cash_surrender
        *  mapping (11101). Absent = mapped behaviour, unchanged. */
       vaultAccountOverrideId?: string | null;
+      /** Branch whose cash-with-technician / vault rows the sweep moves
+       *  between. Derived from the settlement (else its job) when omitted. */
+      branchId?: string | null;
     }
   ) {
-    const techCash = await AccountMappingService.resolveAccount({ transactionType: "settlement_collection_vault", prismaClient: tx });
-    const vault = params.vaultAccountOverrideId
+    const branchId =
+      params.branchId ??
+      (await tx.hisaabSettlement.findUnique({
+        where: { id: params.settlementId },
+        select: { branchId: true, job: { select: { branchId: true } } },
+      }).then((st) => st?.branchId ?? st?.job?.branchId ?? null).catch(() => null));
+    const techCash = await AccountMappingService.resolveAccount({
+      transactionType: "settlement_collection_vault",
+      prismaClient: tx,
+      branchId,
+      branchStrict: true,
+    });
+    let vault = params.vaultAccountOverrideId
       ? await tx.account.findUnique({ where: { id: params.vaultAccountOverrideId } })
-      : await AccountMappingService.resolveAccountOptional({ transactionType: "settlement_cash_surrender", prismaClient: tx });
+      : await AccountMappingService.resolveAccountOptional({
+          transactionType: "settlement_cash_surrender",
+          prismaClient: tx,
+          branchId,
+          branchStrict: true,
+        });
+    // A caller-selected vault account from another branch (same code
+    // exists per branch) is re-resolved to this branch's row; if this
+    // branch has no such cash account the sweep refuses rather than
+    // surrendering into another branch's vault.
+    if (vault && branchId && vault.branchId && vault.branchId !== branchId) {
+      vault = await AccountsPostingService.getCashBankAccountByCode(vault.code, tx, branchId);
+    }
     if (!vault || vault.id === techCash.id) return { posted: false, amount: 0 };
     const agg = await tx.journalLine.aggregate({
       where: { accountId: techCash.id, journalEntry: { refId: params.settlementId, status: "posted" } },
@@ -5141,7 +5218,7 @@ export class JobsService {
       const selectedCode = String(depositAccount).split(" - ")[0]?.trim();
       try {
         if (!selectedCode) throw new Error("no code in selection");
-        const selected = await AccountsPostingService.getCashBankAccountByCode(selectedCode);
+        const selected = await AccountsPostingService.getCashBankAccountByCode(selectedCode, prisma, job.branchId);
         surrenderAccountOverrideId = selected.id;
       } catch {
         const err: any = new Error(
@@ -5152,8 +5229,13 @@ export class JobsService {
       }
     }
 
-    // Field collection is booked to 11105 Cash with Technician, then surrendered to the vault below.
-    const cashAccount = await AccountMappingService.resolveAccount({ transactionType: "settlement_collection_vault" });
+    // Field collection is booked to 11105 Cash with Technician (the job
+    // branch's row), then surrendered to the vault below.
+    const cashAccount = await AccountMappingService.resolveAccount({
+      transactionType: "settlement_collection_vault",
+      branchId: job.branchId,
+      branchStrict: true,
+    });
 
     const settlement = await prisma.$transaction(async (tx) => {
       let target =
@@ -5206,6 +5288,7 @@ export class JobsService {
         saved = await tx.hisaabSettlement.create({
           data: {
             jobId,
+            branchId: job.branchId ?? null,
             technicianId: techId,
             amountExpected: expected,
             amountCollected: amount,
@@ -5222,7 +5305,7 @@ export class JobsService {
         });
       }
 
-      const creditSide = await JobsService.collectionCreditAccount(tx, jobId);
+      const creditSide = await JobsService.collectionCreditAccount(tx, jobId, job.branchId);
       const gl = await JobsService.syncSettlementCollectionGL(tx, {
         settlementId: saved.id,
         targetAmount: amount,
@@ -5240,6 +5323,7 @@ export class JobsService {
         technicianId: saved.technicianId,
         memo: `Technician cash surrendered to ${depositAccount} (received by ${actor}) for Job ${job.jobNumber}`,
         vaultAccountOverrideId: surrenderAccountOverrideId,
+        branchId: job.branchId,
       });
 
       if (target && amount > target.amountCollected) {

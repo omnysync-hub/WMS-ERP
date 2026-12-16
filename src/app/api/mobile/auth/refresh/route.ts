@@ -3,6 +3,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { signMobileToken, verifyMobileToken } from "@/lib/auth/mobileAuth";
+import { branchForEmployee, branchProfile } from "../../_branch";
 
 /**
  * Silent mobile session refresh.
@@ -65,5 +66,11 @@ export async function POST(req: NextRequest) {
   }
 
   const token = signMobileToken(employee.id, Date.now(), verified.sessionId);
-  return NextResponse.json({ success: true, token });
+  // Additive: lets a refreshed session learn its branch (old apps ignore it).
+  const branch = await branchForEmployee(employee.id).catch(() => null);
+  return NextResponse.json({
+    success: true,
+    token,
+    ...(branch ? { branch: branchProfile(branch) } : {}),
+  });
 }

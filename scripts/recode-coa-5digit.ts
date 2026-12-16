@@ -5,6 +5,9 @@
  *   npx tsx scripts/recode-coa-5digit.ts --dry-run   # show what would change, roll back
  *   npx tsx scripts/recode-coa-5digit.ts             # apply (one transaction)
  *
+ * Multi-branch: this one-off script targets the main/legacy chart only (branchId null);
+ * a per-branch copy would need every lookup/create scoped to that branchId.
+ *
  * Safe to run more than once. Accounts keep their id, so every journal line, mapping, care-of
  * ledger and financial account stays linked; only codes / names / parents change.
  */
@@ -28,9 +31,9 @@ async function main() {
         const ordered = [...STANDARD_COA_DEFINITIONS.filter((d) => !d.isGroup), ...STANDARD_COA_DEFINITIONS.filter((d) => d.isGroup)];
         for (const def of ordered) {
           if (!def.legacyCode) continue;
-          const already = await tx.account.findUnique({ where: { code: def.code } });
+          const already = await tx.account.findFirst({ where: { code: def.code, branchId: null } });
           if (already) continue;
-          const old = await tx.account.findUnique({ where: { code: def.legacyCode } });
+          const old = await tx.account.findFirst({ where: { code: def.legacyCode, branchId: null } });
           if (!old) continue;
           await tx.account.update({
             where: { id: old.id },
@@ -42,9 +45,9 @@ async function main() {
         // 2. Create missing groups / ledgers (parents before children).
         const byLevel = [...STANDARD_COA_DEFINITIONS].sort((a, b) => a.level - b.level);
         for (const def of byLevel) {
-          const existing = await tx.account.findUnique({ where: { code: def.code } });
+          const existing = await tx.account.findFirst({ where: { code: def.code, branchId: null } });
           if (existing) continue;
-          const parent = def.parentCode ? await tx.account.findUnique({ where: { code: def.parentCode } }) : null;
+          const parent = def.parentCode ? await tx.account.findFirst({ where: { code: def.parentCode, branchId: null } }) : null;
           await tx.account.create({
             data: {
               code: def.code,
@@ -54,6 +57,7 @@ async function main() {
               description: def.description,
               parentId: parent?.id ?? null,
               isSystem: true,
+              branchId: null,
               companyId: COMPANY,
             },
           });
@@ -62,9 +66,9 @@ async function main() {
 
         // 3. Parent / type / level per the standard chart (fixes 15190 contra-asset, new L3 groups).
         for (const def of STANDARD_COA_DEFINITIONS) {
-          const acc = await tx.account.findUnique({ where: { code: def.code } });
+          const acc = await tx.account.findFirst({ where: { code: def.code, branchId: null } });
           if (!acc) continue;
-          const parent = def.parentCode ? await tx.account.findUnique({ where: { code: def.parentCode } }) : null;
+          const parent = def.parentCode ? await tx.account.findFirst({ where: { code: def.parentCode, branchId: null } }) : null;
           const parentId = parent?.id ?? null;
           if (acc.parentId !== parentId || acc.type !== def.type || acc.level !== def.level) {
             await tx.account.update({ where: { id: acc.id }, data: { parentId, type: def.type, level: def.level } });
@@ -79,23 +83,23 @@ async function main() {
           asset: "1110", contra_asset: "1510", liability: "2110", equity: "3110",
           revenue: "4110", contra_revenue: "4120", expense: "6210", contra_expense: "5110",
         };
-        const orphans = await tx.account.findMany({ where: { level: 4, parentId: null } });
+        const orphans = await tx.account.findMany({ where: { level: 4, parentId: null, branchId: null } });
         for (const o of orphans) {
           if (standardCodes.has(o.code)) continue;
           const groupCode = groupForType[o.type];
-          const group = groupCode ? await tx.account.findUnique({ where: { code: groupCode } }) : null;
+          const group = groupCode ? await tx.account.findFirst({ where: { code: groupCode, branchId: null } }) : null;
           if (!group) continue;
           await tx.account.update({ where: { id: o.id }, data: { parentId: group.id } });
           log.push(`parent  ${o.code.padEnd(6)} ${o.name} -> ${groupCode}`);
         }
 
         // Report any leftover old-format group codes (custom groups are left as is).
-        const leftovers = await tx.account.findMany({ where: { code: { endsWith: "-GRP" } }, select: { code: true, name: true } });
+        const leftovers = await tx.account.findMany({ where: { code: { endsWith: "-GRP" }, branchId: null }, select: { code: true, name: true } });
         for (const l of leftovers) log.push(`WARN    leftover group ${l.code} ${l.name} (custom group, left as is)`);
 
         // 5. Mappings: create the missing ones; re-point the rules the review changed.
         for (const m of BASELINE_MAPPINGS) {
-          const target = await tx.account.findUnique({ where: { code: m.accountCode } });
+          const target = await tx.account.findFirst({ where: { code: m.accountCode, branchId: null } });
           if (!target) {
             log.push(`WARN    mapping ${m.transactionType}: account ${m.accountCode} missing`);
             continue;

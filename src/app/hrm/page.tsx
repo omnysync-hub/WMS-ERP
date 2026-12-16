@@ -259,6 +259,11 @@ function HrmPayrollContent() {
   // Tab: Analytics
   const [analytics, setAnalytics] = useState<any>(null);
 
+  // Multi-branch label for any row carrying branch {name, code} (null
+  // branchId is a legacy Main-Branch row).
+  const branchLabelText = (row: any) =>
+    row?.branch ? `${row.branch.name} (${row.branch.code})` : "Main Branch";
+
   // Tab: Employees
   const [employeeSubTab, setEmployeeSubTab] = useState<"all" | "technicians" | "office" | "on_leave">("all");
   const [employeeSearchTerm, setEmployeeSearchTerm] = useState("");
@@ -1179,7 +1184,7 @@ function HrmPayrollContent() {
                         <div>
                           <span className="font-bold text-[#18181B]">{lv.employee?.name || "Employee"}</span>
                           <span className="text-[#71717A] text-[11px] ml-2">
-                            {lv.employee?.department} • {lv.leaveType?.name || "Leave"} ({lv.daysCount} days)
+                            {lv.employee?.department} • {branchLabelText(lv)} • {lv.leaveType?.name || "Leave"} ({lv.daysCount} days)
                           </span>
                         </div>
                         <button
@@ -1630,6 +1635,7 @@ function HrmPayrollContent() {
                       <th className="p-3 font-semibold">Employee</th>
                       <th className="p-3 font-semibold">Designation</th>
                       <th className="p-3 font-semibold">Department</th>
+                      <th className="p-3 font-semibold">Branch</th>
                       <th className="p-3 font-semibold">Reporting Manager</th>
                       <th className="p-3 font-semibold">Status</th>
                       <th className="p-3 font-semibold text-right">Action</th>
@@ -1638,7 +1644,7 @@ function HrmPayrollContent() {
                   <tbody className="divide-y divide-[#E4E4E7]">
                     {filteredEmployees.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="py-12 px-4 text-center">
+                        <td colSpan={7} className="py-12 px-4 text-center">
                           <div className="w-10 h-10 rounded-full bg-zinc-100 text-zinc-400 flex items-center justify-center mx-auto mb-2">
                             <Users className="w-5 h-5" />
                           </div>
@@ -1687,6 +1693,7 @@ function HrmPayrollContent() {
                             </td>
                             <td className="p-3 font-semibold text-[#18181B]">{emp.designation || emp.role}</td>
                             <td className="p-3 text-[#71717A]">{emp.department}</td>
+                            <td className="p-3 text-[#71717A]">{branchLabelText(emp)}</td>
                             <td className="p-3 font-medium text-[#18181B]">
                               {emp.reportingManager ? emp.reportingManager.name : <span className="text-[#71717A]">—</span>}
                             </td>
@@ -1875,6 +1882,7 @@ function HrmPayrollContent() {
                     <th className="p-3 font-semibold">Asset Tag</th>
                     <th className="p-3 font-semibold">Name & Description</th>
                     <th className="p-3 font-semibold">Category</th>
+                    <th className="p-3 font-semibold">Branch</th>
                     <th className="p-3 font-semibold">Current Possession</th>
                     <th className="p-3 font-semibold">Status</th>
                     <th className="p-3 font-semibold text-right">Handover Action</th>
@@ -1895,6 +1903,7 @@ function HrmPayrollContent() {
                           ) : null}
                         </td>
                         <td className="p-3 text-[#71717A]">{ast.category}</td>
+                        <td className="p-3 text-[#71717A]">{branchLabelText(ast)}</td>
                         <td className="p-3">
                           {ast.status === "Assigned" && currentAssignment ? (
                             <Link
@@ -2186,6 +2195,7 @@ function HrmPayrollContent() {
                                       {cand.requisition?.department || "HR"}
                                     </span>
                                   </div>
+                                  <div className="text-[10px] text-[#71717A]">{branchLabelText(cand)}</div>
 
                                   <div className="text-[10px] text-[#71717A] space-y-0.5 pt-1 border-t border-[#F4F4F5]">
                                     <div className="flex items-center justify-between">

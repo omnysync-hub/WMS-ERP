@@ -1485,7 +1485,7 @@ export default function InventoryPurchasingPage() {
             <div className="bg-white p-4 rounded-xl border border-[#E4E4E7] shadow-xs">
               <div className="flex items-center justify-between">
                 <span className="text-[11px] font-semibold uppercase tracking-wider text-[#71717A]">
-                  Warehouse Stock
+                  Branch Stock
                 </span>
                 <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center">
                   <Package className="w-4 h-4" />
@@ -1495,7 +1495,7 @@ export default function InventoryPurchasingPage() {
                 <span className="text-2xl font-bold font-mono text-[#18181B]">
                   {totalWarehouseUnits.toLocaleString()}
                 </span>
-                <span className="text-xs text-[#71717A]">units in storage</span>
+                <span className="text-xs text-[#71717A]">units in this branch</span>
               </div>
               <p className="text-[11px] text-[#71717A] mt-1">Available physical materials & parts</p>
             </div>
@@ -1598,7 +1598,7 @@ export default function InventoryPurchasingPage() {
                   </span>
                 </div>
                 <p className="text-[11px] text-[#71717A] mt-0.5">
-                  Physical warehouse stock, live job dispatches, and predefined billable technician service packages.
+                  Physical branch stock (products are shared, quantities are per branch), live job dispatches, and predefined billable technician service packages.
                 </p>
               </div>
 
@@ -2026,7 +2026,7 @@ export default function InventoryPurchasingPage() {
                   </h3>
                   <div className="flex items-center gap-3 text-[11px] text-[#71717A] mt-0.5">
                     <span>
-                      Warehouse: <strong className="text-[#18181B] font-mono">{selectedProduct.stockQuantity}</strong> {formatStockUnitName(selectedProduct.unit)}
+                      Branch stock: <strong className="text-[#18181B] font-mono">{selectedProduct.stockQuantity}</strong> {formatStockUnitName(selectedProduct.unit)}
                     </span>
                     <span>•</span>
                     <span>
@@ -2440,7 +2440,7 @@ export default function InventoryPurchasingPage() {
                 Warehouse Network & Regional Hubs
               </h3>
               <p className="text-xs text-[#71717A] mt-0.5">
-                Manage branch warehouses, view total stock on hand, and configure storage bins/locations
+                Manage branch warehouses, view stock on hand per branch, and configure storage bins/locations
               </p>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
@@ -2514,7 +2514,7 @@ export default function InventoryPurchasingPage() {
                         <span className="text-xl font-bold font-mono text-[#18181B]">
                           {totalUnits.toLocaleString()}
                         </span>
-                        <span className="text-[11px] text-[#71717A]">total units (all warehouses)</span>
+                        <span className="text-[11px] text-[#71717A]">units in selected branch scope</span>
                       </div>
                     </div>
                   </div>

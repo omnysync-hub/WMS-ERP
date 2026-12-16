@@ -4,6 +4,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "@/lib/services/AuditService";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import {
+  branchAccessResponse,
+  canAccessBranchId,
+  scopeForActor,
+  stampForEmployee,
+  withBranch,
+  withEmployeeBranch,
+} from "@/lib/payrollBranchScope";
 
 /**
  * /api/integrations/zkbio/mappings — admin/HR only.
@@ -44,15 +52,21 @@ export async function GET(req: NextRequest) {
     const auth = await requireAdminHr(req);
     if (auth.error) return auth.error;
 
+    const scoped = await scopeForActor(req, auth.caller as never);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
     const [mappings, unmappedRows] = await Promise.all([
       prisma.zkbioEmployeeMap.findMany({
+        where: withEmployeeBranch({}, scope),
         orderBy: { empCode: "asc" },
         include: {
           employee: { select: { id: true, name: true, department: true } },
         },
       }),
       prisma.devicePunch.findMany({
-        where: { employeeId: null },
+        // Unmapped codes of this branch's machines (terminal-stamped);
+        // Main also sees legacy null-stamped punches.
+        where: withBranch({ employeeId: null }, scope),
         distinct: ["empCode"],
         select: { empCode: true, employeeName: true },
         orderBy: { empCode: "asc" },
@@ -87,9 +101,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    const scoped = await scopeForActor(req, caller as never);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, name: true },
+      select: { id: true, name: true, branchId: true },
     });
     if (!employee) {
       return NextResponse.json(
@@ -97,6 +114,26 @@ export async function POST(req: NextRequest) {
         { status: 404 }
       );
     }
+    if (!canAccessBranchId(scope, employee.branchId)) {
+      return NextResponse.json(
+        { error: "This employee belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+        { status: 403 }
+      );
+    }
+    // Optional machine branch: the terminal this code is enrolled on.
+    // Defaults to the employee's branch when not sent.
+    const requestedBranchId =
+      typeof (body as any)?.branchId === "string" && (body as any).branchId.trim()
+        ? String((body as any).branchId).trim()
+        : null;
+    if (requestedBranchId && !canAccessBranchId(scope, requestedBranchId)) {
+      return NextResponse.json(
+        { error: "You do not have access to that branch.", code: "BRANCH_ACCESS_DENIED" },
+        { status: 403 }
+      );
+    }
+    const punchBranchId =
+      requestedBranchId ?? (await stampForEmployee(employee.branchId));
 
     // empCode is the unique side. An employee may already hold other
     // codes — that is a second enrolment, not a conflict, so a new
@@ -114,10 +151,11 @@ export async function POST(req: NextRequest) {
           data: { empCode, employeeId, zkbioName },
         });
 
-    // Backfill punches that arrived before this mapping existed.
+    // Backfill punches that arrived before this mapping existed,
+    // stamping the machine/employee branch onto them as well.
     const backfill = await prisma.devicePunch.updateMany({
       where: { empCode, employeeId: null },
-      data: { employeeId },
+      data: { employeeId, branchId: punchBranchId },
     });
 
     await AuditService.logActivity({
@@ -130,6 +168,7 @@ export async function POST(req: NextRequest) {
       metadata: {
         empCode,
         employeeId,
+        branchId: punchBranchId,
         callerId: caller.id,
         callerRole: caller.role,
         backfilledPunches: backfill.count,

@@ -200,6 +200,8 @@ export interface SystemUser {
   permissionOverrides?: Record<string, boolean>;
   isDemo?: boolean;
   phone?: string;
+  /** Home branch (multi-branch); null = Super Admin / central user. */
+  branchId?: string | null;
   /** Linked HR employee (Settings › User Accounts ↔ HR). */
   linkedEmployee?: { id: string; name: string; designation: string | null; department: string; status: string; active: boolean } | null;
   reportingManager?: { id: string; name: string; designation: string | null } | null;

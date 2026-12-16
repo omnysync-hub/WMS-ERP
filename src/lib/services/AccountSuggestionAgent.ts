@@ -1,6 +1,7 @@
 import { prisma } from "../prisma";
 import { AccountMappingService, TRANSACTION_TYPE_DEFINITIONS } from "./AccountMappingService";
 import { Account, AccountMappingAudit } from "@prisma/client";
+import { resolveAccountByCodeForBranch } from "../branch/coa";
 
 export interface PatternRule {
   id: string;
@@ -174,11 +175,11 @@ export class AccountSuggestionAgent {
     parentControlCode: string,
     companyId: string = "DEFAULT"
   ): Promise<Account> {
-    let account = await prisma.account.findUnique({ where: { code } });
+    let account = await resolveAccountByCodeForBranch(code, null);
     if (account) return account;
 
     // Find parent control account
-    const parent = await prisma.account.findUnique({ where: { code: parentControlCode } });
+    const parent = await resolveAccountByCodeForBranch(parentControlCode, null);
 
     account = await prisma.account.create({
       data: {
@@ -313,9 +314,7 @@ export class AccountSuggestionAgent {
           else if (matchCount === 0) confidence = Math.max(0.72, confidence - 0.15);
 
           // Check if target account already exists in DB (DO NOT auto-create during scan!)
-          const existingAccount = await prisma.account.findUnique({
-            where: { code: pattern.targetAccountCode },
-          });
+          const existingAccount = await resolveAccountByCodeForBranch(pattern.targetAccountCode, null);
 
           // Check if there is already a pending audit suggestion for this transactionType + proposed target
           const existing = await prisma.accountMappingAudit.findFirst({

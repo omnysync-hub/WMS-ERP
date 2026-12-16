@@ -1,4 +1,5 @@
 import { prisma } from "@/lib/prisma";
+import { withBranch, type BranchScope } from "@/lib/payrollBranchScope";
 import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 
 /**
@@ -303,23 +304,38 @@ export class UnifiedAttendanceService {
     employeeIds?: string[];
     start: Date;
     end: Date;
+    /** Branch scope for office/report reads; system callers omit it. */
+    scope?: BranchScope | null;
   }): Promise<UnifiedPunch[]> {
-    const { employeeIds, start, end } = opts;
+    const { employeeIds, start, end, scope } = opts;
     const empFilter =
       employeeIds && employeeIds.length > 0
         ? { employeeId: { in: employeeIds } }
         : {};
     const [appLogs, devicePunches] = await Promise.all([
       prisma.attendanceLog.findMany({
-        where: { ...empFilter, timestamp: { gte: start, lte: end } },
+        where: scope
+          ? withBranch(
+              { ...empFilter, timestamp: { gte: start, lte: end } },
+              scope
+            )
+          : { ...empFilter, timestamp: { gte: start, lte: end } },
         include: { geofenceZone: { select: { name: true, address: true } } },
         orderBy: { timestamp: "asc" },
       }),
       prisma.devicePunch.findMany({
-        where: {
-          employeeId: employeeIds && employeeIds.length > 0 ? { in: employeeIds } : { not: null },
-          punchTime: { gte: start, lte: end },
-        },
+        where: scope
+          ? withBranch(
+              {
+                employeeId: employeeIds && employeeIds.length > 0 ? { in: employeeIds } : { not: null },
+                punchTime: { gte: start, lte: end },
+              },
+              scope
+            )
+          : {
+              employeeId: employeeIds && employeeIds.length > 0 ? { in: employeeIds } : { not: null },
+              punchTime: { gte: start, lte: end },
+            },
         orderBy: { punchTime: "asc" },
       }),
     ]);
@@ -378,6 +394,7 @@ export class UnifiedAttendanceService {
     employeeIds?: string[];
     start: Date;
     end: Date;
+    scope?: BranchScope | null;
   }): Promise<UnifiedAttendanceDay[]> {
     const punches = await UnifiedAttendanceService.getUnifiedPunches(opts);
     return UnifiedAttendanceService.groupIntoDays(punches);
@@ -429,11 +446,12 @@ export class UnifiedAttendanceService {
    * sync last delivered punches, and the newest punch it has delivered.
    * Nulls when no machine punch has ever been imported.
    */
-  static async getMachineSyncStatus(): Promise<{
+  static async getMachineSyncStatus(scope?: BranchScope | null): Promise<{
     lastIngestAt: Date | null;
     lastPunchAt: Date | null;
   }> {
     const last = await prisma.devicePunch.findFirst({
+      where: scope ? withBranch({}, scope) : undefined,
       orderBy: { importedAt: "desc" },
       select: { importedAt: true, punchTime: true },
     });

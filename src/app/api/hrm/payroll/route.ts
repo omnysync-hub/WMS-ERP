@@ -4,6 +4,47 @@ import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { PAYROLL_EMPLOYEE_SELECT, PayrollService } from "@/lib/services/PayrollService";
 import { requirePermission } from "@/lib/auth/erpActor";
+import {
+  branchAccessResponse,
+  canAccessBranchId,
+  scopeForActor,
+  withBranch,
+  type BranchScope,
+} from "@/lib/payrollBranchScope";
+
+/**
+ * Branch view of a run: a branch-locked user opening a consolidated
+ * (Super Admin, all-branch) run sees only their own branch's payslips,
+ * with totals recomputed over those slips — never other branches' pay.
+ */
+function filterRunForScope(run: any, scope: BranchScope) {
+  if (!run || scope.mode === "all" || !Array.isArray(run.payslips)) return run;
+  const payslips = run.payslips.filter((slip: any) =>
+    canAccessBranchId(scope, slip.branchId ?? slip.employee?.branchId)
+  );
+  if (payslips.length === run.payslips.length) return run;
+  const r2 = (n: number) => Math.round(n * 100) / 100;
+  return {
+    ...run,
+    payslips,
+    totalGross: r2(payslips.reduce((a: number, x: any) => a + x.grossSalary, 0)),
+    totalNet: r2(payslips.reduce((a: number, x: any) => a + x.netSalary, 0)),
+    totalDeductions: r2(
+      payslips.reduce(
+        (a: number, x: any) =>
+          a +
+          x.advanceDeduction +
+          (x.fineDeduction || 0) +
+          (x.absentDeduction || 0) +
+          (x.leaveDeduction || 0) +
+          (x.taxDeduction || 0) +
+          (x.eobiDeduction || 0) -
+          (x.expenseAdjustment || 0),
+        0
+      )
+    ),
+  };
+}
 
 /**
  * Payroll payload (2026-12-10 rebuild).
@@ -24,10 +65,25 @@ export async function GET(req: NextRequest) {
     if (gate.error && requirePermission(req, "hrm.payroll_disburse").error) {
       return gate.error;
     }
-    const [runs, employees] = await Promise.all([
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
+    const [runsRaw, employees] = await Promise.all([
       prisma.payrollRun.findMany({
+        // Own branch's runs, plus consolidated runs containing this
+        // branch's payslips (payslips are filtered below).
+        where:
+          scope.mode === "all"
+            ? {}
+            : {
+                OR: [
+                  withBranch({}, scope),
+                  { payslips: { some: withBranch({}, scope) } },
+                ],
+              },
         include: {
           payslips: {
+            where: withBranch({}, scope),
             include: { employee: { select: PAYROLL_EMPLOYEE_SELECT } },
             orderBy: { createdAt: "asc" },
           },
@@ -35,12 +91,13 @@ export async function GET(req: NextRequest) {
         orderBy: { createdAt: "desc" },
       }),
       prisma.employee.findMany({
-        where: { active: true },
+        where: withBranch({ active: true }, scope),
         select: PAYROLL_EMPLOYEE_SELECT,
         orderBy: { name: "asc" },
       }),
     ]);
 
+    const runs = runsRaw.map((run) => filterRunForScope(run, scope));
     // For Draft runs, attach each slip's outstanding advance / active fine
     // totals so the edit screen can warn when an edited deduction exceeds
     // what actually exists to recover.
@@ -84,9 +141,13 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    return NextResponse.json({ runs, employees });
+    return NextResponse.json({
+      runs,
+      employees,
+      branchId: scope.mode === "one" ? scope.branchId : null,
+    });
   } catch (err: any) {
-    return apiErrorResponse(err, "/api/hrm/payroll");
+    return branchAccessResponse(err) ?? apiErrorResponse(err, "/api/hrm/payroll");
   }
 }
 
@@ -102,6 +163,9 @@ export async function POST(req: NextRequest) {
       action === "disburse" ? "hrm.payroll_disburse" : "hrm.payroll"
     );
     if (gate.error) return gate.error;
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
 
     const periodInput = {
       year: typeof body.year === "number" ? body.year : undefined,
@@ -113,7 +177,7 @@ export async function POST(req: NextRequest) {
 
     switch (action) {
       case "preview": {
-        const preview = await PayrollService.previewDraft(periodInput, options);
+        const preview = await PayrollService.previewDraft(periodInput, options, scope);
         return NextResponse.json(preview);
       }
 
@@ -121,9 +185,10 @@ export async function POST(req: NextRequest) {
         const run = await PayrollService.createDraftRun(
           periodInput,
           Boolean(overwrite),
-          options
+          options,
+          scope
         );
-        return NextResponse.json(run, { status: 201 });
+        return NextResponse.json(filterRunForScope(run, scope), { status: 201 });
       }
 
       case "update_payslip": {
@@ -137,22 +202,22 @@ export async function POST(req: NextRequest) {
           eobiDeduction: body.eobiDeduction,
           expenseAdjustment: body.expenseAdjustment,
           note: body.note,
-        });
-        return NextResponse.json(run);
+        }, scope);
+        return NextResponse.json(filterRunForScope(run, scope));
       }
 
       case "update_payroll_setup": {
-        const employees = await PayrollService.updatePayrollSetup(body.rows);
+        const employees = await PayrollService.updatePayrollSetup(body.rows, scope);
         return NextResponse.json({ employees });
       }
 
       case "delete_draft": {
-        const run = await PayrollService.deleteDraftRun(runId);
+        const run = await PayrollService.deleteDraftRun(runId, scope);
         return NextResponse.json(run);
       }
 
       case "approve": {
-        const run = await PayrollService.approveRun(runId, gate.actor.name);
+        const run = await PayrollService.approveRun(runId, gate.actor.name, scope);
         return NextResponse.json(run);
       }
 
@@ -161,14 +226,14 @@ export async function POST(req: NextRequest) {
         const run = await PayrollService.disburseRun(runId, {
           paidFromAccountCode: typeof body.paidFromAccountCode === "string" && body.paidFromAccountCode.trim() ? body.paidFromAccountCode.trim() : null,
           paidBy: gate.actor.name,
-        });
-        return NextResponse.json(run);
+        }, scope);
+        return NextResponse.json(filterRunForScope(run, scope));
       }
 
       default:
         return NextResponse.json({ error: `Unknown payroll action: ${action}` }, { status: 400 });
     }
   } catch (err: any) {
-    return apiErrorResponse(err, "/api/hrm/payroll");
+    return branchAccessResponse(err) ?? apiErrorResponse(err, "/api/hrm/payroll");
   }
 }

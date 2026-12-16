@@ -13,6 +13,12 @@ import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { SubLedgerService } from "@/lib/services/SubLedgerService";
 import { CustomerReceiptService, type ReceiptMode } from "@/lib/services/CustomerReceiptService";
 import { AuditService } from "@/lib/services/AuditService";
+import {
+  branchErrorResponse,
+  branchScopeOrError,
+  branchWhere,
+  safeStampBranchId,
+} from "@/app/api/dashboards/_branchScope";
 
 export async function GET(
   req: NextRequest,
@@ -25,6 +31,11 @@ export async function GET(
     // contact + money fields are stripped below per permission.
     const gate = await requireOfficePermission(req, "jobs.view_directory");
     if (gate.error) return gate.error;
+    // Customer record is SHARED across branches; its jobs / projects /
+    // ledger / invoices below are restricted to the selected branch.
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
+    const bw = branchWhere(scope);
 
     const { id } = await params;
     if (!id) {
@@ -35,6 +46,7 @@ export async function GET(
       where: { id },
       include: {
         jobs: {
+          where: bw,
           include: {
             assignedTechnician: {
               select: { id: true, name: true, phone: true },
@@ -47,9 +59,11 @@ export async function GET(
           orderBy: { createdAt: "desc" },
         },
         projects: {
+          where: bw,
           orderBy: { createdAt: "desc" },
         },
         customerLedgerEntries: {
+          where: bw,
           orderBy: { postingDate: "desc" },
         },
       },
@@ -70,7 +84,7 @@ export async function GET(
 
     // Financial ledger calculations
     const customerInvoices = await prisma.invoice.findMany({
-      where: { customerId: customer.id },
+      where: { customerId: customer.id, ...bw },
       orderBy: { createdAt: "desc" },
     });
 
@@ -182,6 +196,8 @@ export async function GET(
       equipmentHistory,
     });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
@@ -213,6 +229,10 @@ export async function POST(
         { status: 403 }
       );
     }
+
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
+    const branchId = safeStampBranchId(scope);
 
     const { id } = await params;
     const body = await req.json();
@@ -287,6 +307,7 @@ export async function POST(
         refType: entryType === "payment" ? "customer_payment" : "customer_adjustment",
         refId: customer.id,
         postedBy: actorName,
+        branchId,
         lines: isCredit
           ? [
               { accountId: contraAccountId, debit: amount, credit: 0 },
@@ -311,6 +332,14 @@ export async function POST(
       });
     });
 
+    if (entry?.id && branchId && (entry as any).branchId !== branchId) {
+      await prisma.customerLedgerEntry.update({
+        where: { id: entry.id },
+        data: { branchId },
+      });
+      (entry as any).branchId = branchId;
+    }
+
     await AuditService.recordCrudAction({
       actorName,
       actorRole: gate.actor.role,
@@ -324,6 +353,8 @@ export async function POST(
 
     return NextResponse.json(entry, { status: 201 });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }

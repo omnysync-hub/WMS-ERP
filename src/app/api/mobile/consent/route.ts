@@ -3,6 +3,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { callerCanAccessEmployee } from "../_branch";
 
 const LOCATION_SURVEILLANCE_POLICY_VERSION = "1.0";
 
@@ -28,6 +29,12 @@ export async function GET(req: NextRequest) {
     if (caller.id !== employeeId && !caller.isAdminOrHr) {
       return NextResponse.json(
         { error: "Forbidden: You are not authorized to view consent records for another employee." },
+        { status: 403 }
+      );
+    }
+    if (!(await callerCanAccessEmployee(caller, employeeId))) {
+      return NextResponse.json(
+        { error: "Forbidden: This employee belongs to another branch." },
         { status: 403 }
       );
     }
@@ -75,6 +82,12 @@ export async function POST(req: NextRequest) {
     if (caller.id !== targetEmployeeId && !caller.isAdminOrHr) {
       return NextResponse.json(
         { error: "Forbidden: You are not authorized to record consent for another employee." },
+        { status: 403 }
+      );
+    }
+    if (!(await callerCanAccessEmployee(caller, targetEmployeeId))) {
+      return NextResponse.json(
+        { error: "Forbidden: This employee belongs to another branch." },
         { status: 403 }
       );
     }

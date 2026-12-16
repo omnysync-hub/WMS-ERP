@@ -3,6 +3,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { callerEmployeeBranchError } from "@/app/api/hrm/_branchScope";
 
 /**
  * GET /api/employees/[id]/mobile-login/status
@@ -43,6 +44,7 @@ export async function GET(
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
       select: {
+        branchId: true,
         id: true,
         name: true,
         active: true,
@@ -64,6 +66,8 @@ export async function GET(
         { status: 404 }
       );
     }
+    const branchError = await callerEmployeeBranchError(req, caller, employee.branchId, caller.id === employeeId);
+    if (branchError) return branchError;
 
     const isLocked = !!(employee.lockedUntil && new Date(employee.lockedUntil) > new Date());
     const remainingLockoutSeconds = isLocked

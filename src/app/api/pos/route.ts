@@ -13,11 +13,22 @@ import { canSeeCosts } from "@/lib/auth/exposure";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { pktDateString } from "@/lib/pktTime";
+import {
+  applyBranchWhere,
+  auditStampedBranchId,
+  branchAccessError,
+  branchErrorResponse,
+  branchScopeOrError,
+  filterByAuditStampedBranch,
+  safeStampBranchId,
+} from "@/app/api/dashboards/_branchScope";
 
 export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "accounts.pos");
     if (gate.error) return gate.error;
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
     const { searchParams } = new URL(req.url);
     const action = searchParams.get("action") || "catalog";
 
@@ -58,14 +69,22 @@ export async function GET(req: NextRequest) {
         },
       });
 
-      // 3. Fetch active register session
-      const activeSession = await (prisma as any).posRegisterSession.findFirst({
+      // 3. Fetch active register session (this branch's; sessions carry
+      // their branch as an audit stamp — see pos/register route).
+      const openSessions = await (prisma as any).posRegisterSession.findMany({
         where: { status: "open" },
         orderBy: { openedAt: "desc" },
       });
+      const activeSession =
+        (await filterByAuditStampedBranch(scope, "PosRegisterSession", openSessions))[0] ??
+        null;
 
-      // 4. Fetch recent POS sales
+      // 4. Fetch recent POS sales (branch-scoped; products + customers
+      // above are SHARED company-wide by chosen default)
+      const recentSalesWhere: any = {};
+      applyBranchWhere(recentSalesWhere, scope);
       const recentSales = await (prisma as any).posSale.findMany({
+        where: recentSalesWhere,
         include: {
           items: {
             include: {
@@ -99,6 +118,7 @@ export async function GET(req: NextRequest) {
       const query = searchParams.get("q") || "";
 
       const where: any = {};
+      applyBranchWhere(where, scope);
       if (query.trim()) {
         where.OR = [
           { saleNumber: { contains: query, mode: "insensitive" } },
@@ -137,6 +157,8 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ error: "Invalid action parameter" }, { status: 400 });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return apiErrorResponse(err, "GET /api/pos");
   }
 }
@@ -156,6 +178,8 @@ async function postPos(req: NextRequest) {
     // Refunds need their own permission (admin/manager by default); other actions need POS access.
     const gate = requirePermission(req, action === "refund" ? "pos.refund" : "accounts.pos");
     if (gate.error) return gate.error;
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
 
     if (action === "checkout") {
       const {
@@ -384,10 +408,11 @@ async function postPos(req: NextRequest) {
           );
         }
       }
+      const branchId = safeStampBranchId(scope, body.branchId);
       let taxAccount: { id: string } | null = null;
       if (numTax > 0) {
         try {
-          taxAccount = await TaxSettingsService.accountFor(posRate!, "sales_tax_payable");
+          taxAccount = await TaxSettingsService.accountFor(posRate!, "sales_tax_payable", prisma, branchId);
         } catch {
           return NextResponse.json(
             { error: `Sales tax was added but the account role "${posRate?.accountRole || "sales_tax_payable"}" is not mapped. Map it in Accounts > Account Mapping first.` },
@@ -405,14 +430,16 @@ async function postPos(req: NextRequest) {
       const randomPart = crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase();
       const saleNumber = `POS-${datePart}-${randomPart}`;
 
+      // GL accounts resolve in the sale branch's chart; cash/bank strict
+      // (till money never lands in another branch's cash account).
       const [cashAccount, bankAccount, arAccount, revenueAccount, cogsAccount, inventoryAccount] =
         await Promise.all([
-          AccountMappingService.resolveAccount({ transactionType: "pos_sale_cash" }),
-          AccountMappingService.resolveAccount({ transactionType: "pos_sale_bank" }),
-          AccountMappingService.resolveAccount({ transactionType: "pos_sale_receivable" }),
-          AccountMappingService.resolveAccount({ transactionType: "pos_sale_revenue" }),
-          AccountMappingService.resolveAccount({ transactionType: "pos_cogs_expense" }),
-          AccountMappingService.resolveAccount({ transactionType: "pos_inventory_asset" }),
+          AccountMappingService.resolveAccount({ transactionType: "pos_sale_cash", branchId, branchStrict: true }),
+          AccountMappingService.resolveAccount({ transactionType: "pos_sale_bank", branchId, branchStrict: true }),
+          AccountMappingService.resolveAccount({ transactionType: "pos_sale_receivable", branchId }),
+          AccountMappingService.resolveAccount({ transactionType: "pos_sale_revenue", branchId }),
+          AccountMappingService.resolveAccount({ transactionType: "pos_cogs_expense", branchId }),
+          AccountMappingService.resolveAccount({ transactionType: "pos_inventory_asset", branchId }),
         ]);
       void inventoryAccount;
       // Discount is shown gross: revenue at list price, discount debited to
@@ -424,15 +451,24 @@ async function postPos(req: NextRequest) {
       // never a 500.
       const discountAccount =
         numDiscount > 0
-          ? (await AccountMappingService.resolveAccountOptional({ transactionType: "pos_discount" })) ||
-            (await AccountMappingService.resolveAccountOptional({ transactionType: "job_revenue_discount" }))
+          ? (await AccountMappingService.resolveAccountOptional({ transactionType: "pos_discount", branchId })) ||
+            (await AccountMappingService.resolveAccountOptional({ transactionType: "job_revenue_discount", branchId }))
           : null;
       // COGS credits the stock account each product sits in (1210 direct-sale goods, else 1200).
       const stockAccountByProduct = new Map<string, string>();
       for (const item of normalizedItems) {
-        const acc = await InventoryService.stockAccountFor(prisma, productById.get(item.productId) as any, "inventory_cogs_asset");
+        const acc = await InventoryService.stockAccountFor(prisma, productById.get(item.productId) as any, "inventory_cogs_asset", branchId);
         stockAccountByProduct.set(item.productId, acc.id);
       }
+
+      // This branch's open register session (audit-stamped ownership).
+      const openSessions = await (prisma as any).posRegisterSession.findMany({
+        where: { status: "open" },
+        orderBy: { openedAt: "desc" },
+      });
+      const scopedOpenSession =
+        (await filterByAuditStampedBranch(scope, "PosRegisterSession", openSessions))[0] ??
+        null;
 
       // Step 3: Atomic Stock Depletion and POS Sale Creation in a Single Transaction
       const { sale } = await prisma.$transaction(async (tx) => {
@@ -448,7 +484,8 @@ async function postPos(req: NextRequest) {
             tx,
             item.productId,
             qty,
-            `POS sale item '${productById.get(item.productId)?.name || item.productId}'`
+            `POS sale item '${productById.get(item.productId)?.name || item.productId}'`,
+            branchId
           );
           const lineCost = (Number(productById.get(item.productId)?.costPrice) || 0) * qty;
           costSum += lineCost;
@@ -459,6 +496,7 @@ async function postPos(req: NextRequest) {
         const createdSale = await (tx as any).posSale.create({
           data: {
             saleNumber,
+            branchId,
             totalAmount: computedTotal,
             subtotal: calculatedSubtotal,
             discountAmount: numDiscount,
@@ -506,6 +544,7 @@ async function postPos(req: NextRequest) {
               direction: "out",
               refType: "pos_sale",
               refId: createdSale.id,
+              branchId,
               notes: `POS Receipt #${saleNumber} - Customer: ${customerName}`,
             },
           });
@@ -549,13 +588,14 @@ async function postPos(req: NextRequest) {
               memo: `POS Counter Sale #${saleNumber} (${paymentMethod.toUpperCase()}) - ${typeof customerName === "string" ? customerName : "Walk-in Customer"}`,
               refType: "pos_sale",
               refId: createdSale.id,
+              branchId,
               lines: revenueLines,
               tx,
             })
           : null;
 
         if (creditCustomer && saleJournal) {
-          await SubLedgerService.recordCustomerEntry({
+          const ledgerEntry: any = await SubLedgerService.recordCustomerEntry({
             customerId: creditCustomer.id,
             entryType: "invoice",
             documentNumber: saleNumber,
@@ -565,6 +605,12 @@ async function postPos(req: NextRequest) {
             notes: `POS credit sale ${saleNumber}`,
             tx,
           });
+          if (ledgerEntry?.id && branchId) {
+            await tx.customerLedgerEntry.update({
+              where: { id: ledgerEntry.id },
+              data: { branchId },
+            });
+          }
         }
 
         const roundedCost = Math.round(costSum * 100) / 100;
@@ -573,6 +619,7 @@ async function postPos(req: NextRequest) {
             memo: `POS COGS for Receipt #${saleNumber} (${normalizedItems.length} items)`,
             refType: "inventory_cogs",
             refId: createdSale.id,
+            branchId,
             lines: (() => {
               const credits = Array.from(costByStockAccount.entries())
                 .map(([accountId, v]) => ({ accountId, debit: 0, credit: Math.round(v * 100) / 100 }))
@@ -584,10 +631,11 @@ async function postPos(req: NextRequest) {
           });
         }
 
-        const activeSession = await (tx as any).posRegisterSession.findFirst({
-          where: { status: "open" },
-          orderBy: { openedAt: "desc" },
-        });
+        const activeSession = scopedOpenSession
+          ? await (tx as any).posRegisterSession.findFirst({
+              where: { id: scopedOpenSession.id, status: "open" },
+            })
+          : null;
         if (activeSession) {
           const splitCash = paymentMethod === "split" ? Number(splitDetails?.cashAmount) || 0 : 0;
           const splitCard = paymentMethod === "split" ? Number(splitDetails?.cardAmount) || 0 : 0;
@@ -638,6 +686,14 @@ async function postPos(req: NextRequest) {
       const reason = String(body.reason || "").trim() || "Customer refund";
       if (!saleId) return NextResponse.json({ error: "saleId is required" }, { status: 400 });
       const actor = gate.actor.name || "Counter Cashier";
+      const saleToRefund = await (prisma as any).posSale.findUnique({
+        where: { id: saleId },
+        select: { branchId: true },
+      });
+      if (saleToRefund) {
+        const denied = branchAccessError(scope, saleToRefund.branchId);
+        if (denied) return denied;
+      }
       const result = await prisma.$transaction(async (tx) => {
         const claimed = await (tx as any).posSale.updateMany({
           where: { id: saleId, status: { not: "refunded" } },
@@ -651,7 +707,12 @@ async function postPos(req: NextRequest) {
         // Legacy split sales (no stored tender split): read the cash part from the sale journal.
         let splitCashFromJournal = 0;
         if (sale.paymentMethod === "split" && sale.cashAmount == null) {
-          const cashAcc = await AccountMappingService.resolveAccountOptional({ transactionType: "pos_sale_cash", prismaClient: tx });
+          const cashAcc = await AccountMappingService.resolveAccountOptional({
+            transactionType: "pos_sale_cash",
+            prismaClient: tx,
+            branchId: sale.branchId ?? null,
+            branchStrict: Boolean(sale.branchId),
+          });
           const saleJe = entries.find((e) => e.refType === "pos_sale");
           if (cashAcc && saleJe) {
             const lines = await tx.journalLine.findMany({ where: { journalEntryId: saleJe.id, accountId: cashAcc.id } });
@@ -677,6 +738,7 @@ async function postPos(req: NextRequest) {
               direction: "in",
               refType: "pos_refund",
               refId: saleId,
+              branchId: sale.branchId ?? null,
               notes: `POS refund of Receipt #${sale.saleNumber}: ${reason}`,
             },
           });
@@ -684,7 +746,7 @@ async function postPos(req: NextRequest) {
         if (sale.paymentMethod === "credit") {
           const inv = await tx.customerLedgerEntry.findFirst({ where: { documentNumber: sale.saleNumber, entryType: "invoice" } });
           if (inv) {
-            await SubLedgerService.recordCustomerEntry({
+            const ledgerEntry: any = await SubLedgerService.recordCustomerEntry({
               customerId: inv.customerId,
               entryType: "credit_note",
               documentNumber: `${sale.saleNumber}-RF`,
@@ -694,6 +756,12 @@ async function postPos(req: NextRequest) {
               notes: `POS refund ${sale.saleNumber}: ${reason}`,
               tx,
             });
+            if (ledgerEntry?.id && sale.branchId) {
+              await tx.customerLedgerEntry.update({
+                where: { id: ledgerEntry.id },
+                data: { branchId: sale.branchId },
+              });
+            }
           }
         }
 
@@ -704,13 +772,25 @@ async function postPos(req: NextRequest) {
           session = await (tx as any).posRegisterSession.findUnique({ where: { id: sale.sessionId } });
         }
         if (!session) {
-          session = await (tx as any).posRegisterSession.findFirst({
+          const candidates = await (tx as any).posRegisterSession.findMany({
             where: {
               openedAt: { lte: sale.createdAt },
               OR: [{ closedAt: null }, { closedAt: { gte: sale.createdAt } }],
             },
             orderBy: { openedAt: "desc" },
           });
+          for (const candidate of candidates) {
+            const stamped = await auditStampedBranchId(
+              "PosRegisterSession",
+              candidate.id
+            );
+            const candidateBranch = stamped === undefined ? null : stamped;
+            // Legacy unstamped session + legacy unstamped sale = Main.
+            if ((candidateBranch ?? null) === (sale.branchId ?? null)) {
+              session = candidate;
+              break;
+            }
+          }
         }
         if (session) {
           const refundAmount = Number(sale.totalAmount) || 0;
@@ -751,6 +831,8 @@ async function postPos(req: NextRequest) {
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return apiErrorResponse(err, "POST /api/pos");
   }
 }

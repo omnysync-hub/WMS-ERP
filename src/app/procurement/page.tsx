@@ -72,6 +72,9 @@ function ProcurementPageContent() {
     return "prs";
   });
   const [queueFilter, setQueueFilter] = useState<QueueFilter>(null);
+  // Branch scope label from the API ("All branches" for Super Admin, the
+  // branch name for branch users) — display only; the server enforces it.
+  const [branchLabel, setBranchLabel] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const [vendors, setVendors] = useState<any[]>([]);
@@ -121,7 +124,7 @@ function ProcurementPageContent() {
 
   const canSeeTab = useCallback(
     (tab: ProcurementStage) => {
-      if (activeRole === "admin") return true;
+      if (activeRole === "admin" || activeRole === "branch_admin") return true;
       const keys = TAB_PERMS[tab] || [];
       return keys.some((k) => hasPermission(k));
     },
@@ -160,6 +163,7 @@ function ProcurementPageContent() {
       setEmployees(data.employees || []);
       setJobs(data.jobs || []);
       setProjects(data.projects || []);
+      if (data.branchScope?.label) setBranchLabel(data.branchScope.label);
       if (data.kpi) setKpi(data.kpi);
       if (data.reports) setReportsData(data.reports);
     } catch (err) {
@@ -189,6 +193,7 @@ function ProcurementPageContent() {
         manager: "approvals",
         auditor: "reports",
         admin: "approvals",
+        branch_admin: "approvals",
       };
       const prefer = roleDefault[activeRole];
       setActiveTab(
@@ -375,6 +380,8 @@ function ProcurementPageContent() {
         return "Approve PRs, POs, and discrepancy bills.";
       case "admin":
         return "Full procurement overview across all queues.";
+      case "branch_admin":
+        return "Full procurement overview for your branch.";
       default:
         return "Requisitions through payment — role-filtered.";
     }
@@ -389,7 +396,7 @@ function ProcurementPageContent() {
           { label: "Procurement" },
         ]}
         title="Procurement"
-        subtitle={roleSubtitle}
+        subtitle={branchLabel ? `${roleSubtitle} Branch: ${branchLabel}.` : roleSubtitle}
         actions={
           <button
             type="button"

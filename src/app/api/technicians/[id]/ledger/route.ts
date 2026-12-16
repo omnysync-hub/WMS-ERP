@@ -4,6 +4,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { apiErrorResponse } from "@/lib/apiError";
 import { TechnicianLedgerService } from "@/lib/services/TechnicianLedgerService";
+import { prisma } from "@/lib/prisma";
+import {
+  branchAccessError,
+  branchErrorResponse,
+  branchScopeOrError,
+} from "@/app/api/dashboards/_branchScope";
 
 /**
  * Per-technician ledger (khata) — C6 Q2, decisions 2026-12-02.
@@ -20,6 +26,18 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
   if (gate.error) return gate.error;
   try {
     const params = await context.params;
+    // TechnicianLedgerEntry has no branchId: scope through the
+    // technician's own branch (Employee.branchId).
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
+    const technician = await prisma.employee.findUnique({
+      where: { id: params.id },
+      select: { branchId: true },
+    });
+    if (technician) {
+      const denied = branchAccessError(scope, technician.branchId);
+      if (denied) return denied;
+    }
     const { searchParams } = new URL(req.url);
     const parseDay = (value: string | null, endOfDay: boolean): Date | null => {
       if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
@@ -33,6 +51,8 @@ export async function GET(req: NextRequest, context: { params: Promise<{ id: str
     });
     return NextResponse.json(ledger);
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return apiErrorResponse(err, "GET /api/technicians/[id]/ledger");
   }
 }

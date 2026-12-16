@@ -212,7 +212,7 @@ export default function CandidateDetailPage() {
           { label: candidate.name },
         ]}
         title={candidate.name}
-        subtitle={`Candidate for ${candidate.requisition?.role || "Open Role"} • Pipeline Stage: ${candidate.stage}`}
+        subtitle={`Candidate for ${candidate.requisition?.role || "Open Role"} • ${candidate.branch ? `${candidate.branch.name} (${candidate.branch.code})` : "Main Branch"} • Pipeline Stage: ${candidate.stage}`}
         actions={
           <div className="flex items-center gap-2">
             <button

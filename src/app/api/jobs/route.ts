@@ -16,6 +16,15 @@ import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { readJsonBodyLimited } from "@/lib/requestBody";
 import { isServiceProduct } from "@/lib/inventory/physicalStock";
 import {
+  applyBranchWhere,
+  assertJobBranchAccess,
+  branchErrorResponse,
+  branchScopeOrError,
+  claimBranchWhere,
+  stampJobBranchId,
+  technicianBranchMismatch,
+} from "./_branch";
+import {
   jobLineError,
   MAX_JOB_ITEMS,
   MAX_JOB_REMARKS_LENGTH,
@@ -36,6 +45,10 @@ export async function GET(req: NextRequest) {
     if (gate.error) return gate.error;
     const resolved = await resolveJobsActor(req);
     if (resolved.error) return resolved.error;
+    // Multi-branch: branch users only ever list their own branch's jobs;
+    // the super admin lists the branch picked in the switcher (or all).
+    const branch = await branchScopeOrError(req, gate.actor);
+    if (branch.error) return branch.error;
     if (gate.actor.role === "technician") {
       // A field user can only list jobs assigned to their own account, even if
       // a different technicianId is supplied in the URL.
@@ -43,6 +56,7 @@ export async function GET(req: NextRequest) {
     }
 
     const where: any = {};
+    applyBranchWhere(where, branch.scope);
     if (customerId) where.customerId = customerId;
     if (status && status !== "ALL") where.status = status;
     if (technicianId) {
@@ -72,7 +86,13 @@ export async function GET(req: NextRequest) {
         { customer: { name: { contains: search, mode: "insensitive" } } },
       ];
       if (where.OR) {
-        where.AND = [{ OR: where.OR }, { OR: searchClause }];
+        // Preserve any existing AND clauses (the branch fragment lives
+        // there) instead of overwriting them.
+        where.AND = [
+          ...(Array.isArray(where.AND) ? where.AND : []),
+          { OR: where.OR },
+          { OR: searchClause },
+        ];
         delete where.OR;
       } else {
         where.OR = searchClause;
@@ -139,6 +159,7 @@ export async function GET(req: NextRequest) {
         where,
         select: {
           id: true,
+          branchId: true,
           jobNumber: true,
           customerId: true,
           careOfPartyId: true,
@@ -219,7 +240,11 @@ export async function GET(req: NextRequest) {
       if (technicianId) {
         try {
           unallocatedExpenseClaims = await prisma.jobExpenseClaim.findMany({
-            where: { technicianId, jobId: null },
+            where: {
+              technicianId,
+              jobId: null,
+              AND: [await claimBranchWhere(branch.scope)],
+            },
             select: LITE_CLAIM_SELECT,
             orderBy: { createdAt: "desc" },
             take: 50,
@@ -269,6 +294,7 @@ export async function GET(req: NextRequest) {
         where,
         select: {
           id: true,
+          branchId: true,
           jobNumber: true,
           customerId: true,
           careOfPartyId: true,
@@ -508,6 +534,8 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch (err: any) {
+    const branchError = branchErrorResponse(err);
+    if (branchError) return branchError;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
@@ -549,12 +577,27 @@ async function postJobs(req: NextRequest) {
       if (!technicianId) {
         return NextResponse.json({ error: "technicianId required" }, { status: 400 });
       }
+      // Multi-branch: every job in the batch must be in the caller's
+      // branch, and the accepting technician must belong to that branch.
+      const branch = await branchScopeOrError(req, gate.actor);
+      if (branch.error) return branch.error;
+      for (const jobId of Array.isArray(jobIds) ? jobIds : []) {
+        const access = await assertJobBranchAccess(branch.scope, String(jobId));
+        if (access.error) return access.error;
+        const mismatch = await technicianBranchMismatch(access.branchId, [technicianId]);
+        if (mismatch) return mismatch;
+      }
       const result = await JobsService.acceptJobs(jobIds || [], technicianId);
       return NextResponse.json(result);
     }
 
     const createGate = await requireJobsPermission(req, "jobs.create_job");
     if (createGate.error) return createGate.error;
+    // Multi-branch: the new job is stamped with the caller's branch
+    // (branch users forced to their own; the super admin's picked /
+    // requested branch, defaulting to Main).
+    const branch = await branchScopeOrError(req, createGate.actor);
+    if (branch.error) return branch.error;
 
     const {
       customerId,
@@ -570,6 +613,7 @@ async function postJobs(req: NextRequest) {
       items,
       assignedTechnicianId,
       technicianIds,
+      branchId: requestedBranchId,
     } = body;
 
     if (!customerId || !jobType) {
@@ -655,8 +699,12 @@ async function postJobs(req: NextRequest) {
     // successors copy the number internally and are unaffected — this
     // guard is on new creates only.)
     if (typeof manualNumber === "string" && manualNumber) {
+      const duplicateWhere: any = {
+        manualJobNumber: { equals: manualNumber, mode: "insensitive" },
+      };
+      applyBranchWhere(duplicateWhere, branch.scope);
       const duplicate = await prisma.job.findFirst({
-        where: { manualJobNumber: { equals: manualNumber, mode: "insensitive" } },
+        where: duplicateWhere,
         select: { jobNumber: true },
       });
       if (duplicate) {
@@ -753,8 +801,19 @@ async function postJobs(req: NextRequest) {
       }
     }
 
+    const jobBranchId = await stampJobBranchId(
+      branch.scope,
+      typeof requestedBranchId === "string" && requestedBranchId
+        ? requestedBranchId
+        : undefined
+    );
+    // Assigned technicians must belong to the job's branch.
+    const mismatch = await technicianBranchMismatch(jobBranchId, allAssignees);
+    if (mismatch) return mismatch;
+
     const job = await prisma.job.create({
       data: {
+        branchId: jobBranchId,
         jobNumber,
         customerId,
         careOfPartyId: effectiveCareOfId,
@@ -842,6 +901,7 @@ async function postJobs(req: NextRequest) {
             }
             await prisma.inventoryRequest.create({
               data: {
+                branchId: jobBranchId,
                 jobId: job.id,
                 technicianId: assignedTechnicianId || "warehouse_dispatch",
                 item: it.description,
@@ -892,6 +952,8 @@ async function postJobs(req: NextRequest) {
 
     return NextResponse.json(fresh || job, { status: 201 });
   } catch (err: any) {
+    const branchError = branchErrorResponse(err);
+    if (branchError) return branchError;
     console.error("POST /api/jobs:", err);
     const message = String(err?.message || "Request failed.");
     if (/prisma|invocation/i.test(message)) {

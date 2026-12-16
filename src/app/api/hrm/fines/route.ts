@@ -3,6 +3,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { pktDayFromString, pktStartOfDay } from "@/lib/pktTime";
+import {
+  branchRelationWhere,
+  branchWhere,
+  canAccessBranchId,
+  scopeFor,
+} from "@/app/api/hrm/_branchScope";
 
 /**
  * Staff fines (client ask 2026-12-10: "How to add fines").
@@ -27,18 +33,22 @@ export async function GET(req: NextRequest) {
   try {
     const gate = gateFines(req);
     if (gate.error) return gate.error;
+    const scoped = await scopeFor(req, gate.actor);
+    if (scoped.error) return scoped.error;
+    const { scope } = scoped;
 
     const [fines, employees] = await Promise.all([
       prisma.employeeFine.findMany({
+        where: { employee: branchRelationWhere(scope) },
         include: {
           employee: {
-            select: { id: true, name: true, role: true, designation: true, department: true },
+            select: { id: true, name: true, role: true, designation: true, department: true, branchId: true },
           },
         },
         orderBy: [{ status: "asc" }, { fineDate: "desc" }, { createdAt: "desc" }],
       }),
       prisma.employee.findMany({
-        where: { active: true },
+        where: { active: true, ...branchWhere(scope) },
         select: { id: true, name: true, role: true, designation: true, department: true },
         orderBy: { name: "asc" },
       }),
@@ -73,12 +83,20 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "A valid fine date is required." }, { status: 400 });
     }
 
+    const scoped = await scopeFor(req, gate.actor);
+    if (scoped.error) return scoped.error;
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true },
+      select: { id: true, branchId: true },
     });
     if (!employee) {
       return NextResponse.json({ error: "Employee not found." }, { status: 404 });
+    }
+    if (!(await canAccessBranchId(scoped.scope, employee.branchId))) {
+      return NextResponse.json(
+        { error: "This employee belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+        { status: 403 }
+      );
     }
 
     const fine = await prisma.employeeFine.create({
@@ -89,6 +107,7 @@ export async function POST(req: NextRequest) {
         fineDate: pktStartOfDay(day.year, day.month, day.day),
         status: "active",
         createdBy: gate.actor.name,
+        branchId: employee.branchId,
       },
       include: {
         employee: {
@@ -111,9 +130,20 @@ export async function DELETE(req: NextRequest) {
     if (!id) {
       return NextResponse.json({ error: "Fine id is required." }, { status: 400 });
     }
-    const fine = await prisma.employeeFine.findUnique({ where: { id } });
+    const scoped = await scopeFor(req, gate.actor);
+    if (scoped.error) return scoped.error;
+    const fine = await prisma.employeeFine.findUnique({
+      where: { id },
+      include: { employee: { select: { branchId: true } } },
+    });
     if (!fine) {
       return NextResponse.json({ error: "Fine not found." }, { status: 404 });
+    }
+    if (!(await canAccessBranchId(scoped.scope, fine.employee.branchId))) {
+      return NextResponse.json(
+        { error: "This employee belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+        { status: 403 }
+      );
     }
     if (fine.status !== "active") {
       return NextResponse.json(

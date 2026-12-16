@@ -10,6 +10,7 @@ import { STANDARD_COA_DEFINITIONS } from "@/lib/constants/chartOfAccountsHierarc
 import { BASELINE_MAPPINGS } from "@/lib/constants/baselineMappings";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { careOfReceivableAccountId } from "@/lib/careOfLedger";
+import { resolveAccountByCodeForBranch } from "@/lib/branch/coa";
 import { pktDateString, pktParts } from "@/lib/pktTime";
 import {
   accountingPolicyReadiness,
@@ -450,7 +451,7 @@ export async function POST(req: NextRequest) {
         const ledgerIds: string[] = [];
         const result = [];
         for (const item of normalized) {
-          const found = await tx.account.findUnique({ where: { code: item.accountCode } });
+          const found = await resolveAccountByCodeForBranch(item.accountCode, null, tx);
           if (found && (found.type !== "asset" || found.level < 4)) {
             throw new Error(`Account ${item.accountCode} must be an asset leaf account.`);
           }
@@ -952,7 +953,7 @@ export async function POST(req: NextRequest) {
         const level = item.level != null ? Number(item.level) : 4;
         let parentId = item.parentId || null;
         if (item.parentCode) {
-          const parent = await prisma.account.findUnique({ where: { code: String(item.parentCode).trim() } });
+          const parent = await resolveAccountByCodeForBranch(String(item.parentCode).trim(), null);
           if (!parent) {
             errors.push(`Account ${code}: parentCode "${item.parentCode}" not found`);
             continue;
@@ -960,7 +961,7 @@ export async function POST(req: NextRequest) {
           parentId = parent.id;
         }
 
-        const existing = await prisma.account.findUnique({ where: { code } });
+        const existing = await resolveAccountByCodeForBranch(code, null);
         if (existing) {
           await prisma.account.update({
             where: { id: existing.id },
@@ -1012,11 +1013,11 @@ export async function POST(req: NextRequest) {
       // Groups first (level 1 -> 3), then posting accounts, so every parent exists before its children.
       const ordered = [...STANDARD_COA_DEFINITIONS].sort((x, y) => (x.level || 4) - (y.level || 4));
       for (const def of ordered) {
-        const existing = await prisma.account.findUnique({ where: { code: def.code } });
+        const existing = await resolveAccountByCodeForBranch(def.code, null);
         if (!existing) {
           let parentId = null;
           if (def.parentCode) {
-            const parent = await prisma.account.findUnique({ where: { code: def.parentCode } });
+            const parent = await resolveAccountByCodeForBranch(def.parentCode, null);
             parentId = parent?.id || null;
           }
           await prisma.account.create({
@@ -1051,7 +1052,7 @@ export async function POST(req: NextRequest) {
       let upserted = 0;
       let skipped = 0;
       for (const m of baseline) {
-        const acc = await prisma.account.findUnique({ where: { code: m.accountCode } });
+        const acc = await resolveAccountByCodeForBranch(m.accountCode, null);
         if (!acc) { skipped++; continue; }
         await AccountMappingService.setMapping(companyId, m.transactionType, acc.id, null, "Setup Wizard");
         upserted++;
@@ -1074,10 +1075,15 @@ export async function POST(req: NextRequest) {
       }
       const results = [];
       for (const code of codes) {
-        const acc = await prisma.account.findUnique({
-          where: { code: String(code) },
-          include: { _count: { select: { journalLines: true, mappings: true } } },
-        });
+        // Code is only unique per branch now: resolve in the main/legacy
+        // chart, then re-fetch by id to keep the _count include.
+        const resolved = await resolveAccountByCodeForBranch(String(code), null);
+        const acc = resolved
+          ? await prisma.account.findUnique({
+              where: { id: resolved.id },
+              include: { _count: { select: { journalLines: true, mappings: true } } },
+            })
+          : null;
         if (!acc) { results.push({ code, status: "not_found" }); continue; }
         if (acc._count.journalLines > 0) {
           // Soft-deactivate only — never delete historical

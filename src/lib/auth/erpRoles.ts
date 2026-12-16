@@ -1,5 +1,6 @@
 export const ERP_ROLE_OPTIONS = [
-  { key: "admin", label: "Administrator", description: "Full system control and user administration." },
+  { key: "admin", label: "Administrator", description: "Full system control and user administration. An admin with no home branch is the Super Admin (all branches)." },
+  { key: "branch_admin", label: "Branch Administrator", description: "Admin-level control within their own branch only; cannot create branches, switch to all branches, or view consolidated reports." },
   { key: "manager", label: "Manager", description: "Operational oversight, approvals, dashboards, and reports." },
   { key: "dispatcher", label: "Dispatcher", description: "Job scheduling, assignment, and field coordination." },
   { key: "storekeeper", label: "Store Keeper", description: "Stock issue, returns, warehouse, and goods receipt." },

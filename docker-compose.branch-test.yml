@@ -1,0 +1,47 @@
+# Local-only Postgres for multi-branch demo/testing (slice 19, 2026-12-15).
+#
+# This is a throwaway developer database. It binds to 127.0.0.1 only and
+# must never be used for production data. The credentials below are local
+# demo defaults, not secrets; override them via the environment if you want
+# different ones (keep .env in sync, see .env.branch-test.example).
+#
+# Usage:
+#   docker compose -f docker-compose.branch-test.yml up -d
+#   docker compose -f docker-compose.branch-test.yml ps        # wait for "healthy"
+#   docker compose -f docker-compose.branch-test.yml down      # stop, keep data
+#   docker compose -f docker-compose.branch-test.yml down -v   # stop AND wipe demo data
+#
+# Then (from the repo root, with .env copied from .env.branch-test.example):
+#   npx prisma db push
+#   npx tsx scripts/multi-branch/seed-demo.ts
+
+name: wms-branch-test
+
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: wms-branch-test-db
+    restart: "no"
+    environment:
+      POSTGRES_USER: ${BRANCH_TEST_DB_USER:-wms_branch_test}
+      POSTGRES_PASSWORD: ${BRANCH_TEST_DB_PASSWORD:-wms_branch_test_local}
+      POSTGRES_DB: ${BRANCH_TEST_DB_NAME:-wms_branch_test}
+      TZ: Asia/Karachi
+      PGTZ: Asia/Karachi
+    ports:
+      # Loopback only: reachable from this machine, never from the network.
+      # Host port is deliberately uncommon so it does not clash with a
+      # developer's normal Postgres on 5432.
+      - "127.0.0.1:${BRANCH_TEST_DB_PORT:-54329}:5432"
+    volumes:
+      - wms-branch-test-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+volumes:
+  wms-branch-test-pgdata:
+    name: wms-branch-test-pgdata

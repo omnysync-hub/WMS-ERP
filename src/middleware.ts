@@ -102,6 +102,10 @@ export async function middleware(request: NextRequest) {
         name: caller.name || "Mobile user",
         // Role edits made in Settings > Users & Roles apply to mobile callers too.
         overrides: await signedOverridesFor(mobileRole, {}),
+        // Home branch from the employee record, signed so routes can scope
+        // mobile data to the technician's branch.
+        branchId: caller.branchId ?? null,
+        isSuperAdmin: caller.isSuperAdmin ?? false,
       });
       return headers;
     };
@@ -196,7 +200,7 @@ export async function middleware(request: NextRequest) {
 
   const getRoleLandingPath = (role: string) => {
     const r = (role || "").toLowerCase();
-    if (r === "admin") return "/dashboards";
+    if (r === "admin" || r === "branch_admin") return "/dashboards";
     if (r === "hr") return "/hrm";
     if (r === "storekeeper") return "/inventory";
     return "/jobs";
@@ -227,7 +231,16 @@ export async function middleware(request: NextRequest) {
   // Effective permissions = role (built-in defaults + saved role edits) + this user's overrides.
   // Read fresh on every request, so role/override changes apply without signing in again.
   const effectiveOverrides = await signedOverridesFor(auth.user.role, auth.user.permissionOverrides);
-  const can = (key: string) => actorHasPermission({ role: auth.user.role, overrides: effectiveOverrides }, key);
+  const can = (key: string) =>
+    actorHasPermission(
+      {
+        role: auth.user.role,
+        overrides: effectiveOverrides,
+        branchId: auth.user.branchId,
+        isSuperAdmin: auth.user.isSuperAdmin,
+      },
+      key
+    );
 
   if (
     pathname.startsWith("/settings/users-roles") &&
@@ -238,16 +251,19 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(deniedUrl);
   }
 
-  // Dashboards are strictly restricted to Admin role
-  if ((pathname === "/dashboards" || pathname.startsWith("/dashboards/")) && auth.user.role !== "admin") {
+  // Dashboards are restricted to Admin and Branch Admin. The dashboard API
+  // branch-scopes every aggregate (a branch admin only ever receives their
+  // own branch; consolidated figures stay Super Admin only).
+  const dashboardRole = auth.user.role === "admin" || auth.user.role === "branch_admin";
+  if ((pathname === "/dashboards" || pathname.startsWith("/dashboards/")) && !dashboardRole) {
     const deniedUrl = new URL(getRoleLandingPath(auth.user.role), request.url);
     deniedUrl.searchParams.set("access", "denied");
     return NextResponse.redirect(deniedUrl);
   }
 
-  if (pathname.startsWith("/api/dashboards") && auth.user.role !== "admin") {
+  if (pathname.startsWith("/api/dashboards") && !dashboardRole) {
     return NextResponse.json(
-      { error: "Forbidden: Dashboards are restricted strictly to Administrators.", code: "FORBIDDEN" },
+      { error: "Forbidden: Dashboards are restricted to Administrators and Branch Administrators.", code: "FORBIDDEN" },
       { status: 403 }
     );
   }
@@ -259,6 +275,10 @@ export async function middleware(request: NextRequest) {
       role: auth.user.role,
       name: auth.user.name,
       overrides: effectiveOverrides,
+      // Home branch + super-admin flag, inside the HMAC: route handlers
+      // scope by these and must never trust a client-sent branch instead.
+      branchId: auth.user.branchId,
+      isSuperAdmin: auth.user.isSuperAdmin,
     });
   } catch (err) {
     // Missing MOBILE_AUTH_SECRET / ERP_HEADER_SECRET: fail loudly instead of a blank 500.

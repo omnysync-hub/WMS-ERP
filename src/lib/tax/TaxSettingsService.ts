@@ -32,8 +32,17 @@ export class TaxSettingsService {
   }
 
   /** GL account for a tax rate's role (fails loudly if the role is not mapped). */
-  static async accountFor(rate: Pick<TaxRateConfig, "accountRole">, fallbackRole: string, db: Db = prisma) {
-    return AccountMappingService.resolveAccount({ transactionType: rate.accountRole || fallbackRole, prismaClient: db });
+  static async accountFor(
+    rate: Pick<TaxRateConfig, "accountRole">,
+    fallbackRole: string,
+    db: Db = prisma,
+    branchId?: string | null
+  ) {
+    return AccountMappingService.resolveAccount({
+      transactionType: rate.accountRole || fallbackRole,
+      prismaClient: db,
+      branchId,
+    });
   }
 
   /**

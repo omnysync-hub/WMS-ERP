@@ -24,6 +24,9 @@ lerna-debug.log*
 .env
 .env*.local
 !.env.example
+# Multi-branch test stack secrets (the .example template stays tracked)
+.env.branch-test
+!.env.branch-test.example
 
 # Database / Prisma (SQLite & local db files)
 prisma/*.db

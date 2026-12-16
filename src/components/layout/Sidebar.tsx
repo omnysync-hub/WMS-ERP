@@ -225,7 +225,13 @@ export default function Sidebar({
     }
   };
 
-  const dashboardSubItems = [
+  const dashboardSubItems: Array<{
+    label: string;
+    tab?: string;
+    href?: string;
+    icon: any;
+    perm?: string;
+  }> = [
     { label: "Executive Overview", tab: "overview", icon: TrendingUp },
     { label: "Workshop Ops & Activity", tab: "workshops", icon: Wrench },
     { label: "Technicians & Ops", tab: "technicians", icon: Users },
@@ -233,7 +239,20 @@ export default function Sidebar({
     { label: "Purchasing & Stock", tab: "inventory", icon: Package },
     { label: "HRM & Workforce", tab: "hrm", icon: UserCheck },
     { label: "Customer Care & QA", tab: "feedback", icon: Headphones },
+    // Multi-branch: consolidated comparison is a Super Admin surface
+    // (reports.consolidated is hard-denied for branch admins server-side;
+    // they keep their own branch's dashboards above).
+    {
+      label: "Branch Comparison",
+      href: "/dashboards/branch-comparison",
+      icon: Building2,
+      perm: "reports.consolidated",
+    },
   ];
+
+  const visibleDashboardSubItems = dashboardSubItems.filter(
+    (sub) => !sub.perm || sub.perm.split("|").some((p) => hasPermission(p))
+  );
 
   // Dedicated Jobs Accordion Sub-Items
   const allJobSubItems = [
@@ -412,6 +431,9 @@ export default function Sidebar({
     { label: "Point of Sale (POS)", href: "/pos", icon: ShoppingBag, roles: ["admin", "cashier", "accountant", "call_center", "auditor"], perm: "accounts.pos" },
     { label: "Tax Report", href: "/accounts/tax-report", icon: CreditCard, roles: ["admin", "accountant", "manager", "auditor"], perm: "accounts.financial_reports|settings.taxes" },
     { label: "Warehouse & Stock", href: "/inventory", icon: Package, roles: ["admin", "storekeeper", "accountant", "auditor"], perm: "inventory.view_stock" },
+    // Multi-branch stock transfers; perm mirrors the stock-transfer API
+    // gate (canTransfer = inventory.branch_transfers, branch_admin holds it).
+    { label: "Branch Stock Transfers", href: "/inventory/transfers", icon: ArrowLeftRight, roles: ["admin", "storekeeper", "accountant", "manager", "branch_admin"], perm: "inventory.branch_transfers|branches.transfers.view" },
     { label: "Workshops", href: "/workshops", icon: Wrench, roles: ["admin", "accountant", "auditor"], perm: "jobs.reports" },
     { label: "Feedback Queue", href: "/feedback", icon: Headphones, roles: ["admin", "call_center", "auditor"] },
     { label: "Audit & Rollbacks", href: "/audit", icon: RotateCcw, roles: ["admin", "auditor"], perm: "audit.view_logs" },
@@ -432,7 +454,7 @@ export default function Sidebar({
   );
 
   const inventoryOperations = operationsItems.filter((item) =>
-    ["/inventory", "/workshops"].includes(item.href)
+    ["/inventory", "/inventory/transfers", "/workshops"].includes(item.href)
   );
 
   // Dedicated Accounts & Ledgers Accordion Sub-Items
@@ -449,6 +471,15 @@ export default function Sidebar({
     { label: "Sub-Ledger Drift & Aging", tab: "subledgers", perm: "accounts.financial_reports", icon: ArrowLeftRight },
     { label: "FOC Company Payments", tab: "foc", icon: Building },
     { label: "Returns (Credit / Debit Notes)", tab: "returns", icon: ArrowLeftRight },
+    // Multi-branch cash transfers; perm mirrors the cash-transfer API gate
+    // (canViewLedger = accounts.general_ledger, canPost =
+    // accounts.post_entries, branch_admin holds both).
+    {
+      label: "Branch Cash Transfers",
+      href: "/accounts/transfers",
+      icon: ArrowLeftRight,
+      perm: "accounts.general_ledger|accounts.post_entries|branches.transfers.view",
+    },
   ];
 
   // Owner rule: the accountant's Accounts view excludes these four tabs entirely.
@@ -471,6 +502,16 @@ export default function Sidebar({
 
   // Dedicated Settings Accordion Sub-Items
   const allSettingsSubItems = [
+    {
+      // Multi-branch administration. Create is Super Admin only and edit
+      // is branch-admin-own-branch (both enforced server-side); plain
+      // branches.view holders do not get the management screen.
+      label: "Branches",
+      href: "/settings/branches",
+      icon: Building2,
+      roles: ["admin", "branch_admin"],
+      perm: "branches.create|branches.edit",
+    },
     {
       label: "Product, Brand & Model",
       href: "/settings/product-dropdowns",
@@ -646,15 +687,16 @@ export default function Sidebar({
               {/* Sub-Dashboards List */}
               {isDashboardsOpen && !isCollapsed && (
                 <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
-                  {dashboardSubItems.map((sub) => {
+                  {visibleDashboardSubItems.map((sub) => {
                     const SubIcon = sub.icon;
-                    const isSubActive =
-                      pathname === "/dashboards" &&
-                      (searchQuery.includes(`tab=${sub.tab}`) || (!searchQuery.includes("tab=") && sub.tab === "overview"));
+                    const isSubActive = sub.href
+                      ? pathname === sub.href
+                      : pathname === "/dashboards" &&
+                        (searchQuery.includes(`tab=${sub.tab}`) || (!searchQuery.includes("tab=") && sub.tab === "overview"));
                     return (
                       <Link
-                        key={sub.tab}
-                        href={`/dashboards?tab=${sub.tab}`}
+                        key={sub.href ?? sub.tab}
+                        href={sub.href ?? `/dashboards?tab=${sub.tab}`}
                         className={cn(
                           "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group",
                           isSubActive
@@ -865,20 +907,23 @@ export default function Sidebar({
                 <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
                   {visibleAccountingSubItems.map((sub) => {
                     const SubIcon = sub.icon;
-                    const isSubActive =
-                      pathname === "/accounts" &&
-                      (searchQuery.includes(`tab=${sub.tab}`) || (!searchQuery.includes("tab=") && sub.tab === "ledgers"));
+                    const isSubActive = sub.href
+                      ? pathname === sub.href
+                      : pathname === "/accounts" &&
+                        (searchQuery.includes(`tab=${sub.tab}`) || (!searchQuery.includes("tab=") && sub.tab === "ledgers"));
 
                     return (
                       <Link
-                        key={sub.tab}
-                        href={`/accounts?tab=${sub.tab}`}
+                        key={sub.href ?? sub.tab}
+                        href={sub.href ?? `/accounts?tab=${sub.tab}`}
                         onClick={() => {
-                          setSearchQuery(`?tab=${sub.tab}`);
+                          const tab = sub.tab;
+                          if (sub.href || !tab) return;
+                          setSearchQuery(`?tab=${tab}`);
                           if (typeof window !== "undefined") {
                             if (pathname === "/accounts") {
                               const url = new URL(window.location.href);
-                              url.searchParams.set("tab", sub.tab);
+                              url.searchParams.set("tab", tab);
                               window.history.pushState(null, "", url.toString());
                               window.dispatchEvent(new Event("popstate"));
                             }
@@ -1024,7 +1069,10 @@ export default function Sidebar({
 
           {inventoryOperations.map((item) => {
             const Icon = item.icon;
-            const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const isActive =
+              item.href === "/inventory"
+                ? pathname === "/inventory"
+                : pathname === item.href || pathname.startsWith(`${item.href}/`);
             const isPrimary = isModulePrimary(item.label);
 
             return (

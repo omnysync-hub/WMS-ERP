@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { MobilePushService } from "@/lib/services/MobilePushService";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { callerCanAccessEmployee } from "../_branch";
 
 async function authorizeEmployee(req: NextRequest, employeeId: string) {
   const caller = await resolveCaller(req);
@@ -12,6 +13,9 @@ async function authorizeEmployee(req: NextRequest, employeeId: string) {
   }
   if (caller.id !== employeeId && !caller.isAdminOrHr) {
     return { error: NextResponse.json({ error: "You can only manage your own device." }, { status: 403 }) };
+  }
+  if (!(await callerCanAccessEmployee(caller, employeeId))) {
+    return { error: NextResponse.json({ error: "This employee belongs to another branch." }, { status: 403 }) };
   }
   return { caller };
 }

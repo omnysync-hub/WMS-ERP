@@ -215,6 +215,66 @@ export function normalizePayrollSettings(raw: unknown): PayrollSettings {
   };
 }
 
+/**
+ * Per-branch absent-deduction settings (multi-branch 2026-12-15).
+ *
+ * A branch may override ONLY the absent-deduction policy (and whether
+ * approved leave is paid, which is computed with it) in
+ * `Branch.settings.payroll` — e.g.
+ * `{ "payroll": { "absentDeductionEnabled": true,
+ *                 "absentDeductionMode": "custom",
+ *                 "absentRatioAbsentDays": 2, "absentRatioDeductDays": 1 } }`.
+ * The flat spellings `Branch.settings.absentDeduction = {...}` and
+ * absent* keys directly on Branch.settings are also accepted.
+ * Every other payroll policy (tax, EOBI, caps, weekly-off) stays
+ * company-wide, and any absent field the branch does not set falls
+ * back to the company default — a branch with no override behaves
+ * exactly as before multi-branch.
+ */
+export const ABSENT_SETTING_KEYS = [
+  "absentDeductionEnabled",
+  "absentDeductionMode",
+  "absentRatioAbsentDays",
+  "absentRatioDeductDays",
+  "absentGraceDays",
+  "absentRounding",
+  "absentBasis",
+  "leavePaid",
+] as const;
+
+function branchAbsentRaw(branchSettings: unknown): Record<string, unknown> | null {
+  if (!branchSettings || typeof branchSettings !== "object" || Array.isArray(branchSettings)) {
+    return null;
+  }
+  const root = branchSettings as Record<string, unknown>;
+  for (const key of ["payroll", "absentDeduction"]) {
+    const nested = root[key];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      return nested as Record<string, unknown>;
+    }
+  }
+  return root;
+}
+
+export function hasBranchAbsentOverride(branchSettings: unknown): boolean {
+  const raw = branchAbsentRaw(branchSettings);
+  return !!raw && ABSENT_SETTING_KEYS.some((k) => raw[k] !== undefined);
+}
+
+export function branchPayrollSettings(
+  company: PayrollSettings,
+  branchSettings: unknown
+): PayrollSettings {
+  const raw = branchAbsentRaw(branchSettings);
+  if (!raw) return company;
+  const picked: Record<string, unknown> = {};
+  for (const key of ABSENT_SETTING_KEYS) {
+    if (raw[key] !== undefined) picked[key] = raw[key];
+  }
+  if (Object.keys(picked).length === 0) return company;
+  return normalizePayrollSettings({ ...company, ...picked });
+}
+
 /** Generation-time overrides (subset HR can flip for one run). */
 export interface PayrollRunOptions {
   absentDeductionEnabled?: boolean;

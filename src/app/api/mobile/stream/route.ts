@@ -3,6 +3,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest } from "next/server";
 import { MobilePushService } from "@/lib/services/MobilePushService";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { callerCanAccessEmployee } from "../_branch";
 
 /**
  * BEST-EFFORT realtime channel (Server-Sent Events).
@@ -30,7 +31,10 @@ export async function GET(req: NextRequest) {
       headers: { "Content-Type": "application/json" },
     });
   }
-  if (caller.id !== employeeId && !caller.isAdminOrHr) {
+  if (
+    (caller.id !== employeeId && !caller.isAdminOrHr) ||
+    !(await callerCanAccessEmployee(caller, employeeId))
+  ) {
     return new Response(JSON.stringify({ error: "You can only subscribe to your own events" }), {
       status: 403,
       headers: { "Content-Type": "application/json" },

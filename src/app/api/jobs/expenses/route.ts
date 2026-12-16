@@ -10,6 +10,78 @@ import { realtimeSync } from "@/lib/realtimeSync";
 import { apiErrorResponse } from "@/lib/apiError";
 import { claimClearanceBlock, isJobClearanceEligible, isJobCompleted } from "@/lib/jobStatus";
 import { AutoExpenseService, getAutoExpenseSettings } from "@/lib/services/AutoExpenseService";
+import {
+  resolveBranchScope,
+  branchWhere,
+  assertCanAccessBranch,
+  getMainBranchId,
+  BranchAccessError,
+  type BranchScope,
+} from "@/lib/branch/branchContext";
+import { resolveBranchAccountByCode } from "@/lib/expenseCategoryAccount";
+import { applyClaimBranchWhere, claimBranchWhere } from "../_branch";
+
+// Multi-branch helpers -----------------------------------------------------
+function branchAccessResponse(err: any): NextResponse | null {
+  if (err instanceof BranchAccessError || err?.name === "BranchAccessError") {
+    return NextResponse.json(
+      { error: err.message || "You do not have access to this branch.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
+  return null;
+}
+
+/** A claim's branch: its own stamp, else its job's, else Main (legacy NULL). */
+async function effectiveBranchId(
+  claimBranchId?: string | null,
+  jobBranchId?: string | null
+): Promise<string | null> {
+  return claimBranchId ?? jobBranchId ?? (await getMainBranchId());
+}
+
+/**
+ * The disbursing account CODE to hand JobsService.clearExpense so clearance
+ * pays from the claim branch's own cash account. An explicitly chosen code
+ * must exist as a cash/bank row in that branch; with no choice, the mapped
+ * expense-reimbursement disbursing account's code is resolved inside the
+ * branch. Throws a coded BRANCH_CASH_ACCOUNT_MISSING error (400) when the
+ * branch has no such account — clearance must never silently pay from
+ * another branch's cash. (Row selection for the code inside clearExpense
+ * is JobsService/AccountsPostingService territory; see slice report.)
+ */
+async function branchDisbursingCode(
+  branchId: string | null,
+  requestedCode?: string | null
+): Promise<string | undefined> {
+  if (requestedCode) {
+    const anyRow = await prisma.account.findFirst({ where: { code: requestedCode }, select: { id: true } });
+    if (!anyRow) return requestedCode; // unknown code: let the service raise its usual error
+    const branchRow = await resolveBranchAccountByCode(prisma, branchId, requestedCode, { strict: true });
+    if (!branchRow) {
+      throw Object.assign(
+        new Error(
+          `Account ${requestedCode} does not belong to this branch. Choose this branch's cash/bank account to pay expenses from.`
+        ),
+        { code: "BRANCH_CASH_ACCOUNT_MISSING" }
+      );
+    }
+    return branchRow.code;
+  }
+  const mapped = await AccountMappingService.resolveAccount({
+    transactionType: "expense_reimbursement_disbursing",
+  });
+  const branchRow = await resolveBranchAccountByCode(prisma, branchId, mapped.code, { strict: true });
+  if (!branchRow) {
+    throw Object.assign(
+      new Error(
+        `This branch has no cash account ${mapped.code} (${mapped.name}) to pay expenses from. Set up the branch cash account first.`
+      ),
+      { code: "BRANCH_CASH_ACCOUNT_MISSING" }
+    );
+  }
+  return branchRow.code;
+}
 
 // realtimeSync is a CLIENT module ("use client": BroadcastChannel /
 // localStorage cross-tab bus). In a server route bundle its export is a
@@ -49,6 +121,7 @@ export async function GET(req: NextRequest) {
   if (gate.error) return gate.error;
 
   try {
+    const scope: BranchScope = await resolveBranchScope(req, gate.actor);
     const { searchParams } = new URL(req.url);
 
     // Receipt-on-demand: the queue/list payloads never inline receipt photo bodies
@@ -58,11 +131,18 @@ export async function GET(req: NextRequest) {
     if (receiptFor) {
       const claim = await prisma.jobExpenseClaim.findUnique({
         where: { id: receiptFor },
-        select: { id: true, receiptUrl: true, receiptUrls: true },
+        select: {
+          id: true,
+          receiptUrl: true,
+          receiptUrls: true,
+          branchId: true,
+          job: { select: { branchId: true } },
+        },
       });
       if (!claim) {
         return NextResponse.json({ error: "Expense claim not found" }, { status: 404 });
       }
+      assertCanAccessBranch(scope, await effectiveBranchId(claim.branchId, claim.job?.branchId));
       const receiptUrls =
         claim.receiptUrls && claim.receiptUrls.length > 0
           ? claim.receiptUrls
@@ -91,7 +171,12 @@ export async function GET(req: NextRequest) {
       const journalIds = journals.map((j) => j.id);
       const payments = journalIds.length
         ? await prisma.jobExpenseClaimPayment.findMany({
-            where: { journalEntryId: { in: journalIds } },
+            // Branch-scoped via the claim: a branch auditor only confirms
+            // their own branch's expense vouchers.
+            where: {
+              journalEntryId: { in: journalIds },
+              claim: { is: (await claimBranchWhere(scope)) as never },
+            },
             include: {
               claim: {
                 select: {
@@ -121,7 +206,9 @@ export async function GET(req: NextRequest) {
         list.push(p);
         paymentsByJournal.set(p.journalEntryId, list);
       }
-      const vouchers = journals.map((j) => ({
+      const vouchers = journals
+        .filter((j) => scope.mode === "all" || (paymentsByJournal.get(j.id) || []).length > 0)
+        .map((j) => ({
         journalEntryId: j.id,
         memo: j.memo,
         postedBy: j.postedBy,
@@ -136,7 +223,7 @@ export async function GET(req: NextRequest) {
           jobNumber: p.claim.job?.jobNumber || "—",
           technicianName: techNameById.get(p.claim.technicianId) || "Technician",
         })),
-      }));
+        }));
       return NextResponse.json({ vouchers });
     }
 
@@ -156,16 +243,21 @@ export async function GET(req: NextRequest) {
       ]);
       const QUEUE_CAP = 500;
       const technicianFilter = searchParams.get("technicianId") || undefined;
+      const queueWhere: Record<string, unknown> = {
+        status: { in: ["pending", "partially_paid"] },
+        ...(technicianFilter ? { technicianId: technicianFilter } : {}),
+      };
+      // Claim scope = own stamp OR job branch OR (unallocated) technician
+      // branch, so pre-stamping claims stay visible to their branch.
+      await applyClaimBranchWhere(queueWhere, scope);
       const rows = await prisma.jobExpenseClaim.findMany({
-        where: {
-          status: { in: ["pending", "partially_paid"] },
-          ...(technicianFilter ? { technicianId: technicianFilter } : {}),
-        },
+        where: queueWhere as never,
         orderBy: { createdAt: "asc" },
         take: QUEUE_CAP + 1,
         select: {
           id: true,
           jobId: true,
+          branchId: true,
           technicianId: true,
           amount: true,
           paidAmount: true,
@@ -234,6 +326,7 @@ export async function GET(req: NextRequest) {
         return {
           id: c.id,
           jobId: c.jobId,
+          branchId: c.branchId ?? null,
           jobNumber: c.job?.jobNumber || "—",
           customerName: c.job?.customer?.name || "Customer",
           technicianId: c.technicianId,
@@ -326,11 +419,13 @@ export async function GET(req: NextRequest) {
       : {};
 
     // Retrieve all claims
+    const claimsWhere: Record<string, unknown> = {
+      ...claimDateFilter,
+      ...(technicianFilter ? { technicianId: technicianFilter } : {}),
+    };
+    await applyClaimBranchWhere(claimsWhere, scope);
     const claims = await prisma.jobExpenseClaim.findMany({
-      where: {
-        ...claimDateFilter,
-        ...(technicianFilter ? { technicianId: technicianFilter } : {}),
-      },
+      where: claimsWhere as never,
       include: {
         job: {
           include: {
@@ -372,9 +467,9 @@ export async function GET(req: NextRequest) {
           status: { notIn: ["Cancelled", "Canceled", "TechnicianReassigned"] },
         };
 
+        jobsWhere.AND = [{ ...branchWhere(scope) }];
         if (day) {
-          jobsWhere.AND = [
-            {
+          jobsWhere.AND.push({
               OR: [
                 { createdAt: { gte: day.start, lt: day.end } },
                 { finalizedAt: { gte: day.start, lt: day.end } },
@@ -382,8 +477,7 @@ export async function GET(req: NextRequest) {
                 { status: { in: ["InProgress", "Assigned", "Accepted", "Paused", "CompletedPendingVerification"] } },
                 { expenseClaims: { some: { technicianId: tech.id, createdAt: { gte: day.start, lt: day.end } } } },
               ],
-            },
-          ];
+          });
         }
 
         const handledJobs = await prisma.job.findMany({
@@ -474,6 +568,7 @@ export async function GET(req: NextRequest) {
           claims: techClaims.map((c) => ({
             id: c.id,
             jobId: c.jobId,
+            branchId: c.branchId ?? null,
             jobNumber: c.job?.jobNumber || "—",
             customerName: c.job?.customer?.name || "Customer",
             amount: c.amount,
@@ -593,7 +688,7 @@ export async function GET(req: NextRequest) {
       technicians: activeTechnicians,
     });
   } catch (err: any) {
-    return apiErrorResponse(err, "GET /api/jobs/expenses");
+    return branchAccessResponse(err) || apiErrorResponse(err, "GET /api/jobs/expenses");
   }
 }
 
@@ -610,6 +705,7 @@ export async function POST(req: NextRequest) {
   if (gate.error) return gate.error;
 
   try {
+    const scope: BranchScope = await resolveBranchScope(req, gate.actor);
     const body = await req.json();
     const { action, claimId, jobId, technicianId, amountToPay, disbursingAccountCode, paymentNotes, claimPayments } = body;
     const actorName = gate.actor.name || "Accountant";
@@ -635,6 +731,18 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "clear_claim" && claimId) {
+      // Multi-branch: only the claim's own branch may clear it, and the
+      // money leaves that branch's cash account (see branchDisbursingCode).
+      const claimRow = await prisma.jobExpenseClaim.findUnique({
+        where: { id: claimId },
+        select: { branchId: true, job: { select: { branchId: true } } },
+      });
+      let branchCode = disbursingAccountCode;
+      if (claimRow) {
+        const claimBranchId = await effectiveBranchId(claimRow.branchId, claimRow.job?.branchId);
+        assertCanAccessBranch(scope, claimBranchId);
+        branchCode = await branchDisbursingCode(claimBranchId, disbursingAccountCode);
+      }
       // jobId comes from the caller for job-linked claims; an
       // unallocated claim (jobId NULL) is cleared with jobId null —
       // JobsService validates the claim's own job link either way.
@@ -642,7 +750,7 @@ export async function POST(req: NextRequest) {
         jobId ?? null,
         claimId,
         actorName,
-        disbursingAccountCode,
+        branchCode,
         amountToPay !== undefined && amountToPay !== null && amountToPay !== ""
           ? Number(amountToPay)
           : undefined,
@@ -660,10 +768,20 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "clear_job" && jobId) {
+      const jobRow = await prisma.job.findUnique({
+        where: { id: jobId },
+        select: { branchId: true },
+      });
+      let branchCode = disbursingAccountCode;
+      if (jobRow) {
+        const jobBranchId = await effectiveBranchId(jobRow.branchId);
+        assertCanAccessBranch(scope, jobBranchId);
+        branchCode = await branchDisbursingCode(jobBranchId, disbursingAccountCode);
+      }
       const result = await JobsService.clearJobExpenses(
         jobId,
         actorName,
-        disbursingAccountCode,
+        branchCode,
         amountToPay !== undefined && amountToPay !== null && amountToPay !== ""
           ? Number(amountToPay)
           : undefined,
@@ -684,12 +802,14 @@ export async function POST(req: NextRequest) {
     if (action === "clear_technician" && technicianId) {
       // Find all pending claims for this technician (filtered optionally by date)
       const day = body.date && body.date !== "all" ? pakistanDayRange(body.date) : null;
+      const pendingWhere: Record<string, unknown> = {
+        technicianId,
+        status: { in: ["pending", "partially_paid"] },
+        ...(day ? { createdAt: { gte: day.start, lt: day.end } } : {}),
+      };
+      await applyClaimBranchWhere(pendingWhere, scope);
       const pendingClaims = await prisma.jobExpenseClaim.findMany({
-        where: {
-          technicianId,
-          status: { in: ["pending", "partially_paid"] },
-          ...(day ? { createdAt: { gte: day.start, lt: day.end } } : {}),
-        },
+        where: pendingWhere as never,
         include: { job: true },
         orderBy: { createdAt: "asc" },
       });
@@ -773,6 +893,17 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Multi-branch: each claim pays from ITS branch's cash. Resolve every
+      // eligible claim's disbursing code BEFORE paying any, so a branch
+      // without a cash account fails the request up front instead of
+      // half-clearing the technician. (In single-branch scope every claim
+      // shares one branch; a super admin in "all" mode may span branches.)
+      const codeByClaimId = new Map<string, string | undefined>();
+      for (const claim of eligibleClaims) {
+        const claimBranchId = await effectiveBranchId(claim.branchId, claim.job?.branchId);
+        codeByClaimId.set(claim.id, await branchDisbursingCode(claimBranchId, disbursingAccountCode));
+      }
+
       // Disburse across technician's eligible pending claims in sequence
       const clearedClaims = [];
       for (const claim of eligibleClaims) {
@@ -782,7 +913,7 @@ export async function POST(req: NextRequest) {
           claim.jobId,
           claim.id,
           actorName,
-          disbursingAccountCode,
+          codeByClaimId.get(claim.id),
           payThis,
           paymentNotes
         );
@@ -842,7 +973,16 @@ export async function POST(req: NextRequest) {
 
       const claims = await prisma.jobExpenseClaim.findMany({
         where: { id: { in: claimIds } },
-        select: { id: true, jobId: true, amount: true, paidAmount: true, status: true, createdAt: true },
+        select: {
+          id: true,
+          jobId: true,
+          branchId: true,
+          amount: true,
+          paidAmount: true,
+          status: true,
+          createdAt: true,
+          job: { select: { branchId: true } },
+        },
         orderBy: { createdAt: "asc" }, // oldest first, same fairness as the queue
       });
       const foundIds = new Set(claims.map((c) => c.id));
@@ -898,11 +1038,16 @@ export async function POST(req: NextRequest) {
           payThis = Math.min(remainingFund, claimRemaining);
         }
         try {
+          // Per-claim branch gate: another branch's claim in the selection
+          // fails as its own result row, never pays from this branch's cash.
+          const claimBranchId = await effectiveBranchId(claim.branchId, claim.job?.branchId);
+          assertCanAccessBranch(scope, claimBranchId);
+          const branchCode = await branchDisbursingCode(claimBranchId, disbursingAccountCode);
           await JobsService.clearExpense(
             claim.jobId,
             claim.id,
             actorName,
-            disbursingAccountCode,
+            branchCode,
             payThis,
             paymentNotes
           );
@@ -965,6 +1110,28 @@ export async function POST(req: NextRequest) {
           { error: "This voucher is not awaiting auditor confirmation." },
           { status: 400 }
         );
+      }
+      // Multi-branch: a branch auditor confirms only their branch's
+      // vouchers (branch read off the linked claims; a voucher with no
+      // linked claims cannot be attributed to a branch, so only a super
+      // admin in "all" mode may act on it).
+      if (scope.mode !== "all") {
+        const voucherPayments = await prisma.jobExpenseClaimPayment.findMany({
+          where: { journalEntryId },
+          select: { claim: { select: { branchId: true, job: { select: { branchId: true } } } } },
+        });
+        if (voucherPayments.length === 0) {
+          return NextResponse.json(
+            { error: "This voucher is not linked to any expense claim in your branch.", code: "BRANCH_ACCESS_DENIED" },
+            { status: 403 }
+          );
+        }
+        for (const vp of voucherPayments) {
+          assertCanAccessBranch(
+            scope,
+            await effectiveBranchId(vp.claim.branchId, vp.claim.job?.branchId)
+          );
+        }
       }
       // Segregation of duties: never confirm your own posting.
       if ((journal.postedBy || "").trim().toLowerCase() === actorName.trim().toLowerCase()) {
@@ -1067,6 +1234,9 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   } catch (err: any) {
-    return apiErrorResponse(err, "POST /api/jobs/expenses");
+    if ((err as any)?.code === "BRANCH_CASH_ACCOUNT_MISSING") {
+      return NextResponse.json({ error: err.message, code: err.code }, { status: 400 });
+    }
+    return branchAccessResponse(err) || apiErrorResponse(err, "POST /api/jobs/expenses");
   }
 }

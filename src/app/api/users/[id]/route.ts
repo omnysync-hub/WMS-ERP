@@ -6,9 +6,17 @@ import { publicErpUser, validateErpPassword } from "@/lib/auth/webAuth";
 import { effectiveMapForUser, isAssignableWebRole, keysBeyondActor, sanitizePermissionMap } from "@/lib/auth/roleStore";
 import { logAdminChange, requireUserAdmin } from "@/lib/auth/userAdminGate";
 import { LINKED_EMPLOYEE_SELECT, syncEmployeeFromUser } from "@/lib/hr/userEmployeeLink";
+import {
+  branchExistsError,
+  branchLabel,
+  branchLabelMap,
+  canAccessBranchId,
+  scopeFor,
+} from "@/app/api/hrm/_branchScope";
 
 async function activeAdminCount() {
-  return prisma.erpUser.count({ where: { role: "admin", status: "active" } });
+  // Super Admins only: admin with no branch lock.
+  return prisma.erpUser.count({ where: { role: "admin", branchId: null, status: "active" } });
 }
 
 export async function PATCH(request: NextRequest, context: { params: Promise<{ id: string }> }) {
@@ -19,8 +27,23 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
   const current = await prisma.erpUser.findUnique({ where: { id } });
   if (!current) return NextResponse.json({ error: "User not found." }, { status: 404 });
   const body = await request.json().catch(() => ({}));
-  const data: Prisma.ErpUserUpdateInput = {};
+  // Unchecked input: branchId is a scalar FK (checked input only allows `branch`).
+  const data: Prisma.ErpUserUncheckedUpdateInput = {};
   const isSelf = ctx.auth.user.id === id;
+
+  // Multi-branch: a Branch Admin manages only their own branch's users and
+  // can never touch a Super Admin or another branch's user. Editing your
+  // own profile stays allowed; branch/role escalation is blocked below.
+  const scoped = await scopeFor(request, ctx.auth.user);
+  if (scoped.error) return scoped.error;
+  const { scope } = scoped;
+  const targetIsSuperAdmin = current.role === "admin" && !current.branchId;
+  if (!scope.isSuperAdmin && !isSelf && (targetIsSuperAdmin || !(await canAccessBranchId(scope, current.branchId)))) {
+    return NextResponse.json(
+      { error: "This user belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
 
   // Only an administrator may change an administrator account.
   if (current.role === "admin" && !ctx.isAdmin) {
@@ -99,6 +122,56 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
     }
   }
 
+  // Branch assignment / extra branch grants: Super Admin only. A Branch
+  // Admin cannot move a user (including themselves) to another branch.
+  let nextBranchId: string | null = current.branchId;
+  if (body.branchId !== undefined) {
+    const requested = body.branchId === null || body.branchId === "" ? null : String(body.branchId);
+    if (requested !== current.branchId) {
+      if (!scope.isSuperAdmin) {
+        return NextResponse.json(
+          { error: "Only a Super Admin can move a user to another branch.", code: "BRANCH_ACCESS_DENIED" },
+          { status: 403 }
+        );
+      }
+      const branchError = await branchExistsError(requested);
+      if (branchError) return branchError;
+      data.branchId = requested;
+      nextBranchId = requested;
+    }
+  }
+  if (nextRole === "admin" && nextBranchId) {
+    return NextResponse.json(
+      { error: "An administrator with a branch is a Branch Admin. Use the branch_admin role, or clear the branch for a Super Admin." },
+      { status: 400 }
+    );
+  }
+  if (nextRole === "branch_admin" && !nextBranchId) {
+    return NextResponse.json({ error: "A Branch Admin must be assigned to a branch." }, { status: 400 });
+  }
+  if (!scope.isSuperAdmin && nextRole === "admin" && current.role !== "admin") {
+    return NextResponse.json(
+      { error: "Only a Super Admin can grant the administrator role.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
+  let nextBranchAccessIds: string[] | null = null;
+  if (body.branchAccessIds !== undefined) {
+    if (!scope.isSuperAdmin) {
+      return NextResponse.json(
+        { error: "Only a Super Admin can grant access to additional branches.", code: "BRANCH_ACCESS_DENIED" },
+        { status: 403 }
+      );
+    }
+    nextBranchAccessIds = Array.isArray(body.branchAccessIds)
+      ? Array.from(new Set(body.branchAccessIds.map((v: unknown) => String(v)).filter(Boolean)))
+      : [];
+    for (const extraId of nextBranchAccessIds) {
+      const extraError = await branchExistsError(extraId);
+      if (extraError) return extraError;
+    }
+  }
+
   const passwordReset = body.password !== undefined && String(body.password) !== "";
   if (passwordReset) {
     const password = String(body.password);
@@ -121,8 +194,22 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
         phone: data.phone as string | undefined,
         status: data.status as string | undefined,
       });
+      if (data.branchId !== undefined) {
+        // Keep the linked HR employee in the same branch as the login.
+        await tx.employee.updateMany({ where: { erpUserId: id }, data: { branchId: nextBranchId } });
+      }
+      if (nextBranchAccessIds) {
+        await tx.userBranchAccess.deleteMany({ where: { userId: id } });
+        const grants = nextBranchAccessIds.filter((extraId) => extraId !== nextBranchId);
+        if (grants.length) {
+          await tx.userBranchAccess.createMany({
+            data: grants.map((extraId) => ({ userId: id, branchId: extraId, grantedById: ctx.auth.user.id })),
+            skipDuplicates: true,
+          });
+        }
+      }
       // Sign the user out everywhere when their access changes materially.
-      if (passwordReset || data.status === "suspended" || data.role !== undefined) {
+      if (passwordReset || data.status === "suspended" || data.role !== undefined || data.branchId !== undefined || nextBranchAccessIds) {
         await tx.erpSession.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date() } });
       }
       return updated;
@@ -133,10 +220,17 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
       permissionOverrides: data.permissionOverrides !== undefined ? nextOverrides : undefined,
       passwordReset,
     });
-    const full = await prisma.erpUser.findUniqueOrThrow({ where: { id: user.id }, include: { employee: { select: LINKED_EMPLOYEE_SELECT } } });
+    const full = await prisma.erpUser.findUniqueOrThrow({
+      where: { id: user.id },
+      include: { employee: { select: LINKED_EMPLOYEE_SELECT }, branchAccesses: { select: { branchId: true } } },
+    });
     return NextResponse.json({
       user: {
         ...publicErpUser(full),
+        branchId: full.branchId,
+        branch: branchLabel(await branchLabelMap(), full.branchId),
+        branchAccessIds: full.branchAccesses.map((a) => a.branchId),
+        isSuperAdmin: full.role === "admin" && !full.branchId,
         linkedEmployee: full.employee ? { id: full.employee.id, name: full.employee.name, designation: full.employee.designation, department: full.employee.department, status: full.employee.status, active: full.employee.active } : null,
         reportingManager: full.employee?.reportingManager || null,
       },
@@ -156,6 +250,14 @@ export async function DELETE(request: NextRequest, context: { params: Promise<{ 
   const { id } = await context.params;
   const user = await prisma.erpUser.findUnique({ where: { id } });
   if (!user) return NextResponse.json({ error: "User not found." }, { status: 404 });
+  const scoped = await scopeFor(request, ctx.auth.user);
+  if (scoped.error) return scoped.error;
+  if (!scoped.scope.isSuperAdmin && !(await canAccessBranchId(scoped.scope, user.branchId))) {
+    return NextResponse.json(
+      { error: "This user belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
   if (user.role === "admin") return NextResponse.json({ error: "Administrator accounts must be deactivated, not deleted." }, { status: 409 });
   if (ctx.auth.user.id === id) return NextResponse.json({ error: "You cannot delete your own account." }, { status: 409 });
   // HR records are never hard-deleted: deactivate the linked employee; the FK is cleared by ON DELETE SET NULL.

@@ -12,6 +12,7 @@ import {
 } from "@/lib/attendanceRecord";
 import { getPayrollSettings } from "@/lib/payrollSettingsServer";
 import { formatPktTime } from "@/lib/pktTime";
+import { branchWhere, canAccessBranchId, scopeFor } from "@/app/api/hrm/_branchScope";
 
 /**
  * GET /api/hrm/attendance-record
@@ -36,6 +37,9 @@ export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await scopeFor(req, gate.actor);
+    if (scoped.error) return scoped.error;
+    const { scope } = scoped;
 
     const { searchParams } = new URL(req.url);
     const employeeId = searchParams.get("employeeId");
@@ -43,7 +47,7 @@ export async function GET(req: NextRequest) {
 
     if (!employeeId) {
       const employees = await prisma.employee.findMany({
-        where: { active: true },
+        where: { active: true, ...branchWhere(scope) },
         select: {
           id: true,
           name: true,
@@ -78,10 +82,17 @@ export async function GET(req: NextRequest) {
         department: true,
         joinDate: true,
         active: true,
+        branchId: true,
       },
     });
     if (!employee) {
       return NextResponse.json({ error: "Employee not found." }, { status: 404 });
+    }
+    if (!(await canAccessBranchId(scope, employee.branchId))) {
+      return NextResponse.json(
+        { error: "This employee belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+        { status: 403 }
+      );
     }
 
     const [unified, leaveRows, holidayRows, codeMaps, settings] =

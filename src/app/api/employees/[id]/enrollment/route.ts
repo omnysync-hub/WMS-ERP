@@ -11,6 +11,7 @@ import {
   EXPECTED_EMBEDDING_DIMENSION,
   ENROLLMENT_COOLDOWN_SECONDS,
 } from "@/lib/auth/mobileAuth";
+import { callerEmployeeBranchError } from "@/app/api/hrm/_branchScope";
 
 /**
  * POST /api/employees/[id]/enrollment
@@ -53,6 +54,7 @@ export async function POST(
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
       select: {
+        branchId: true,
         id: true,
         name: true,
         email: true,
@@ -72,6 +74,8 @@ export async function POST(
         { status: 404 }
       );
     }
+    const branchError = await callerEmployeeBranchError(req, caller, employee.branchId, caller.id === employeeId);
+    if (branchError) return branchError;
 
     if (!employee.active) {
       return NextResponse.json(
@@ -343,6 +347,7 @@ export async function GET(
         faceEnrollmentCount: true,
         faceEmbedding: true,
         allowFaceReenrollment: true,
+        branchId: true,
       },
     });
 
@@ -352,6 +357,8 @@ export async function GET(
         { status: 404 }
       );
     }
+    const branchError = await callerEmployeeBranchError(req, caller, employee.branchId, isSelf);
+    if (branchError) return branchError;
 
     const hasValidEmbedding =
       Array.isArray(employee.faceEmbedding) &&

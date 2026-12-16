@@ -20,6 +20,30 @@ import {
   actorHasPermission,
 } from "@/lib/auth/erpActor";
 import { canViewPrs, PR_VIEW_PERMISSIONS } from "@/lib/procurement/prRules";
+import {
+  BranchAccessError,
+  assertDocumentInScope,
+  assertPaymentAccountBranch,
+  assertSameBranch,
+  branchScopeSummary,
+  branchWhere,
+  buildBranchReports,
+  filterRowsByBranch,
+  modelHasBranchColumn,
+  resolveProcurementBranchScope,
+  scrubNestedDocuments,
+  stampBranchId,
+  stampCreatedDocument,
+  type ProcurementBranchScope,
+} from "@/lib/procurement/branchScope";
+
+/**
+ * Multi-branch (slice 09): rights model unchanged, now enforced within the
+ * actor's branch scope. Super Admin may pick a branch / "all" (x-branch-id
+ * header or wms_branch cookie); branch users are locked to their branch
+ * (+ UserBranchAccess grants). Cross-branch document access is a 403.
+ * Vendors/products are shared masters. See lib/procurement/branchScope.ts.
+ */
 
 // Per-view gates mirror TAB_PERMS in src/app/procurement/page.tsx exactly: a role
 // that cannot see a tab in the UI must not be able to read its data via the API
@@ -93,17 +117,27 @@ export async function GET(req: NextRequest) {
 
     const actor = gated.actor;
     const canViewCosts = actorHasPermission(actor, "procurement.costs.view");
+    const scope = await resolveProcurementBranchScope(req, actor as any);
 
     if (view === "counts") {
+      // Branch-scoped counts (vendors are a shared master). Pre-migration
+      // (no branchId column) every document is Main, so a non-Main scope
+      // counts zero instead of leaking Main totals.
+      const bw = branchWhere(scope);
+      const scopedCount = async (model: string, where: any) => {
+        if (scope.mode === "all") return (prisma as any)[model].count({ where });
+        if (!(await modelHasBranchColumn(model))) return scope.includesMain ? (prisma as any)[model].count({ where }) : 0;
+        return (prisma as any)[model].count({ where: { AND: [where, bw] } });
+      };
       const [pendingPrs, activeVendors, openPos, openRfqs, pendingGrns, submittedPrs, draftPos, pendingInvoices] = await Promise.all([
-        prisma.purchaseRequisition.count({ where: { status: "submitted" } }),
+        scopedCount("purchaseRequisition", { status: "submitted" }),
         prisma.vendor.count({ where: { status: "Active" } }),
-        prisma.purchaseOrder.count({ where: { status: { in: ["approved", "sent_to_vendor", "partially_received", "sent"] } } }),
-        prisma.requestForQuotation.count({ where: { status: { notIn: ["awarded", "cancelled", "closed"] } } }),
-        prisma.goodsReceipt.count({ where: { supplierInvoices: { none: {} } } }),
-        prisma.purchaseRequisition.count({ where: { status: "submitted" } }),
-        prisma.purchaseOrder.count({ where: { status: "draft" } }),
-        prisma.supplierInvoice.count({ where: { matchStatus: { in: ["pending_match", "matched", "discrepancy"] } } }),
+        scopedCount("purchaseOrder", { status: { in: ["approved", "sent_to_vendor", "partially_received", "sent"] } }),
+        scopedCount("requestForQuotation", { status: { notIn: ["awarded", "cancelled", "closed"] } }),
+        scopedCount("goodsReceipt", { supplierInvoices: { none: {} } }),
+        scopedCount("purchaseRequisition", { status: "submitted" }),
+        scopedCount("purchaseOrder", { status: "draft" }),
+        scopedCount("supplierInvoice", { matchStatus: { in: ["pending_match", "matched", "discrepancy"] } }),
       ]);
       // Rights model: roles that cannot view PRs (purchasing) must not learn
       // requisition counts either; approval counts split by approve rights.
@@ -119,6 +153,7 @@ export async function GET(req: NextRequest) {
         pos: openPos,
         grns: pendingGrns,
         vendors: activeVendors,
+        branchScope: branchScopeSummary(scope),
       });
     }
 
@@ -151,6 +186,16 @@ export async function GET(req: NextRequest) {
           { status: 403 }
         );
       }
+      const entityModel: Record<string, any> = {
+        PurchaseRequisition: "purchaseRequisition",
+        PurchaseOrder: "purchaseOrder",
+        RequestForQuotation: "requestForQuotation",
+        GoodsReceipt: "goodsReceipt",
+        SupplierInvoice: "supplierInvoice",
+      };
+      if (entityModel[entityType]) {
+        await assertDocumentInScope(scope, entityModel[entityType], entityId);
+      }
       const activity = await ProcurementService.getDocumentActivity(entityType, entityId);
       return NextResponse.json(activity);
     }
@@ -165,40 +210,42 @@ export async function GET(req: NextRequest) {
     }
 
     if (view === "prs") {
-      const prs = await ProcurementService.getPurchaseRequisitions({
+      const prs = filterRowsByBranch(scope, await ProcurementService.getPurchaseRequisitions({
         status: searchParams.get("status") || undefined,
         priority: searchParams.get("priority") || undefined,
-      });
-      return NextResponse.json(prs);
+      }) as any[]);
+      return NextResponse.json(await scrubNestedDocuments(scope, prs));
     }
 
     if (view === "rfqs") {
-      const rfqs = await ProcurementService.getRfqs();
+      const rfqs = await scrubNestedDocuments(scope, filterRowsByBranch(scope, await ProcurementService.getRfqs() as any[]));
       const prSafe = canViewPrs((k) => actorHasPermission(actor, k)) ? rfqs : stripPrFromRfqs(rfqs);
       return NextResponse.json(canViewCosts ? prSafe : maskRfqCosts(prSafe));
     }
 
     if (view === "pos") {
-      const pos = await ProcurementService.getPurchaseOrders({
+      const pos = await scrubNestedDocuments(scope, filterRowsByBranch(scope, await ProcurementService.getPurchaseOrders({
         status: searchParams.get("status") || undefined,
         poType: searchParams.get("poType") || undefined,
-      });
+      }) as any[]));
       const prSafe = canViewPrs((k) => actorHasPermission(actor, k)) ? pos : stripPrFromPos(pos);
       return NextResponse.json(canViewCosts ? prSafe : maskPoCosts(prSafe));
     }
 
     if (view === "grns") {
-      const grns = await ProcurementService.getGoodsReceipts();
-      return NextResponse.json(grns);
+      const grns = filterRowsByBranch(scope, await ProcurementService.getGoodsReceipts() as any[]);
+      return NextResponse.json(await scrubNestedDocuments(scope, grns));
     }
 
     if (view === "invoices") {
-      const invoices = await ProcurementService.getSupplierInvoices();
+      const invoices = await scrubNestedDocuments(scope, filterRowsByBranch(scope, await ProcurementService.getSupplierInvoices() as any[]));
       return NextResponse.json(canViewCosts ? invoices : maskInvoiceCosts(invoices));
     }
 
     if (view === "reports") {
-      const reports = await ProcurementService.getProcurementReports();
+      const reports = scope.mode === "all"
+        ? await ProcurementService.getProcurementReports()
+        : await scopedReports(scope);
       const actorCanViewPrs = canViewPrs((k) => actorHasPermission(actor, k));
       const prSafe = actorCanViewPrs
         ? reports
@@ -228,37 +275,65 @@ export async function GET(req: NextRequest) {
       ProcurementService.getPurchaseOrders(),
       ProcurementService.getGoodsReceipts(),
       ProcurementService.getSupplierInvoices(),
-      ProcurementService.getProcurementReports(),
+      scope.mode === "all" ? ProcurementService.getProcurementReports() : Promise.resolve(null),
       prisma.product.findMany({ select: { id: true, name: true, sku: true, costPrice: true, unit: true, stockQuantity: true } }),
-      prisma.employee.findMany({
-        where: { status: "Active" },
-        select: { id: true, name: true, role: true, department: true },
-        orderBy: { name: "asc" },
-      }),
-      prisma.job.findMany({
-        where: { status: { notIn: ["Verified", "Cancelled"] } },
-        select: {
-          id: true,
-          jobNumber: true,
-          jobType: true,
-          customer: { select: { name: true, addressText: true } },
-        },
-        orderBy: { createdAt: "desc" },
-        take: 100,
-      }),
-      prisma.project.findMany({
-        where: { status: { notIn: ["completed"] } },
-        select: {
-          id: true,
-          projectNumber: true,
-          name: true,
-          status: true,
-          customer: { select: { name: true } },
-        },
-        orderBy: { createdAt: "desc" },
-        take: 200,
-      }),
+      (async () => {
+        const withBranch = await modelHasBranchColumn("employee");
+        return (prisma as any).employee.findMany({
+          where: { status: "Active" },
+          select: { id: true, name: true, role: true, department: true, ...(withBranch ? { branchId: true } : {}) },
+          orderBy: { name: "asc" },
+        });
+      })(),
+      (async () => {
+        const withBranch = await modelHasBranchColumn("job");
+        return (prisma as any).job.findMany({
+          where: { status: { notIn: ["Verified", "Cancelled"] } },
+          select: {
+            id: true,
+            jobNumber: true,
+            jobType: true,
+            ...(withBranch ? { branchId: true } : {}),
+            customer: { select: { name: true, addressText: true } },
+          },
+          orderBy: { createdAt: "desc" },
+          take: 100,
+        });
+      })(),
+      (async () => {
+        const withBranch = await modelHasBranchColumn("project");
+        return (prisma as any).project.findMany({
+          where: { status: { notIn: ["completed"] } },
+          select: {
+            id: true,
+            projectNumber: true,
+            name: true,
+            status: true,
+            ...(withBranch ? { branchId: true } : {}),
+            customer: { select: { name: true } },
+          },
+          orderBy: { createdAt: "desc" },
+          take: 200,
+        });
+      })(),
     ]);
+
+    // Branch scope: filter every document list (and the branch-owned
+    // employee/job/project pickers) and scrub nested cross-branch docs.
+    // Vendors/products are shared masters and stay unfiltered.
+    const [fPrs, fRfqs, fPos, fGrns, fInvoices] = await Promise.all([
+      scrubNestedDocuments(scope, filterRowsByBranch(scope, prs as any[])),
+      scrubNestedDocuments(scope, filterRowsByBranch(scope, rfqs as any[])),
+      scrubNestedDocuments(scope, filterRowsByBranch(scope, pos as any[])),
+      scrubNestedDocuments(scope, filterRowsByBranch(scope, grns as any[])),
+      scrubNestedDocuments(scope, filterRowsByBranch(scope, invoices as any[])),
+    ]);
+    const fEmployees = filterRowsByBranch(scope, employees as any[]);
+    const fJobs = filterRowsByBranch(scope, jobs as any[]);
+    const fProjects = filterRowsByBranch(scope, projects as any[]);
+    const branchReports = reportsData ?? buildBranchReports({
+      prs: fPrs, pos: fPos, grns: fGrns, invoices: fInvoices, vendors: vendors as any[],
+    });
 
     // Product stock shown for ordering decisions is LEDGER-DERIVED
     // (FIX-ALL #1); the counter rides along as counterStockQuantity.
@@ -278,29 +353,30 @@ export async function GET(req: NextRequest) {
     // rows / KPI count) to roles without PR-view rights.
     const actorCanViewPrs = canViewPrs((k) => actorHasPermission(actor, k));
     const safeReports = actorCanViewPrs
-      ? reportsData.reports
+      ? branchReports.reports
       : {
-          ...reportsData.reports,
+          ...branchReports.reports,
           pendingRequisitions: [],
-          purchaseCycleTime: (reportsData.reports.purchaseCycleTime || []).map((r: any) => ({ ...r, prNumber: null })),
+          purchaseCycleTime: (branchReports.reports.purchaseCycleTime || []).map((r: any) => ({ ...r, prNumber: null })),
         };
-    const safeRfqs = actorCanViewPrs ? rfqs : stripPrFromRfqs(rfqs);
-    const safePos = actorCanViewPrs ? pos : stripPrFromPos(pos);
+    const safeRfqs = actorCanViewPrs ? fRfqs : stripPrFromRfqs(fRfqs);
+    const safePos = actorCanViewPrs ? fPos : stripPrFromPos(fPos);
     const safeKpi = actorCanViewPrs
-      ? reportsData.kpi
-      : { ...reportsData.kpi, pendingPrsCount: 0 };
+      ? branchReports.kpi
+      : { ...branchReports.kpi, pendingPrsCount: 0 };
 
     return NextResponse.json({
       vendors,
-      prs: actorCanViewPrs ? prs : [],
+      prs: actorCanViewPrs ? fPrs : [],
       rfqs: canViewCosts ? safeRfqs : maskRfqCosts(safeRfqs),
       pos: canViewCosts ? safePos : maskPoCosts(safePos),
-      grns,
-      invoices: canViewCosts ? invoices : maskInvoiceCosts(invoices),
+      grns: fGrns,
+      invoices: canViewCosts ? fInvoices : maskInvoiceCosts(fInvoices),
       products: safeProducts,
-      employees,
-      jobs,
-      projects,
+      employees: fEmployees,
+      jobs: fJobs,
+      projects: fProjects,
+      branchScope: branchScopeSummary(scope),
       kpi: canViewCosts
         ? safeKpi
         : { ...safeKpi, totalSpend: null, masked: true },
@@ -310,9 +386,30 @@ export async function GET(req: NextRequest) {
       actor: { role: actor.role, name: actor.name },
     });
   } catch (err: any) {
+    if (err instanceof BranchAccessError) {
+      return NextResponse.json({ error: err.message, code: err.code }, { status: err.status || 403 });
+    }
     console.error("Procurement API GET Error:", err);
     return NextResponse.json({ error: "Failed to load procurement data. Please retry." }, { status: 500 });
   }
+}
+
+/** Reports recomputed from branch-filtered rows for a locked scope. */
+async function scopedReports(scope: ProcurementBranchScope) {
+  const [prs, pos, grns, invoices, vendors] = await Promise.all([
+    ProcurementService.getPurchaseRequisitions(),
+    ProcurementService.getPurchaseOrders(),
+    ProcurementService.getGoodsReceipts(),
+    ProcurementService.getSupplierInvoices(),
+    ProcurementService.getVendors(),
+  ]);
+  const [fPrs, fPos, fGrns, fInvoices] = await Promise.all([
+    scrubNestedDocuments(scope, filterRowsByBranch(scope, prs as any[])),
+    scrubNestedDocuments(scope, filterRowsByBranch(scope, pos as any[])),
+    scrubNestedDocuments(scope, filterRowsByBranch(scope, grns as any[])),
+    scrubNestedDocuments(scope, filterRowsByBranch(scope, invoices as any[])),
+  ]);
+  return buildBranchReports({ prs: fPrs, pos: fPos, grns: fGrns, invoices: fInvoices, vendors: vendors as any[] });
 }
 
 /** Rights model: roles without PR-view rights must not receive embedded PRs. */
@@ -388,6 +485,8 @@ async function postProcurement(req: NextRequest) {
       if (gatedAny.error) return gatedAny.error;
       if (!payload.id) return missingField("id");
       if (!Array.isArray(payload.attachments)) return missingField("attachments");
+      const attachScope = await resolveProcurementBranchScope(req, gatedAny.actor as any);
+      await assertDocumentInScope(attachScope, "purchaseRequisition", payload.id);
       const pr = await ProcurementService.updatePrAttachments(
         payload.id,
         payload.attachments,
@@ -404,6 +503,7 @@ async function postProcurement(req: NextRequest) {
     const gated = requireProcurementPermission(req, permKey);
     if (gated.error) return gated.error;
     const actor = gated.actor;
+    const scope = await resolveProcurementBranchScope(req, actor as any);
     // Actor attribution always comes from the signed session, never the body.
     const actorName = actor.name;
 
@@ -466,18 +566,25 @@ async function postProcurement(req: NextRequest) {
             { status: 403 }
           );
         }
-        const pr = await ProcurementService.createPurchaseRequisition({
+        const prBranchId = stampBranchId(scope, payload.branchId);
+        const pr = await stampCreatedDocument("purchaseRequisition", await ProcurementService.createPurchaseRequisition({
           ...payload,
+          branchId: prBranchId,
           requestedBy: actor.name,
           actorName: actor.name,
           actorRole: actor.role,
           actorId: actor.id,
-        });
+        } as any), prBranchId);
         return NextResponse.json(pr, { status: 201 });
       }
 
       case "update_pr": {
         if (!payload.id) return missingField("id");
+        const existingPrBranch = await assertDocumentInScope(scope, "purchaseRequisition", payload.id);
+        if (payload.branchId && existingPrBranch && payload.branchId !== existingPrBranch) {
+          throw new BranchAccessError("A purchase requisition cannot be moved to another branch.");
+        }
+        payload.branchId = existingPrBranch;
         if (payload.submit && !actorHasPermission(actor, "procurement.pr.submit")) {
           return NextResponse.json(
             {
@@ -500,6 +607,7 @@ async function postProcurement(req: NextRequest) {
 
       case "void_pr": {
         if (!payload.id) return missingField("id");
+        await assertDocumentInScope(scope, "purchaseRequisition", payload.id);
         const pr = await ProcurementService.updateRequisitionStatus(
           payload.id,
           "void",
@@ -512,17 +620,19 @@ async function postProcurement(req: NextRequest) {
 
       case "duplicate_pr": {
         if (!payload.id) return missingField("id");
-        const pr = await ProcurementService.duplicatePurchaseRequisition(payload.id, {
+        const sourceBranch = await assertDocumentInScope(scope, "purchaseRequisition", payload.id);
+        const pr = await stampCreatedDocument("purchaseRequisition", await ProcurementService.duplicatePurchaseRequisition(payload.id, {
           name: actor.name,
           role: actor.role,
           id: actor.id,
-        });
+        }), sourceBranch ?? stampBranchId(scope));
         return NextResponse.json(pr, { status: 201 });
       }
 
       case "submit_pr":
       case "submitted_pr": {
         if (!payload.id) return missingField("id");
+        await assertDocumentInScope(scope, "purchaseRequisition", payload.id);
         const pr = await ProcurementService.updateRequisitionStatus(payload.id, "submitted", actor.name, undefined, { role: actor.role, id: actor.id });
         return NextResponse.json(pr);
       }
@@ -530,6 +640,7 @@ async function postProcurement(req: NextRequest) {
       case "approve_pr":
       case "approved_pr": {
         if (!payload.id) return missingField("id");
+        await assertDocumentInScope(scope, "purchaseRequisition", payload.id);
         const pr = await ProcurementService.updateRequisitionStatus(payload.id, "approved", actor.name, undefined, { role: actor.role, id: actor.id });
         return NextResponse.json(pr);
       }
@@ -537,6 +648,7 @@ async function postProcurement(req: NextRequest) {
       case "reject_pr":
       case "rejected_pr": {
         if (!payload.id) return missingField("id");
+        await assertDocumentInScope(scope, "purchaseRequisition", payload.id);
         const pr = await ProcurementService.updateRequisitionStatus(
           payload.id,
           "rejected",
@@ -555,7 +667,11 @@ async function postProcurement(req: NextRequest) {
           );
         }
         if (!payload.vendorId) return missingField("vendorId");
-        const po = await ProcurementService.convertPrsToPo({
+        const convertBranches = await Promise.all(
+          payload.prIds.map((id: string) => assertDocumentInScope(scope, "purchaseRequisition", id))
+        );
+        const convertBranchId = assertSameBranch(convertBranches, "Purchase requisitions") ?? stampBranchId(scope, payload.branchId);
+        const po = await stampCreatedDocument("purchaseOrder", await ProcurementService.convertPrsToPo({
           prIds: payload.prIds,
           vendorId: payload.vendorId,
           poType: payload.poType,
@@ -565,7 +681,8 @@ async function postProcurement(req: NextRequest) {
           actorName: actor.name,
           actorId: actor.id,
           actorRole: actor.role,
-        });
+          branchId: convertBranchId,
+        } as any), convertBranchId);
         return NextResponse.json(po, { status: 201 });
       }
 
@@ -573,11 +690,24 @@ async function postProcurement(req: NextRequest) {
         // The service calls `title.trim()` unguarded — a missing title used
         // to surface as a raw TypeError 500. Validate up front instead.
         if (!payload.title || !String(payload.title).trim()) return missingField("title");
-        const rfq = await ProcurementService.createRfq({ ...payload, actor: { name: actor.name, role: actor.role, id: actor.id } });
+        const rfqPrBranches = await Promise.all(
+          (Array.isArray(payload.prIds) ? payload.prIds : []).map((id: string) =>
+            assertDocumentInScope(scope, "purchaseRequisition", id)
+          )
+        );
+        const rfqBranchId = assertSameBranch(rfqPrBranches, "Purchase requisitions") ?? stampBranchId(scope, payload.branchId);
+        const rfq = await stampCreatedDocument("requestForQuotation", await ProcurementService.createRfq({ ...payload, branchId: rfqBranchId, actor: { name: actor.name, role: actor.role, id: actor.id } } as any), rfqBranchId);
         return NextResponse.json(rfq, { status: 201 });
       }
 
       case "submit_vendor_quote": {
+        if (payload.rfqVendorId) {
+          const rfqVendor = await (prisma as any).rfqVendor.findUnique({
+            where: { id: payload.rfqVendorId },
+            select: { rfqId: true },
+          });
+          if (rfqVendor?.rfqId) await assertDocumentInScope(scope, "requestForQuotation", rfqVendor.rfqId);
+        }
         const quote = await ProcurementService.submitVendorQuote({ ...payload, actor: { name: actor.name, role: actor.role, id: actor.id } });
         return NextResponse.json(quote);
       }
@@ -598,14 +728,23 @@ async function postProcurement(req: NextRequest) {
             { status: 403 }
           );
         }
+        const awardBranchId = await assertDocumentInScope(scope, "requestForQuotation", payload.rfqId);
         // Creator of the generated PO = the signed actor who awarded the RFQ (not a body-supplied name).
-        const result = await ProcurementService.awardRfqAndGeneratePo(
+        const result: any = await ProcurementService.awardRfqAndGeneratePo(
           payload.rfqId,
           payload.winnerVendorId,
           actor.name,
           actor.id,
           actor.role
         );
+        // Generated PO inherits the RFQ's branch.
+        const generatedPo = result?.purchaseOrder ?? result?.po ?? (result?.poNumber ? result : null);
+        if (generatedPo?.id) {
+          const stampedPo = await stampCreatedDocument("purchaseOrder", generatedPo, awardBranchId ?? stampBranchId(scope));
+          if (result.purchaseOrder) result.purchaseOrder = stampedPo;
+          else if (result.po) result.po = stampedPo;
+          else Object.assign(result, stampedPo);
+        }
         return NextResponse.json(result);
       }
 
@@ -619,17 +758,23 @@ async function postProcurement(req: NextRequest) {
           );
         }
         // Segregation of duties: the creator is the logged-in user, never a name sent by the browser.
+        const poPrBranch = payload.prId
+          ? await assertDocumentInScope(scope, "purchaseRequisition", payload.prId)
+          : null;
+        const poBranchId = poPrBranch ?? stampBranchId(scope, payload.branchId);
+        payload.branchId = poBranchId;
         payload.createdBy = actor.name;
         payload.createdById = actor.id;
         payload.actorName = actor.name;
         payload.actorId = actor.id;
         payload.actorRole = actor.role;
-        const po = await ProcurementService.createPurchaseOrder(payload);
+        const po = await stampCreatedDocument("purchaseOrder", await ProcurementService.createPurchaseOrder(payload), poBranchId);
         return NextResponse.json(po, { status: 201 });
       }
 
       case "approve_po": {
         if (!payload.id) return missingField("id");
+        await assertDocumentInScope(scope, "purchaseOrder", payload.id);
         // Approver = the logged-in user (the creator cannot approve their own PO; compared by user ID first).
         const po = await ProcurementService.approvePurchaseOrder(payload.id, actor.name, actor.id, actor.role);
         return NextResponse.json(po);
@@ -638,6 +783,7 @@ async function postProcurement(req: NextRequest) {
       case "reject_po":
       case "rejected_po": {
         if (!payload.id) return missingField("id");
+        await assertDocumentInScope(scope, "purchaseOrder", payload.id);
         const po = await ProcurementService.rejectPurchaseOrder(
           payload.id,
           actor.name,
@@ -650,18 +796,21 @@ async function postProcurement(req: NextRequest) {
 
       case "send_po": {
         if (!payload.id) return missingField("id");
+        await assertDocumentInScope(scope, "purchaseOrder", payload.id);
         const po = await ProcurementService.sendPoToVendor(payload.id, actor.name, actor.id, actor.role);
         return NextResponse.json(po);
       }
 
       case "create_grn": {
         if (!payload.poId) return missingField("poId");
-        const grn = await ProcurementService.createGoodsReceipt({
+        const grnBranchId = (await assertDocumentInScope(scope, "purchaseOrder", payload.poId)) ?? stampBranchId(scope, payload.branchId);
+        const grn = await stampCreatedDocument("goodsReceipt", await ProcurementService.createGoodsReceipt({
           ...payload,
+          branchId: grnBranchId,
           receivedBy: actor.name,
           actorRole: actor.role,
           actorId: actor.id,
-        });
+        } as any), grnBranchId);
         return NextResponse.json(grn, { status: 201 });
       }
 
@@ -678,7 +827,15 @@ async function postProcurement(req: NextRequest) {
         if (!payload.invoiceNumber || !String(payload.invoiceNumber).trim()) {
           return missingField("invoiceNumber");
         }
-        const invoice = await ProcurementService.createSupplierInvoice({ ...payload, actor: { name: actor.name, role: actor.role, id: actor.id } });
+        const invoiceBranches = await Promise.all([
+          payload.poId ? assertDocumentInScope(scope, "purchaseOrder", payload.poId) : Promise.resolve(null),
+          payload.grnId ? assertDocumentInScope(scope, "goodsReceipt", payload.grnId) : Promise.resolve(null),
+          ...(Array.isArray(payload.grnIds) ? payload.grnIds : []).map((id: string) =>
+            assertDocumentInScope(scope, "goodsReceipt", id)
+          ),
+        ]);
+        const invoiceBranchId = assertSameBranch(invoiceBranches, "Purchase orders / goods receipts") ?? stampBranchId(scope, payload.branchId);
+        const invoice = await stampCreatedDocument("supplierInvoice", await ProcurementService.createSupplierInvoice({ ...payload, branchId: invoiceBranchId, actor: { name: actor.name, role: actor.role, id: actor.id } } as any), invoiceBranchId);
         return NextResponse.json(invoice, { status: 201 });
       }
 
@@ -686,13 +843,20 @@ async function postProcurement(req: NextRequest) {
         // Accept `id` (the field every sibling action uses) as well as `invoiceId`.
         const invoiceId = payload.id ?? payload.invoiceId;
         if (!invoiceId) return missingField("id");
+        await assertDocumentInScope(scope, "supplierInvoice", invoiceId);
         const invoice = await ProcurementService.approveSupplierInvoice(invoiceId, actor.name, actor.id, actor.role, payload.varianceApproved === true);
         return NextResponse.json(invoice);
       }
 
       case "record_payment": {
         if (!payload.supplierInvoiceId) return missingField("supplierInvoiceId");
-        const payment = await ProcurementService.recordSupplierPayment(payload, actor.name, actor.id, actor.role);
+        const paymentBranchId = (await assertDocumentInScope(scope, "supplierInvoice", payload.supplierInvoiceId)) ?? stampBranchId(scope, payload.branchId);
+        if (payload.bankAccountId) {
+          // Paying from another branch's cash/bank account is cross-branch.
+          await assertPaymentAccountBranch(scope, payload.bankAccountId, paymentBranchId);
+        }
+        payload.branchId = paymentBranchId;
+        const payment = await stampCreatedDocument("supplierPayment", await ProcurementService.recordSupplierPayment(payload, actor.name, actor.id, actor.role), paymentBranchId);
         return NextResponse.json(payment, { status: 201 });
       }
 
@@ -703,6 +867,9 @@ async function postProcurement(req: NextRequest) {
     console.error("Procurement API POST Error:", err);
     const message = String(err?.message || "Failed to execute procurement action");
     // Explicit business-error status from the service wins.
+    if (err instanceof BranchAccessError) {
+      return NextResponse.json({ error: message, code: err.code }, { status: err.status || 403 });
+    }
     if (typeof err?.status === "number" && err.status >= 400 && err.status < 500) {
       return NextResponse.json({ error: message }, { status: err.status });
     }

@@ -33,6 +33,12 @@ import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTi
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { getPayrollSettings } from "@/lib/payrollSettingsServer";
 import { weekdayOfDateStr } from "@/lib/payrollAttendance";
+import {
+  branchAccessResponse,
+  scopeForActor,
+  withBranch,
+  withEmployeeBranch,
+} from "@/lib/payrollBranchScope";
 
 /**
  * GET /api/hrm/attendance-sheet
@@ -44,6 +50,9 @@ export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
 
     const { searchParams } = new URL(req.url);
     const dateParam = searchParams.get("date"); // YYYY-MM-DD
@@ -110,7 +119,7 @@ export async function GET(req: NextRequest) {
       const todayStr = pktDateString(new Date());
       const countedThroughStr = monthEndStr < todayStr ? monthEndStr : todayStr;
 
-      const regEmployeeWhere: any = { active: true };
+      const regEmployeeWhere: any = withBranch({ active: true }, scope);
       if (department && department !== "all") {
         regEmployeeWhere.department = { equals: department, mode: "insensitive" };
       }
@@ -135,21 +144,25 @@ export async function GET(req: NextRequest) {
             },
             orderBy: [{ department: "asc" }, { name: "asc" }],
           }),
-          UnifiedAttendanceService.getUnifiedPunches({ start: monthStart, end: monthEnd })
+          UnifiedAttendanceService.getUnifiedPunches({ start: monthStart, end: monthEnd, scope })
             .then((p) => filterPunchesBySource(p, punchSource)),
           // An employee may hold several machine codes; the register's
           // single EmpCode column shows the earliest-mapped (primary)
           // code — see empCodeByEmployee below.
           prisma.zkbioEmployeeMap.findMany({
+            where: withEmployeeBranch({}, scope),
             select: { employeeId: true, empCode: true },
             orderBy: { createdAt: "asc" },
           }),
           prisma.leaveRequest.findMany({
-            where: {
-              status: "Approved",
-              startDate: { lte: monthEnd },
-              endDate: { gte: monthStart },
-            },
+            where: withBranch(
+              {
+                status: "Approved",
+                startDate: { lte: monthEnd },
+                endDate: { gte: monthStart },
+              },
+              scope
+            ),
             select: { employeeId: true, startDate: true, endDate: true },
           }),
           prisma.companyHoliday.findMany({
@@ -368,7 +381,7 @@ export async function GET(req: NextRequest) {
       if (rangeEnd.getTime() - rangeStart.getTime() > 62 * 24 * 60 * 60 * 1000) {
         return NextResponse.json({ error: "Range too large — at most 62 days per report." }, { status: 400 });
       }
-      const rangeEmployeeWhere: any = { active: true };
+      const rangeEmployeeWhere: any = withBranch({ active: true }, scope);
       if (department && department !== "all") {
         rangeEmployeeWhere.department = { equals: department, mode: "insensitive" };
       }
@@ -388,7 +401,7 @@ export async function GET(req: NextRequest) {
           select: { id: true, name: true, phone: true, role: true, department: true, designation: true, status: true },
           orderBy: [{ department: "asc" }, { name: "asc" }],
         }),
-        UnifiedAttendanceService.getUnifiedPunches({ start: rangeStart, end: rangeEnd })
+        UnifiedAttendanceService.getUnifiedPunches({ start: rangeStart, end: rangeEnd, scope })
           .then((p) => filterPunchesBySource(p, punchSource)),
       ]);
       const days = UnifiedAttendanceService.groupIntoDays(rangePunches);
@@ -446,9 +459,7 @@ export async function GET(req: NextRequest) {
     }
 
     // Query all active employees
-    const employeeWhere: any = {
-      active: true,
-    };
+    const employeeWhere: any = withBranch({ active: true }, scope);
     if (department && department !== "all") {
       employeeWhere.department = { equals: department, mode: "insensitive" };
     }
@@ -488,6 +499,7 @@ export async function GET(req: NextRequest) {
       UnifiedAttendanceService.getUnifiedPunches({
         start: startDate,
         end: endDate,
+        scope,
       }),
       prisma.job.findMany({
         where: {
@@ -664,11 +676,15 @@ export async function GET(req: NextRequest) {
     // people cannot show as present until HR maps their device code).
     const [lastIngest, unmappedToday] = await Promise.all([
       prisma.devicePunch.findFirst({
+        where: withBranch({}, scope),
         orderBy: { importedAt: "desc" },
         select: { importedAt: true, punchTime: true },
       }),
       prisma.devicePunch.count({
-        where: { employeeId: null, punchTime: { gte: startDate, lte: endDate } },
+        where: withBranch(
+          { employeeId: null, punchTime: { gte: startDate, lte: endDate } },
+          scope
+        ),
       }),
     ]);
     const machineSync = {
@@ -685,6 +701,6 @@ export async function GET(req: NextRequest) {
       records,
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return branchAccessResponse(err) ?? NextResponse.json({ error: err.message }, { status: 500 });
   }
 }

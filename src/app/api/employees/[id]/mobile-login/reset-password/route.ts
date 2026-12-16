@@ -9,6 +9,7 @@ import {
   validatePasswordStrength,
   hashPassword,
 } from "@/lib/auth/mobileAuth";
+import { callerEmployeeBranchError } from "@/app/api/hrm/_branchScope";
 
 /**
  * POST /api/employees/[id]/mobile-login/reset-password
@@ -50,6 +51,7 @@ export async function POST(
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
       select: {
+        branchId: true,
         id: true,
         name: true,
         active: true,
@@ -63,6 +65,8 @@ export async function POST(
         { status: 404 }
       );
     }
+    const branchError = await callerEmployeeBranchError(req, caller, employee.branchId, false);
+    if (branchError) return branchError;
 
     if (!employee.active) {
       return NextResponse.json(

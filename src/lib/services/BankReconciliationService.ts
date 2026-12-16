@@ -2,6 +2,7 @@ import { createHash } from "crypto";
 import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { parseCsv, parseStatementDate, round2 } from "@/lib/voucherValidation";
+import { resolveAccountByCodeForBranch } from "@/lib/branch/coa";
 
 export interface ParsedStatementRow {
   statementDate: Date;
@@ -32,15 +33,23 @@ export class BankReconciliationService {
   static async resolveBankAccount(bankAccountId: string) {
     const ref = String(bankAccountId || "").trim();
     if (!ref) throw new Error("Bank account is required.");
+    const byId = await prisma.account.findUnique({
+      where: { id: ref },
+      include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
+    });
+    // Legacy code-keyed refs: code is only unique per branch now, and this
+    // service has no branch context, so resolve in the main/legacy chart,
+    // then re-fetch by id to keep the parent/financialAccount include that
+    // isCashBankAccount needs.
+    const byCode = byId ? null : await resolveAccountByCodeForBranch(ref, null);
     const account =
-      (await prisma.account.findUnique({
-        where: { id: ref },
-        include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
-      })) ||
-      (await prisma.account.findUnique({
-        where: { code: ref },
-        include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
-      }));
+      byId ||
+      (byCode
+        ? await prisma.account.findUnique({
+            where: { id: byCode.id },
+            include: { parent: { select: { code: true } }, financialAccount: { select: { id: true } } },
+          })
+        : null);
     if (!account) {
       throw new Error(`Bank account '${ref}' not found. Choose a cash/bank account from the chart.`);
     }

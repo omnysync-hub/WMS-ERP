@@ -11,6 +11,20 @@ import {
   sanitizePermissionMap,
 } from "@/lib/auth/roleStore";
 import { logAdminChange, requireUserAdmin } from "@/lib/auth/userAdminGate";
+import { scopeFor } from "@/app/api/hrm/_branchScope";
+
+/** Role definitions are global: branch-locked admins cannot edit/delete them. */
+async function branchLockedRoleError(request: NextRequest, user: { id: string; role: string; name?: string }) {
+  const scoped = await scopeFor(request, user);
+  if (scoped.error) return scoped.error;
+  if (!scoped.scope.isSuperAdmin && scoped.scope.homeBranchId) {
+    return NextResponse.json(
+      { error: "Role definitions apply to every branch. Only a Super Admin can change roles.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
+  return null;
+}
 
 /**
  * PATCH /api/roles/:key
@@ -23,10 +37,20 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ k
   const gate = await requireUserAdmin(request, ["settings.manage_roles"]);
   if (gate.error) return gate.error;
   const { ctx } = gate;
+  const branchError = await branchLockedRoleError(request, ctx.auth.user);
+  if (branchError) return branchError;
   const { key: rawKey } = await context.params;
   const key = decodeURIComponent(rawKey).toLowerCase();
-  if (LOCKED_ROLE_KEYS.includes(key)) {
-    return NextResponse.json({ error: "The Administrator role always has every permission and cannot be edited." }, { status: 409 });
+  if (LOCKED_ROLE_KEYS.includes(key) || key === "branch_admin") {
+    return NextResponse.json(
+      {
+        error:
+          key === "branch_admin"
+            ? "The Branch Admin role always has every permission within its branch and cannot be edited."
+            : "The Administrator role always has every permission and cannot be edited.",
+      },
+      { status: 409 }
+    );
   }
   const current = await getRoleDefinition(key);
   if (!current) return NextResponse.json({ error: "Role not found." }, { status: 404 });
@@ -92,6 +116,8 @@ export async function DELETE(request: NextRequest, context: { params: Promise<{ 
   const gate = await requireUserAdmin(request, ["settings.manage_roles"]);
   if (gate.error) return gate.error;
   const { ctx } = gate;
+  const branchError = await branchLockedRoleError(request, ctx.auth.user);
+  if (branchError) return branchError;
   const { key: rawKey } = await context.params;
   const key = decodeURIComponent(rawKey).toLowerCase();
   const current = await getRoleDefinition(key);

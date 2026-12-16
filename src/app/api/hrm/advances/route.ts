@@ -4,19 +4,29 @@ import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { requirePermission } from "@/lib/auth/erpActor";
+import {
+  branchRelationWhere,
+  branchWhere,
+  canAccessBranchId,
+  scopeFor,
+} from "@/app/api/hrm/_branchScope";
 
 export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.advances");
     if (gate.error) return gate.error;
+    const scoped = await scopeFor(req, gate.actor);
+    if (scoped.error) return scoped.error;
+    const { scope } = scoped;
 
     const advances = await prisma.employeeAdvance.findMany({
-      include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
+      where: { employee: branchRelationWhere(scope) },
+      include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true, branchId: true } } },
       orderBy: { createdAt: "desc" },
     });
 
     const employees = await prisma.employee.findMany({
-      where: { active: true },
+      where: { active: true, ...branchWhere(scope) },
       include: { advances: true },
       orderBy: { name: "asc" },
     });
@@ -31,6 +41,8 @@ export async function POST(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.advances");
     if (gate.error) return gate.error;
+    const scoped = await scopeFor(req, gate.actor);
+    if (scoped.error) return scoped.error;
     const body = await req.json();
     const { employeeId, amount, disbursingAccountCode } = body;
     const reason = String(body.reason || "").trim();
@@ -46,6 +58,12 @@ export async function POST(req: NextRequest) {
     const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
     if (!employee) {
       return NextResponse.json({ error: "Employee not found" }, { status: 404 });
+    }
+    if (!(await canAccessBranchId(scoped.scope, employee.branchId))) {
+      return NextResponse.json(
+        { error: "This employee belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+        { status: 403 }
+      );
     }
 
     const advance = await prisma.$transaction(async (tx) => {
@@ -66,7 +84,7 @@ export async function POST(req: NextRequest) {
       }
 
       const created = await tx.employeeAdvance.create({
-        data: { employeeId, amount: advAmount, status: "approved", approvedBy: gate.actor.name, notes: reason },
+        data: { employeeId, amount: advAmount, status: "approved", approvedBy: gate.actor.name, notes: reason, branchId: employee.branchId },
       });
       if (employee.role === "technician") {
         await tx.technicianLedgerEntry.create({

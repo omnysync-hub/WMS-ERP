@@ -3,6 +3,16 @@ import { AccountMappingService } from "./AccountMappingService";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { buildChartOfAccountsTree } from "@/lib/constants/chartOfAccountsHierarchy";
 import { accountClass, classContribution, PROFIT_AND_LOSS_TYPES, signedLineBalance } from "@/lib/accountTypes";
+import { branchWhere, type BranchScope } from "@/lib/branch/branchContext";
+
+/**
+ * Multi-branch (2026-12-15): every statement accepts an optional
+ * BranchScope. Scope "one" restricts both the chart (that branch's COA;
+ * Main also matches null-branch legacy accounts via branchWhere) and the
+ * journal lines (entries stamped with that branch). Scope "all" /
+ * omitted is the consolidated company view. Account codes repeat across
+ * branches, so group lookups by code are branch-scoped too.
+ */
 
 export class FinancialReportingService {
   /**
@@ -10,13 +20,13 @@ export class FinancialReportingService {
    * (the mapped account's parent group, or the account itself). Returns null when nothing is mapped,
    * so callers can fall back to the legacy code-prefix rule.
    */
-  private static async mappedGroupMembers(transactionTypes: string[]): Promise<Set<string> | null> {
+  private static async mappedGroupMembers(transactionTypes: string[], scope?: BranchScope): Promise<Set<string> | null> {
     const mappings = await prisma.accountMapping.findMany({
       where: { transactionType: { in: transactionTypes } },
       select: { accountId: true },
     });
     if (!mappings.length) return null;
-    const all = await prisma.account.findMany({ select: { id: true, parentId: true, level: true } });
+    const all = await prisma.account.findMany({ where: scope ? branchWhere<any>(scope) : {}, select: { id: true, parentId: true, level: true } });
     const byId = new Map(all.map((a) => [a.id, a]));
     const roots = new Set<string>();
     for (const m of mappings) {
@@ -25,6 +35,10 @@ export class FinancialReportingService {
       // Use the parent group only when it is a sub-category/control (level >= 2), never a top-level class.
       roots.add(parent && parent.level >= 2 ? parent.id : m.accountId);
     }
+    // Mappings are company-level: when scoped to a branch whose chart does
+    // not contain the mapped account, there is no group to derive — return
+    // null so the caller falls back to the (branch-scoped) code rule.
+    if (scope?.mode === "one" && ![...roots].some((id) => byId.has(id))) return null;
     const members = new Set<string>();
     for (const a of all) {
       let cur: string | null | undefined = a.id;
@@ -40,10 +54,10 @@ export class FinancialReportingService {
   }
 
   /** Every account under the group with this code (all levels), or null when the group does not exist. */
-  private static async groupMembersByCode(groupCode: string): Promise<Set<string> | null> {
-    const root = await prisma.account.findUnique({ where: { code: groupCode }, select: { id: true } });
+  private static async groupMembersByCode(groupCode: string, scope?: BranchScope): Promise<Set<string> | null> {
+    const root = await prisma.account.findFirst({ where: { code: groupCode, ...(scope ? branchWhere<any>(scope) : {}) }, select: { id: true } });
     if (!root) return null;
-    const all = await prisma.account.findMany({ select: { id: true, parentId: true } });
+    const all = await prisma.account.findMany({ where: scope ? branchWhere<any>(scope) : {}, select: { id: true, parentId: true } });
     const byId = new Map(all.map((a) => [a.id, a]));
     const members = new Set<string>();
     for (const a of all) {
@@ -63,15 +77,17 @@ export class FinancialReportingService {
    * Generate Full 4-Level Trial Balance as of a specific date.
    * Pulls all posted journal lines, groups by account, and rolls up from Level 4 to Level 1.
    */
-  static async getTrialBalance(asOfDate: Date = new Date(), fromDate?: Date) {
+  static async getTrialBalance(asOfDate: Date = new Date(), fromDate?: Date, scope?: BranchScope) {
     // Include deactivated accounts too: their historical postings still belong in the TB/BS.
     const accounts = await prisma.account.findMany({
+      where: scope ? branchWhere<any>(scope) : {},
       include: {
         journalLines: {
           where: {
             journalEntry: {
               date: { lte: asOfDate },
               status: { in: ["posted", "reversed", "reversal"] },
+              ...(scope ? branchWhere<any>(scope) : {}),
             },
           },
           include: { journalEntry: { select: { date: true } } },
@@ -120,6 +136,7 @@ export class FinancialReportingService {
         type: acc.type,
         level: acc.level,
         parentId: acc.parentId,
+        branchId: acc.branchId ?? null,
         isActive: acc.isActive,
         debitTotal,
         creditTotal,
@@ -144,6 +161,8 @@ export class FinancialReportingService {
     return {
       asOfDate,
       fromDate: fromDate || null,
+      branchId: scope?.mode === "one" ? scope.branchId : null,
+      scopeMode: scope?.mode ?? "all",
       totalDebits: roundedTotalDebits,
       totalCredits: roundedTotalCredits,
       totalDebit: roundedTotalDebits,
@@ -166,8 +185,8 @@ export class FinancialReportingService {
    * Generate Standard Balance Sheet (Statement of Financial Position).
    * Assets = Liabilities + Equity (Assets - Liabilities = Equity).
    */
-  static async getBalanceSheet(asOfDate: Date = new Date()) {
-    const tb = await this.getTrialBalance(asOfDate);
+  static async getBalanceSheet(asOfDate: Date = new Date(), scope?: BranchScope) {
+    const tb = await this.getTrialBalance(asOfDate, undefined, scope);
 
     // Group accounts by Type
     // Contra-assets (15190 Accumulated Depreciation) are listed with the assets as a minus figure.
@@ -176,7 +195,7 @@ export class FinancialReportingService {
       .map((a) => (a.type === "contra_asset" ? { ...a, balance: -a.balance } : a));
     const liabilityAccounts = tb.accounts.filter((a) => a.type === "liability");
     // Long-term liabilities = the "22" group; everything else is current.
-    const longTermGroup = await this.groupMembersByCode("22");
+    const longTermGroup = await this.groupMembersByCode("22", scope);
     const equityAccounts = tb.accounts.filter((a) => a.type === "equity");
     const revenueAccounts = tb.accounts.filter((a) => accountClass(a.type) === "revenue");
     const expenseAccounts = tb.accounts.filter((a) => accountClass(a.type) === "expense");
@@ -195,7 +214,7 @@ export class FinancialReportingService {
     const accountingEquationDifference = Math.round((totalAssets - totalLiabilitiesAndEquity) * 100) / 100;
 
     // Fixed assets = the "15" Fixed Assets group (fallback: group of the account mapped to fixed_asset_cost, then 15xxx codes).
-    const fixedGroup = (await this.groupMembersByCode("15")) || (await this.mappedGroupMembers(["fixed_asset_cost"]));
+    const fixedGroup = (await this.groupMembersByCode("15", scope)) || (await this.mappedGroupMembers(["fixed_asset_cost"], scope));
     const isFixed = (a: { id: string; code: string }) => (fixedGroup ? fixedGroup.has(a.id) : a.code.startsWith("15"));
     const currentAssetsList = assetAccounts.filter((a) => !isFixed(a));
     const fixedAssetsList = assetAccounts.filter((a) => isFixed(a));
@@ -204,6 +223,8 @@ export class FinancialReportingService {
 
     return {
       asOfDate,
+      branchId: scope?.mode === "one" ? scope.branchId : null,
+      scopeMode: scope?.mode ?? "all",
       assets: {
         total: totalAssets,
         totalAssets,
@@ -246,12 +267,13 @@ export class FinancialReportingService {
    * Generate Income Statement (Profit and Loss Statement).
    * Net Profit = Revenue - COGS - Operating Expenses.
    */
-  static async getIncomeStatement(fromDate: Date, toDate: Date = new Date()) {
+  static async getIncomeStatement(fromDate: Date, toDate: Date = new Date(), scope?: BranchScope) {
     const journalLines = await prisma.journalLine.findMany({
       where: {
         journalEntry: {
           date: { gte: fromDate, lte: toDate },
           status: { in: ["posted", "reversed", "reversal"] },
+          ...(scope ? branchWhere<any>(scope) : {}),
         },
         // Deactivated accounts keep their history in the P&L for the period.
         account: {
@@ -286,8 +308,8 @@ export class FinancialReportingService {
 
     const revenueAccounts = accountsList.filter((a) => accountClass(a.type) === "revenue");
     // Cost of sales = everything under the "50" group (materials + direct job costs incl. technician wages).
-    const cogsGroup = (await this.groupMembersByCode("50")) ||
-      (await this.mappedGroupMembers(["inventory_cogs_expense", "inventory_return_cogs"]));
+    const cogsGroup = (await this.groupMembersByCode("50", scope)) ||
+      (await this.mappedGroupMembers(["inventory_cogs_expense", "inventory_return_cogs"], scope));
     const isCogs = (a: { id: string; code: string; type: string }) =>
       accountClass(a.type) === "expense" && (cogsGroup ? cogsGroup.has(a.id) : a.code.startsWith("5"));
     const cogsAccounts = accountsList.filter((a) => isCogs(a));
@@ -308,6 +330,8 @@ export class FinancialReportingService {
       toDate,
       startDate: fromDate,
       endDate: toDate,
+      branchId: scope?.mode === "one" ? scope.branchId : null,
+      scopeMode: scope?.mode ?? "all",
       revenue: {
         total: totalGrossRevenue,
         accounts: revenueAccounts,
@@ -338,12 +362,20 @@ export class FinancialReportingService {
    * Generate Cash Flow Statement (Indirect Method).
    * Net Income + Non-Cash Depreciation +/- Changes in Working Capital (AR, AP, Inventory).
    */
-  static async getCashFlowStatement(fromDate: Date, toDate: Date = new Date()) {
-    const incomeStmt = await this.getIncomeStatement(fromDate, toDate);
+  static async getCashFlowStatement(fromDate: Date, toDate: Date = new Date(), scope?: BranchScope) {
+    const incomeStmt = await this.getIncomeStatement(fromDate, toDate, scope);
     const netIncome = incomeStmt.netOperatingProfit;
 
     // Resolve GL proxies with safe fallbacks (never crash if an optional mapping is unconfigured)
     const resolveSafe = async (type: string, fallbackCode: string, fallbackType: string) => {
+      // Branch-scoped statement: account mappings are company-level (they
+      // point at one branch's account), so resolve the same code inside
+      // this branch's chart instead.
+      if (scope?.mode === "one") {
+        return await prisma.account.findFirst({
+          where: { code: fallbackCode, type: fallbackType, isActive: true, ...branchWhere<any>(scope) },
+        });
+      }
       try {
         return await AccountMappingService.resolveAccount({ transactionType: type });
       } catch {
@@ -372,7 +404,7 @@ export class FinancialReportingService {
     // configuration — 11105 Cash with Technicians was silently left out of ending cash
     // whenever it was not itself a configured Financial Account.
     const chartCashBank = await prisma.account.findMany({
-      where: { isActive: true, level: 4, type: "asset" },
+      where: { isActive: true, level: 4, type: "asset", ...(scope ? branchWhere<any>(scope) : {}) },
       include: {
         parent: { select: { code: true } },
         financialAccount: { select: { id: true } },
@@ -381,7 +413,7 @@ export class FinancialReportingService {
     const cashBankIds = chartCashBank
       .filter((a) => AccountsPostingService.isCashBankAccount(a))
       .map((a) => a.id);
-    const configuredCash = await prisma.financialAccount.findMany({ where: { isActive: true }, select: { ledgerAccountId: true } });
+    const configuredCash = await prisma.financialAccount.findMany({ where: { isActive: true, ...(scope ? branchWhere<any>(scope) : {}) }, select: { ledgerAccountId: true } });
     const cashAccountIds = Array.from(
       new Set([cashAcc?.id, bankAcc?.id, ...configuredCash.map((c) => c.ledgerAccountId), ...cashBankIds].filter(Boolean) as string[])
     );
@@ -395,6 +427,7 @@ export class FinancialReportingService {
           journalEntry: {
             date: { gte: fromDate, lte: toDate },
             status: { in: ["posted", "reversed", "reversal"] },
+            ...(scope ? branchWhere<any>(scope) : {}),
           },
         },
       });
@@ -411,6 +444,7 @@ export class FinancialReportingService {
           journalEntry: {
             date: { gte: fromDate, lte: toDate },
             status: { in: ["posted", "reversed", "reversal"] },
+            ...(scope ? branchWhere<any>(scope) : {}),
           },
         },
       });
@@ -426,6 +460,7 @@ export class FinancialReportingService {
           journalEntry: {
             date: { gte: fromDate, lte: toDate },
             status: { in: ["posted", "reversed", "reversal"] },
+            ...(scope ? branchWhere<any>(scope) : {}),
           },
         },
       });
@@ -441,6 +476,7 @@ export class FinancialReportingService {
           journalEntry: {
             date: { gte: fromDate, lte: toDate },
             status: { in: ["posted", "reversed", "reversal"] },
+            ...(scope ? branchWhere<any>(scope) : {}),
           },
         },
       });
@@ -464,6 +500,7 @@ export class FinancialReportingService {
             journalEntry: {
               date: { lte: toDate },
               status: { in: ["posted", "reversed", "reversal"] },
+              ...(scope ? branchWhere<any>(scope) : {}),
             },
           },
         },
@@ -484,6 +521,8 @@ export class FinancialReportingService {
       toDate,
       startDate: fromDate,
       endDate: toDate,
+      branchId: scope?.mode === "one" ? scope.branchId : null,
+      scopeMode: scope?.mode ?? "all",
       operatingActivities: {
         total: netCashFromOperations,
         netIncome,

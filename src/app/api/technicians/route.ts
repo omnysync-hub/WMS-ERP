@@ -16,6 +16,11 @@ import {
   punchSiteLabel,
 } from "@/lib/services/UnifiedAttendanceService";
 import { locationStateFor } from "@/lib/telemetryIngest";
+import {
+  branchErrorResponse,
+  branchScopeOrError,
+  branchWhere,
+} from "@/app/api/dashboards/_branchScope";
 
 export async function GET(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
@@ -144,6 +149,9 @@ export async function GET(req: NextRequest) {
   const seeLocation = canSeeTechnicianLocation(gate.actor) || isWorkshopLead;
   const seePhone = canSeeTechnicianPhone(gate.actor) || isWorkshopLead;
   const seeCustomerContact = canSeeCustomerContact(gate.actor);
+  const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+  if (branchError) return branchError;
+  const bw = branchWhere(scope);
   try {
 
     // The two reads are independent — run them in one parallel batch.
@@ -158,7 +166,11 @@ export async function GET(req: NextRequest) {
             { designation: { contains: "technician", mode: "insensitive" } },
             { department: { equals: "Operations", mode: "insensitive" } },
           ],
+          // Branch fragment ANDed: for Main it is itself an OR
+          // (branchId = main OR null legacy) and must not overwrite
+          // the role OR above.
           AND: [
+            bw,
             {
               OR: [
                 { active: true },
@@ -178,7 +190,7 @@ export async function GET(req: NextRequest) {
           lastPingAccuracy: true,
           lastGoodFixAt: true,
           jobs: {
-            where: { status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] } },
+            where: { status: { in: ["Assigned", "Accepted", "InProgress", "Paused"] }, ...bw },
             // Select whitelist (scaling fix 2026-12-14): `include:
             // { customer: true }` also shipped every Job scalar — incl.
             // the base64 completionPhotos — for every active job of every
@@ -195,7 +207,7 @@ export async function GET(req: NextRequest) {
         orderBy: { name: "asc" },
       }),
       prisma.job.findMany({
-        where: { status: "Created", assignedTechnicianId: null },
+        where: { status: "Created", assignedTechnicianId: null, ...bw },
         // Select whitelist (scaling fix 2026-12-14): full Job rows shipped
         // completionPhotos/remarks to the dispatch map; consumers read
         // id/jobNumber/jobType/status/createdAt + customer name/address/
@@ -401,6 +413,8 @@ export async function GET(req: NextRequest) {
       machineSync,
     });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }

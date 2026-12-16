@@ -6,6 +6,7 @@ import { generateGrnNumber } from "@/lib/sequenceUtils";
 import { isServiceProduct } from "@/lib/inventory/physicalStock";
 import { pktDateString } from "@/lib/pktTime";
 import { currentAccountCode } from "@/lib/constants/chartOfAccountsHierarchy";
+import { getMainBranchId } from "@/lib/branch/branchContext";
 
 const RECEIVABLE_PO_STATUSES = ["approved", "sent_to_vendor", "sent", "partially_received"];
 
@@ -16,11 +17,31 @@ export class InventoryService {
    * Inventory asset account for a product: goods held for direct / POS sale (forDirectSale) sit in
    * 1210 (pos_inventory_asset); everything else in the mapped materials account (1200).
    */
-  static async stockAccountFor(db: Db, product: { forDirectSale?: boolean | null } | null | undefined, role: string) {
+  static async stockAccountFor(
+    db: Db,
+    product: { forDirectSale?: boolean | null } | null | undefined,
+    role: string,
+    branchId?: string | null
+  ) {
     return AccountMappingService.resolveAccount({
       transactionType: product?.forDirectSale ? "pos_inventory_asset" : role,
       prismaClient: db,
+      branchId,
     });
+  }
+
+  /**
+   * StockLedger where-fragment for one branch's stock. Null-branch legacy
+   * rows are Main Branch stock, so they count only when `branchId` IS
+   * Main. No branchId = legacy company-wide balance (backward compatible:
+   * callers that do not pass a branch keep the old behaviour exactly).
+   */
+  private static async branchLedgerWhere(branchId?: string | null) {
+    if (!branchId) return {};
+    const mainBranchId = await getMainBranchId().catch(() => null);
+    return branchId === mainBranchId
+      ? { OR: [{ branchId }, { branchId: null }] }
+      : { branchId };
   }
 
   /**
@@ -36,10 +57,10 @@ export class InventoryService {
    * is exposed as `stockVariance` on the inventory API and must SURFACE,
    * never be masked.
    */
-  static async ledgerBalance(db: Db, productId: string): Promise<number> {
+  static async ledgerBalance(db: Db, productId: string, branchId?: string | null): Promise<number> {
     const rows = await db.stockLedger.groupBy({
       by: ["direction"],
-      where: { productId },
+      where: { productId, ...(await InventoryService.branchLedgerWhere(branchId)) },
       _sum: { qty: true },
     });
     let balance = 0;
@@ -51,10 +72,18 @@ export class InventoryService {
   }
 
   /** Ledger balances for many products at once (one groupBy). */
-  static async ledgerBalances(db: Db, productIds?: string[]): Promise<Map<string, number>> {
+  static async ledgerBalances(
+    db: Db,
+    productIds?: string[],
+    branchId?: string | null
+  ): Promise<Map<string, number>> {
+    const branchWhere = await InventoryService.branchLedgerWhere(branchId);
     const rows = await db.stockLedger.groupBy({
       by: ["productId", "direction"],
-      where: productIds && productIds.length ? { productId: { in: productIds } } : undefined,
+      where: {
+        ...(productIds && productIds.length ? { productId: { in: productIds } } : {}),
+        ...branchWhere,
+      },
       _sum: { qty: true },
     });
     const map = new Map<string, number>();
@@ -80,17 +109,22 @@ export class InventoryService {
     tx: Prisma.TransactionClient,
     productId: string,
     qty: number,
-    purpose: string
+    purpose: string,
+    branchId?: string | null
   ): Promise<{ product: any; availableBefore: number }> {
     const locked = await tx.$queryRaw<Array<{ id: string }>>`
       SELECT id FROM "Product" WHERE id = ${productId} FOR UPDATE
     `;
     if (!locked.length) throw new Error("Product not found");
-    const available = await InventoryService.ledgerBalance(tx, productId);
+    // Branch availability: when the caller names a branch, only that
+    // branch's ledger stock can cover the claim — another branch's units
+    // must never be issued here. No branchId = legacy company-wide check.
+    const available = await InventoryService.ledgerBalance(tx, productId, branchId);
     if (available < qty - 1e-9) {
       const product = await tx.product.findUnique({ where: { id: productId } });
       throw new Error(
         `Insufficient stock for ${purpose}. Available: ${available}, Requested: ${qty}` +
+          (branchId ? " in this branch" : "") +
           (product ? ` (product '${product.name}')` : "")
       );
     }
@@ -121,14 +155,26 @@ export class InventoryService {
     refType: "job_consumption" | "pos_sale",
     refId?: string,
     notes?: string,
-    outerTx?: Prisma.TransactionClient
+    outerTx?:
+      | Prisma.TransactionClient
+      | { tx?: Prisma.TransactionClient; branchId?: string | null }
   ) {
+    // Backward compatible: the 6th argument is either the caller's
+    // transaction (legacy) or { tx, branchId } for branch-scoped issue.
+    const branchId =
+      outerTx && typeof outerTx === "object" && "branchId" in outerTx
+        ? (outerTx as { branchId?: string | null }).branchId ?? null
+        : null;
+    const callerTx =
+      outerTx && typeof outerTx === "object" && ("tx" in outerTx || "branchId" in outerTx)
+        ? (outerTx as { tx?: Prisma.TransactionClient }).tx
+        : (outerTx as Prisma.TransactionClient | undefined);
     const qty = Number(quantity);
     if (!Number.isFinite(qty) || qty <= 0) {
       throw new Error("Consumed stock quantity must be a positive number.");
     }
 
-    const db = outerTx ?? prisma;
+    const db = callerTx ?? prisma;
     const product = await db.product.findUnique({ where: { id: productId } });
     if (!product) throw new Error("Product not found");
     // Services are not physical stock: the only guard used to live at
@@ -143,8 +189,8 @@ export class InventoryService {
     const [cogsAccount, inventoryAccount] =
       costAmount > 0
         ? await Promise.all([
-            AccountMappingService.resolveAccount({ transactionType: "inventory_cogs_expense" }),
-            InventoryService.stockAccountFor(db, product, "inventory_cogs_asset"),
+            AccountMappingService.resolveAccount({ transactionType: "inventory_cogs_expense", branchId }),
+            InventoryService.stockAccountFor(db, product, "inventory_cogs_asset", branchId),
           ])
         : [null, null];
 
@@ -152,10 +198,10 @@ export class InventoryService {
       // Availability is decided on the LEDGER balance (source of truth,
       // FIX-ALL #1) under a product-row lock; the counter is decremented in
       // the same transaction as before.
-      await InventoryService.claimStockOut(tx, productId, qty, `product '${product.name}' (${refType})`);
+      await InventoryService.claimStockOut(tx, productId, qty, `product '${product.name}' (${refType})`, branchId);
 
       const ledger = await tx.stockLedger.create({
-        data: { productId, qty, direction: "out", refType, refId, notes },
+        data: { productId, qty, direction: "out", refType, refId, notes, branchId },
       });
 
       if (costAmount > 0 && cogsAccount && inventoryAccount) {
@@ -174,7 +220,7 @@ export class InventoryService {
       return ledger;
     };
 
-    if (outerTx) return run(outerTx);
+    if (callerTx) return run(callerTx);
     return prisma.$transaction(run, { maxWait: 10000, timeout: 30000 });
   }
 
@@ -269,17 +315,23 @@ export class InventoryService {
   static async acknowledgeStockReturn(
     stockReturnId: string,
     storeKeeperName: string,
-    opts?: { productId?: string | null; tx?: Prisma.TransactionClient }
+    opts?: { productId?: string | null; tx?: Prisma.TransactionClient; branchId?: string | null }
   ) {
-    // Resolve GL accounts up-front (read-only, outside the write transaction)
-    const cogsAccount = await AccountMappingService.resolveAccount({ transactionType: "inventory_return_cogs" });
-
     const run = async (tx: Prisma.TransactionClient) => {
       const stockReturn = await tx.stockReturn.findUnique({
         where: { id: stockReturnId },
         include: { job: true },
       });
       if (!stockReturn) throw new Error("Stock return record not found");
+      // Restock lands in the return's branch (its own stamp, else the
+      // job's, else the caller's); GL resolves inside that branch.
+      const branchId =
+        opts?.branchId ?? stockReturn.branchId ?? stockReturn.job.branchId ?? null;
+      const cogsAccount = await AccountMappingService.resolveAccount({
+        transactionType: "inventory_return_cogs",
+        prismaClient: tx,
+        branchId,
+      });
       if (stockReturn.acknowledgedAt) {
         return stockReturn; // idempotent no-op
       }
@@ -345,13 +397,14 @@ export class InventoryService {
           refType: "stock_return",
           // refId stays jobId (field-allocation report in /api/inventory keys on it)
           refId: stockReturn.jobId,
+          branchId,
           notes: `Returned from Job ${stockReturn.job.jobNumber} (return ${stockReturn.id}, ack by ${storeKeeperName})`,
         },
       });
 
       const value = Math.round(qty * product.costPrice * 100) / 100;
       if (value > 0) {
-        const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "inventory_return_asset");
+        const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "inventory_return_asset", branchId);
         await AccountsPostingService.post({
           memo: `Stock return from Job ${stockReturn.job.jobNumber} (${qty}x ${product.name})`,
           refType: "inventory_return",
@@ -376,7 +429,12 @@ export class InventoryService {
    * Process Goods Receipt (GRN) from Purchase Order.
    * Increments stock levels and posts Debit Inventory Asset / Credit Accounts Payable.
    */
-  static async processGRN(poId: string, receivedBy: string, items: { productId: string; quantityReceived: number }[]) {
+  static async processGRN(
+    poId: string,
+    receivedBy: string,
+    items: { productId: string; quantityReceived: number }[],
+    branchId?: string | null
+  ) {
     if (!receivedBy?.trim()) throw new Error("Received-by name is required.");
     if (!Array.isArray(items) || items.length === 0) throw new Error("At least one received item is required.");
 
@@ -396,6 +454,8 @@ export class InventoryService {
       include: { items: true },
     });
     if (!po) throw new Error("Purchase Order not found");
+    // Goods land in the PO's branch unless the caller names one explicitly.
+    const grnBranchId = branchId ?? po.branchId ?? null;
     if (!RECEIVABLE_PO_STATUSES.includes(po.status)) {
       throw new Error(`Purchase Order ${po.poNumber} cannot receive goods in status '${po.status}'.`);
     }
@@ -430,11 +490,11 @@ export class InventoryService {
     void totalReceiptValue;
     const debitByAccount = new Map<string, number>();
     for (const it of normalized) {
-      const acc = await InventoryService.stockAccountFor(prisma, productById.get(it.productId), "grn_receipt_asset");
+      const acc = await InventoryService.stockAccountFor(prisma, productById.get(it.productId), "grn_receipt_asset", grnBranchId);
       debitByAccount.set(acc.id, Math.round(((debitByAccount.get(acc.id) || 0) + it.quantityReceived * unitCostOf(it.productId)) * 100) / 100);
     }
     const inventoryAccount = roundedValue > 0 ? true : null;
-    const grirAccount = roundedValue > 0 ? await AccountMappingService.resolveAccount({ transactionType: "grn_receipt_clearing" }) : null;
+    const grirAccount = roundedValue > 0 ? await AccountMappingService.resolveAccount({ transactionType: "grn_receipt_clearing", branchId: grnBranchId }) : null;
 
     return prisma.$transaction(async (tx) => {
       const livePo = await tx.purchaseOrder.findUnique({ where: { id: poId }, include: { items: true } });
@@ -454,6 +514,7 @@ export class InventoryService {
         data: {
           grnNumber,
           poId,
+          branchId: grnBranchId,
           receivedBy: receivedBy.trim(),
           items: {
             create: normalized.map((item) => {
@@ -494,6 +555,7 @@ export class InventoryService {
             direction: "in",
             refType: "grn",
             refId: grn.id,
+            branchId: grnBranchId,
             notes: `Receipt under ${grnNumber} for PO ${po.poNumber}`,
           },
         });
@@ -527,9 +589,10 @@ export class InventoryService {
   static async recordGrnStock(
     poId: string,
     items: { productId: string; quantityReceived: number }[],
-    receivedBy: string = "Storekeeper"
+    receivedBy: string = "Storekeeper",
+    branchId?: string | null
   ) {
-    return this.processGRN(poId, receivedBy, items);
+    return this.processGRN(poId, receivedBy, items, branchId);
   }
 
   /**
@@ -543,8 +606,10 @@ export class InventoryService {
     source?: string;
     /** Where the purchase was paid from: a cash/bank account code, or the AP account (2000) for credit purchases. */
     paidFromAccountCode?: string | null;
+    /** Branch receiving the stock; ledger stamp + GL accounts resolve in it. */
+    branchId?: string | null;
   }) {
-    const { productId, quantity, unitCost, notes, source, paidFromAccountCode } = params;
+    const { productId, quantity, unitCost, notes, source, paidFromAccountCode, branchId } = params;
     if (quantity <= 0) throw new Error("Quantity must be greater than 0");
 
     const product = await prisma.product.findUnique({ where: { id: productId } });
@@ -569,21 +634,27 @@ export class InventoryService {
           qty: quantity,
           direction: "in",
           refType: "stock_in",
+          branchId: branchId ?? null,
           notes: notes || `Direct stock added (${source || "Warehouse Restock"})`,
         },
       });
       // Debit Inventory Asset (stock_in_asset), Credit Cash / Bank (stock_in_disbursing)
       const totalVal = Math.round(quantity * effectiveCost * 100) / 100;
       if (totalVal > 0) {
-        const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "stock_in_asset");
+        const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "stock_in_asset", branchId);
         let cashAccount;
         if (paidFromAccountCode) {
-          const ap = await AccountMappingService.resolveAccount({ transactionType: "ap_control", prismaClient: tx });
+          const ap = await AccountMappingService.resolveAccount({ transactionType: "ap_control", prismaClient: tx, branchId });
           cashAccount = currentAccountCode(String(paidFromAccountCode)) === ap.code || String(paidFromAccountCode) === ap.code
             ? ap
-            : await AccountsPostingService.getCashBankAccountByCode(String(paidFromAccountCode), tx);
+            : await AccountsPostingService.getCashBankAccountByCode(String(paidFromAccountCode), tx, branchId);
         } else {
-          cashAccount = await AccountMappingService.resolveAccount({ transactionType: "stock_in_disbursing", prismaClient: tx });
+          cashAccount = await AccountMappingService.resolveAccount({
+            transactionType: "stock_in_disbursing",
+            prismaClient: tx,
+            branchId,
+            branchStrict: true,
+          });
         }
         await AccountsPostingService.post({
           memo: `Inventory stock inward for ${quantity}x ${product.name} (${source || "Direct Restock"})`,
@@ -613,6 +684,8 @@ export class InventoryService {
     reorderLevel?: number;
     notes?: string;
     forDirectSale?: boolean;
+    /** Branch the opening stock lands in (product itself stays shared). */
+    branchId?: string | null;
   }) {
     const existing = await prisma.product.findUnique({ where: { sku: params.sku } });
     if (existing) throw new Error(`Product with SKU '${params.sku}' already exists.`);
@@ -638,6 +711,7 @@ export class InventoryService {
           qty: product.stockQuantity,
           direction: "in",
           refType: "opening_stock",
+          branchId: params.branchId ?? null,
           notes: params.notes || "Initial opening stock upon product creation",
         },
       });
@@ -645,8 +719,8 @@ export class InventoryService {
       // Debit Inventory Asset (opening_stock_asset), Credit Opening Equity (opening_stock_equity)
       const totalVal = Math.round(product.stockQuantity * product.costPrice * 100) / 100;
       if (totalVal > 0) {
-        const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "opening_stock_asset");
-        const capitalAccount = await AccountMappingService.resolveAccount({ transactionType: "opening_stock_equity", prismaClient: tx });
+        const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "opening_stock_asset", params.branchId);
+        const capitalAccount = await AccountMappingService.resolveAccount({ transactionType: "opening_stock_equity", prismaClient: tx, branchId: params.branchId });
         await AccountsPostingService.post({
           memo: `Initial opening inventory asset for ${product.name} (${product.sku})`,
           refType: "opening_stock",
@@ -676,8 +750,10 @@ export class InventoryService {
     unitCost?: number;
     notes?: string;
     openingDate?: string;
+    /** Branch declaring the opening stock; one opening declaration per branch. */
+    branchId?: string | null;
   }) {
-    const { productId, quantity, unitCost, notes, openingDate } = params;
+    const { productId, quantity, unitCost, notes, openingDate, branchId } = params;
     if (quantity <= 0) throw new Error("Opening stock quantity must be greater than 0");
 
     const product = await prisma.product.findUnique({ where: { id: productId } });
@@ -691,7 +767,13 @@ export class InventoryService {
     // submission double-counted both stock and GL. Later corrections go
     // through stock adjustments, not a second opening balance.
     const priorOpening = await tx.stockLedger.findFirst({
-      where: { productId, refType: "opening_stock" },
+      where: {
+        productId,
+        refType: "opening_stock",
+        // One opening declaration per branch (legacy null rows are Main's);
+        // no branchId keeps the old company-wide one-time rule.
+        ...(await InventoryService.branchLedgerWhere(branchId)),
+      },
       select: { id: true },
     });
     if (priorOpening) {
@@ -717,6 +799,7 @@ export class InventoryService {
         qty: quantity,
         direction: "in",
         refType: "opening_stock",
+        branchId: branchId ?? null,
         notes: notes || `Opening stock balance declared as of ${pktDateString(entryDate)}`,
         createdAt: entryDate,
       },
@@ -724,8 +807,8 @@ export class InventoryService {
 
     // 3. Post to Accounts: Debit 1200/1210 (Inventory Asset), Credit 3900 (Opening Balance Equity) via AccountMappingService
     {
-      const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "opening_stock_asset");
-      const capitalAccount = await AccountMappingService.resolveAccount({ transactionType: "opening_stock_equity", prismaClient: tx });
+      const inventoryAccount = await InventoryService.stockAccountFor(tx, product, "opening_stock_asset", branchId);
+      const capitalAccount = await AccountMappingService.resolveAccount({ transactionType: "opening_stock_equity", prismaClient: tx, branchId });
       const totalVal = Math.round(quantity * effectiveCost * 100) / 100;
       if (totalVal > 0) {
         await AccountsPostingService.post({

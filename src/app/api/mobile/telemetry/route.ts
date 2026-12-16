@@ -13,6 +13,13 @@ import {
   MAX_TELEMETRY_BATCH,
   type ParsedPing,
 } from "@/lib/telemetryIngest";
+import {
+  actorBranchId,
+  branchForEmployee,
+  branchStamp,
+  branchWhere,
+  callerCanAccessEmployee,
+} from "../_branch";
 
 /**
  * Telemetry ingest — single ping (legacy/foreground) or batch
@@ -113,6 +120,18 @@ export async function POST(req: NextRequest) {
         { status: 403 }
       );
     }
+    if (!(await callerCanAccessEmployee(caller, employeeId))) {
+      return NextResponse.json(
+        { error: "Forbidden: This employee belongs to another branch." },
+        { status: 403 }
+      );
+    }
+    // Location rows are stamped with the technician's own branch
+    // (cached lookup; main-branch default for legacy/old apps).
+    const branch = await branchForEmployee(
+      employeeId,
+      caller.id === employeeId ? actorBranchId(caller) : null
+    );
 
     const now = new Date();
     const nowMs = now.getTime();
@@ -161,7 +180,8 @@ export async function POST(req: NextRequest) {
         where: {
           assignedTechnicianId: employeeId,
           status: { in: ["InProgress", "Accepted"] },
-        },
+          ...branchWhere(branch),
+        } as any,
         select: { id: true, jobNumber: true, status: true },
       }),
       // Dedupe window: a drain retry replays identical payloads, so any
@@ -209,6 +229,7 @@ export async function POST(req: NextRequest) {
     const prevLng = currentEmployee.lng;
 
     const rowsToCreate: Array<{
+      branchId?: string;
       employeeId: string;
       lat: number;
       lng: number;
@@ -264,6 +285,7 @@ export async function POST(req: NextRequest) {
           // Still contact: refresh lastPingAt below via accepted path.
         } else {
           rowsToCreate.push({
+            ...branchStamp(branch),
             employeeId,
             lat: ping.lat,
             lng: ping.lng,
@@ -281,6 +303,7 @@ export async function POST(req: NextRequest) {
         }
       } else {
         rowsToCreate.push({
+          ...branchStamp(branch),
           employeeId,
           lat: ping.lat,
           lng: ping.lng,
@@ -342,12 +365,12 @@ export async function POST(req: NextRequest) {
     let singlePingId: string | null = null;
     if (rowsToCreate.length === 1 && !isBatch) {
       const created = await prisma.technicianLocationPing.create({
-        data: rowsToCreate[0],
+        data: rowsToCreate[0] as any,
         select: { id: true },
       });
       singlePingId = created.id;
     } else if (rowsToCreate.length > 0) {
-      await prisma.technicianLocationPing.createMany({ data: rowsToCreate });
+      await prisma.technicianLocationPing.createMany({ data: rowsToCreate as any });
     }
 
     // Offline-gap log: a live resume after >=10 min silence. Skipped

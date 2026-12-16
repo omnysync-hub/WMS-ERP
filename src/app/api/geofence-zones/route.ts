@@ -3,6 +3,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
 import { requirePermission } from "@/lib/auth/erpActor";
+import {
+  branchErrorResponse,
+  branchScopeOrError,
+  branchWhere,
+  safeStampBranchId,
+} from "@/app/api/dashboards/_branchScope";
 
 /**
  * Geofence / attendance sites API
@@ -17,6 +23,7 @@ export async function GET(req: NextRequest) {
     let employeeId = searchParams.get("employeeId") || undefined;
     let includeStaff = searchParams.get("includeStaff") === "true";
     const isMobile = (req.headers.get("authorization") || "").startsWith("Bearer ");
+    let scopeActor: any = null;
     if (isMobile) {
       const caller = await resolveCaller(req);
       if (!caller) return NextResponse.json({ error: "Valid session required." }, { status: 401 });
@@ -27,17 +34,32 @@ export async function GET(req: NextRequest) {
         employeeId = caller.id;
         includeStaff = false;
       }
+      // Mobile identity follows the employee record's branch.
+      const callerEmployee = await prisma.employee.findUnique({
+        where: { id: caller.id },
+        select: { branchId: true },
+      });
+      scopeActor = {
+        id: caller.id,
+        role: caller.isAdminOrHr ? "admin" : "technician",
+        branchId: callerEmployee?.branchId ?? null,
+        isSuperAdmin: false,
+      };
     } else {
       const gate = requirePermission(req, "hrm.attendance");
       if (gate.error) return gate.error;
+      scopeActor = gate.actor;
     }
+    const { scope, error: branchError } = await branchScopeOrError(req, scopeActor);
+    if (branchError) return branchError;
+    const bw = branchWhere(scope);
 
     // Mobile / scoped: only zones assigned to this employee (if any assignments exist)
     if (employeeId) {
       const assignments = await prisma.employeeGeofenceAssignment.findMany({
         where: {
           employeeId,
-          ...(activeOnly ? { zone: { isActive: true } } : {}),
+          zone: { ...(activeOnly ? { isActive: true } : {}), ...bw },
         },
         include: {
           zone: true,
@@ -56,7 +78,7 @@ export async function GET(req: NextRequest) {
 
       // No assignment yet — fall back to all active (legacy) but mark unscoped
       const zones = await prisma.geofenceZone.findMany({
-        where: activeOnly ? { isActive: true } : undefined,
+        where: { ...(activeOnly ? { isActive: true } : {}), ...bw },
         orderBy: { name: "asc" },
       });
       return NextResponse.json({
@@ -68,11 +90,12 @@ export async function GET(req: NextRequest) {
     }
 
     const zones = await prisma.geofenceZone.findMany({
-      where: activeOnly ? { isActive: true } : undefined,
+      where: { ...(activeOnly ? { isActive: true } : {}), ...bw },
       orderBy: { name: "asc" },
       include: includeStaff
         ? {
             assignments: {
+              where: { employee: bw },
               include: {
                 employee: {
                   select: {
@@ -99,6 +122,8 @@ export async function GET(req: NextRequest) {
       scope: "all",
     });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
@@ -107,6 +132,8 @@ export async function POST(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.attendance");
     if (gate.error) return gate.error;
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
 
     const body = await req.json();
     const {
@@ -138,6 +165,7 @@ export async function POST(req: NextRequest) {
 
     const zone = await prisma.geofenceZone.create({
       data: {
+        branchId: safeStampBranchId(scope, body.branchId),
         name: String(name).trim(),
         lat: parsedLat,
         lng: parsedLng,
@@ -149,7 +177,16 @@ export async function POST(req: NextRequest) {
     });
 
     if (Array.isArray(employeeIds) && employeeIds.length > 0) {
-      const ids = Array.from(new Set(employeeIds.map(String)));
+      let ids = Array.from(new Set(employeeIds.map(String)));
+      // Only staff of this branch can be assigned to its zone.
+      if (scope.mode === "one") {
+        const branchStaff = await prisma.employee.findMany({
+          where: { id: { in: ids }, ...branchWhere(scope) },
+          select: { id: true },
+        });
+        const allowed = new Set(branchStaff.map((e) => e.id));
+        ids = ids.filter((id) => allowed.has(id));
+      }
       await prisma.employeeGeofenceAssignment.createMany({
         data: ids.map((employeeId) => ({
           id: crypto.randomUUID(),
@@ -176,6 +213,8 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ success: true, zone: full }, { status: 201 });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 400 });
   }
 }

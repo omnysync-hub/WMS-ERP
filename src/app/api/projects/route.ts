@@ -11,6 +11,123 @@ import { generateProjectCode, generateProjectPrNumber } from "@/lib/sequenceUtil
 import { actorHasPermission, requireJobsPermission, resolveJobsActor, type ErpActor } from "@/lib/auth/erpActor";
 import { logProcurementActivity } from "@/lib/services/ProcurementService";
 import { canViewPrs, isValidPrPriority } from "@/lib/procurement/prRules";
+import {
+  applyBranchWhere,
+  branchAccessError,
+  branchErrorResponse,
+  branchScopeOrError,
+  branchWhere,
+  safeStampBranchId,
+  type BranchScope,
+} from "@/app/api/dashboards/_branchScope";
+
+/**
+ * Multi-branch guard for every project mutation (slice 21). Resolves the
+ * target project's branch from whichever id the action carries
+ * (projectId, or a BOQ item / task / milestone / change-order id) and
+ * 403s when it belongs to another branch. Unknown ids fall through to
+ * the actions' existing 404 handling. Also refuses assigning staff of
+ * another branch to a project in the selected branch.
+ */
+async function projectBranchGuard(
+  scope: BranchScope,
+  action: string | undefined,
+  payload: any
+): Promise<NextResponse | null> {
+  const projectId =
+    payload?.projectId ||
+    (action === "update_project" || action === "delete_project" ? payload?.id : null);
+  let projectBranchId: string | null | undefined;
+  if (projectId) {
+    const project = await prisma.project.findUnique({
+      where: { id: String(projectId) },
+      select: { branchId: true },
+    });
+    if (!project) return null; // existing 404 paths handle it
+    projectBranchId = project.branchId;
+  } else {
+    const childLookups: Array<[string | null, () => Promise<any>]> = [
+      [
+        payload?.boqItemId ||
+          (action === "update_boq_item" || action === "delete_boq_item" ? payload?.id : null),
+        () =>
+          prisma.bOQItem.findUnique({
+            where: { id: String(payload?.boqItemId || payload?.id) },
+            select: { project: { select: { branchId: true } } },
+          }),
+      ],
+      [
+        payload?.taskId ||
+          (["update_task", "update_task_status", "delete_task", "update_task_gantt"].includes(
+            action || ""
+          )
+            ? payload?.id
+            : null),
+        () =>
+          prisma.projectTask.findUnique({
+            where: { id: String(payload?.taskId || payload?.id) },
+            select: { project: { select: { branchId: true } } },
+          }),
+      ],
+      [
+        payload?.milestoneId ||
+          (action === "update_milestone" || action === "delete_milestone" ? payload?.id : null),
+        () =>
+          prisma.projectMilestone.findUnique({
+            where: { id: String(payload?.milestoneId || payload?.id) },
+            select: { project: { select: { branchId: true } } },
+          }),
+      ],
+      [
+        payload?.changeOrderId || null,
+        () =>
+          prisma.bOQChangeOrder.findUnique({
+            where: { id: String(payload?.changeOrderId) },
+            select: { project: { select: { branchId: true } } },
+          }),
+      ],
+    ];
+    for (const [childId, lookup] of childLookups) {
+      if (!childId) continue;
+      const child = await lookup();
+      if (!child) return null;
+      projectBranchId = child.project?.branchId;
+      break;
+    }
+  }
+  if (projectBranchId === undefined) return null; // create / no target
+  const denied = branchAccessError(scope, projectBranchId);
+  if (denied) return denied;
+
+  // Staff being attached (PM / team member / task assignee) must belong
+  // to the project's branch when a single branch is selected.
+  if (scope.mode === "one") {
+    const staffId =
+      payload?.managerId || payload?.employeeId || payload?.assignedTechnicianId || null;
+    if (staffId && projectId) {
+      const employee = await prisma.employee.findUnique({
+        where: { id: String(staffId) },
+        select: { branchId: true },
+      });
+      if (employee) {
+        const staffDenied = branchAccessError(
+          { ...scope, allowedBranchIds: scope.branchId ? [scope.branchId] : [] },
+          employee.branchId
+        );
+        if (staffDenied) {
+          return NextResponse.json(
+            {
+              error: "That employee belongs to a different branch and cannot be assigned to this project.",
+              code: "BRANCH_ACCESS_DENIED",
+            },
+            { status: 400 }
+          );
+        }
+      }
+    }
+  }
+  return null;
+}
 
 function permissionDenied(actor: ErpActor, what: string) {
   return NextResponse.json(
@@ -43,7 +160,7 @@ async function isProjectPM(actor: ErpActor, project: { managerId?: string | null
 }
 
 /** Full single-project payload (existing shape + team/documents/expenses/DOs + money rollups). */
-async function fetchProjectDetail(id: string) {
+async function fetchProjectDetail(id: string, scope?: BranchScope) {
   const project = await prisma.project.findUnique({
     where: { id },
     include: {
@@ -82,11 +199,11 @@ async function fetchProjectDetail(id: string) {
 
   const [invoices, requisitions] = await Promise.all([
     prisma.invoice.findMany({
-      where: { projectId: id },
+      where: { projectId: id, ...(scope ? branchWhere(scope) : {}) },
       orderBy: { createdAt: "desc" },
     }),
     prisma.purchaseRequisition.findMany({
-      where: { projectId: id },
+      where: { projectId: id, ...(scope ? branchWhere(scope) : {}) },
       include: { items: true },
       orderBy: { createdAt: "desc" },
     }),
@@ -185,6 +302,7 @@ async function billProjectInvoice(opts: {
       const createdInvoice = await tx.invoice.create({
         data: {
           invoiceNumber,
+          branchId: project.branchId ?? null,
           projectId,
           customerId: project.customerId,
           customerName: project.customer?.name || "Client",
@@ -229,6 +347,7 @@ async function billProjectInvoice(opts: {
         refId: createdInvoice.id,
         idempotencyKey: opts.idempotencyKey ?? (milestoneId ? `project_milestone_bill:${milestoneId}` : null),
         postedBy: "Project Billing System",
+        branchId: project.branchId ?? null,
         lines: [
           { accountId: arAccount.id, debit: billedTotal, credit: 0 },
           { accountId: revAccount.id, debit: 0, credit: Math.round((billedTotal - (projectTaxAccount ? projectTax.tax : 0)) * 100) / 100 },
@@ -279,11 +398,16 @@ export async function GET(req: NextRequest) {
       if (!memberEmployeeId) return gate.error;
     }
 
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
+
     if (id) {
-      const detail = await fetchProjectDetail(id);
+      const detail = await fetchProjectDetail(id, scope);
       if (!detail) {
         return NextResponse.json({ error: "Project not found" }, { status: 404 });
       }
+      const branchDenied = branchAccessError(scope, (detail as any).branchId);
+      if (branchDenied) return branchDenied;
       if (!canViewAll) {
         const isMember =
           detail.managerId === memberEmployeeId ||
@@ -299,6 +423,7 @@ export async function GET(req: NextRequest) {
     }
 
     const where: any = {};
+    applyBranchWhere(where, scope);
     if (status && status !== "ALL") {
       where.status = status;
     }
@@ -348,6 +473,8 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(projects);
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("Error in GET /api/projects:", err);
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
@@ -371,6 +498,11 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { action, ...payload } = body;
+
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+    const guardError = await projectBranchGuard(scope, action, payload);
+    if (guardError) return guardError;
 
     // ==========================================
     // 1. DIRECT PROCUREMENT LINKING
@@ -434,6 +566,7 @@ export async function POST(req: NextRequest) {
               dateRequired: parsedDateRequired,
               projectCode: project.projectNumber,
               projectId: project.id,
+              branchId: project.branchId ?? null,
               priority: priority || "Normal",
               notes: notes || `Direct procurement requisition generated from BOQ items for project ${project.projectNumber}`,
               status: "draft",
@@ -1227,7 +1360,7 @@ export async function POST(req: NextRequest) {
       if (!projectId || amount === undefined || amount === null) {
         return NextResponse.json({ error: "Project ID and amount are required." }, { status: 400 });
       }
-      const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true, managerId: true } });
+      const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true, managerId: true, branchId: true } });
       if (!project) return NextResponse.json({ error: "Project not found." }, { status: 404 });
       const isPetty = action !== "add_expense";
       const gateKey = isPetty ? "projects.petty_cash" : "projects.expenses";
@@ -1242,6 +1375,7 @@ export async function POST(req: NextRequest) {
       const expense = await prisma.projectExpense.create({
         data: {
           projectId,
+          branchId: project.branchId ?? null,
           kind,
           title: title && String(title).trim() ? String(title).trim() : fallbackTitle,
           category: category || null,
@@ -1476,6 +1610,7 @@ export async function POST(req: NextRequest) {
 
     const project = await prisma.project.create({
       data: {
+        branchId: safeStampBranchId(scope, payload.branchId),
         projectNumber,
         name: name.trim(),
         customerId,
@@ -1510,6 +1645,8 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(project, { status: 201 });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("Error in POST /api/projects:", err);
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
@@ -1538,6 +1675,21 @@ export async function DELETE(req: NextRequest) {
     if (!id) {
       return NextResponse.json({ error: "ID parameter is required." }, { status: 400 });
     }
+
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+    const guardPayload =
+      entity === "boq_item"
+        ? { boqItemId: id }
+        : entity === "task"
+          ? { taskId: id }
+          : entity === "milestone"
+            ? { milestoneId: id }
+            : entity === "change_order"
+              ? { changeOrderId: id }
+              : { projectId: id };
+    const guardError = await projectBranchGuard(scope, undefined, guardPayload);
+    if (guardError) return guardError;
 
     if (entity === "boq_item") {
       if (!has("projects.manage")) return permissionDenied(actor, "projects.manage");
@@ -1591,6 +1743,8 @@ export async function DELETE(req: NextRequest) {
     await prisma.project.delete({ where: { id } });
     return NextResponse.json({ success: true, deletedId: id });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("Error in DELETE /api/projects:", err);
     return NextResponse.json({ error: err.message }, { status: 500 });
   }

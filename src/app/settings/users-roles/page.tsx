@@ -72,6 +72,41 @@ export default function UsersAndRolesSettingsPage() {
   useEffect(() => {
     void ensureAdminData();
   }, [ensureAdminData]);
+
+  // Multi-branch: branches the caller may assign users to (Super Admin:
+  // all; Branch Admin: only their own). Empty until the branch migration
+  // has run, in which case the branch field simply does not render.
+  type BranchOption = { id: string; code: string; name: string; isMain?: boolean; isActive?: boolean };
+  const [branchOptions, setBranchOptions] = useState<BranchOption[]>([]);
+  const [branchMeta, setBranchMeta] = useState<{ isSuperAdmin: boolean; homeBranchId: string | null }>({
+    isSuperAdmin: false,
+    homeBranchId: null,
+  });
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/branches", { headers: { Accept: "application/json" } })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data) return;
+        setBranchOptions((data.branches || []).filter((b: BranchOption) => b.isActive !== false));
+        setBranchMeta({ isSuperAdmin: Boolean(data.isSuperAdmin), homeBranchId: data.homeBranchId || null });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+  const branchNameOf = (user: SystemUser) => {
+    const u = user as SystemUser & {
+      branchId?: string | null;
+      branch?: { name: string; code: string } | null;
+      isSuperAdmin?: boolean;
+    };
+    if (u.isSuperAdmin || (u.role === "admin" && !u.branchId)) return "All branches (Super Admin)";
+    if (u.branch) return `${u.branch.name} (${u.branch.code})`;
+    const match = branchOptions.find((b) => b.id === u.branchId);
+    return match ? `${match.name} (${match.code})` : u.branchId ? "Branch" : "Main Branch";
+  };
   const roleDisplayName = (role: string, fallback?: string) =>
     roleDefinitions.find((item) => item.key === role)?.label ||
     ERP_ROLE_OPTIONS.find((item) => item.key === role)?.label ||
@@ -80,7 +115,11 @@ export default function UsersAndRolesSettingsPage() {
   const canManageRoles = activeRole === "admin" || hasPermission("settings.manage_roles");
   const canManageUsers = activeRole === "admin" || hasPermission("settings.manage_users");
   // Technicians sign in via the mobile app; only web roles can be assigned to ERP users.
-  const assignableRoles = availablePersonas.filter((p) => p.role !== "technician");
+  // Only a Super Admin (admin role, no branch lock) may assign the admin
+  // role; a Branch Admin never sees it as an option.
+  const assignableRoles = availablePersonas.filter(
+    (p) => p.role !== "technician" && (p.role !== "admin" || activeRole === "admin")
+  );
   const [overrideUser, setOverrideUser] = useState<SystemUser | null>(null);
   const [overrideDraft, setOverrideDraft] = useState<Record<string, boolean>>({});
   const [savingOverrides, setSavingOverrides] = useState(false);
@@ -132,6 +171,7 @@ export default function UsersAndRolesSettingsPage() {
   const [formDesignation, setFormDesignation] = useState("");
   const [formDepartment, setFormDepartment] = useState("Customer Care & Operations");
   const [formStatus, setFormStatus] = useState<"active" | "suspended">("active");
+  const [formBranchId, setFormBranchId] = useState<string>("");
 
   // Inline validation state for the create/edit user form: errors render
   // under each field (on blur, live while typing, all at once on submit)
@@ -240,6 +280,12 @@ export default function UsersAndRolesSettingsPage() {
     setFormDesignation("Operations Coordinator");
     setFormDepartment("Customer Care & Operations");
     setFormStatus("active");
+    setFormBranchId(
+      branchMeta.homeBranchId ||
+        branchOptions.find((b) => b.isMain)?.id ||
+        branchOptions[0]?.id ||
+        ""
+    );
     resetUserFormValidation();
     setShowAddUserModal(true);
   };
@@ -255,6 +301,7 @@ export default function UsersAndRolesSettingsPage() {
     setFormDesignation(user.designation);
     setFormDepartment(user.department);
     setFormStatus(user.status);
+    setFormBranchId((user as SystemUser & { branchId?: string | null }).branchId || "");
     resetUserFormValidation();
     setShowAddUserModal(true);
   };
@@ -276,6 +323,9 @@ export default function UsersAndRolesSettingsPage() {
     try {
       if (editingUser) {
         await updateUser(editingUser.id, {
+          // Administrator with no branch is the Super Admin; everyone else
+          // is locked to the selected branch (server enforces this too).
+          branchId: formRole === "admin" ? null : formBranchId || undefined,
           name: formName.trim(),
           email: formEmail.trim(),
           phone: formPhone.trim(),
@@ -286,10 +336,11 @@ export default function UsersAndRolesSettingsPage() {
           status: formStatus,
           badgeColor,
           ...(formPassword ? { password: formPassword } : {}),
-        });
+        } as any);
         notify(`User '@${formUsername}' updated successfully`);
       } else {
         await createUser({
+          branchId: formRole === "admin" ? null : formBranchId || undefined,
           name: formName.trim(),
           email: formEmail.trim(),
           phone: formPhone.trim(),
@@ -591,6 +642,10 @@ export default function UsersAndRolesSettingsPage() {
                         <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider bg-slate-100 text-slate-800 border border-slate-200">
                           {u.role.replace(/_/g, " ")}
                         </span>
+                        <div className="mt-1 flex items-center gap-1 text-[10px] text-[#71717A]">
+                          <MapPin className="w-3 h-3" />
+                          {branchNameOf(u)}
+                        </div>
                       </td>
 
                       <td className="py-3 px-4">
@@ -1127,6 +1182,39 @@ export default function UsersAndRolesSettingsPage() {
               />
             </div>
           </div>
+
+          {branchOptions.length > 0 && (
+            <div>
+              <label className="block text-[11px] font-mono text-[#71717A] mb-1">Branch *</label>
+              {formRole === "admin" ? (
+                <div className="w-full bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg px-3 py-1.5 text-xs text-[#3F3F46]">
+                  All branches — Super Admin
+                  <span className="block text-[10px] text-[#71717A]">
+                    For admin control of one branch only, use the Branch Administrator role instead.
+                  </span>
+                </div>
+              ) : (
+                <>
+                  <SearchableSelect
+                    value={formBranchId}
+                    onChange={(val) => setFormBranchId(val)}
+                    placeholder="Select Branch"
+                    searchPlaceholder="Search branch..."
+                    options={branchOptions.map((b) => ({
+                      value: b.id,
+                      label: b.name,
+                      subLabel: b.code + (b.isMain ? " • Main" : ""),
+                    }))}
+                  />
+                  {!branchMeta.isSuperAdmin && (
+                    <div className="mt-1 text-[10px] text-[#71717A]">
+                      You can only manage users in your own branch.
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
           <div>
             <label className="block text-[11px] font-mono text-[#71717A] mb-1">Account Access Status *</label>

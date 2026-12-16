@@ -10,6 +10,14 @@ import {
 } from "@/lib/auth/workshopGate";
 import { pktParts } from "@/lib/pktTime";
 import {
+  applyBranchWhere,
+  branchAccessError,
+  branchErrorResponse,
+  branchScopeOrError,
+  branchWhere,
+  safeStampBranchId,
+} from "@/app/api/dashboards/_branchScope";
+import {
   AutoExpenseService,
   getAutoExpenseSettings,
 } from "@/lib/services/AutoExpenseService";
@@ -101,6 +109,9 @@ export async function POST(req: NextRequest) {
       workshopRoles: ["mechanic", "storekeeper", "supervisor", "manager"],
     });
     if (gate) return gate;
+
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
 
     const employeeId = await resolveEmployeeId(actor);
     if (!employeeId) {
@@ -198,7 +209,15 @@ export async function POST(req: NextRequest) {
 
     try {
       const created = await prisma.bikeMeterReading.create({
-        data: { bikeRegNo, employeeId, readingDate, period, odometerKm, photo },
+        data: {
+          bikeRegNo,
+          employeeId,
+          readingDate,
+          period,
+          odometerKm,
+          photo,
+          branchId: safeStampBranchId(scope),
+        },
         include: { employee: { select: { id: true, name: true } } },
       });
       // Auto petrol expense (2026-11-30): a new/changed reading reconciles
@@ -229,6 +248,8 @@ export async function POST(req: NextRequest) {
       throw err;
     }
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("POST /api/workshops/meter-readings error:", err);
     return NextResponse.json(
       { error: err.message || "Failed to save the meter reading" },
@@ -245,6 +266,10 @@ export async function GET(req: NextRequest) {
 
     const participantGate = await workshopParticipantGate(actor);
     if (participantGate) return participantGate;
+
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+    const bw = branchWhere(scope);
 
     const { searchParams } = new URL(req.url);
 
@@ -268,6 +293,7 @@ export async function GET(req: NextRequest) {
     const isReviewer = workshopReportsGate(actor) === null;
 
     const where: any = { readingDate: dayRange(readingDate) };
+    applyBranchWhere(where, scope);
     if (bikeFilter) where.bikeRegNo = bikeFilter;
     if (!isReviewer) {
       const employeeId = await resolveEmployeeId(actor);
@@ -319,9 +345,9 @@ export async function GET(req: NextRequest) {
     let riders: Array<{ id: string; name: string; role: string }> = [];
     if (isReviewer) {
       const [assets, employees] = await Promise.all([
-        prisma.asset.findMany({ orderBy: { createdAt: "asc" } }),
+        prisma.asset.findMany({ where: bw, orderBy: { createdAt: "asc" } }),
         prisma.employee.findMany({
-          where: { active: true },
+          where: { active: true, ...bw },
           select: { id: true, name: true, role: true },
           orderBy: { name: "asc" },
           take: 500,
@@ -422,6 +448,17 @@ export async function GET(req: NextRequest) {
       bikes.sort((a, b) => a.bikeRegNo.localeCompare(b.bikeRegNo));
     }
 
+    // Carry-forward starts are computed company-wide by plate; in a
+    // single-branch view only expose plates visible in this branch.
+    const visibleSuggestedStarts =
+      scope.mode === "all"
+        ? suggestedStarts
+        : Object.fromEntries(
+            Object.entries(suggestedStarts).filter(([reg]) =>
+              bikes.some((b) => b.bikeRegNo === reg)
+            )
+          );
+
     const missing = bikes
       .filter((b) => b.missing.length > 0)
       .map((b) => ({ bikeRegNo: b.bikeRegNo, missing: b.missing }));
@@ -448,7 +485,7 @@ export async function GET(req: NextRequest) {
       data: readings,
       bikes,
       missing,
-      suggestedStarts,
+      suggestedStarts: visibleSuggestedStarts,
       petrolRatePerKm: petrolPerKm || null,
       assignedBike,
       // Reviewer-only: employees for the assign-rider picker on the
@@ -457,6 +494,8 @@ export async function GET(req: NextRequest) {
       riders,
     });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("GET /api/workshops/meter-readings error:", err);
     return NextResponse.json(
       { error: err.message || "Failed to load meter readings" },
@@ -483,6 +522,9 @@ export async function PATCH(req: NextRequest) {
     const gate = workshopReportsGate(actor);
     if (gate) return gate;
 
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+
     const body = await req.json().catch(() => ({} as any));
     const id = typeof body.id === "string" ? body.id : "";
     if (!id) {
@@ -500,6 +542,8 @@ export async function PATCH(req: NextRequest) {
     if (!existing) {
       return NextResponse.json({ error: "Reading not found." }, { status: 404 });
     }
+    const branchDenied = branchAccessError(scope, (existing as any).branchId);
+    if (branchDenied) return branchDenied;
 
     const updated = await prisma.bikeMeterReading.update({
       where: { id },
@@ -518,6 +562,8 @@ export async function PATCH(req: NextRequest) {
 
     return NextResponse.json({ success: true, data: updated });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("PATCH /api/workshops/meter-readings error:", err);
     return NextResponse.json(
       { error: err.message || "Failed to correct the meter reading" },

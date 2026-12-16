@@ -44,6 +44,33 @@ interface RollbackRecord {
   reason?: string | null;
 }
 
+interface ActivityRecord {
+  id: string;
+  timestamp: string;
+  actorName: string;
+  actorRole: string;
+  category: string;
+  action: string;
+  target?: string | null;
+  branchId?: string | null;
+  branchCode?: string | null;
+  branchLabel?: string;
+}
+
+interface BranchOption {
+  id: string;
+  code: string;
+  name: string;
+  isMain: boolean;
+}
+
+interface AuditScopeInfo {
+  isSuperAdmin: boolean;
+  isBranchAdmin: boolean;
+  branchId: string | null;
+  ownBranchId: string | null;
+}
+
 // Key mapping dictionary for layman-friendly labels
 const FIELD_LABELS: Record<string, string> = {
   status: "Job Status",
@@ -388,6 +415,14 @@ export default function AuditHubPage() {
   const [rollbackEntityFilter, setRollbackEntityFilter] = useState("ALL");
   const [rollbackStatusFilter, setRollbackStatusFilter] = useState("ALL");
 
+  // Branch-scoped activity log (slice 18): super admin filters by branch,
+  // branch admin is locked to their own branch by the API.
+  const [activities, setActivities] = useState<ActivityRecord[]>([]);
+  const [branchOptions, setBranchOptions] = useState<BranchOption[]>([]);
+  const [auditScope, setAuditScope] = useState<AuditScopeInfo | null>(null);
+  const [branchFilter, setBranchFilter] = useState("all");
+  const [auditDenied, setAuditDenied] = useState(false);
+
   // Actor id → display name resolution. Some audit rows were recorded with
   // the actor's raw user/employee UUID in actorName; resolve those against
   // the users and employees directories (read-only) so the table shows
@@ -454,17 +489,28 @@ export default function AuditHubPage() {
       const params = new URLSearchParams({ tab: "rollbacks" });
       if (rollbackSearch) params.set("search", rollbackSearch);
       if (rollbackEntityFilter !== "ALL") params.set("entityType", rollbackEntityFilter);
+      if (branchFilter !== "all") params.set("branchId", branchFilter);
       const res = await fetch(`/api/audit?${params.toString()}`);
       const data = await res.json();
+      if (res.status === 403) {
+        setAuditDenied(true);
+        setActivities([]);
+        setRollbacks([]);
+        return;
+      }
+      setAuditDenied(false);
       if (data.rollbacks) {
         setRollbacks(data.rollbacks);
       }
+      if (Array.isArray(data.activities)) setActivities(data.activities);
+      if (Array.isArray(data.branches)) setBranchOptions(data.branches);
+      if (data.scope) setAuditScope(data.scope);
     } catch (e) {
       console.error("Failed to fetch rollbacks:", e);
     } finally {
       setRollbackLoading(false);
     }
-  }, [rollbackSearch, rollbackEntityFilter]);
+  }, [rollbackSearch, rollbackEntityFilter, branchFilter]);
 
   useEffect(() => {
     fetchRollbacks();
@@ -690,6 +736,29 @@ export default function AuditHubPage() {
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
+              {/* Branch Filter: picker for super admin, fixed badge for branch admin */}
+              {auditScope?.isSuperAdmin ? (
+                <select
+                  value={branchFilter}
+                  onChange={(e) => setBranchFilter(e.target.value)}
+                  className="text-xs bg-white border border-[#EDEDED] rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]"
+                  aria-label="Filter audit log by branch"
+                >
+                  <option value="all">All Branches</option>
+                  {branchOptions.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.code}){b.isMain ? " — Main" : ""}
+                    </option>
+                  ))}
+                </select>
+              ) : auditScope?.isBranchAdmin ? (
+                <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1.5 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {branchOptions[0]
+                    ? `${branchOptions[0].name} (${branchOptions[0].code})`
+                    : "Your Branch"}
+                </span>
+              ) : null}
               {/* Entity Filter */}
               <select
                 value={rollbackEntityFilter}
@@ -871,6 +940,86 @@ export default function AuditHubPage() {
             )}
           </div>
         </div>
+
+      {/* BRANCH AUDIT ACTIVITY (immutable, branch-scoped) */}
+      <div className="space-y-4">
+        <div className="flex items-center justify-between pb-3 border-b border-[#EDEDED]">
+          <div className="flex items-center gap-2">
+            <FileText className="w-4 h-4 text-[#0D7A5F]" />
+            <h2 className="text-sm font-bold text-[#18181B]">Branch Audit Activity</h2>
+            <span className="text-[10px] bg-[#F4F4F5] px-2 py-0.5 rounded-full text-[#71717A] font-bold">
+              {activities.length} {activities.length === 1 ? "entry" : "entries"}
+            </span>
+          </div>
+          <span className="text-[11px] text-[#71717A]">
+            {auditScope?.isSuperAdmin
+              ? branchFilter === "all"
+                ? "Showing all branches"
+                : "Filtered to one branch"
+              : auditScope?.isBranchAdmin
+                ? "Showing your branch only"
+                : ""}
+            {" · "}Entries are permanent and cannot be edited or deleted.
+          </span>
+        </div>
+
+        {auditDenied ? (
+          <div className="p-6 text-center text-xs text-[#71717A] bg-white rounded-2xl border border-[#EDEDED]">
+            The audit log is available to the super admin and branch admins only.
+          </div>
+        ) : (
+          <div className="bg-white rounded-2xl border border-[#EDEDED] shadow-2xs overflow-hidden">
+            {activities.length === 0 ? (
+              <div className="p-12 text-center text-xs text-[#71717A]">
+                No audit activity recorded for this branch yet.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-[#F7F7F8] border-b border-[#EDEDED] text-[#71717A] font-semibold uppercase tracking-wider text-[10px]">
+                      <th className="py-3 px-4">Branch</th>
+                      <th className="py-3 px-4">Action</th>
+                      <th className="py-3 px-4">Entity</th>
+                      <th className="py-3 px-4">Actor</th>
+                      <th className="py-3 px-4">Timestamp (PKT)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EDEDED]">
+                    {activities.map((item) => (
+                      <tr key={item.id} className="hover:bg-[#F9FAFB] transition">
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span className="inline-flex items-center text-[11px] font-semibold px-2 py-0.5 rounded-full bg-purple-50 text-purple-800 border border-purple-200">
+                            {item.branchLabel || "Main Branch"}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-[#18181B]">{formatActionText(item.action)}</div>
+                          <span className="text-[10px] text-[#71717A] uppercase font-mono tracking-wide">
+                            {item.category}
+                          </span>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <span className="font-mono text-[11px] text-[#52525B]">{item.target || "—"}</span>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <p className="text-xs font-semibold text-[#18181B] leading-none">
+                            {displayActorName(item.actorName)}
+                          </p>
+                          <p className="text-[10px] text-[#71717A] mt-0.5 leading-none">{item.actorRole}</p>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap text-[#71717A]">
+                          {formatPktDateTime(new Date(item.timestamp))}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       {/* STATE DIFF & ROLLBACK CONFIRMATION MODAL */}
       {isDiffModalOpen && selectedRollback && (

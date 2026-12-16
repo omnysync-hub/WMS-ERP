@@ -6,6 +6,12 @@ import { prisma } from "@/lib/prisma";
 import { normalizeAgingBuckets } from "@/lib/accountingConfig";
 import { pktDayFromString, pktEndOfDay, pktStartOfDay } from "@/lib/pktTime";
 import { fifoAging } from "@/lib/voucherValidation";
+import {
+  assertCanAccessBranch,
+  branchWhere,
+  resolveBranchScope,
+  type BranchScope,
+} from "@/lib/branch/branchContext";
 
 type PartyType = "customer" | "vendor" | "employee" | "care_of";
 type Aging = { current: number; days31To60: number; days61To90: number; days90Plus: number };
@@ -97,31 +103,35 @@ function makeStatement(lines: LedgerLine[], partyType: PartyType, fromText: stri
   };
 }
 
-async function directory(asOf: Date) {
+async function directory(asOf: Date, scope: BranchScope) {
+  // Shared parties, branch transactions; employees are branch-owned.
+  const bw: any = branchWhere(scope);
   const [customers, vendors, employees, careOfParties, technicianEntries, settings, employeeOpenings] = await Promise.all([
     prisma.customer.findMany({
       include: {
-        customerLedgerEntries: { orderBy: { postingDate: "asc" } },
+        customerLedgerEntries: { where: bw, orderBy: { postingDate: "asc" } },
       },
       orderBy: { name: "asc" },
     }),
     prisma.vendor.findMany({
       include: {
-        vendorLedgerEntries: { orderBy: { postingDate: "asc" } },
-        supplierInvoices: { orderBy: { invoiceDate: "asc" } },
+        vendorLedgerEntries: { where: bw, orderBy: { postingDate: "asc" } },
+        supplierInvoices: { where: bw, orderBy: { invoiceDate: "asc" } },
       },
       orderBy: { name: "asc" },
     }),
     prisma.employee.findMany({
+      where: bw,
       include: {
-        advances: { orderBy: { createdAt: "asc" } },
-        payslips: { include: { payrollRun: true }, orderBy: { createdAt: "asc" } },
+        advances: { where: bw, orderBy: { createdAt: "asc" } },
+        payslips: { where: bw, include: { payrollRun: true }, orderBy: { createdAt: "asc" } },
       },
       orderBy: { name: "asc" },
     }),
     prisma.careOfParty.findMany({
       include: {
         jobs: {
+          where: bw,
           include: { items: true, hisaabSettlements: { where: { status: { not: "superseded" } } } },
           orderBy: { createdAt: "asc" },
         },
@@ -134,7 +144,7 @@ async function directory(asOf: Date) {
   ]);
   const agingBuckets = normalizeAgingBuckets(settings?.agingBuckets);
 
-  const invoiceFallback = await prisma.invoice.findMany({ orderBy: { createdAt: "asc" } });
+  const invoiceFallback = await prisma.invoice.findMany({ where: bw, orderBy: { createdAt: "asc" } });
   const invoicesByCustomer = new Map<string, typeof invoiceFallback>();
   for (const invoice of invoiceFallback) {
     if (!invoice.customerId) continue;
@@ -142,8 +152,10 @@ async function directory(asOf: Date) {
     list.push(invoice);
     invoicesByCustomer.set(invoice.customerId, list);
   }
+  const branchEmployeeIds = new Set(employees.map((e) => e.id));
+  const scopedTechnicianEntries = technicianEntries.filter((e) => branchEmployeeIds.has(e.technicianId));
   const techByEmployee = new Map<string, typeof technicianEntries>();
-  for (const entry of technicianEntries) {
+  for (const entry of scopedTechnicianEntries) {
     const list = techByEmployee.get(entry.technicianId) || [];
     list.push(entry);
     techByEmployee.set(entry.technicianId, list);
@@ -310,7 +322,8 @@ async function directory(asOf: Date) {
   };
 }
 
-async function statement(type: PartyType, id: string, from: string | null, to: string | null, asOf: Date) {
+async function statement(type: PartyType, id: string, from: string | null, to: string | null, asOf: Date, scope: BranchScope) {
+  const bw: any = branchWhere(scope);
   const lines: LedgerLine[] = [];
   let party: Record<string, unknown> | null = null;
   const aging = { ...ZERO_AGING };
@@ -318,7 +331,7 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
   const agingBuckets = normalizeAgingBuckets(settings?.agingBuckets);
 
   if (type === "customer") {
-    const customer = await prisma.customer.findUnique({ where: { id }, include: { customerLedgerEntries: { orderBy: { postingDate: "asc" } } } });
+    const customer = await prisma.customer.findUnique({ where: { id }, include: { customerLedgerEntries: { where: bw, orderBy: { postingDate: "asc" } } } });
     if (!customer) return null;
     party = { id, type, name: customer.name, phone: customer.phone, email: customer.email, address: customer.addressText };
     if (customer.customerLedgerEntries.length) {
@@ -335,7 +348,7 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
         lines.push({ id: entry.id, date: entry.postingDate, reference: entry.documentNumber, type: entry.entryType, description: entry.notes || entry.entryType.replaceAll("_", " "), debit: entry.debit, credit: entry.credit, status: entry.isFullyCleared ? "cleared" : "open", source: "Customer sub-ledger" });
       }
     } else {
-      const invoices = await prisma.invoice.findMany({ where: { customerId: id }, orderBy: { createdAt: "asc" } });
+      const invoices = await prisma.invoice.findMany({ where: { customerId: id, ...bw }, orderBy: { createdAt: "asc" } });
       for (const invoice of invoices) {
         lines.push({ id: `inv-${invoice.id}`, date: invoice.createdAt, reference: invoice.invoiceNumber, type: "invoice", description: invoice.jobId ? `Job invoice · ${invoice.jobId}` : "Direct invoice", debit: invoice.amount, credit: 0, status: invoice.status, source: "Invoices" });
         if (invoice.status === "paid") lines.push({ id: `pay-${invoice.id}`, date: invoice.createdAt, reference: `REC-${invoice.invoiceNumber}`, type: "payment", description: "Payment received", debit: 0, credit: invoice.amount, status: "cleared", source: "Invoices" });
@@ -343,7 +356,7 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
       }
     }
   } else if (type === "vendor") {
-    const vendor = await prisma.vendor.findUnique({ where: { id }, include: { vendorLedgerEntries: { orderBy: { postingDate: "asc" } }, supplierInvoices: { include: { payments: true }, orderBy: { invoiceDate: "asc" } } } });
+    const vendor = await prisma.vendor.findUnique({ where: { id }, include: { vendorLedgerEntries: { where: bw, orderBy: { postingDate: "asc" } }, supplierInvoices: { where: bw, include: { payments: true }, orderBy: { invoiceDate: "asc" } } } });
     if (!vendor) return null;
     party = { id, type, name: vendor.name, phone: vendor.phone, email: vendor.email, address: vendor.addressText, contactPerson: vendor.contactPerson, ntnNumber: vendor.ntnNumber };
     if (vendor.vendorLedgerEntries.length) {
@@ -372,8 +385,15 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
       }
     }
   } else if (type === "employee") {
-    const employee = await prisma.employee.findUnique({ where: { id }, include: { advances: { orderBy: { createdAt: "asc" } }, payslips: { include: { payrollRun: true }, orderBy: { createdAt: "asc" } } } });
+    const employee = await prisma.employee.findUnique({ where: { id }, include: { advances: { where: bw, orderBy: { createdAt: "asc" } }, payslips: { where: bw, include: { payrollRun: true }, orderBy: { createdAt: "asc" } } } });
     if (!employee) return null;
+    // Employees belong to a branch: another branch's employee statement
+    // is not visible here (404, same as not found).
+    try {
+      assertCanAccessBranch(scope, employee.branchId ?? null);
+    } catch {
+      return null;
+    }
     party = { id, type, name: employee.name, phone: employee.phone, email: employee.email, department: employee.department, designation: employee.designation || employee.role };
     const opening = await prisma.partyOpeningBalance.findUnique({ where: { partyType_partyId: { partyType: "employee", partyId: id } } });
     if (opening) {
@@ -399,7 +419,7 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
       if (entry.type === "expense_owed") addToAging(aging, entry.amount, entry.createdAt, asOf, agingBuckets);
     }
   } else {
-    const careOf = await prisma.careOfParty.findUnique({ where: { id }, include: { jobs: { include: { items: true, hisaabSettlements: { where: { status: { not: "superseded" } }, orderBy: { settledAt: "asc" } } }, orderBy: { createdAt: "asc" } } } });
+    const careOf = await prisma.careOfParty.findUnique({ where: { id }, include: { jobs: { where: bw, include: { items: true, hisaabSettlements: { where: { status: { not: "superseded" } }, orderBy: { settledAt: "asc" } } }, orderBy: { createdAt: "asc" } } } });
     if (!careOf) return null;
     party = { id, type, name: careOf.companyName, contactPerson: careOf.personName, phone: careOf.phone };
     for (const job of careOf.jobs) {
@@ -461,16 +481,29 @@ export async function GET(req: NextRequest) {
         : new Date(NaN)
       : new Date();
     if (Number.isNaN(asOf.getTime())) return NextResponse.json({ error: "Invalid as-of date" }, { status: 400 });
-    if (mode === "directory") return NextResponse.json({ success: true, ...(await directory(asOf)) });
+    let scope: BranchScope;
+    try {
+      scope = await resolveBranchScope(req, resolved.actor as never);
+    } catch (err: any) {
+      if (err?.name === "BranchAccessError" || err?.status === 403) {
+        return NextResponse.json(
+          { error: String(err?.message || "You do not have access to this branch."), code: "BRANCH_ACCESS_DENIED" },
+          { status: 403 }
+        );
+      }
+      throw err;
+    }
+    if (mode === "directory")
+      return NextResponse.json({ success: true, ...(await directory(asOf, scope)), branchId: scope.branchId, scopeMode: scope.mode });
 
     const type = params.get("type") as PartyType;
     const id = params.get("id");
     if (!id || !["customer", "vendor", "employee", "care_of"].includes(type)) {
       return NextResponse.json({ error: "A valid party type and id are required" }, { status: 400 });
     }
-    const result = await statement(type, id, params.get("from"), params.get("to"), asOf);
+    const result = await statement(type, id, params.get("from"), params.get("to"), asOf, scope);
     if (!result) return NextResponse.json({ error: "Ledger party not found" }, { status: 404 });
-    return NextResponse.json({ success: true, ...result });
+    return NextResponse.json({ success: true, ...result, branchId: scope.branchId, scopeMode: scope.mode });
   } catch (error: unknown) {
     console.error("GET /api/accounts/statements failed:", error);
     return NextResponse.json({ error: "Could not load statements. Try again." }, { status: 500 });

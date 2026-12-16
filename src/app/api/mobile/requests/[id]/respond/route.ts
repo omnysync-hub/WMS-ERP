@@ -5,6 +5,7 @@ import { prisma } from "@/lib/prisma";
 import { MobilePushService } from "@/lib/services/MobilePushService";
 import { JobsService } from "@/lib/services/JobsService";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { actorBranchId, branchForEmployee } from "../../../_branch";
 
 export async function POST(
   req: NextRequest,
@@ -44,6 +45,37 @@ export async function POST(
         { error: "Forbidden: Request does not belong to this employee." },
         { status: 403 }
       );
+    }
+
+    // Own-branch jobs only: a JOB_DISPATCH for another branch's job
+    // cannot be accepted from this phone (legacy null-branch jobs count
+    // as main branch).
+    if (request.type === "JOB_DISPATCH" && actionStatus === "accepted") {
+      try {
+        const payload = request.payloadJson ? JSON.parse(request.payloadJson) : {};
+        if (payload.jobId) {
+          const branch = await branchForEmployee(caller.id, actorBranchId(caller));
+          if (branch.resolved) {
+            const job = await (prisma as any).job.findUnique({
+              where: { id: String(payload.jobId) },
+              select: { branchId: true },
+            }).catch(() => null);
+            const jobBranchId = job?.branchId ?? null;
+            const jobInBranch = branch.isMain
+              ? jobBranchId === null || jobBranchId === branch.id
+              : jobBranchId === branch.id;
+            if (job && !jobInBranch) {
+              return NextResponse.json(
+                { error: "This job belongs to another branch." },
+                { status: 403 }
+              );
+            }
+          }
+        }
+      } catch (err: any) {
+        if (err instanceof NextResponse) throw err;
+        console.warn("[MobileGateway] Branch check notice:", err.message);
+      }
     }
 
     const updatedRequest = await MobilePushService.respondToRequest(

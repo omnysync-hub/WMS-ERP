@@ -4,6 +4,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { JOB_PHOTO_URL_PREFIX, readJobPhoto, readJobPhotoMeta } from "@/lib/jobPhotos";
 import { prisma } from "@/lib/prisma";
+import {
+  actorBranchId,
+  actorIsSuperAdmin,
+  branchForEmployee,
+  branchWhere,
+} from "../../_branch";
 
 /**
  * Authenticated serving for uploaded job photos (app audit P8, 2026-12-08).
@@ -34,21 +40,38 @@ export async function GET(
 
   const { id } = await context.params;
 
-  if ((gate.actor.role || "").toLowerCase() === "technician") {
+  const isTechnician = (gate.actor.role || "").toLowerCase() === "technician";
+  // Branch lock: technicians see own-branch jobs only; a branch-locked
+  // desk role (branch_admin etc.) is scoped the same way, while the
+  // super admin keeps full read access.
+  const branchLocked = isTechnician || (!actorIsSuperAdmin(gate.actor) && Boolean(actorBranchId(gate.actor)));
+  if (branchLocked) {
     const meta = await readJobPhotoMeta(id);
     const ownUpload = Boolean(meta?.ownerId && meta.ownerId === gate.actor.id);
     if (!ownUpload) {
-      const onOwnJob = await prisma.job.findFirst({
+      const branch = await branchForEmployee(gate.actor.id, actorBranchId(gate.actor));
+      const onBranchJob = await prisma.job.findFirst({
         where: {
           completionPhotos: { contains: `${JOB_PHOTO_URL_PREFIX}${id}` },
-          OR: [
-            { assignedTechnicianId: gate.actor.id },
-            { assignments: { some: { technicianId: gate.actor.id } } },
-          ],
-        },
+          ...branchWhere(branch),
+          ...(isTechnician
+            ? {
+                OR: [
+                  { assignedTechnicianId: gate.actor.id },
+                  { assignments: { some: { technicianId: gate.actor.id } } },
+                ],
+              }
+            : {}),
+        } as any,
         select: { id: true },
       });
-      if (!onOwnJob) {
+      // Not yet attached to a job (completion in flight): the uploader's
+      // branch decides, so branch verification of fresh uploads works.
+      const uploaderSameBranch =
+        !onBranchJob && branch.resolved && meta?.ownerId
+          ? (await branchForEmployee(meta.ownerId)).id === branch.id
+          : false;
+      if (!onBranchJob && !uploaderSameBranch) {
         return NextResponse.json({ error: "Photo not found." }, { status: 404 });
       }
     }

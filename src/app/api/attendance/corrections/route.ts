@@ -7,6 +7,13 @@ import { requirePermission } from "@/lib/auth/erpActor";
 import { isSloppyAccuracy } from "@/lib/locationIntegrity";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { pktDateString } from "@/lib/pktTime";
+import {
+  assertBranchAccess,
+  branchAccessResponse,
+  scopeForActor,
+  stampForEmployee,
+  withEmployeeBranch,
+} from "@/lib/payrollBranchScope";
 
 /**
  * Attendance correction requests (2026-12-01, B3).
@@ -125,7 +132,7 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(created, { status: 201 });
   } catch (err: any) {
-    return apiErrorResponse(err, "/api/attendance/corrections");
+    return branchAccessResponse(err) ?? apiErrorResponse(err, "/api/attendance/corrections");
   }
 }
 
@@ -133,13 +140,16 @@ export async function GET(req: NextRequest) {
   const gate = requirePermission(req, "hrm.attendance");
   if (gate.error) return gate.error;
   try {
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status") || "pending";
     const requestedLimit = Number(searchParams.get("limit") || "50");
     const limit = Number.isFinite(requestedLimit) ? Math.min(200, Math.max(1, Math.trunc(requestedLimit))) : 50;
 
     const requests = await prisma.attendanceCorrectionRequest.findMany({
-      where: status === "all" ? {} : { status },
+      // No branchId column on corrections: scope through the employee.
+      where: withEmployeeBranch(status === "all" ? {} : { status }, scoped.scope),
       include: {
         employee: { select: { id: true, name: true, role: true, department: true, designation: true } },
         originalLog: true,
@@ -151,7 +161,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ requests, count: requests.length });
   } catch (err: any) {
-    return apiErrorResponse(err, "/api/attendance/corrections");
+    return branchAccessResponse(err) ?? apiErrorResponse(err, "/api/attendance/corrections");
   }
 }
 
@@ -159,6 +169,9 @@ export async function PATCH(req: NextRequest) {
   const gate = requirePermission(req, "hrm.attendance");
   if (gate.error) return gate.error;
   try {
+    const scoped = await scopeForActor(req, gate.actor as never);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
     const body = await req.json();
     const requestId = body.id || body.requestId;
     const action = body.action === "dismiss" ? "dismiss" : body.action === "approve" ? "approve" : null;
@@ -174,9 +187,17 @@ export async function PATCH(req: NextRequest) {
     const result = await prisma.$transaction(async (tx) => {
       const request = await tx.attendanceCorrectionRequest.findUnique({
         where: { id: requestId },
-        include: { originalLog: true },
+        include: {
+          originalLog: true,
+          employee: { select: { branchId: true } },
+        },
       });
       if (!request) throw new Error("Correction request not found.");
+      assertBranchAccess(
+        scope,
+        (request.originalLog as any).branchId ?? request.employee?.branchId,
+        "This correction request"
+      );
       if (request.status !== "pending") {
         throw new Error(`Correction request is already ${request.status}.`);
       }
@@ -203,6 +224,9 @@ export async function PATCH(req: NextRequest) {
       const punchPrefix = request.requestedPunchType === "CHECK_OUT" ? "[CHECK_OUT]" : "[CHECK_IN]";
       const correctedLog = await tx.attendanceLog.create({
         data: {
+          branchId:
+            (original as any).branchId ??
+            (await stampForEmployee(request.employee?.branchId)),
           employeeId: request.employeeId,
           timestamp: request.requestedTimestamp,
           faceMatchScore: original.faceMatchScore,
@@ -263,6 +287,6 @@ export async function PATCH(req: NextRequest) {
       ...result,
     });
   } catch (err: any) {
-    return apiErrorResponse(err, "PATCH /api/attendance/corrections");
+    return branchAccessResponse(err) ?? apiErrorResponse(err, "PATCH /api/attendance/corrections");
   }
 }

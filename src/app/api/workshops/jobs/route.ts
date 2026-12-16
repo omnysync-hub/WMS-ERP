@@ -5,6 +5,64 @@ import { prisma } from "@/lib/prisma";
 import { WorkshopService, WorkshopType } from "@/lib/services/WorkshopService";
 import { resolveJobsActor, workshopAuthGate, workshopRoleGate } from "@/lib/auth/erpActor";
 import { workshopActionGate, workshopParticipantGate } from "@/lib/auth/workshopGate";
+import {
+  applyBranchWhere,
+  branchAccessError,
+  branchErrorResponse,
+  branchScopeOrError,
+  safeStampBranchId,
+  type BranchScope,
+} from "@/app/api/dashboards/_branchScope";
+
+/** 403 when the target job card (or material requisition's job card) is another branch's. */
+async function workshopJobBranchGuard(
+  scope: BranchScope,
+  body: any
+): Promise<NextResponse | null> {
+  let branchId: string | null | undefined;
+  if (body?.jobCardId) {
+    const job = await prisma.workshopJobCard.findUnique({
+      where: { id: String(body.jobCardId) },
+      select: { branchId: true },
+    });
+    if (!job) return null; // service raises its existing not-found error
+    branchId = job.branchId;
+  } else if (body?.requisitionId) {
+    const requisition = await prisma.workshopMaterialRequisition.findUnique({
+      where: { id: String(body.requisitionId) },
+      select: { jobCard: { select: { branchId: true } } },
+    });
+    if (!requisition) return null;
+    branchId = requisition.jobCard?.branchId;
+  } else {
+    return null;
+  }
+  const denied = branchAccessError(scope, branchId);
+  if (denied) return denied;
+  // Assigned staff must belong to the job card's branch (selected-branch view).
+  if (scope.mode === "one" && body?.staffId) {
+    const employee = await prisma.employee.findUnique({
+      where: { id: String(body.staffId) },
+      select: { branchId: true },
+    });
+    if (employee) {
+      const staffDenied = branchAccessError(
+        { ...scope, allowedBranchIds: scope.branchId ? [scope.branchId] : [] },
+        employee.branchId
+      );
+      if (staffDenied) {
+        return NextResponse.json(
+          {
+            error: "That staff member belongs to a different branch and cannot be assigned to this job card.",
+            code: "BRANCH_ACCESS_DENIED",
+          },
+          { status: 400 }
+        );
+      }
+    }
+  }
+  return null;
+}
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
@@ -49,6 +107,8 @@ export async function GET(req: NextRequest) {
     if (participantGate) return participantGate;
     const appGuard = workshopAppGuard(getActor?.app, workshopType);
     if (appGuard) return appGuard;
+    const { scope, error: branchError } = await branchScopeOrError(req, getActor);
+    if (branchError) return branchError;
     const status = searchParams.get("status");
     const assignedStaffId = searchParams.get("assignedStaffId");
     const customerId = searchParams.get("customerId");
@@ -83,10 +143,13 @@ export async function GET(req: NextRequest) {
       }
       const singleGuard = workshopAppGuard(getActor?.app, single.workshopType);
       if (singleGuard) return singleGuard;
+      const branchDenied = branchAccessError(scope, (single as any).branchId);
+      if (branchDenied) return branchDenied;
       return NextResponse.json({ success: true, data: single });
     }
 
     const where: any = {};
+    applyBranchWhere(where, scope);
     if (workshopType) where.workshopType = workshopType;
     if (status && status !== "ALL") where.status = status;
     if (assignedStaffId) where.assignedStaffId = assignedStaffId;
@@ -129,6 +192,8 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ success: true, count: jobs.length, data: jobs });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("GET /api/workshops/jobs error:", err);
     return NextResponse.json({ error: err.message || "Failed to fetch workshop jobs" }, { status: 500 });
   }
@@ -145,6 +210,11 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const { action } = body;
 
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+    const guardError = await workshopJobBranchGuard(scope, body);
+    if (guardError) return guardError;
+
     switch (action) {
       case "create": {
         const gate = await workshopActionGate(actor, {
@@ -154,7 +224,21 @@ export async function POST(req: NextRequest) {
         if (gate) return gate;
         const appGuard = workshopAppGuard(actor?.app, body.workshopType);
         if (appGuard) return appGuard;
-        const job = await WorkshopService.createJobCard(body, actorName);
+        // Stamp the selected branch (branch users forced to their own).
+        // Passed to the service for when it learns branchId, and applied
+        // here so the row is stamped either way.
+        const branchId = safeStampBranchId(scope, body.branchId);
+        const job: any = await WorkshopService.createJobCard(
+          { ...body, branchId },
+          actorName
+        );
+        if (branchId && job?.id && job.branchId !== branchId) {
+          await prisma.workshopJobCard.update({
+            where: { id: job.id },
+            data: { branchId },
+          });
+          job.branchId = branchId;
+        }
         return NextResponse.json({ success: true, message: "Job card created successfully", data: job });
       }
 
@@ -201,7 +285,7 @@ export async function POST(req: NextRequest) {
 
       case "approve_diagnosis":
       case "approve": {
-        const gate = workshopRoleGate(actor, ["admin", "manager"]);
+        const gate = workshopRoleGate(actor, ["admin", "manager", "branch_admin"]);
         if (gate) return gate;
         const { jobCardId, reason } = body;
         if (!jobCardId) return NextResponse.json({ error: "jobCardId is required" }, { status: 400 });
@@ -220,7 +304,7 @@ export async function POST(req: NextRequest) {
 
       case "reject_diagnosis":
       case "reject": {
-        const gate = workshopRoleGate(actor, ["admin", "manager"]);
+        const gate = workshopRoleGate(actor, ["admin", "manager", "branch_admin"]);
         if (gate) return gate;
         const { jobCardId, reason } = body;
         if (!jobCardId) return NextResponse.json({ error: "jobCardId is required" }, { status: 400 });
@@ -258,7 +342,7 @@ export async function POST(req: NextRequest) {
       }
 
       case "issue_material": {
-        const gate = workshopRoleGate(actor, ["admin", "manager", "storekeeper"]);
+        const gate = workshopRoleGate(actor, ["admin", "manager", "branch_admin", "storekeeper"]);
         if (gate) return gate;
         const { requisitionId, issuedQty } = body;
         if (!requisitionId || issuedQty == null) {
@@ -371,7 +455,7 @@ export async function POST(req: NextRequest) {
 
       case "close_job":
       case "close": {
-        const gate = workshopRoleGate(actor, ["admin", "manager"]);
+        const gate = workshopRoleGate(actor, ["admin", "manager", "branch_admin"]);
         if (gate) return gate;
         const { jobCardId, closeNotes, deliveryStatus, deliveredTo } = body;
         if (!jobCardId) return NextResponse.json({ error: "jobCardId is required" }, { status: 400 });
@@ -394,6 +478,8 @@ export async function POST(req: NextRequest) {
         );
     }
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("POST /api/workshops/jobs error:", err);
     return NextResponse.json({ error: err.message || "Failed to process workshop action" }, { status: 400 });
   }

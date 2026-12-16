@@ -3,6 +3,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { resolveJobsActor, actorHasPermission, type ErpActor } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
+import {
+  branchErrorResponse,
+  branchScopeOrError,
+  branchWhere,
+  type BranchScope,
+} from "@/app/api/dashboards/_branchScope";
 
 /**
  * Web notification bell feed ("Field Activity & Alerts").
@@ -53,7 +59,8 @@ interface FeedItem {
 const DEVICE_LOGIN_ACTION = "MOBILE_LOGIN_BLOCKED_DIFFERENT_DEVICE";
 const DEVICE_ALERT_LIMIT = 20;
 
-async function buildVisibleNotifications(actor: ErpActor): Promise<FeedItem[]> {
+async function buildVisibleNotifications(actor: ErpActor, scope: BranchScope): Promise<FeedItem[]> {
+  const bw = branchWhere(scope);
   // Office notices only go to people whose role/permissions cover them (never to technicians).
   const isTech = (actor.role || "").toLowerCase() === "technician";
   const can = (key: string) => !isTech && actorHasPermission(actor, key);
@@ -65,7 +72,7 @@ async function buildVisibleNotifications(actor: ErpActor): Promise<FeedItem[]> {
 
   const [pendingLeaves, lowStockProducts, unassignedJobs, pendingDiscountRequests, deviceAlerts] =
     await Promise.all([
-      seeLeaves ? prisma.leaveRequest.count({ where: { status: "Pending" } }) : Promise.resolve(0),
+      seeLeaves ? prisma.leaveRequest.count({ where: { status: "Pending", ...bw } }) : Promise.resolve(0),
       // Low stock = LEDGER-derived stock at or below each item's own
       // reorder level (FIX-ALL #1: the StockLedger is the source of truth,
       // not the Product counter this raw SQL used to read).
@@ -76,21 +83,25 @@ async function buildVisibleNotifications(actor: ErpActor): Promise<FeedItem[]> {
                 where: { reorderLevel: { gt: 0 } },
                 select: { id: true, reorderLevel: true },
               }),
-              InventoryService.ledgerBalances(prisma),
+              // Branch view counts only that branch's ledger stock;
+              // the product catalogue itself is shared.
+              scope.mode === "one"
+                ? branchLedgerBalances(scope)
+                : InventoryService.ledgerBalances(prisma),
             ]);
             return products.filter((p) => (balances.get(p.id) ?? 0) <= p.reorderLevel).length;
           })()
         : Promise.resolve(0),
       seeDispatch
-        ? prisma.job.count({ where: { status: "Pending", assignedTechnicianId: null } })
+        ? prisma.job.count({ where: { status: "Pending", assignedTechnicianId: null, ...bw } })
         : Promise.resolve(0),
       // Discount requests awaiting a jobs.approve_discount holder's decision.
       seeDiscounts
-        ? prisma.jobDiscountRequest.count({ where: { status: "pending", job: { finalizedAt: null } } })
+        ? prisma.jobDiscountRequest.count({ where: { status: "pending", job: { finalizedAt: null, ...bw } } })
         : Promise.resolve(0),
       seeDeviceAlerts
         ? prisma.activityLog.findMany({
-            where: { action: DEVICE_LOGIN_ACTION },
+            where: { action: DEVICE_LOGIN_ACTION, ...bw },
             orderBy: { timestamp: "desc" },
             take: DEVICE_ALERT_LIMIT,
             select: { id: true, actorName: true, timestamp: true, metadata: true },
@@ -204,8 +215,23 @@ async function loadReads(userId: string): Promise<ReadMap> {
   }
 }
 
-async function presentFeed(actor: ErpActor) {
-  const items = await buildVisibleNotifications(actor);
+/** Ledger-derived stock balances for one branch (StockLedger.branchId). */
+async function branchLedgerBalances(scope: BranchScope): Promise<Map<string, number>> {
+  const rows = await prisma.stockLedger.groupBy({
+    by: ["productId", "direction"],
+    where: branchWhere(scope),
+    _sum: { qty: true },
+  });
+  const balances = new Map<string, number>();
+  for (const row of rows) {
+    const signed = (Number(row._sum.qty) || 0) * (row.direction === "out" ? -1 : 1);
+    balances.set(row.productId, Math.round(((balances.get(row.productId) || 0) + signed) * 1000) / 1000);
+  }
+  return balances;
+}
+
+async function presentFeed(actor: ErpActor, scope: BranchScope) {
+  const items = await buildVisibleNotifications(actor, scope);
   const reads = await loadReads(actor.id);
   const notifications = items.map((item) => ({
     id: item.id,
@@ -228,9 +254,13 @@ export async function GET(req: NextRequest) {
     const resolved = await resolveJobsActor(req);
     if (resolved.error) return resolved.error;
 
-    const { notifications, unreadCount } = await presentFeed(resolved.actor);
+    const { scope, error: branchError } = await branchScopeOrError(req, resolved.actor);
+    if (branchError) return branchError;
+    const { notifications, unreadCount } = await presentFeed(resolved.actor, scope);
     return NextResponse.json({ success: true, notifications, unreadCount });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }
@@ -258,7 +288,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Unknown notifications action." }, { status: 400 });
     }
 
-    const items = await buildVisibleNotifications(actor);
+    const { scope, error: branchError } = await branchScopeOrError(req, actor);
+    if (branchError) return branchError;
+    const items = await buildVisibleNotifications(actor, scope);
     let targets = items;
     if (action === "mark_read") {
       const id = typeof body?.id === "string" ? body.id : "";
@@ -295,9 +327,11 @@ export async function POST(req: NextRequest) {
       stored = false;
     }
 
-    const { unreadCount } = await presentFeed(actor);
+    const { unreadCount } = await presentFeed(actor, scope);
     return NextResponse.json({ success: true, stored, unreadCount });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }

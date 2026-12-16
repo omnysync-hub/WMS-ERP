@@ -1,6 +1,23 @@
-import { PrismaClient } from "@prisma/client";
+// Multi-branch: this one-off script targets the main/legacy chart only (branchId null);
+// Account.code is unique per branch (@@unique([branchId, code])), so lookups are
+// findFirst({ code, branchId: null }) and writes go by id. A per-branch copy would
+// need every lookup/create scoped to that branchId.
+import { PrismaClient, type Prisma } from "@prisma/client";
 
 const prisma = new PrismaClient();
+
+// Upsert by code within the main/legacy chart (branchId null); code alone is no longer unique.
+async function upsertMainAccount(
+  code: string,
+  update: Prisma.AccountUncheckedUpdateInput,
+  create: Prisma.AccountUncheckedCreateInput
+) {
+  const existing = await prisma.account.findFirst({ where: { code, branchId: null } });
+  if (existing) {
+    return prisma.account.update({ where: { id: existing.id }, data: update });
+  }
+  return prisma.account.create({ data: { ...create, branchId: null } });
+}
 
 async function migrateCoaHierarchy() {
   console.log("==================================================");
@@ -41,14 +58,10 @@ async function migrateCoaHierarchy() {
   ];
 
   for (const acc of standardAccounts) {
-    await prisma.account.upsert({
-      where: { code: acc.code },
-      update: {
-        isSystem: true,
-        level: 4,
-        companyId,
-      },
-      create: {
+    await upsertMainAccount(
+      acc.code,
+      { isSystem: true, level: 4, companyId },
+      {
         code: acc.code,
         name: acc.name,
         type: acc.type,
@@ -57,8 +70,8 @@ async function migrateCoaHierarchy() {
         level: 4,
         companyId,
         currency: "PKR",
-      },
-    });
+      }
+    );
   }
 
   // 2. Define Level 1 Category Nodes
@@ -74,11 +87,7 @@ async function migrateCoaHierarchy() {
 
   const level1Map = new Map<string, string>();
   for (const n of level1Nodes) {
-    const record = await prisma.account.upsert({
-      where: { code: n.code },
-      update: { name: n.name, type: n.type, description: n.description, level: 1, isSystem: true, companyId },
-      create: { code: n.code, name: n.name, type: n.type, description: n.description, level: 1, isSystem: true, companyId, currency: "PKR" },
-    });
+    const record = await upsertMainAccount(n.code, { name: n.name, type: n.type, description: n.description, level: 1, isSystem: true, companyId }, { code: n.code, name: n.name, type: n.type, description: n.description, level: 1, isSystem: true, companyId, currency: "PKR" });
     level1Map.set(n.code, record.id);
   }
 
@@ -97,11 +106,7 @@ async function migrateCoaHierarchy() {
   const level2Map = new Map<string, string>();
   for (const n of level2Nodes) {
     const parentId = level1Map.get(n.parentCode);
-    const record = await prisma.account.upsert({
-      where: { code: n.code },
-      update: { name: n.name, type: n.type, description: n.description, level: 2, parentId, isSystem: true, companyId },
-      create: { code: n.code, name: n.name, type: n.type, description: n.description, level: 2, parentId, isSystem: true, companyId, currency: "PKR" },
-    });
+    const record = await upsertMainAccount(n.code, { name: n.name, type: n.type, description: n.description, level: 2, parentId, isSystem: true, companyId }, { code: n.code, name: n.name, type: n.type, description: n.description, level: 2, parentId, isSystem: true, companyId, currency: "PKR" });
     level2Map.set(n.code, record.id);
   }
 
@@ -130,11 +135,7 @@ async function migrateCoaHierarchy() {
   const level3Map = new Map<string, string>();
   for (const n of level3Nodes) {
     const parentId = level2Map.get(n.parentCode);
-    const record = await prisma.account.upsert({
-      where: { code: n.code },
-      update: { name: n.name, type: n.type, description: n.description, level: 3, parentId, isSystem: true, companyId },
-      create: { code: n.code, name: n.name, type: n.type, description: n.description, level: 3, parentId, isSystem: true, companyId, currency: "PKR" },
-    });
+    const record = await upsertMainAccount(n.code, { name: n.name, type: n.type, description: n.description, level: 3, parentId, isSystem: true, companyId }, { code: n.code, name: n.name, type: n.type, description: n.description, level: 3, parentId, isSystem: true, companyId, currency: "PKR" });
     level3Map.set(n.code, record.id);
   }
 
@@ -172,8 +173,10 @@ async function migrateCoaHierarchy() {
   for (const [leafCode, parentCtrlCode] of Object.entries(leafParentAssignments)) {
     const parentId = level3Map.get(parentCtrlCode);
     if (parentId) {
+      const leaf = await prisma.account.findFirst({ where: { code: leafCode, branchId: null } });
+      if (!leaf) throw new Error(`Leaf account ${leafCode} not found in main chart`);
       await prisma.account.update({
-        where: { code: leafCode },
+        where: { id: leaf.id },
         data: { parentId, level: 4, isSystem: true },
       });
     }
@@ -242,7 +245,7 @@ async function migrateCoaHierarchy() {
   ];
 
   for (const m of baselineMappings) {
-    const acc = await prisma.account.findUnique({ where: { code: m.accountCode } });
+    const acc = await prisma.account.findFirst({ where: { code: m.accountCode, branchId: null } });
     if (!acc) {
       console.warn(`⚠️ Warning: Account with code ${m.accountCode} not found for mapping ${m.transactionType}`);
       continue;

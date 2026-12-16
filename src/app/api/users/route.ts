@@ -6,10 +6,31 @@ import { effectiveMapForUser, isAssignableWebRole, keysBeyondActor, sanitizePerm
 import { logAdminChange, requireUserAdmin } from "@/lib/auth/userAdminGate";
 import { HrmService } from "@/lib/services/HrmService";
 import { LINKED_EMPLOYEE_SELECT, linkOrCreateEmployeeForUser } from "@/lib/hr/userEmployeeLink";
+import {
+  branchAccessResponse,
+  branchExistsError,
+  branchLabel,
+  branchLabelMap,
+  branchWhere,
+  scopeFor,
+  stampBranch,
+  type BranchLabel,
+} from "@/app/api/hrm/_branchScope";
 
 type LinkedEmployee = { id: string; name: string; designation: string | null; department: string; status: string; active: boolean; reportingManager: { id: string; name: string; designation: string | null } | null } | null;
-const withEmployee = (user: Parameters<typeof publicErpUser>[0] & { employee?: LinkedEmployee }) => ({
+const withEmployee = (
+  user: Parameters<typeof publicErpUser>[0] & {
+    employee?: LinkedEmployee;
+    branchId?: string | null;
+    branchAccesses?: { branchId: string }[];
+  },
+  labels?: Map<string, BranchLabel>
+) => ({
   ...publicErpUser(user),
+  branchId: user.branchId ?? null,
+  branch: labels ? branchLabel(labels, user.branchId) : null,
+  branchAccessIds: (user.branchAccesses || []).map((a) => a.branchId),
+  isSuperAdmin: user.role === "admin" && !user.branchId,
   linkedEmployee: user.employee
     ? { id: user.employee.id, name: user.employee.name, designation: user.employee.designation, department: user.employee.department, status: user.employee.status, active: user.employee.active }
     : null,
@@ -19,11 +40,33 @@ const withEmployee = (user: Parameters<typeof publicErpUser>[0] & { employee?: L
 export async function GET(request: NextRequest) {
   const gate = await requireUserAdmin(request, ["settings.manage_users", "settings.manage_roles"]);
   if (gate.error) return gate.error;
+  // Multi-branch: a Branch Admin (or any branch-locked user manager) only
+  // ever lists their own branch's users; Super Admins are never listed to
+  // them. A Super Admin follows the branch switcher (one branch or all).
+  const scoped = await scopeFor(request, gate.ctx.auth.user);
+  if (scoped.error) return scoped.error;
+  const { scope } = scoped;
   const users = await prisma.erpUser.findMany({
+    where: {
+      AND: [
+        branchWhere(scope),
+        ...(scope.isSuperAdmin ? [] : [{ NOT: { role: "admin", branchId: null } }]),
+      ],
+    },
     orderBy: [{ status: "asc" }, { name: "asc" }],
-    include: { employee: { select: LINKED_EMPLOYEE_SELECT } },
+    include: {
+      employee: { select: LINKED_EMPLOYEE_SELECT },
+      branchAccesses: { select: { branchId: true } },
+    },
   });
-  return NextResponse.json({ users: users.map(withEmployee) }, { headers: { "Cache-Control": "no-store" } });
+  const labels = await branchLabelMap();
+  return NextResponse.json(
+    {
+      users: users.map((u) => withEmployee(u, labels)),
+      branchScope: { mode: scope.mode, branchId: scope.branchId, isSuperAdmin: scope.isSuperAdmin, isBranchAdmin: scope.isBranchAdmin },
+    },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }
 
 export async function POST(request: NextRequest) {
@@ -45,6 +88,55 @@ export async function POST(request: NextRequest) {
   if (!/^\S+@\S+\.\S+$/.test(email)) return NextResponse.json({ error: "Enter a valid email address." }, { status: 400 });
   if (!(await isAssignableWebRole(role))) return NextResponse.json({ error: "Select a valid role." }, { status: 400 });
   if (passwordError) return NextResponse.json({ error: passwordError }, { status: 400 });
+
+  // Multi-branch: resolve the caller's branch scope first. Only a Super
+  // Admin may create a Super Admin (admin with no branch) or a user in
+  // another branch; a Branch Admin's new users are forced into their branch.
+  const scoped = await scopeFor(request, ctx.auth.user);
+  if (scoped.error) return scoped.error;
+  const { scope } = scoped;
+  const requestedBranchId =
+    body.branchId === undefined || body.branchId === null || body.branchId === "" ? null : String(body.branchId);
+  let branchId: string | null;
+  try {
+    // A Super Admin is admin + no branch: never default-stamp them into Main.
+    branchId = role === "admin" ? requestedBranchId : await stampBranch(scope, requestedBranchId);
+  } catch (err) {
+    const denied = branchAccessResponse(err);
+    if (denied) return denied;
+    throw err;
+  }
+  if (role === "admin" && branchId) {
+    return NextResponse.json(
+      { error: "An administrator with a branch is a Branch Admin. Use the branch_admin role, or clear the branch to create a Super Admin." },
+      { status: 400 }
+    );
+  }
+  if (role === "branch_admin" && !branchId) {
+    return NextResponse.json({ error: "A Branch Admin must be assigned to a branch." }, { status: 400 });
+  }
+  if (!scope.isSuperAdmin && (role === "admin" || !branchId)) {
+    return NextResponse.json(
+      { error: "Only a Super Admin can create a Super Admin account.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
+  const branchError = await branchExistsError(branchId);
+  if (branchError) return branchError;
+  // Extra multi-branch grants: Super Admin only, never for a Super Admin.
+  const branchAccessIds: string[] = Array.isArray(body.branchAccessIds)
+    ? Array.from(new Set(body.branchAccessIds.map((v: unknown) => String(v)).filter(Boolean)))
+    : [];
+  if (branchAccessIds.length && !scope.isSuperAdmin) {
+    return NextResponse.json(
+      { error: "Only a Super Admin can grant access to additional branches.", code: "BRANCH_ACCESS_DENIED" },
+      { status: 403 }
+    );
+  }
+  for (const extraId of branchAccessIds) {
+    const extraError = await branchExistsError(extraId);
+    if (extraError) return extraError;
+  }
 
   // No privilege escalation: a non-admin can only create users with permissions they hold themselves.
   if (!ctx.isAdmin) {
@@ -79,13 +171,31 @@ export async function POST(request: NextRequest) {
       badgeColor: String(body.badgeColor || "bg-slate-600 text-white").slice(0, 80),
       permissionOverrides: Object.keys(permissionOverrides).length ? permissionOverrides : undefined,
       mustChangePassword: body.mustChangePassword !== false,
+      branchId,
     },
   });
+  if (branchAccessIds.length) {
+    await tx.userBranchAccess.createMany({
+      data: branchAccessIds
+        .filter((extraId) => extraId !== branchId)
+        .map((extraId) => ({ userId: user.id, branchId: extraId, grantedById: ctx.auth.user.id })),
+      skipDuplicates: true,
+    });
+  }
   const link = await linkOrCreateEmployeeForUser(tx, user);
+  // The linked HR employee lives in the same branch as the login. Only
+  // stamp a freshly created / unassigned employee; never silently move an
+  // existing employee from another branch by linking a login to them.
+  if (branchId && !link.employee.branchId) {
+    await tx.employee.update({ where: { id: link.employee.id }, data: { branchId } });
+  }
   return { user, link };
   });
   if (link.action === "created") await HrmService.initEmployeeLeaveBalances(link.employee.id).catch(() => null);
   await logAdminChange(ctx, `Created user @${user.username} with role '${role}' (HR employee ${link.action === "created" ? "created" : "linked"}: ${link.employee.name})`, `ErpUser:${user.id}`);
-  const full = await prisma.erpUser.findUniqueOrThrow({ where: { id: user.id }, include: { employee: { select: LINKED_EMPLOYEE_SELECT } } });
-  return NextResponse.json({ user: withEmployee(full), employeeLink: link.action }, { status: 201 });
+  const full = await prisma.erpUser.findUniqueOrThrow({
+    where: { id: user.id },
+    include: { employee: { select: LINKED_EMPLOYEE_SELECT }, branchAccesses: { select: { branchId: true } } },
+  });
+  return NextResponse.json({ user: withEmployee(full, await branchLabelMap()), employeeLink: link.action }, { status: 201 });
 }

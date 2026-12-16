@@ -1,4 +1,10 @@
 import { prisma } from "@/lib/prisma";
+import {
+  assertBranchAccess,
+  stampForEmployee,
+  withBranch,
+  type BranchScope,
+} from "@/lib/payrollBranchScope";
 import { pktParts, pktStartOfDay, pktEndOfDay } from "@/lib/pktTime";
 
 export interface AttendanceSubmissionPayload {
@@ -370,6 +376,8 @@ export class AttendanceService {
     // 6. Persist AttendanceLog with complete audit attributes
     const log = await prisma.attendanceLog.create({
       data: {
+        // Punch belongs to the employee's branch (Main fallback legacy).
+        branchId: await stampForEmployee((employee as any).branchId),
         employeeId,
         faceMatchScore: Number(faceMatchScore),
         livenessScore: livenessScore !== undefined && livenessScore !== null ? Number(livenessScore) : null,
@@ -475,13 +483,20 @@ export class AttendanceService {
     resolvedBy: string;
     notes?: string;
     action: "approve" | "dismiss";
+    scope?: BranchScope | null;
   }) {
     const { logId, resolvedBy, notes, action } = params;
 
     const existing = await prisma.attendanceLog.findUnique({
       where: { id: logId },
+      include: { employee: { select: { branchId: true } } },
     });
     if (!existing) throw new Error("Attendance log not found");
+    assertBranchAccess(
+      params.scope,
+      (existing as any).branchId ?? existing.employee?.branchId,
+      "This attendance log"
+    );
 
     const resolutionNotes = `[${action.toUpperCase()}] ${notes || "Resolved by administrator"}`;
 
@@ -506,9 +521,11 @@ export class AttendanceService {
   /**
    * Fetch flagged attendance logs pending administrative review
    */
-  static async getFlaggedLogs(take = 50) {
+  static async getFlaggedLogs(take = 50, scope?: BranchScope | null) {
     return prisma.attendanceLog.findMany({
-      where: { flaggedForReview: true },
+      where: scope
+        ? withBranch({ flaggedForReview: true }, scope)
+        : { flaggedForReview: true },
       include: {
         employee: {
           select: {

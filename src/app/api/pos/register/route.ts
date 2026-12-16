@@ -3,15 +3,70 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "@/lib/services/AuditService";
 import { requirePermission } from "@/lib/auth/erpActor";
+import {
+  auditStampedBranchIds,
+  branchErrorResponse,
+  branchScopeOrError,
+  rowInSelectedBranch,
+  safeStampBranchId,
+  stampRowBranchViaAudit,
+  type BranchScope,
+} from "@/app/api/dashboards/_branchScope";
+
+/**
+ * PosRegisterSession has no branchId column in the schema slice, so a
+ * session's owning branch is recorded as a branch-scoped audit stamp at
+ * open (legacy unstamped = Main Branch) and enforced from it here: each
+ * branch sees and operates only its own register session, so two
+ * branches can run shifts at the same time. If the schema later gains
+ * PosRegisterSession.branchId, replace this with plain branchWhere.
+ */
+async function sessionsInScope(scope: BranchScope, sessions: any[]): Promise<any[]> {
+  if (scope.mode === "all") return sessions;
+  const stamps = await auditStampedBranchIds(
+    "PosRegisterSession",
+    sessions.map((x) => x.id)
+  );
+  // Sessions opened before stamping existed but with sales: derive the
+  // branch from their sales instead of assuming Main.
+  const unstamped = sessions.filter((x) => !stamps.has(x.id));
+  if (unstamped.length) {
+    try {
+      const sales = await (prisma as any).posSale.findMany({
+        where: { sessionId: { in: unstamped.map((x) => x.id) } },
+        select: { sessionId: true, branchId: true },
+        orderBy: { createdAt: "asc" },
+      });
+      for (const sale of sales || []) {
+        if (sale.branchId && !stamps.has(sale.sessionId)) {
+          stamps.set(sale.sessionId, sale.branchId);
+        }
+      }
+    } catch {
+      // PosSale.branchId not migrated yet — legacy Main assumption stands.
+    }
+  }
+  return sessions.filter((x) =>
+    rowInSelectedBranch(scope, stamps.has(x.id) ? stamps.get(x.id) : null)
+  );
+}
+
+async function openSessionInScope(scope: BranchScope): Promise<any | null> {
+  const open = await (prisma as any).posRegisterSession.findMany({
+    where: { status: "open" },
+    orderBy: { openedAt: "desc" },
+  });
+  const scoped = await sessionsInScope(scope, open);
+  return scoped[0] ?? null;
+}
 
 export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "accounts.cashier_register");
     if (gate.error) return gate.error;
-    const activeSession = await (prisma as any).posRegisterSession.findFirst({
-      where: { status: "open" },
-      orderBy: { openedAt: "desc" },
-    });
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
+    const activeSession = await openSessionInScope(scope);
 
     let currentSessionData = null;
     if (activeSession) {
@@ -27,10 +82,11 @@ export async function GET(req: NextRequest) {
       };
     }
 
-    const pastSessions = await (prisma as any).posRegisterSession.findMany({
+    const recentSessions = await (prisma as any).posRegisterSession.findMany({
       orderBy: { openedAt: "desc" },
-      take: 15,
+      take: scope.mode === "all" ? 15 : 100,
     });
+    const pastSessions = (await sessionsInScope(scope, recentSessions)).slice(0, 15);
 
     return NextResponse.json({
       success: true,
@@ -38,6 +94,8 @@ export async function GET(req: NextRequest) {
       pastSessions,
     });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("GET /api/pos/register error:", err);
     return NextResponse.json({ error: err.message || "Failed to fetch register shift" }, { status: 500 });
   }
@@ -47,6 +105,8 @@ export async function POST(req: NextRequest) {
   try {
     const gate = requirePermission(req, "accounts.cashier_register");
     if (gate.error) return gate.error;
+    const { scope, error: branchError } = await branchScopeOrError(req, gate.actor);
+    if (branchError) return branchError;
     const body = await req.json();
     const { action } = body;
 
@@ -54,9 +114,7 @@ export async function POST(req: NextRequest) {
     if (action === "open") {
       const { openingFloat = 0, notes } = body;
 
-      const existingOpen = await (prisma as any).posRegisterSession.findFirst({
-        where: { status: "open" },
-      });
+      const existingOpen = await openSessionInScope(scope);
 
       if (existingOpen) {
         return NextResponse.json(
@@ -88,6 +146,13 @@ export async function POST(req: NextRequest) {
         action: `Opened Register Shift #${sessionNumber} with PKR ${numFloat.toLocaleString()} Float`,
         target: `PosRegisterSession:${session.id}`,
       });
+      await stampRowBranchViaAudit(
+        gate.actor,
+        safeStampBranchId(scope, body.branchId),
+        "PosRegisterSession",
+        session.id,
+        `Register shift #${sessionNumber} opened for branch`
+      );
 
       return NextResponse.json({
         success: true,
@@ -108,10 +173,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "dropType must be cash_in or cash_out" }, { status: 400 });
       }
 
-      const activeSession = await (prisma as any).posRegisterSession.findFirst({
-        where: { status: "open" },
-        orderBy: { openedAt: "desc" },
-      });
+      const activeSession = await openSessionInScope(scope);
 
       if (!activeSession) {
         return NextResponse.json({ error: "No active register session is currently open" }, { status: 400 });
@@ -149,10 +211,7 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "A valid closing cash count is required" }, { status: 400 });
       }
 
-      const activeSession = await (prisma as any).posRegisterSession.findFirst({
-        where: { status: "open" },
-        orderBy: { openedAt: "desc" },
-      });
+      const activeSession = await openSessionInScope(scope);
 
       if (!activeSession) {
         return NextResponse.json({ error: "No open register session found to close" }, { status: 400 });
@@ -211,6 +270,8 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (err: any) {
+    const branchResponse = branchErrorResponse(err);
+    if (branchResponse) return branchResponse;
     console.error("POST /api/pos/register error:", err);
     return NextResponse.json({ error: err.message || "Failed to process register action" }, { status: 500 });
   }

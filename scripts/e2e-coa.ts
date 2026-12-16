@@ -148,7 +148,7 @@ async function main() {
   ok(blocked, "cannot reverse the same entry twice");
   console.log("   (audit-log tables checked separately)");
   // group accounts cannot take postings
-  const grp = await prisma.account.findUnique({ where: { code: "1110-GRP" } });
+  const grp = await prisma.account.findFirst({ where: { code: "1110-GRP", branchId: null } });
   const cash = await AccountsPostingService.getAccountByCode("1000");
   let grpBlocked = false; try { await AccountsPostingService.post({ memo: "x", refType: "test", lines: [{ accountId: grp!.id, debit: 1, credit: 0 }, { accountId: cash.id, debit: 0, credit: 1 }] }); } catch { grpBlocked = true; }
   ok(grpBlocked, "posting to a group row is refused");

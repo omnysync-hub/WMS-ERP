@@ -665,6 +665,68 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
     ],
   },
   {
+    id: "branches",
+    name: "Branches & Inter-Branch Transfers",
+    iconName: "Building2",
+    description: "Branch administration, branch switching, stock/cash transfers between branches, and consolidated reporting",
+    permissions: [
+      {
+        key: "branches.view",
+        label: "View Branches",
+        description: "Allow viewing branch records (a branch user only ever sees their own branch; listing every branch is enforced server-side)",
+        module: "branches",
+      },
+      {
+        key: "branches.create",
+        label: "Create Branches (Super Admin only)",
+        description: "Allow creating new branches. Super Admin only: this key can never be granted to a branch admin, a custom role, or a per-user override",
+        module: "branches",
+      },
+      {
+        key: "branches.edit",
+        label: "Edit Branch Details",
+        description: "Allow editing branch details/settings (a branch admin may edit only their own branch; enforced server-side)",
+        module: "branches",
+      },
+      {
+        key: "branches.switch_all",
+        label: "Switch Between All Branches (Super Admin only)",
+        description: "Allow switching the working branch / viewing all branches combined. Super Admin only: branch users stay locked to their own branch",
+        module: "branches",
+      },
+      {
+        key: "branches.transfers.view",
+        label: "View Inter-Branch Transfers",
+        description: "Allow viewing stock/cash transfers involving the actor's branch",
+        module: "branches",
+      },
+      {
+        key: "branches.transfers.create",
+        label: "Create Inter-Branch Transfers",
+        description: "Allow requesting a stock or cash transfer from the actor's branch to another branch",
+        module: "branches",
+      },
+      {
+        key: "branches.transfers.approve",
+        label: "Approve Inter-Branch Transfers",
+        description: "Allow approving/rejecting inter-branch transfers (which side may approve follows the branch_transfer_approval setting)",
+        module: "branches",
+      },
+      {
+        key: "branches.transfers.receive",
+        label: "Receive Inter-Branch Transfers",
+        description: "Allow confirming receipt (including partial/short receipt) of a transfer arriving at the actor's branch",
+        module: "branches",
+      },
+      {
+        key: "reports.consolidated",
+        label: "Consolidated Cross-Branch Reports (Super Admin only)",
+        description: "Allow branch-comparison and consolidated all-branch reporting. Super Admin only: branch admins see their own branch's reports",
+        module: "branches",
+      },
+    ],
+  },
+  {
     id: "settings",
     name: "Settings, Users & Role Control",
     iconName: "ShieldCheck",
@@ -726,9 +788,36 @@ export const ALL_PERMISSION_KEYS = PERMISSION_GROUPS.flatMap((g) =>
   g.permissions.map((p) => p.key)
 );
 
+/**
+ * Permission keys only a Super Admin may ever hold (multi-branch contract
+ * 2026-12-15). A Super Admin is an `admin` user with no home branch
+ * (ErpUser.branchId = null); see isSuperAdminActor in lib/auth/erpActor.
+ * These keys are hard-denied for every other actor in actorHasPermission —
+ * a branch_admin role edit, a custom role, or a per-user override granting
+ * one of them has no effect. Keep this list as the single source of truth.
+ */
+export const SUPER_ADMIN_ONLY_PERMISSION_KEYS = [
+  "branches.create",
+  "branches.switch_all",
+  "reports.consolidated",
+] as const;
+
+export function isSuperAdminOnlyPermissionKey(permissionKey: string): boolean {
+  return (SUPER_ADMIN_ONLY_PERMISSION_KEYS as readonly string[]).includes(permissionKey);
+}
+
 // Built-in Default Permission Maps for Core Personas
 export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> = {
   admin: ALL_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {}),
+
+  // Branch Administrator: admin-level permissions, but every server gate
+  // additionally scopes data to the actor's home branch (branchContext),
+  // and the super-admin-only keys above are never granted. Role edits in
+  // Settings may revoke keys from this map; they cannot add the super keys.
+  branch_admin: ALL_PERMISSION_KEYS.reduce(
+    (acc, key) => ({ ...acc, [key]: !isSuperAdminOnlyPermissionKey(key) }),
+    {} as Record<string, boolean>
+  ),
 
   accountant: {
     "projects.hisaab": true,
@@ -784,6 +873,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "inventory.workshop_consumption": true,
     "inventory.tool_crib": false,
     "inventory.stock_units": true,
+    // Branches: accountant raises/views inter-branch (cash) transfers.
+    "branches.view": true,
+    "branches.transfers.view": true,
+    "branches.transfers.create": true,
 
     
     // Procurement
@@ -871,6 +964,11 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "inventory.workshop_consumption": true,
     "inventory.tool_crib": true,
     "inventory.stock_units": true,
+    // Branches: storekeeper raises/views/receives inter-branch stock transfers.
+    "branches.view": true,
+    "branches.transfers.view": true,
+    "branches.transfers.create": true,
+    "branches.transfers.receive": true,
 
     
     // Procurement
@@ -1265,6 +1363,12 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "accounts.financial_reports": true,
     "audit.view_logs": true,
     "pos.refund": true,
+    // Branches: manager sees branches and approves transfers within their
+    // branch scope; creating branches / switching all / consolidated
+    // reports stay super-admin-only.
+    "branches.view": true,
+    "branches.transfers.view": true,
+    "branches.transfers.approve": true,
   },
 
   auditor: {
@@ -1315,6 +1419,15 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     // Destructive audit actions stay admin-only even though the auditor spreads all keys.
     "audit.rollback": false,
     "audit.clear": false,
+    // Super-admin-only branch keys + transfer mutations stay off for the
+    // read-only auditor even though it spreads all keys (view stays on).
+    "branches.create": false,
+    "branches.edit": false,
+    "branches.switch_all": false,
+    "branches.transfers.create": false,
+    "branches.transfers.approve": false,
+    "branches.transfers.receive": false,
+    "reports.consolidated": false,
     // Auditor is read-only: no ledger/stock/HR/config mutations.
     "jobs.edit_job": false,
     "jobs.reassign_tech": false,
@@ -1445,13 +1558,19 @@ export function resolveProcurementPermissionKeys(permissionKey: string): string[
   return [permissionKey, ...aliases];
 }
 
-/** True when role map grants the key or any of its aliases. */
+/**
+ * True when role map grants the key or any of its aliases.
+ * Super-admin-only keys additionally require `isAdmin` (the caller passes
+ * true only for a Super Admin): a stored role map granting one of them to
+ * a branch/custom role must never take effect, in the UI or on the server.
+ */
 export function roleMapHasPermission(
   roleMap: Record<string, boolean> | undefined,
   permissionKey: string,
   isAdmin = false
 ): boolean {
   if (isAdmin) return true;
+  if (isSuperAdminOnlyPermissionKey(permissionKey)) return false;
   if (!roleMap) return false;
   for (const key of resolveProcurementPermissionKeys(permissionKey)) {
     if (roleMap[key] === true) return true;

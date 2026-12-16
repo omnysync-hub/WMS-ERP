@@ -34,7 +34,7 @@ const check = (label: string, actual: number, expected: number) => {
 };
 
 async function acc(code: string) {
-  const a = await prisma.account.findUnique({ where: { code } });
+  const a = await prisma.account.findFirst({ where: { code, branchId: null } });
   if (!a) throw new Error(`Account ${code} missing`);
   return a;
 }
@@ -46,7 +46,7 @@ async function post(memo: string, lines: Array<[string, number, number]>) {
 async function setup() {
   if ((await prisma.account.count()) > 0) throw new Error("Test database is not empty. Use a fresh database.");
   for (const def of [...STANDARD_COA_DEFINITIONS].sort((a, b) => a.level - b.level)) {
-    const parent = def.parentCode ? await prisma.account.findUnique({ where: { code: def.parentCode } }) : null;
+    const parent = def.parentCode ? await prisma.account.findFirst({ where: { code: def.parentCode, branchId: null } }) : null;
     await prisma.account.create({
       data: { code: def.code, name: def.name, type: def.type, level: def.level, parentId: parent?.id ?? null, isSystem: true },
     });
@@ -153,7 +153,7 @@ async function run() {
       refId: settlement.id,
       postedBy: ACTOR,
       lines: [
-        { accountId: (await tx.account.findUniqueOrThrow({ where: { code: "52101" } })).id, debit: 1000, credit: 0 },
+        { accountId: (await tx.account.findFirstOrThrow({ where: { code: "52101", branchId: null } })).id, debit: 1000, credit: 0 },
         { accountId: fromCollection.id, debit: 0, credit: 1000 },
       ],
       tx,

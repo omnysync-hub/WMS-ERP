@@ -7,6 +7,11 @@ import { pktDateString } from "@/lib/pktTime";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { withClientIdempotency } from "@/lib/idempotency";
 import { readJsonBodyLimited } from "@/lib/requestBody";
+import {
+  assertJobBranchAccess,
+  branchErrorResponse,
+  branchScopeOrError,
+} from "../../_branch";
 
 export async function POST(
   req: NextRequest,
@@ -31,6 +36,12 @@ async function postJobExpense(
   const params = await context.params;
   const gate = await requireJobsPermission(req, "jobs.expense_claim");
   if (gate.error) return gate.error;
+  // Multi-branch: claims can only be filed against own-branch jobs, and
+  // inherit the job's branch stamp.
+  const branch = await branchScopeOrError(req, gate.actor);
+  if (branch.error) return branch.error;
+  const branchAccess = await assertJobBranchAccess(branch.scope, params.id);
+  if (branchAccess.error) return branchAccess.error;
   try {
     const parsed = await readJsonBodyLimited(req);
     if (parsed.error) return parsed.error;
@@ -145,6 +156,7 @@ async function postJobExpense(
 
     const claim = await prisma.jobExpenseClaim.create({
       data: {
+        branchId: branchAccess.branchId,
         jobId: params.id,
         technicianId: techId,
         amount: numericAmount,
@@ -172,6 +184,8 @@ async function postJobExpense(
 
     return NextResponse.json(claim, { status: 201 });
   } catch (err: any) {
+    const branchError = branchErrorResponse(err);
+    if (branchError) return branchError;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }

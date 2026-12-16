@@ -25,6 +25,23 @@ import { isJobCompleted } from "@/lib/jobStatus";
 import { pktDayFromString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { parseMoneyAmount, parseMoneySide, parseVoucherDate, parsePktDay } from "@/lib/voucherValidation";
 import { generateCustomerReceiptNumber } from "@/lib/sequenceUtils";
+import {
+  resolveBranchScope,
+  branchWhere,
+  assertCanAccessBranch,
+  stampBranchId,
+  type BranchScope,
+} from "@/lib/branch/branchContext";
+import {
+  accountWhereForBranch,
+  copyCoaToBranch,
+  coreLockError,
+  isCoreAccountCode,
+  isCoreLockedAccount,
+  mapAccountIdToBranch,
+  openingBalanceLineFor,
+  postBranchOpeningBalances,
+} from "@/lib/branch/coa";
 
 /** Views that expose company financial position. accounts.financial_reports
  *  gates them — it previously gated NOTHING, so a cashier (financial_reports
@@ -82,7 +99,7 @@ const CONTROL_ACCOUNT_ROLES = [
 function accountsErrorResponse(err: any, context: string) {
   const msg = String(err?.message || "Request failed.");
   const isBusiness =
-    /^(Posting|Reversal|Payment|Vendor|Supplier|Customer|Bank|Statement|Journal|Account|Expense|Commission|Technician|Invalid|Missing|Choose|The |This |That |A |An |No |Cannot |cannot |must |Insufficient|already|exceeds|not found|rejected|duplicate|already exists|Receiving|Parent|COA|Suggestion|Unable|CSV|Amounts|Advance|Fiscal|Period|Permanently|Gross|WHT|Bill|Job|Item|Discount|Amount|Settlement|Receipt|Recording|Invoice)/i.test(
+    /^(Posting|Reversal|Payment|Vendor|Supplier|Customer|Bank|Statement|Journal|Account|Expense|Commission|Technician|Invalid|Missing|Choose|The |This |That |A |An |No |Cannot |cannot |must |Insufficient|already|exceeds|not found|rejected|duplicate|already exists|Receiving|Parent|COA|Suggestion|Unable|CSV|Amounts|Advance|Fiscal|Period|Permanently|Gross|WHT|Opening|copyCoaToBranch|You do not have access|Select a branch|Bill|Job|Item|Discount|Amount|Settlement|Receipt|Recording|Invoice)/i.test(
       msg
     ) && !/prisma|invocation|unique constraint/i.test(msg);
   if (isBusiness) return NextResponse.json({ error: msg }, { status: 400 });
@@ -174,9 +191,118 @@ function isAccountantRole(role: string | undefined | null): boolean {
  * Account. No fixed code lists — an account the client adds to the group (11105 Cash
  * with Technicians included) shows up everywhere automatically.
  */
-async function cashBankLeafAccounts() {
+/** Resolve the caller's branch scope; a BranchAccessError becomes its 403. */
+async function scopeOrError(
+  req: NextRequest,
+  actor: unknown
+): Promise<{ scope: BranchScope; error?: undefined } | { scope?: undefined; error: NextResponse }> {
+  try {
+    return { scope: await resolveBranchScope(req, actor as never) };
+  } catch (err: any) {
+    if (err?.name === "BranchAccessError" || err?.status === 403) {
+      return {
+        error: NextResponse.json(
+          { error: String(err?.message || "You do not have access to this branch."), code: "BRANCH_ACCESS_DENIED" },
+          { status: 403 }
+        ),
+      };
+    }
+    throw err;
+  }
+}
+
+/** stampBranchId with BranchAccessError mapped to its HTTP response. */
+function stampOrError(
+  scope: BranchScope,
+  requested: unknown
+): { branchId: string; error?: undefined } | { branchId?: undefined; error: NextResponse } {
+  try {
+    return { branchId: stampBranchId(scope, typeof requested === "string" ? requested : undefined) };
+  } catch (err: any) {
+    if (err?.name === "BranchAccessError") {
+      return {
+        error: NextResponse.json(
+          { error: String(err.message), code: "BRANCH_ACCESS_DENIED" },
+          { status: err.status || 403 }
+        ),
+      };
+    }
+    throw err;
+  }
+}
+
+/** Where fragment for one concrete branch (main also matches legacy null rows). */
+async function concreteBranchWhere(branchId: string | null) {
+  return accountWhereForBranch(branchId);
+}
+
+/**
+ * Branch to stamp on a new voucher (slice 12). Branch users are forced to
+ * their branch; a Super Admin in "all" mode defaults to Main (or the
+ * payload's explicit branchId, access-checked by stampBranchId). Before
+ * any branch is set up (no main branch), stampBranchId has nothing to
+ * default to — post legacy-style with branchId null (= Main) instead of
+ * blocking vouchers on a pre-migration database.
+ */
+function voucherBranchId(
+  scope: BranchScope,
+  requested?: unknown
+): { branchId: string | null; error?: undefined } | { branchId?: undefined; error: NextResponse } {
+  try {
+    return {
+      branchId: stampBranchId(
+        scope,
+        typeof requested === "string" && requested.trim() ? requested : undefined
+      ),
+    };
+  } catch (err: any) {
+    if (err?.status === 400 && !scope.mainBranchId) return { branchId: null };
+    return {
+      error: NextResponse.json(
+        { error: String(err?.message || "You do not have access to this branch."), code: "BRANCH_ACCESS_DENIED" },
+        { status: err?.status === 400 ? 400 : 403 }
+      ),
+    };
+  }
+}
+
+/**
+ * Account-mapping roles resolve to one company-level account. When posting
+ * for a branch, swap a mapped account from another branch for the same-code
+ * account in the target branch's chart (slice 05 coa helper); returns the
+ * original when it already belongs to the branch (or is legacy/main).
+ */
+async function accountInBranch<T extends { id: string; branchId?: string | null }>(
+  account: T,
+  branchId: string | null,
+  mainBranchId: string | null | undefined
+): Promise<T> {
+  if (!branchId) return account;
+  if (account.branchId === branchId) return account;
+  if (!account.branchId && branchId === mainBranchId) return account;
+  const mappedId = await mapAccountIdToBranch(account.id, branchId);
+  if (!mappedId) return account; // post() rejects with a clear branch message
+  const mapped = await prisma.account.findUnique({ where: { id: mappedId } });
+  return (mapped as T | null) ?? account;
+}
+
+/** Employee-party branch guard: technicians belong to a branch (null = Main). */
+function employeePartyBranchError(
+  employeeBranchId: string | null | undefined,
+  branchId: string | null,
+  mainBranchId: string | null | undefined
+): string | null {
+  if (!branchId) return null;
+  const effective = employeeBranchId ?? mainBranchId ?? null;
+  if (effective && effective !== branchId) {
+    return "That technician belongs to another branch. Choose a technician from this branch.";
+  }
+  return null;
+}
+
+async function cashBankLeafAccounts(scope?: BranchScope) {
   const accounts = await prisma.account.findMany({
-    where: { isActive: true, level: 4, type: "asset" },
+    where: { isActive: true, level: 4, type: "asset", ...(scope ? branchWhere(scope) : {}) },
     include: {
       parent: { select: { code: true } },
       financialAccount: { select: { id: true } },
@@ -301,11 +427,16 @@ export async function GET(req: NextRequest) {
     // 0.095 PARTY OPTIONS — lightweight id/name lists for the optional
     // party picker on General Voucher lines.
     if (view === "party_options") {
+      const scoped = await scopeOrError(req, resolved.actor);
+      if (scoped.error) return scoped.error;
+      // Customers/vendors/care-of parties are shared across branches
+      // (contract default); technicians belong to a branch, so their
+      // picker list is branch-scoped.
       const [customers, vendors, technicians, careOf] = await Promise.all([
         prisma.customer.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" }, take: 500 }),
         prisma.vendor.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" }, take: 500 }),
         prisma.employee.findMany({
-          where: { active: true },
+          where: { active: true, ...branchWhere<any>(scoped.scope) },
           select: { id: true, name: true },
           orderBy: { name: "asc" },
           take: 500,
@@ -314,11 +445,13 @@ export async function GET(req: NextRequest) {
           .findMany({ select: { id: true, companyName: true }, orderBy: { companyName: "asc" }, take: 500 })
           .then((rows) => rows.map((r) => ({ id: r.id, name: r.companyName }))),
       ]);
-      return NextResponse.json({ success: true, customers, vendors, technicians, careOf });
+      return NextResponse.json({ success: true, customers, vendors, technicians, careOf, branchId: scoped.scope.branchId, scopeMode: scoped.scope.mode });
     }
 
     // 0.1 FINANCIAL STATEMENTS (Trial Balance, Balance Sheet, Income Statement, Cash Flow)
     if (view === "financial_statements") {
+      const scoped = await scopeOrError(req, resolved.actor);
+      if (scoped.error) return scoped.error;
       const statement = searchParams.get("statement") || "all";
       const asOfStr = searchParams.get("asOfDate");
       const startStr = searchParams.get("startDate");
@@ -347,23 +480,23 @@ export async function GET(req: NextRequest) {
       }
 
       if (statement === "trial_balance") {
-        const tb = await FinancialReportingService.getTrialBalance(asOfDate, startStr ? startDate : undefined);
-        return NextResponse.json({ success: true, trialBalance: tb });
+        const tb = await FinancialReportingService.getTrialBalance(asOfDate, startStr ? startDate : undefined, scoped.scope);
+        return NextResponse.json({ success: true, trialBalance: tb, branchId: scoped.scope.branchId, scopeMode: scoped.scope.mode });
       } else if (statement === "balance_sheet") {
-        const bs = await FinancialReportingService.getBalanceSheet(asOfDate);
-        return NextResponse.json({ success: true, balanceSheet: bs });
+        const bs = await FinancialReportingService.getBalanceSheet(asOfDate, scoped.scope);
+        return NextResponse.json({ success: true, balanceSheet: bs, branchId: scoped.scope.branchId, scopeMode: scoped.scope.mode });
       } else if (statement === "income_statement") {
-        const is = await FinancialReportingService.getIncomeStatement(startDate, endDate);
-        return NextResponse.json({ success: true, incomeStatement: is });
+        const is = await FinancialReportingService.getIncomeStatement(startDate, endDate, scoped.scope);
+        return NextResponse.json({ success: true, incomeStatement: is, branchId: scoped.scope.branchId, scopeMode: scoped.scope.mode });
       } else if (statement === "cash_flow") {
-        const cf = await FinancialReportingService.getCashFlowStatement(startDate, endDate);
-        return NextResponse.json({ success: true, cashFlow: cf });
+        const cf = await FinancialReportingService.getCashFlowStatement(startDate, endDate, scoped.scope);
+        return NextResponse.json({ success: true, cashFlow: cf, branchId: scoped.scope.branchId, scopeMode: scoped.scope.mode });
       } else {
         const [tb, bs, is, cf] = await Promise.all([
-          FinancialReportingService.getTrialBalance(asOfDate, startStr ? startDate : undefined),
-          FinancialReportingService.getBalanceSheet(asOfDate),
-          FinancialReportingService.getIncomeStatement(startDate, endDate),
-          FinancialReportingService.getCashFlowStatement(startDate, endDate),
+          FinancialReportingService.getTrialBalance(asOfDate, startStr ? startDate : undefined, scoped.scope),
+          FinancialReportingService.getBalanceSheet(asOfDate, scoped.scope),
+          FinancialReportingService.getIncomeStatement(startDate, endDate, scoped.scope),
+          FinancialReportingService.getCashFlowStatement(startDate, endDate, scoped.scope),
         ]);
         return NextResponse.json({
           success: true,
@@ -371,6 +504,8 @@ export async function GET(req: NextRequest) {
           balanceSheet: bs,
           incomeStatement: is,
           cashFlow: cf,
+          branchId: scoped.scope.branchId,
+          scopeMode: scoped.scope.mode,
         });
       }
     }
@@ -388,10 +523,12 @@ export async function GET(req: NextRequest) {
           select: { ledgerAccountId: true },
         });
         const configuredIds = new Set(configuredBanks.map((b) => b.ledgerAccountId));
-        const chartCashBank = await cashBankLeafAccounts();
+        const bankScope = await scopeOrError(req, resolved.actor);
+        if (bankScope.error) return bankScope.error;
+        const chartCashBank = await cashBankLeafAccounts(bankScope.scope);
         const extraConfigured = configuredIds.size
           ? await prisma.account.findMany({
-              where: { id: { in: [...configuredIds] }, isActive: true, level: 4 },
+              where: { id: { in: [...configuredIds] }, isActive: true, level: 4, ...branchWhere(bankScope.scope) },
               orderBy: { code: "asc" },
             })
           : [];
@@ -753,7 +890,9 @@ export async function GET(req: NextRequest) {
 
     // 2. ALL PARTIES SUMMARY (Customers, Technicians, Vendors)
     if (view === "parties") {
-      // A. Customers with AR Balances
+      const scoped = await scopeOrError(req, resolved.actor);
+      if (scoped.error) return scoped.error;
+      // A. Customers with AR Balances (shared parties, company-wide balances)
       const customers = await prisma.customer.findMany({
         include: {
           jobs: {
@@ -841,9 +980,9 @@ export async function GET(req: NextRequest) {
         })
       );
 
-      // B. Technicians Hisaab Balances
+      // B. Technicians Hisaab Balances (this branch's technicians only)
       const technicians = await prisma.employee.findMany({
-        where: { role: "technician" },
+        where: { role: "technician", ...branchWhere<any>(scoped.scope) },
         include: {
           jobs: {
             where: { status: { in: ["InProgress", "Assigned", "Accepted"] } },
@@ -1084,11 +1223,18 @@ export async function GET(req: NextRequest) {
 
     // 3. DETAILED STATEMENT OF ACCOUNT / PARTY LEDGER
     if (view === "party_ledger") {
+      // Shared party, branch statement: the party record is company-wide,
+      // the transactions shown are this branch's (super admin "all" =
+      // consolidated). Technicians are branch-owned outright.
+      const scoped = await scopeOrError(req, resolved.actor);
+      if (scoped.error) return scoped.error;
+      const partyBranchWhere = branchWhere<any>(scoped.scope);
       if (partyType === "customer" && partyId) {
         const customer = await prisma.customer.findUnique({
           where: { id: partyId },
           include: {
             jobs: {
+              where: partyBranchWhere,
               include: { items: true, careOfParty: true },
               orderBy: { createdAt: "desc" },
             },
@@ -1104,7 +1250,7 @@ export async function GET(req: NextRequest) {
         // invoice-date + 1 day) from documents. The invoice/job synthesis below
         // remains only as a fallback for customers with no ledger entries.
         const subLedgerEntries = await prisma.customerLedgerEntry.findMany({
-          where: { customerId: partyId },
+          where: { customerId: partyId, ...partyBranchWhere },
           orderBy: [{ postingDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
         });
 
@@ -1140,7 +1286,7 @@ export async function GET(req: NextRequest) {
         }
 
         const invoices = await prisma.invoice.findMany({
-          where: { customerId: partyId },
+          where: { customerId: partyId, ...partyBranchWhere },
           orderBy: { createdAt: "asc" },
         });
 
@@ -1246,6 +1392,7 @@ export async function GET(req: NextRequest) {
           where: { id: partyId },
           include: {
             jobs: {
+              where: partyBranchWhere,
               include: {
                 customer: true,
                 items: true,
@@ -1358,6 +1505,16 @@ export async function GET(req: NextRequest) {
         const tech = await prisma.employee.findUnique({
           where: { id: partyId },
         });
+        if (tech) {
+          try {
+            assertCanAccessBranch(scoped.scope, tech.branchId ?? null);
+          } catch (err: any) {
+            return NextResponse.json(
+              { error: "That technician belongs to another branch.", code: "BRANCH_ACCESS_DENIED" },
+              { status: 403 }
+            );
+          }
+        }
 
         const entries = await prisma.technicianLedgerEntry.findMany({
           where: { technicianId: partyId },
@@ -1403,11 +1560,11 @@ export async function GET(req: NextRequest) {
         }
         const [ledgerEntries, pos] = await Promise.all([
           prisma.vendorLedgerEntry.findMany({
-            where: { vendorId: vendor.id },
+            where: { vendorId: vendor.id, ...partyBranchWhere },
             orderBy: [{ postingDate: "asc" }, { createdAt: "asc" }, { id: "asc" }],
           }),
           prisma.purchaseOrder.findMany({
-            where: { supplierName: vendor.name },
+            where: { supplierName: vendor.name, ...partyBranchWhere },
             include: { items: { include: { product: true } } },
             orderBy: { createdAt: "desc" },
           }),
@@ -1447,8 +1604,11 @@ export async function GET(req: NextRequest) {
 
     // 4. EXPENSES & OUTFLOWS VIEW
     if (view === "expenses") {
+      const scoped = await scopeOrError(req, resolved.actor);
+      if (scoped.error) return scoped.error;
       // Query both field claims and operating journal expense entries
       const fieldClaims = await prisma.jobExpenseClaim.findMany({
+        where: branchWhere<any>(scoped.scope),
         include: {
           job: {
             include: { customer: true },
@@ -1462,12 +1622,14 @@ export async function GET(req: NextRequest) {
       const expenseAccounts = await prisma.account.findMany({
         where: {
           type: "expense",
+          ...branchWhere<any>(scoped.scope),
         },
       });
       const expenseAccIds = expenseAccounts.map((a) => a.id);
 
       const journalExpenses = await prisma.journalEntry.findMany({
         where: {
+          ...branchWhere<any>(scoped.scope),
           status: { in: ["posted", "reversed", "reversal"] },
           lines: {
             some: {
@@ -1533,9 +1695,10 @@ export async function GET(req: NextRequest) {
       }
 
       const [totalFieldClaims, totalJournalExpenses] = await Promise.all([
-        prisma.jobExpenseClaim.count(),
+        prisma.jobExpenseClaim.count({ where: branchWhere<any>(scoped.scope) }),
         prisma.journalEntry.count({
           where: {
+            ...branchWhere<any>(scoped.scope),
             status: { in: ["posted", "reversed", "reversal"] },
             lines: { some: { accountId: { in: expenseAccIds }, debit: { gt: 0 } } },
           },
@@ -1589,6 +1752,8 @@ export async function GET(req: NextRequest) {
     // opening balance of everything posted before `from` (cashbook pattern).
     // No params = full history from 0, as before, plus the summary fields.
     if (view === "account_drilldown") {
+      const scoped = await scopeOrError(req, resolved.actor);
+      if (scoped.error) return scoped.error;
       const fromParam = searchParams.get("from")?.trim() || null;
       const toParam = searchParams.get("to")?.trim() || null;
       const fromParts = fromParam ? parsePktDay(fromParam) : null;
@@ -1611,6 +1776,7 @@ export async function GET(req: NextRequest) {
         where: {
           journalEntry: {
             status: { in: ["posted", "reversed", "reversal"] },
+            ...branchWhere<any>(scoped.scope),
             ...(fromBound || toBound
               ? {
                   date: {
@@ -1632,15 +1798,23 @@ export async function GET(req: NextRequest) {
       };
       let acc;
       if (accountId) {
-        acc = await prisma.account.findUnique({
-          where: { id: accountId },
+        acc = await prisma.account.findFirst({
+          where: { id: accountId, ...branchWhere<any>(scoped.scope) },
           include: { journalLines: drilldownLines },
         });
       } else if (accountCode) {
-        acc = await prisma.account.findUnique({
-          where: { code: accountCode },
+        // Codes are unique per branch: resolve inside the caller's branch
+        // (super admin "all" prefers the main-branch row; pass accountId
+        // for a specific branch's ledger).
+        const candidates = await prisma.account.findMany({
+          where: { code: accountCode, ...branchWhere<any>(scoped.scope) },
           include: { journalLines: drilldownLines },
         });
+        acc =
+          candidates.find((c) => c.branchId === scoped.scope.branchId) ||
+          candidates.find((c) => c.branchId === scoped.scope.mainBranchId) ||
+          candidates.find((c) => c.branchId === null) ||
+          candidates[0];
       }
 
       if (!acc) {
@@ -1656,6 +1830,7 @@ export async function GET(req: NextRequest) {
             accountId: acc.id,
             journalEntry: {
               status: { in: ["posted", "reversed", "reversal"] },
+              ...branchWhere<any>(scoped.scope),
               date: { lt: fromBound },
             },
           },
@@ -1688,6 +1863,7 @@ export async function GET(req: NextRequest) {
           refType: jl.journalEntry.refType,
           refId: jl.journalEntry.refId,
           voucherNumber: jl.journalEntry.voucherNumber,
+          branchId: jl.journalEntry.branchId ?? null,
           status: jl.journalEntry.status,
           partyType: jl.partyType,
           partyId: jl.partyId,
@@ -1708,6 +1884,7 @@ export async function GET(req: NextRequest) {
             accountId: acc.id,
             journalEntry: {
               status: { in: ["posted", "reversed", "reversal"] },
+              ...branchWhere<any>(scoped.scope),
               date: { gt: toBound },
             },
           },
@@ -1729,8 +1906,11 @@ export async function GET(req: NextRequest) {
           name: acc.name,
           type: acc.type,
           description: acc.description,
+          branchId: acc.branchId ?? null,
           totalBalance,
         },
+        branchId: scoped.scope.branchId,
+        scopeMode: scoped.scope.mode,
         openingBalance,
         totalDebit: Math.round(totalDebit * 100) / 100,
         totalCredit: Math.round(totalCredit * 100) / 100,
@@ -1742,8 +1922,14 @@ export async function GET(req: NextRequest) {
 
     // 7. TECHNICIANS ONLY (Legacy compatibility)
     if (view === "technicians") {
+      const scoped = isOwnTechnicianLedger
+        ? null
+        : await scopeOrError(req, resolved.actor);
+      if (scoped?.error) return scoped.error;
       const technicians = await prisma.employee.findMany({
-        where: { role: "technician" },
+        where: isOwnTechnicianLedger
+          ? { role: "technician", id: technicianId! }
+          : { role: "technician", ...branchWhere(scoped!.scope) },
         include: {
           jobs: {
             where: { status: { in: ["InProgress", "Assigned", "Accepted"] } },
@@ -1795,7 +1981,7 @@ export async function GET(req: NextRequest) {
       );
 
       let detailedEntries: any[] = [];
-      if (technicianId) {
+      if (technicianId && technicians.some((t) => t.id === technicianId)) {
         detailedEntries = await prisma.technicianLedgerEntry.findMany({
           where: { technicianId },
           orderBy: { createdAt: "desc" },
@@ -1811,6 +1997,8 @@ export async function GET(req: NextRequest) {
     // 8. GENERAL JOURNAL (filters + pagination; array shape kept for the UI,
     // total/limit/offset ride in headers)
     if (view === "journal") {
+      const scoped = await scopeOrError(req, resolved.actor);
+      if (scoped.error) return scoped.error;
       const limitParam = parseInt(searchParams.get("limit") || "100", 10);
       const offsetParam = parseInt(searchParams.get("offset") || "0", 10);
       if (!Number.isInteger(limitParam) || limitParam < 1 || !Number.isInteger(offsetParam) || offsetParam < 0) {
@@ -1843,7 +2031,7 @@ export async function GET(req: NextRequest) {
         refTypeClause = { refType: refTypeParam };
       } else {
         const manualJournals = await prisma.journalEntry.findMany({
-          where: { refType: "manual_journal" },
+          where: { refType: "manual_journal", ...branchWhere<any>(scoped.scope) },
           select: { id: true },
         });
         refTypeClause = {
@@ -1866,6 +2054,7 @@ export async function GET(req: NextRequest) {
             }
           : {}),
         AND: [
+          branchWhere<any>(scoped.scope),
           refTypeClause,
           ...(searchParam
             ? [
@@ -1897,7 +2086,7 @@ export async function GET(req: NextRequest) {
       );
       const linked = linkedIds.length
         ? await prisma.journalEntry.findMany({
-            where: { id: { in: linkedIds } },
+            where: { id: { in: linkedIds }, ...branchWhere<any>(scoped.scope) },
             select: { id: true, voucherNumber: true },
           })
         : [];
@@ -1934,7 +2123,9 @@ export async function GET(req: NextRequest) {
       // 1110 or a configured Financial Account). Previously this used only the Setup
       // configuration when present and a fixed code list otherwise — both dropped
       // 11105 Cash with Technicians, so its movements never appeared in the cashbook.
-      const cashAccounts = await cashBankLeafAccounts();
+      const cashScope = await scopeOrError(req, resolved.actor);
+      if (cashScope.error) return cashScope.error;
+      const cashAccounts = await cashBankLeafAccounts(cashScope.scope);
 
       if (
         targetAccountCode &&
@@ -1982,6 +2173,7 @@ export async function GET(req: NextRequest) {
             accountId: { in: cashAccountIds },
             journalEntry: {
               status: { in: ["posted", "reversed", "reversal"] },
+              ...branchWhere<any>(cashScope.scope),
               date: { lt: fromBound },
             },
           },
@@ -1993,6 +2185,7 @@ export async function GET(req: NextRequest) {
 
       const entries = await prisma.journalEntry.findMany({
         where: {
+          ...branchWhere<any>(cashScope.scope),
           status: { in: ["posted", "reversed", "reversal"] },
           lines: {
             some: {
@@ -2052,6 +2245,7 @@ export async function GET(req: NextRequest) {
                 ? je.refId
                 : `${String(je.refType || "entry").replaceAll("_", " ")} · ${je.id.slice(0, 8).toUpperCase()}`),
             voucherNumber: je.voucherNumber,
+            branchId: je.branchId ?? null,
             status: je.status,
             postedBy: je.postedBy,
             refType: je.refType,
@@ -2089,18 +2283,28 @@ export async function GET(req: NextRequest) {
           totalTransactions: cashbookLines.length,
         },
         entries: sortedCashbook,
-        cashAccounts: cashAccounts.map((a) => ({ id: a.id, code: a.code, name: a.name })),
+        branchId: cashScope.scope.branchId,
+        scopeMode: cashScope.scope.mode,
+        cashAccounts: cashAccounts.map((a) => ({ id: a.id, code: a.code, name: a.name, branchId: a.branchId ?? null })),
       });
     }
 
     // 10. CHART OF ACCOUNTS (LEVEL 4 HIERARCHY + TREE + TABULAR)
+    // Branch-scoped (slice 05): a branch user sees only their branch's chart;
+    // a super admin in "all" mode gets the consolidated chart — same-code
+    // accounts across branches rolled into one row per code (balances summed,
+    // per-branch breakdown attached) so the code-keyed tree stays correct.
     // Perf round 2: balances come from a JournalLine groupBy aggregation
     // instead of fetching every journal line into JS. signedLineBalance is
     // linear (debit - credit or credit - debit), so summing first gives
     // identical balances; entriesCount is the group count.
-    const [accounts, lineAggregates, controlMappings] = await Promise.all([
+    const scoped = await scopeOrError(req, resolved.actor);
+    if (scoped.error) return scoped.error;
+    const scope = scoped.scope;
+    const [accounts, lineAggregates, controlMappings, branches] = await Promise.all([
       prisma.account.findMany({
-        orderBy: { code: "asc" },
+        where: branchWhere(scope),
+        orderBy: [{ code: "asc" }, { branchId: "asc" }],
       }),
       prisma.journalLine.groupBy({
         by: ["accountId"],
@@ -2112,11 +2316,18 @@ export async function GET(req: NextRequest) {
         where: { transactionType: { in: CONTROL_ACCOUNT_ROLES } },
         select: { accountId: true },
       }),
+      prisma.branch.findMany({ select: { id: true, code: true, name: true, isMain: true } }),
     ]);
     const controlAccountIds = new Set(controlMappings.map((m) => m.accountId));
     const aggregateByAccount = new Map(lineAggregates.map((g) => [g.accountId, g]));
+    const branchById = new Map(branches.map((b) => [b.id, b]));
+    const mainBranch = branches.find((b) => b.isMain) || null;
+    const branchLabelFor = (branchId: string | null) => {
+      const b = branchId ? branchById.get(branchId) : mainBranch;
+      return b ? `${b.name} (${b.code})` : "Main Branch";
+    };
 
-    const accountsWithBalance = accounts.map((acc) => {
+    const perAccount = accounts.map((acc) => {
       const aggregate = aggregateByAccount.get(acc.id);
       const balance = signedLineBalance(acc.type, aggregate?._sum.debit ?? 0, aggregate?._sum.credit ?? 0);
       return {
@@ -2128,6 +2339,11 @@ export async function GET(req: NextRequest) {
         parentId: acc.parentId,
         isSystem: acc.isSystem,
         isActive: acc.isActive,
+        // Core accounts (cash/bank, receivables, payables, inter-branch) are
+        // identical in every branch: no rename/recode/delete (slice 05).
+        isCoreLocked: isCoreLockedAccount(acc),
+        branchId: acc.branchId,
+        branchLabel: branchLabelFor(acc.branchId),
         // AR/AP control: pickers exclude these; direct lines are rejected.
         isControl: controlAccountIds.has(acc.id),
         currency: acc.currency,
@@ -2136,6 +2352,43 @@ export async function GET(req: NextRequest) {
         entriesCount: aggregate?._count._all ?? 0,
       };
     });
+
+    // Consolidated ("all branches"): one row per code. The representative row
+    // (main branch first) supplies id/name/parent; balances sum across branches.
+    let accountsWithBalance = perAccount;
+    if (scope.mode === "all") {
+      const byCode = new Map<string, (typeof perAccount)[number] & { branchBreakdown: any[] }>();
+      const ordered = [...perAccount].sort((a, b) => {
+        const rank = (x: (typeof perAccount)[number]) =>
+          x.branchId === mainBranch?.id ? 0 : x.branchId === null ? 1 : 2;
+        return rank(a) - rank(b);
+      });
+      for (const acc of ordered) {
+        const existing = byCode.get(acc.code);
+        if (!existing) {
+          byCode.set(acc.code, {
+            ...acc,
+            branchLabel: "All branches (consolidated)",
+            branchBreakdown: [
+              { branchId: acc.branchId, branchLabel: acc.branchLabel, accountId: acc.id, balance: acc.balance, entriesCount: acc.entriesCount },
+            ],
+          });
+        } else {
+          existing.balance = Math.round((existing.balance + acc.balance) * 100) / 100;
+          existing.entriesCount += acc.entriesCount;
+          existing.isControl = existing.isControl || acc.isControl;
+          existing.isCoreLocked = existing.isCoreLocked || acc.isCoreLocked;
+          existing.branchBreakdown.push({
+            branchId: acc.branchId,
+            branchLabel: acc.branchLabel,
+            accountId: acc.id,
+            balance: acc.balance,
+            entriesCount: acc.entriesCount,
+          });
+        }
+      }
+      accountsWithBalance = Array.from(byCode.values()).sort((a, b) => a.code.localeCompare(b.code));
+    }
 
     // Optional chart filters (search/type/level) — honoured instead of
     // silently ignored. Unfiltered requests keep the exact old shape.
@@ -2157,6 +2410,12 @@ export async function GET(req: NextRequest) {
         tree,
         flat,
         rawAccounts: filteredAccounts,
+        branchScope: {
+          mode: scope.mode,
+          branchId: scope.branchId,
+          branchLabel: scope.mode === "all" ? "All branches (consolidated)" : branchLabelFor(scope.branchId),
+          isSuperAdmin: scope.isSuperAdmin,
+        },
       });
     }
 
@@ -2187,13 +2446,37 @@ async function controlAccountMessage(accountIds: string[]): Promise<string | nul
  * error message for the caller to return as a 400.
  */
 async function resolveJournalLines(
-  rawLines: any[]
+  rawLines: any[],
+  branchId: string | null,
+  mainBranchId?: string | null
 ): Promise<{ resolvedLines: any[] } | { error: string }> {
+  // Accounts resolve inside the voucher branch's chart only: codes repeat
+  // across branches, and an id from another branch must not post here.
+  // Legacy null-branch accounts belong to Main (concreteBranchWhere).
+  const accountBranchClause: any = await concreteBranchWhere(branchId);
   const resolvedLines: any[] = [];
   for (const [i, l] of rawLines.entries()) {
     const ref = String(l?.accountId || l?.accountCode || "").trim();
-    const acc = ref ? await prisma.account.findFirst({ where: { OR: [{ id: ref }, { code: ref }] } }) : null;
-    if (!acc) return { error: `Line ${i + 1}: choose a valid account.` };
+    const candidates = ref
+      ? await prisma.account.findMany({
+          where: { AND: [{ OR: [{ id: ref }, { code: ref }] }, accountBranchClause] },
+        })
+      : [];
+    const acc =
+      candidates.find((c) => c.id === ref) ||
+      candidates.find((c) => c.branchId === branchId) ||
+      candidates[0] ||
+      null;
+    if (!acc) {
+      const elsewhere = ref
+        ? await prisma.account.findFirst({ where: { OR: [{ id: ref }, { code: ref }] }, select: { code: true } })
+        : null;
+      return {
+        error: elsewhere
+          ? `Line ${i + 1}: account ${elsewhere.code} belongs to another branch. Choose the same account from this branch's chart.`
+          : `Line ${i + 1}: choose a valid account.`,
+      };
+    }
     if (!acc.isActive || acc.level < 4) return { error: `Line ${i + 1}: account ${acc.code} is inactive or a group account.` };
     const drParsed = parseMoneySide(l.debit, `Line ${i + 1} debit`);
     if ("error" in drParsed) return { error: drParsed.error };
@@ -2214,12 +2497,20 @@ async function resolveJournalLines(
           : partyType === "vendor" || partyType === "supplier"
             ? await prisma.vendor.findUnique({ where: { id: partyId }, select: { id: true } })
             : partyType === "technician" || partyType === "employee"
-              ? await prisma.employee.findUnique({ where: { id: partyId }, select: { id: true } })
+              ? await prisma.employee.findUnique({ where: { id: partyId }, select: { id: true, branchId: true } })
               : partyType === "care_of"
                 ? await prisma.careOfParty.findUnique({ where: { id: partyId }, select: { id: true } })
                 : null;
       if (!partyId || !partyExists) {
         return { error: `Line ${i + 1}: party '${l.partyType}/${l.partyId}' not found. Choose a real customer, vendor, technician or care-of party.` };
+      }
+      if (partyType === "technician" || partyType === "employee") {
+        const branchErr = employeePartyBranchError(
+          (partyExists as { branchId?: string | null }).branchId,
+          branchId,
+          mainBranchId
+        );
+        if (branchErr) return { error: `Line ${i + 1}: ${branchErr}` };
       }
       if (partyType === "supplier") partyType = "vendor";
     }
@@ -2272,7 +2563,7 @@ async function approvalThresholdError(
   const threshold = settings?.approvalThreshold && settings.approvalThreshold > 0 ? settings.approvalThreshold : 50000;
   if (amount <= threshold) return null;
   const role = String(actor.role || "").toLowerCase();
-  if (role === "admin" || role === "manager" || actorHas("accounts.approve_vouchers")) return null;
+  if (role === "admin" || role === "branch_admin" || role === "manager" || actorHas("accounts.approve_vouchers")) return null;
   return `This voucher of PKR ${amount.toLocaleString()} is above the approval threshold of PKR ${threshold.toLocaleString()}. A manager, admin or voucher approver must post or approve it.`;
 }
 
@@ -2328,6 +2619,8 @@ const ACCOUNTS_ACTION_PERMISSION: Record<string, string> = {
   update_account: "accounts.chart_of_accounts",
   delete_account: "accounts.chart_of_accounts",
   bulk_import_accounts: "accounts.chart_of_accounts",
+  post_opening_balance: "accounts.chart_of_accounts",
+  copy_coa_to_branch: "accounts.chart_of_accounts",
   check_account_usage: "accounts.general_ledger",
   // Account role mapping / accounting engine configuration
   update_account_mapping: "settings.accounting",
@@ -2432,6 +2725,50 @@ async function postAccounts(req: NextRequest) {
     payload.accountantName = gate.actor.name;
     payload.actorRole = gate.actor.role;
 
+    // Branch scope for chart-of-accounts maintenance (slice 05). Other
+    // actions keep their existing (GL slice) scoping; COA writes are confined
+    // to the caller's branch, and core accounts cannot be renamed/recoded/
+    // deleted in any branch.
+    const COA_BRANCH_ACTIONS = new Set([
+      "create_account",
+      "update_account",
+      "delete_account",
+      "bulk_import_accounts",
+      "check_account_usage",
+      "create_and_map_account",
+      "post_opening_balance",
+      "copy_coa_to_branch",
+    ]);
+    let coaScope: BranchScope | null = null;
+    if (COA_BRANCH_ACTIONS.has(String(action))) {
+      const scoped = await scopeOrError(req, gate.actor);
+      if (scoped.error) return scoped.error;
+      coaScope = scoped.scope;
+    }
+
+    // Branch scope for journal/voucher postings (slice 12): these actions
+    // stamp the entry with the caller's branch and resolve every account
+    // inside that branch's chart. Service-backed party payments
+    // (customer/job/vendor) are threaded by their owning slices;
+    // AccountsPostingService.post still rejects mixed-branch lines and
+    // derives the entry branch from its accounts meanwhile.
+    const GL_BRANCH_ACTIONS = new Set([
+      "manual_journal_entry",
+      "record_cash_transaction",
+      "reverse_entry",
+      "add_expense",
+      "give_tech_advance",
+      "record_commission",
+      "pay_commission",
+    ]);
+    let glScope: BranchScope | null = null;
+    if (GL_BRANCH_ACTIONS.has(String(action))) {
+      const scoped = await scopeOrError(req, gate.actor);
+      if (scoped.error) return scoped.error;
+      glScope = scoped.scope;
+    }
+    const glBranch = () => voucherBranchId(glScope!, payload.branchId);
+
     switch (action) {
       // 1. APPROVE ITEM DISCOUNT
       case "approve_item_discount": {
@@ -2511,16 +2848,21 @@ async function postAccounts(req: NextRequest) {
         );
         if (thresholdErr) return NextResponse.json({ error: thresholdErr }, { status: 400 });
 
+        const stamped = glBranch();
+        if (stamped.error) return stamped.error;
+        const branchId: string | null = stamped.branchId ?? null;
         // Fake technician / job must not create orphan ledger rows (D4).
-        let technician: { id: string; name: string } | null = null;
+        let technician: { id: string; name: string; branchId: string | null } | null = null;
         if (technicianId) {
           technician = await prisma.employee.findUnique({
             where: { id: String(technicianId) },
-            select: { id: true, name: true },
+            select: { id: true, name: true, branchId: true },
           });
           if (!technician) {
             return NextResponse.json({ error: "Technician not found. Choose a real technician." }, { status: 404 });
           }
+          const techBranchErr = employeePartyBranchError(technician.branchId, branchId, glScope!.mainBranchId);
+          if (techBranchErr) return NextResponse.json({ error: techBranchErr }, { status: 400 });
         }
         if (payload.jobId) {
           const job = await prisma.job.findUnique({ where: { id: String(payload.jobId) }, select: { id: true } });
@@ -2530,7 +2872,7 @@ async function postAccounts(req: NextRequest) {
         const cleanReceiptRef = typeof receiptRef === "string" ? receiptRef.trim() : receiptRef;
         if (cleanReceiptRef) {
           const duplicate = await prisma.journalEntry.findFirst({
-            where: { refType: "expense_voucher", refId: String(cleanReceiptRef), status: "posted" },
+            where: { refType: "expense_voucher", refId: String(cleanReceiptRef), status: "posted", ...((await concreteBranchWhere(branchId)) as any) },
             select: { id: true, voucherNumber: true },
           });
           if (duplicate) {
@@ -2544,8 +2886,12 @@ async function postAccounts(req: NextRequest) {
         }
 
         const expenseAcc = expenseAccountCode
-          ? await AccountsPostingService.getAccountByCode(String(expenseAccountCode))
-          : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_expense" });
+          ? await AccountsPostingService.getAccountByCode(String(expenseAccountCode), prisma, { branchId })
+          : await accountInBranch(
+              await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_expense" }),
+              branchId,
+              glScope!.mainBranchId
+            );
         // An expense voucher debits an EXPENSE account only — cash, income
         // and AR/AP control accounts were all accepted before (QA D2/D9),
         // desyncing control accounts from their sub-ledgers.
@@ -2560,8 +2906,12 @@ async function postAccounts(req: NextRequest) {
         const expenseControlMsg = await controlAccountMessage([expenseAcc.id]);
         if (expenseControlMsg) return NextResponse.json({ error: expenseControlMsg }, { status: 400 });
         const disbursingAcc = disbursingAccountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(String(disbursingAccountCode))
-          : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" });
+          ? await AccountsPostingService.getCashBankAccountByCode(String(disbursingAccountCode), prisma, branchId)
+          : await accountInBranch(
+              await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" }),
+              branchId,
+              glScope!.mainBranchId
+            );
         if (disbursingAcc.id === expenseAcc.id) {
           return NextResponse.json({ error: "Expense and disbursing accounts cannot be the same." }, { status: 400 });
         }
@@ -2574,6 +2924,7 @@ async function postAccounts(req: NextRequest) {
             refId: cleanReceiptRef ? String(cleanReceiptRef) : null,
             postedBy: actorName,
             actorRole: payload.actorRole,
+            branchId,
             idempotencyKey: voucherIdempotencyKey("add_expense", payload),
             lines: [
               {
@@ -2940,16 +3291,29 @@ async function postAccounts(req: NextRequest) {
         // Fake technician paid cash to nobody with an orphan ledger row (D4).
         const technician = await prisma.employee.findUnique({
           where: { id: String(technicianId) },
-          select: { id: true, name: true },
+          select: { id: true, name: true, branchId: true },
         });
         if (!technician) {
           return NextResponse.json({ error: "Technician not found. Choose a real technician." }, { status: 404 });
         }
+        const stamped = glBranch();
+        if (stamped.error) return stamped.error;
+        const branchId: string | null = stamped.branchId ?? null;
+        const techBranchErr = employeePartyBranchError(technician.branchId, branchId, glScope!.mainBranchId);
+        if (techBranchErr) return NextResponse.json({ error: techBranchErr }, { status: 400 });
 
-        const advanceAcc = await AccountMappingService.resolveAccount({ transactionType: "advance_granted_receivable" });
+        const advanceAcc = await accountInBranch(
+          await AccountMappingService.resolveAccount({ transactionType: "advance_granted_receivable" }),
+          branchId,
+          glScope!.mainBranchId
+        );
         const cashAcc = disbursingAccountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(String(disbursingAccountCode))
-          : await AccountMappingService.resolveAccount({ transactionType: "advance_granted_disbursing" });
+          ? await AccountsPostingService.getCashBankAccountByCode(String(disbursingAccountCode), prisma, branchId)
+          : await accountInBranch(
+              await AccountMappingService.resolveAccount({ transactionType: "advance_granted_disbursing" }),
+              branchId,
+              glScope!.mainBranchId
+            );
 
         const { journal, entry } = await prisma.$transaction(async (tx) => {
           const journal = await AccountsPostingService.post({
@@ -2959,6 +3323,7 @@ async function postAccounts(req: NextRequest) {
             refId: technician.id,
             postedBy: actorName,
             actorRole: payload.actorRole,
+            branchId,
             idempotencyKey: voucherIdempotencyKey("give_tech_advance", payload),
             lines: [
               { accountId: advanceAcc.id, debit: numAmount, credit: 0, partyType: "technician", partyId: technician.id },
@@ -3071,8 +3436,13 @@ async function postAccounts(req: NextRequest) {
         if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
         const voucherDate = vDate.date;
 
-        // Accept an account id or code per line; reject unknown accounts and one-sided lines with a clear message.
-        const resolved = await resolveJournalLines(lines as any[]);
+        const stamped = glBranch();
+        if (stamped.error) return stamped.error;
+        const branchId: string | null = stamped.branchId ?? null;
+        // Accept an account id or code per line, resolved inside this
+        // branch's chart; reject unknown/other-branch accounts and
+        // one-sided lines with a clear message.
+        const resolved = await resolveJournalLines(lines as any[], branchId, glScope!.mainBranchId);
         if ("error" in resolved) return NextResponse.json({ error: resolved.error }, { status: 400 });
         const resolvedLines = resolved.resolvedLines;
 
@@ -3091,6 +3461,7 @@ async function postAccounts(req: NextRequest) {
           postedBy: actorName,
           actorRole: payload.actorRole,
           refType: "manual_journal",
+          branchId,
           idempotencyKey: voucherIdempotencyKey("manual_journal_entry", payload),
           lines: resolvedLines,
         });
@@ -3101,10 +3472,10 @@ async function postAccounts(req: NextRequest) {
           category: "DATA_MUTATION",
           action: `Posted manual balanced journal entry: "${memo}"`,
           target: `JournalEntry:${journal.id}`,
-          metadata: { memo, linesCount: lines.length },
+          metadata: { memo, linesCount: lines.length, branchId },
         });
 
-        return NextResponse.json({ success: true, journal });
+        return NextResponse.json({ success: true, journal, branchId });
       }
 
       // 8. RECORD CASHBOOK TRANSACTION (Receipt, Payment, or Contra Bank/Cash Transfer)
@@ -3132,9 +3503,16 @@ async function postAccounts(req: NextRequest) {
         );
         if (thresholdErr) return NextResponse.json({ error: thresholdErr }, { status: 400 });
 
+        const stamped = glBranch();
+        if (stamped.error) return stamped.error;
+        const branchId: string | null = stamped.branchId ?? null;
         const cashAcc = cashAccountCode
-          ? await AccountsPostingService.getCashBankAccountByCode(String(cashAccountCode))
-          : await AccountMappingService.resolveAccount({ transactionType: "customer_payment_receiving" });
+          ? await AccountsPostingService.getCashBankAccountByCode(String(cashAccountCode), prisma, branchId)
+          : await accountInBranch(
+              await AccountMappingService.resolveAccount({ transactionType: "customer_payment_receiving" }),
+              branchId,
+              glScope!.mainBranchId
+            );
         let postingLines: Array<{ accountId: string; debit: number; credit: number; partyType?: string; partyId?: string }> = [];
 
         // Optional party attribution, validated + preserved on the contra line.
@@ -3148,20 +3526,32 @@ async function postAccounts(req: NextRequest) {
               : partyType === "vendor" || partyType === "supplier"
                 ? await prisma.vendor.findUnique({ where: { id: partyId }, select: { id: true } })
                 : partyType === "technician" || partyType === "employee"
-                  ? await prisma.employee.findUnique({ where: { id: partyId }, select: { id: true } })
+                  ? await prisma.employee.findUnique({ where: { id: partyId }, select: { id: true, branchId: true } })
                   : null;
           if (!partyId || !exists) {
             return NextResponse.json({ error: "Party not found. Choose a real customer, vendor or technician." }, { status: 404 });
+          }
+          if (partyType === "technician" || partyType === "employee") {
+            const partyBranchErr = employeePartyBranchError(
+              (exists as { branchId?: string | null }).branchId,
+              branchId,
+              glScope!.mainBranchId
+            );
+            if (partyBranchErr) return NextResponse.json({ error: partyBranchErr }, { status: 400 });
           }
           party = { partyType: partyType === "supplier" ? "vendor" : partyType, partyId };
         }
 
         if (transactionType === "receipt" || transactionType === "payment") {
           const contraAcc = contraAccountCode
-            ? await AccountsPostingService.getAccountByCode(String(contraAccountCode))
-            : await AccountMappingService.resolveAccount({
-                transactionType: transactionType === "receipt" ? "cashbook_contra_revenue" : "cashbook_contra_expense",
-              });
+            ? await AccountsPostingService.getAccountByCode(String(contraAccountCode), prisma, { branchId })
+            : await accountInBranch(
+                await AccountMappingService.resolveAccount({
+                  transactionType: transactionType === "receipt" ? "cashbook_contra_revenue" : "cashbook_contra_expense",
+                }),
+                branchId,
+                glScope!.mainBranchId
+              );
           if (contraAcc.id === cashAcc.id) {
             return NextResponse.json(
               { error: "Contra account cannot be the same cash/bank account. A movement between cash/bank accounts is a transfer." },
@@ -3192,7 +3582,11 @@ async function postAccounts(req: NextRequest) {
           if (!transferToAccountCode) {
             return NextResponse.json({ error: "A distinct destination account is required for transfers" }, { status: 400 });
           }
-          const toAcc = await AccountsPostingService.getCashBankAccountByCode(String(transferToAccountCode));
+          // Intra-branch contra transfer only: both accounts resolve in
+          // this branch's chart. Cash moving BETWEEN branches goes through
+          // a BranchTransfer (approval + inter-branch clearing), never a
+          // cashbook transfer voucher.
+          const toAcc = await AccountsPostingService.getCashBankAccountByCode(String(transferToAccountCode), prisma, branchId);
           if (toAcc.id === cashAcc.id) {
             return NextResponse.json({ error: "A distinct destination account is required for transfers" }, { status: 400 });
           }
@@ -3219,6 +3613,7 @@ async function postAccounts(req: NextRequest) {
               : memo
             : `Cashbook ${transactionType.toUpperCase()} - ${cleanPartyName || "Direct Transaction"}`,
           refType: `cashbook_${transactionType}`,
+          branchId,
           idempotencyKey: voucherIdempotencyKey("record_cash_transaction", payload),
           lines: postingLines,
         });
@@ -3229,10 +3624,10 @@ async function postAccounts(req: NextRequest) {
           category: "DATA_MUTATION",
           action: `Recorded Cashbook ${transactionType}: PKR ${numAmount} (${memo || "Direct Entry"})`,
           target: `JournalEntry:${journal.id}`,
-          metadata: { transactionType, amount: numAmount, cashAccountCode, partyName },
+          metadata: { transactionType, amount: numAmount, cashAccountCode, partyName, branchId },
         });
 
-        return NextResponse.json({ success: true, journal });
+        return NextResponse.json({ success: true, journal, branchId });
       }
 
       // 9. REVERSE JOURNAL ENTRY (Immutable Reversal)
@@ -3241,13 +3636,28 @@ async function postAccounts(req: NextRequest) {
         if (!entryId) {
           return NextResponse.json({ error: "Missing entryId to reverse" }, { status: 400 });
         }
+        const original = await prisma.journalEntry.findUnique({
+          where: { id: String(entryId) },
+          select: { id: true, branchId: true },
+        });
+        if (!original) {
+          return NextResponse.json({ error: "Journal entry not found." }, { status: 404 });
+        }
+        try {
+          assertCanAccessBranch(glScope!, original.branchId ?? null);
+        } catch {
+          return NextResponse.json(
+            { error: "That voucher belongs to another branch and cannot be reversed from here.", code: "BRANCH_ACCESS_DENIED" },
+            { status: 403 }
+          );
+        }
         const reversal = await AccountsPostingService.reverseEntry({
           journalEntryId: String(entryId),
           reason: reason || "Manual correction via reversal voucher",
           reversedBy: actorName,
           reversedByRole: payload.actorRole,
         });
-        return NextResponse.json({ success: true, reversal });
+        return NextResponse.json({ success: true, reversal, branchId: original.branchId ?? null });
       }
 
       // 10. VENDOR PAYMENT WITH SECTION 153 WHT & CPR LOGGING
@@ -3441,8 +3851,13 @@ async function postAccounts(req: NextRequest) {
         const numAmount = parsedAmount.amount;
         const vDate = voucherDateFromPayload(payload);
         if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
-        const tech = await prisma.employee.findUnique({ where: { id: String(technicianId) }, select: { id: true, name: true } });
+        const tech = await prisma.employee.findUnique({ where: { id: String(technicianId) }, select: { id: true, name: true, branchId: true } });
         if (!tech) return NextResponse.json({ error: "Technician not found" }, { status: 404 });
+        const stamped = glBranch();
+        if (stamped.error) return stamped.error;
+        const branchId: string | null = stamped.branchId ?? null;
+        const techBranchErr = employeePartyBranchError(tech.branchId, branchId, glScope!.mainBranchId);
+        if (techBranchErr) return NextResponse.json({ error: techBranchErr }, { status: 400 });
         // Fake jobId was accepted and stored as the ref (QA D9).
         let commissionJob: { id: string; jobNumber: string } | null = null;
         if (jobId) {
@@ -3452,13 +3867,25 @@ async function postAccounts(req: NextRequest) {
           });
           if (!commissionJob) return NextResponse.json({ error: "Job not found. Choose a real job." }, { status: 404 });
         }
-        const payable = await AccountMappingService.resolveAccount({ transactionType: "technician_commission_payable" });
+        const payable = await accountInBranch(
+          await AccountMappingService.resolveAccount({ transactionType: "technician_commission_payable" }),
+          branchId,
+          glScope!.mainBranchId
+        );
         const isPay = action === "pay_commission";
         const other = isPay
           ? cashAccountCode
-            ? await AccountsPostingService.getCashBankAccountByCode(String(cashAccountCode))
-            : await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" })
-          : await AccountMappingService.resolveAccount({ transactionType: "technician_commission_expense" });
+            ? await AccountsPostingService.getCashBankAccountByCode(String(cashAccountCode), prisma, branchId)
+            : await accountInBranch(
+                await AccountMappingService.resolveAccount({ transactionType: "expense_reimbursement_disbursing" }),
+                branchId,
+                glScope!.mainBranchId
+              )
+          : await accountInBranch(
+              await AccountMappingService.resolveAccount({ transactionType: "technician_commission_expense" }),
+              branchId,
+              glScope!.mainBranchId
+            );
         if (!isPay && other.type !== "expense") {
           return NextResponse.json(
             { error: `Commission expense mapping points at ${other.code} (${other.name}), a ${other.type} account. Fix the account mapping to an expense account.` },
@@ -3507,6 +3934,7 @@ async function postAccounts(req: NextRequest) {
             refId,
             postedBy: actorName,
             actorRole: payload.actorRole,
+            branchId,
             idempotencyKey: clientKey,
             lines: isPay
               ? [
@@ -3667,15 +4095,19 @@ async function postAccounts(req: NextRequest) {
           return NextResponse.json({ error: `Unsupported account type '${type}'.` }, { status: 400 });
         }
 
+        const stamped = stampOrError(coaScope!, payload.branchId);
+        if (stamped.error) return stamped.error;
+        const targetBranchId = stamped.branchId;
+        const targetWhere = await concreteBranchWhere(targetBranchId);
         const result = await prisma.$transaction(async (tx) => {
           const normalizedCode = String(code).trim();
-          const existing = await tx.account.findUnique({ where: { code: normalizedCode } });
-          if (existing) throw new Error(`Account with code '${normalizedCode}' already exists.`);
+          const existing = await tx.account.findFirst({ where: { code: normalizedCode, ...targetWhere } });
+          if (existing) throw new Error(`Account with code '${normalizedCode}' already exists in this branch.`);
 
           if (parentId) {
-            const parent = await tx.account.findUnique({ where: { id: parentId } });
+            const parent = await tx.account.findFirst({ where: { id: parentId, ...targetWhere } });
             if (!parent || !parent.isActive || parent.level !== 3 || !typeFitsGroup(type, parent.type)) {
-              throw new Error("Parent must be an active level-3 account with the same classification.");
+              throw new Error("Parent must be an active level-3 account in the same branch with the same classification.");
             }
           }
 
@@ -3691,6 +4123,8 @@ async function postAccounts(req: NextRequest) {
               companyId: companyId || "DEFAULT",
               isSystem: false,
               isActive: true,
+              branchId: targetBranchId,
+              isCoreLocked: isCoreAccountCode(normalizedCode, String(name).trim()),
             },
           });
           const mapping = await AccountMappingService.setMapping(
@@ -3713,11 +4147,17 @@ async function postAccounts(req: NextRequest) {
         const cleanCode = typeof code === "string" ? code.trim() : code;
         const cleanName = typeof name === "string" ? name.trim() : name;
         const cleanType = typeof type === "string" ? type.trim().toLowerCase() : type;
+        // Branch: branch users are forced to their own branch; a super admin
+        // may name one, otherwise the account lands in the selected/main branch.
+        const stamped = stampOrError(coaScope!, payload.branchId);
+        if (stamped.error) return stamped.error;
+        const targetBranchId = stamped.branchId;
+        const targetWhere = await concreteBranchWhere(targetBranchId);
         const parent = parentId
-          ? await prisma.account.findUnique({ where: { id: String(parentId) } })
+          ? await prisma.account.findFirst({ where: { id: String(parentId), ...targetWhere } })
           : null;
         if (parentId && !parent) {
-          return NextResponse.json({ error: "Parent account not found." }, { status: 400 });
+          return NextResponse.json({ error: "Parent account not found in this branch." }, { status: 400 });
         }
         const shapeError = coaShapeError({
           code: cleanCode,
@@ -3733,23 +4173,52 @@ async function postAccounts(req: NextRequest) {
           return NextResponse.json({ error: "Account code cannot contain spaces." }, { status: 400 });
         }
         if (shapeError) return NextResponse.json({ error: shapeError }, { status: 400 });
-        const existing = await prisma.account.findUnique({ where: { code: cleanCode } });
+        const existing = await prisma.account.findFirst({ where: { code: cleanCode, ...targetWhere } });
         if (existing) {
-          return NextResponse.json({ error: `Account with code '${cleanCode}' already exists.` }, { status: 400 });
+          return NextResponse.json({ error: `Account with code '${cleanCode}' already exists in this branch.` }, { status: 400 });
         }
-        const account = await prisma.account.create({
-          data: {
-            code: cleanCode,
-            name: cleanName,
-            type: cleanType,
-            description: typeof description === "string" ? description.trim() || null : null,
-            parentId: parentId ? String(parentId) : null,
-            level: Number(level),
-            currency: currency || "PKR",
-            companyId: companyId || "DEFAULT",
-            isSystem: false,
-            isActive: true,
-          },
+        // Optional go-live opening balance for THIS branch (signed, in the
+        // account's normal direction), posted against the branch's 31104.
+        const openingRaw = payload.openingBalance;
+        const openingAmount =
+          openingRaw === undefined || openingRaw === null || openingRaw === "" ? 0 : Number(openingRaw);
+        if (!Number.isFinite(openingAmount)) {
+          return NextResponse.json({ error: "Opening balance must be a number." }, { status: 400 });
+        }
+        if (openingAmount !== 0 && Number(level) < 4) {
+          return NextResponse.json({ error: "An opening balance can only be set on a level-4 posting account." }, { status: 400 });
+        }
+        const account = await prisma.$transaction(async (tx) => {
+          const created = await tx.account.create({
+            data: {
+              code: cleanCode,
+              name: cleanName,
+              type: cleanType,
+              description: typeof description === "string" ? description.trim() || null : null,
+              parentId: parentId ? String(parentId) : null,
+              level: Number(level),
+              currency: currency || "PKR",
+              companyId: companyId || "DEFAULT",
+              isSystem: false,
+              isActive: true,
+              branchId: targetBranchId,
+              isCoreLocked: isCoreAccountCode(cleanCode, cleanName),
+            },
+          });
+          if (openingAmount !== 0) {
+            const vDate = voucherDateFromPayload(payload);
+            if ("error" in vDate) throw new Error(vDate.error);
+            await postBranchOpeningBalances({
+              branchId: targetBranchId,
+              lines: [openingBalanceLineFor(created, openingAmount)],
+              date: vDate.date,
+              memo: `Opening balance – ${created.code} ${created.name}`,
+              postedBy: payload.actorName,
+              actorRole: payload.actorRole,
+              tx,
+            });
+          }
+          return created;
         });
         return NextResponse.json({ success: true, account });
       }
@@ -3759,11 +4228,59 @@ async function postAccounts(req: NextRequest) {
         const { id, name, description, isActive, parentId, level, type, forceDeactivate = false } = payload;
         if (!id) return NextResponse.json({ error: "Account ID is required" }, { status: 400 });
 
-        const existing = await prisma.account.findUnique({
-          where: { id: String(id) },
+        // Confined to the caller's branch scope; another branch's account is
+        // a plain 404 (no cross-branch existence leak).
+        const existing = await prisma.account.findFirst({
+          where: { id: String(id), ...branchWhere(coaScope!) },
           include: { mappings: true, children: { select: { id: true } } },
         });
         if (!existing) return NextResponse.json({ error: "Account not found" }, { status: 404 });
+
+        // Core accounts (cash/bank, receivables, payables, inter-branch) are
+        // identical in every branch: no rename, recode, reparent, level
+        // change or deactivation. Description edits remain allowed.
+        const core = isCoreLockedAccount(existing);
+        if (core) {
+          const attempted: [boolean, "rename" | "recode" | "reparent" | "deactivate" | "change level"][] = [
+            [name !== undefined && String(name).trim() !== existing.name, "rename"],
+            [
+              payload.code !== undefined && String(payload.code).trim() !== existing.code,
+              "recode",
+            ],
+            [parentId !== undefined && (parentId ? String(parentId) : null) !== existing.parentId, "reparent"],
+            [level !== undefined && Number(level) !== existing.level, "change level"],
+            [isActive === false && existing.isActive, "deactivate"],
+          ];
+          for (const [hit, op] of attempted) {
+            if (hit) {
+              return NextResponse.json(
+                { error: coreLockError(existing, op), code: "CORE_ACCOUNT_LOCKED" },
+                { status: 403 }
+              );
+            }
+          }
+        }
+        // Recode (non-core only): same-branch duplicate check.
+        let newCode: string | undefined;
+        if (payload.code !== undefined && String(payload.code).trim() !== existing.code) {
+          newCode = String(payload.code).trim();
+          if (!newCode || /\s/.test(newCode) || newCode.length > 20) {
+            return NextResponse.json({ error: "Account code cannot contain spaces (max 20 characters)." }, { status: 400 });
+          }
+          if (isCoreAccountCode(newCode, existing.name)) {
+            return NextResponse.json(
+              { error: `Code '${newCode}' is a core-account code (cash/bank, receivables, payables or inter-branch) and cannot be assigned by recoding.` },
+              { status: 400 }
+            );
+          }
+          const dupe = await prisma.account.findFirst({
+            where: { code: newCode, ...(await concreteBranchWhere(existing.branchId)) },
+            select: { id: true },
+          });
+          if (dupe) {
+            return NextResponse.json({ error: `Account with code '${newCode}' already exists in this branch.` }, { status: 400 });
+          }
+        }
 
         if (name !== undefined && (typeof name !== "string" || !name.trim())) {
           return NextResponse.json({ error: "Account name cannot be blank." }, { status: 400 });
@@ -3806,10 +4323,12 @@ async function postAccounts(req: NextRequest) {
             return NextResponse.json({ error: "An account cannot be its own parent." }, { status: 400 });
           }
           const parent = newParentId
-            ? await prisma.account.findUnique({ where: { id: newParentId } })
+            ? await prisma.account.findFirst({
+                where: { id: newParentId, ...(await concreteBranchWhere(existing.branchId)) },
+              })
             : null;
           if (newParentId && !parent) {
-            return NextResponse.json({ error: "Parent account not found." }, { status: 400 });
+            return NextResponse.json({ error: "Parent account not found in this branch." }, { status: 400 });
           }
           // No cycles: the new parent must not be a descendant.
           let cursor: string | null = parent?.parentId || null;
@@ -3853,6 +4372,7 @@ async function postAccounts(req: NextRequest) {
         const account = await prisma.account.update({
           where: { id: existing.id },
           data: {
+            ...(newCode !== undefined ? { code: newCode } : {}),
             ...(name !== undefined ? { name: String(name).trim() } : {}),
             ...(description !== undefined
               ? { description: typeof description === "string" ? description.trim() || null : null }
@@ -3870,8 +4390,8 @@ async function postAccounts(req: NextRequest) {
         const { id } = payload;
         if (!id) return NextResponse.json({ error: "Account ID is required" }, { status: 400 });
 
-        const acc = await prisma.account.findUnique({
-          where: { id: String(id) },
+        const acc = await prisma.account.findFirst({
+          where: { id: String(id), ...branchWhere(coaScope!) },
           include: { mappings: true },
         });
 
@@ -3880,7 +4400,8 @@ async function postAccounts(req: NextRequest) {
         const mappedTypes = acc.mappings.map((m) => m.transactionType);
         // Real count, not capped at 10 (QA low list).
         const journalLinesCount = await prisma.journalLine.count({ where: { accountId: acc.id } });
-        const canDelete = !acc.isSystem && journalLinesCount === 0 && mappedTypes.length === 0;
+        const accCoreLocked = isCoreLockedAccount(acc);
+        const canDelete = !acc.isSystem && !accCoreLocked && journalLinesCount === 0 && mappedTypes.length === 0;
 
         return NextResponse.json({
           success: true,
@@ -3890,11 +4411,15 @@ async function postAccounts(req: NextRequest) {
             name: acc.name,
             isSystem: acc.isSystem,
             isActive: acc.isActive,
+            branchId: acc.branchId,
+            isCoreLocked: accCoreLocked,
           },
           mappedTransactionTypes: mappedTypes,
           journalLinesCount,
           canDelete,
-          deleteBlockReason: acc.isSystem
+          deleteBlockReason: accCoreLocked
+            ? "Core accounts (cash/bank, receivables, payables, inter-branch) are identical in every branch and cannot be deleted."
+            : acc.isSystem
             ? "System-protected accounts cannot be deleted."
             : journalLinesCount > 0
             ? `Account has ${journalLinesCount} posted journal entry lines and must be retained for GAAP audit compliance.`
@@ -3909,15 +4434,30 @@ async function postAccounts(req: NextRequest) {
         const { id } = payload;
         if (!id) return NextResponse.json({ error: "Account ID is required" }, { status: 400 });
 
-        const existing = await prisma.account.findUnique({
-          where: { id },
+        const existing = await prisma.account.findFirst({
+          where: { id: String(id), ...branchWhere(coaScope!) },
           include: {
             mappings: true,
             journalLines: { select: { id: true }, take: 1 },
+            children: { select: { id: true }, take: 1 },
           },
         });
 
         if (!existing) return NextResponse.json({ error: "Account not found" }, { status: 404 });
+
+        if (isCoreLockedAccount(existing)) {
+          return NextResponse.json(
+            { error: coreLockError(existing, "delete"), code: "CORE_ACCOUNT_LOCKED" },
+            { status: 403 }
+          );
+        }
+
+        if (existing.children.length > 0) {
+          return NextResponse.json(
+            { error: `Account "${existing.code} — ${existing.name}" has sub-accounts and cannot be deleted. Move or delete them first.` },
+            { status: 400 }
+          );
+        }
 
         if (existing.isSystem) {
           return NextResponse.json(
@@ -3942,7 +4482,7 @@ async function postAccounts(req: NextRequest) {
         }
 
         // Safe to delete
-        await prisma.account.delete({ where: { id } });
+        await prisma.account.delete({ where: { id: existing.id } });
 
         await AuditService.logActivity({
           actorName: payload.actorName || "Admin User",
@@ -4016,8 +4556,17 @@ async function postAccounts(req: NextRequest) {
           return NextResponse.json({ error: "COA import validation failed", details: errors.slice(0, 25) }, { status: 400 });
         }
 
+        // Import lands in one branch only (caller's branch, or the branch a
+        // super admin named); codes/parents resolve inside that branch.
+        const stampedImport = stampOrError(coaScope!, payload.branchId);
+        if (stampedImport.error) return stampedImport.error;
+        const importBranchId = stampedImport.branchId;
+        const importWhere = await concreteBranchWhere(importBranchId);
         const result = await prisma.$transaction(async (tx) => {
-          const allExisting = await tx.account.findMany({ include: { mappings: { select: { id: true } } } });
+          const allExisting = await tx.account.findMany({
+            where: importWhere,
+            include: { mappings: { select: { id: true } } },
+          });
           const byCode = new Map(allExisting.map((a) => [a.code, a]));
           const byId = new Map(allExisting.map((a) => [a.id, a]));
           const batchByCode = new Map(rows.map((r) => [r.code, r]));
@@ -4035,7 +4584,8 @@ async function postAccounts(req: NextRequest) {
             const parent = resolveParent(row);
             const parentInBatch = row.parentCode ? batchByCode.get(row.parentCode) : undefined;
             if (existing) {
-              const protectedAccount = existing.isSystem || existing.mappings.length > 0;
+              const protectedAccount =
+                existing.isSystem || existing.mappings.length > 0 || isCoreLockedAccount(existing);
               if (row.type !== existing.type) {
                 txErrors.push(`Account ${row.code}: type cannot change from ${existing.type} to ${row.type} via import`);
               }
@@ -4100,6 +4650,8 @@ async function postAccounts(req: NextRequest) {
                 currency: row.currency,
                 isSystem: false,
                 isActive: row.isActive,
+                branchId: importBranchId,
+                isCoreLocked: isCoreAccountCode(row.code, row.name),
               },
             });
             createdIdByCode.set(row.code, created.id);
@@ -4124,6 +4676,72 @@ async function postAccounts(req: NextRequest) {
           return { createdCount, updatedCount, deactivatedCount };
         });
 
+        return NextResponse.json({ success: true, ...result });
+      }
+
+      // 24. POST OPENING BALANCES FOR ONE BRANCH (go-live, slice 05)
+      // Lines resolve by code inside the branch; an unbalanced set plugs to
+      // the branch's 31104 Opening Balance Equity. Idempotent per payload.
+      case "post_opening_balance": {
+        const stamped = stampOrError(coaScope!, payload.branchId);
+        if (stamped.error) return stamped.error;
+        const targetBranchId = stamped.branchId;
+        if (!Array.isArray(payload.lines) || payload.lines.length === 0) {
+          return NextResponse.json({ error: "Opening balances need at least one line." }, { status: 400 });
+        }
+        const vDate = voucherDateFromPayload(payload);
+        if ("error" in vDate) return NextResponse.json({ error: vDate.error }, { status: 400 });
+        const entry = await postBranchOpeningBalances({
+          branchId: targetBranchId,
+          lines: payload.lines,
+          date: vDate.date,
+          memo: typeof payload.memo === "string" && payload.memo.trim() ? payload.memo.trim() : undefined,
+          postedBy: payload.actorName,
+          actorRole: payload.actorRole,
+          balanceToEquity: payload.balanceToEquity !== false,
+          idempotencyKey:
+            typeof payload.idempotencyKey === "string" && payload.idempotencyKey.trim()
+              ? `opening_balance:${payload.idempotencyKey.trim()}`.slice(0, 190)
+              : undefined,
+          allowRepeat: payload.allowRepeat === true,
+        });
+        await AuditService.logActivity({
+          actorName: payload.actorName || "Admin User",
+          actorRole: payload.actorRole || "admin",
+          category: "DATA_MUTATION",
+          action: `Posted opening balances for branch ${targetBranchId || "MAIN"}`,
+          target: `JournalEntry:${entry.id}`,
+          metadata: { branchId: targetBranchId, lines: payload.lines.length },
+        });
+        return NextResponse.json({ success: true, entry, branchId: targetBranchId });
+      }
+
+      // 25. COPY COA TO A BRANCH (super admin; idempotent, slice 05)
+      case "copy_coa_to_branch": {
+        if (!coaScope!.isSuperAdmin) {
+          return NextResponse.json(
+            { error: "Only a super admin can copy the chart of accounts to a branch.", code: "PERMISSION_DENIED" },
+            { status: 403 }
+          );
+        }
+        const targetBranchId = typeof payload.targetBranchId === "string" ? payload.targetBranchId.trim() : "";
+        if (!targetBranchId) {
+          return NextResponse.json({ error: "targetBranchId is required." }, { status: 400 });
+        }
+        assertCanAccessBranch(coaScope!, targetBranchId);
+        const sourceBranchId =
+          typeof payload.sourceBranchId === "string" && payload.sourceBranchId.trim()
+            ? payload.sourceBranchId.trim()
+            : null;
+        const result = await copyCoaToBranch(sourceBranchId, targetBranchId);
+        await AuditService.logActivity({
+          actorName: payload.actorName || "Admin User",
+          actorRole: payload.actorRole || "admin",
+          category: "DATA_MUTATION",
+          action: `Copied chart of accounts to branch ${targetBranchId} (${result.created} created, ${result.skipped} already present)`,
+          target: `Branch:${targetBranchId}`,
+          metadata: { sourceBranchId, created: result.created, skipped: result.skipped },
+        });
         return NextResponse.json({ success: true, ...result });
       }
 

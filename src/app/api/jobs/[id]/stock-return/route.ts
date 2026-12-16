@@ -4,6 +4,11 @@ import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { withClientIdempotency } from "@/lib/idempotency";
+import {
+  assertJobBranchAccess,
+  branchErrorResponse,
+  branchScopeOrError,
+} from "../../_branch";
 
 // Client-supplied idempotency (app audit E1, 2026-12-08): the field app
 // sends a stable Idempotency-Key per return submit and re-sends the
@@ -26,6 +31,12 @@ async function postStockReturn(
   const params = await context.params;
   const gate = await requireJobsPermission(req, "jobs.stock_return_request");
   if (gate.error) return gate.error;
+  // Multi-branch: returns only against own-branch jobs; the return
+  // inherits the job's branch stamp.
+  const branch = await branchScopeOrError(req, gate.actor);
+  if (branch.error) return branch.error;
+  const branchAccess = await assertJobBranchAccess(branch.scope, params.id);
+  if (branchAccess.error) return branchAccess.error;
   try {
     const body = await req.json();
     const { technicianId, item, qtyReturned, productId, jobItemId } = body;
@@ -84,6 +95,7 @@ async function postStockReturn(
 
     const returnRecord = await prisma.stockReturn.create({
       data: {
+        branchId: branchAccess.branchId,
         jobId: params.id,
         technicianId: techId,
         item,
@@ -94,6 +106,8 @@ async function postStockReturn(
 
     return NextResponse.json(returnRecord, { status: 201 });
   } catch (err: any) {
+    const branchError = branchErrorResponse(err);
+    if (branchError) return branchError;
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
 }

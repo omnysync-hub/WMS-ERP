@@ -28,6 +28,7 @@ import {
   CheckCheck,
 } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
+import BranchSwitcher from "@/components/branch/BranchSwitcher";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { formatJobType } from "@/lib/utils";
 import { formatPktDateTime } from "@/lib/pktTime";
@@ -470,8 +471,14 @@ export default function Topbar({
           </div>
         </div>
 
-        {/* Right: Notifications & Role Switcher */}
+        {/* Right: Branch scope, Notifications & Role Switcher */}
         <div className="flex items-center gap-2.5">
+          {/* Multi-branch scope: dropdown for Super Admins, read-only badge
+              for branch users, nothing pre-migration (self-contained). */}
+          <div className="hidden shrink-0 sm:block">
+            <BranchSwitcher />
+          </div>
+
           {/* Sound Alerts Master Toggle */}
           <button
             type="button"
