@@ -209,7 +209,7 @@ export async function GET(req: NextRequest) {
         success: true, from, to,
         dailyByBranch: sumBy(sales, (s: any) => `${pktDateString(new Date(s.createdAt))} · ${s.branch || "Counter"}`, (s: any) => s.totalAmount),
         bySalesman: sumBy(sales, (s: any) => s.salesmanName || "Unassigned", (s: any) => s.totalAmount),
-        byPaymentMethod: sumBy(payments.filter((p: any) => ["sale", "advance", "recovery"].includes(p.kind)), (p: any) => p.method, (p: any) => p.amount),
+        byPaymentMethod: sumBy(payments.filter((p: any) => ["sale", "advance", "recovery"].includes(p.kind) && p.method !== "advance"), (p: any) => p.method, (p: any) => p.amount),
         discounts: sales.filter((s: any) => s.discountAmount > 0).map((s: any) => ({ saleNumber: s.saleNumber, customer: s.customerName, salesman: s.salesmanName, discount: s.discountAmount, total: s.totalAmount, date: s.createdAt })),
         unitsByModel: sumBy(sales.flatMap((s: any) => s.items.filter((i: any) => i.productId)), (i: any) => i.product?.name || i.description || "Item", (i: any) => i.quantity),
         sales, payments, returns, sessions, bookings, serials, warranties, installPending,
@@ -988,8 +988,20 @@ export async function POST(req: NextRequest) {
         refund = r2(refund + lineNet);
         itemsData.push({ saleItemId: item.id, productId: item.productId, description: item.description, quantity: qty, unitPrice: item.unitPrice, serialId: raw.serialId || null, indoorSerial: raw.indoorSerial || null, outdoorSerial: raw.outdoorSerial || null, condition: raw.condition || "available" });
       }
-      // Tax portion of the refund at the invoice's effective rate
-      const taxPortion = sale.totalAmount > 0 ? r2((refund / sale.totalAmount) * sale.taxAmount) : 0;
+      // Refund includes the tax the customer paid: goods tax + PRA on the
+      // installation part (backed out when the invoice was tax-inclusive).
+      let goodsPart = 0, installPart = 0;
+      for (const raw of rawItems) {
+        const item = sale.items.find((i: any) => i.id === raw.saleItemId);
+        const qty = Number(raw.quantity);
+        goodsPart += item.unitPrice * qty - (item.discountAmount * qty) / item.quantity;
+        if (item.withInstallation) installPart += item.installationCharge * qty;
+      }
+      const gRate = settings.goodsTaxRatePercent, pRate = settings.installationTaxRatePercent;
+      const goodsTaxPart = sale.taxInclusive ? r2(goodsPart - goodsPart / (1 + gRate / 100)) : r2((goodsPart * gRate) / 100);
+      const praTaxPart = sale.taxInclusive ? r2(installPart - installPart / (1 + pRate / 100)) : r2((installPart * pRate) / 100);
+      const taxPortion = r2(goodsTaxPart + praTaxPart);
+      if (!sale.taxInclusive) refund = r2(refund + taxPortion);
       const originalMethod = sale.payments.find((p: any) => p.kind === "sale")?.method || "cash";
       const ret = await db.posReturn.create({
         data: {
@@ -1049,8 +1061,25 @@ export async function POST(req: NextRequest) {
         const originalMethod = sale.payments.find((p: any) => p.kind === "sale")?.method || "cash";
         const refundMethod = ret.refundMethod === "original" ? originalMethod : ret.refundMethod;
         const returnsAcc = await accountFor("pos_sales_returns", tx);
-        const jLines: any[] = [{ accountId: returnsAcc.id, debit: r2(ret.totalRefund - ret.taxAmount), credit: 0 }];
-        if (ret.taxAmount > 0) { const taxAcc = await accountFor("sales_tax_payable", tx); jLines.push({ accountId: taxAcc.id, debit: ret.taxAmount, credit: 0 }); }
+        let installExTax = 0;
+        for (const i of ret.items) {
+          const saleItem = sale.items.find((x: any) => x.id === i.saleItemId);
+          if (saleItem?.withInstallation) {
+            const gross = saleItem.installationCharge * i.quantity;
+            installExTax += sale.taxInclusive ? gross / (1 + settings.installationTaxRatePercent / 100) : gross;
+          }
+        }
+        installExTax = r2(installExTax);
+        const goodsExTax = r2(ret.totalRefund - ret.taxAmount - installExTax);
+        const jLines: any[] = [];
+        if (goodsExTax > 0) jLines.push({ accountId: returnsAcc.id, debit: goodsExTax, credit: 0 });
+        if (installExTax > 0) { const instAcc = await accountFor("pos_installation_revenue", tx); jLines.push({ accountId: instAcc.id, debit: installExTax, credit: 0 }); }
+        if (ret.taxAmount > 0) {
+          const praPart = r2(installExTax * settings.installationTaxRatePercent / 100);
+          const goodsTaxPart = r2(ret.taxAmount - praPart);
+          if (goodsTaxPart > 0) { const taxAcc = await accountFor("sales_tax_payable", tx); jLines.push({ accountId: taxAcc.id, debit: goodsTaxPart, credit: 0 }); }
+          if (praPart > 0) { const praAcc = await accountFor("pos_pra_tax", tx); jLines.push({ accountId: praAcc.id, debit: praPart, credit: 0 }); }
+        }
         // Refund first reduces any balance due (credit), remainder paid out by original method
         const againstBalance = r2(Math.min(ret.totalRefund, sale.balanceDue || 0));
         const payout = r2(ret.totalRefund - againstBalance);
