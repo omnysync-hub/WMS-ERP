@@ -406,7 +406,7 @@ export async function POST(req: NextRequest) {
       }
       const lines = await buildLines(rawItems);
       const taxInclusive = body.taxInclusive !== undefined ? !!body.taxInclusive : !!customer.taxInclusive;
-      const priced = priceCart(lines, settings, { taxInclusive, orderDiscountPercent: Number(body.orderDiscountPercent) || 0 });
+      const priced = priceCart(lines, settings, { taxInclusive, orderDiscountPercent: body.orderDiscountPercent !== undefined ? Number(body.orderDiscountPercent) || 0 : quotation?.discountPercent || 0 });
       const need = approvalNeeded(lines, priced, settings);
       if ((need.discountOverLimit || need.belowMin.length) && !quotation && !actorHasPermission(actor, "pos.approve")) {
         return err("Discount/below-minimum price needs Manager approval first (raise a quotation)", 409, { needsApproval: true, ...need });
@@ -504,7 +504,14 @@ export async function POST(req: NextRequest) {
       if (body.customerId && !customer) return err("Customer not found", 404);
       const lines = await buildLines(rawItems);
       const taxInclusive = body.taxInclusive !== undefined ? !!body.taxInclusive : !!(customer?.taxInclusive ?? settings.taxInclusiveDefault);
-      const priced = priceCart(lines, settings, { taxInclusive, orderDiscountPercent: Number(body.orderDiscountPercent) || 0 });
+      let orderDiscountPercent = Number(body.orderDiscountPercent) || 0;
+      if (booking && body.orderDiscountPercent === undefined && booking.subtotal > 0) {
+        const lineDisc = lines.reduce((sum: number, l: any) => sum + (l.discountAmount || 0), 0);
+        const gross = lines.reduce((sum: number, l: any) => sum + l.quantity * l.unitPrice, 0);
+        const bookingOrderDisc = Math.max(0, booking.discountAmount - lineDisc);
+        orderDiscountPercent = gross - lineDisc > 0 ? (bookingOrderDisc / (gross - lineDisc)) * 100 : 0;
+      }
+      const priced = priceCart(lines, settings, { taxInclusive, orderDiscountPercent });
       const taxExempt = !!customer?.taxExempt;
       const total = taxExempt ? r2(priced.total - priced.taxAmount) : priced.total;
       const goodsTax = taxExempt ? 0 : priced.goodsTax;
@@ -572,7 +579,7 @@ export async function POST(req: NextRequest) {
             sessionId: session?.id || null, notes: body.notes || null, status: "completed", isTestData: isTest,
             cashAmount: r2(payments.filter((p) => p.method === "cash").reduce((s, p) => s + Number(p.amount), 0)),
             cardAmount: r2(payments.filter((p) => p.method !== "cash").reduce((s, p) => s + Number(p.amount), 0)),
-            items: { create: lines.map((l: any) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: l.unitPrice, discountAmount: l.discountAmount, withInstallation: l.withInstallation, installationCharge: l.installationCharge, lineType: l.lineType })) },
+            items: { create: lines.map((l: any) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: l.unitPrice, discountAmount: r2(l.discountAmount + (priced.goodsGross > 0 ? (priced.orderDiscount * l.quantity * l.unitPrice) / priced.goodsGross : 0)), withInstallation: l.withInstallation, installationCharge: l.installationCharge, lineType: l.lineType })) },
           },
           include: { items: true },
         });
@@ -1092,7 +1099,19 @@ export async function POST(req: NextRequest) {
       const amount = r2(Number(body.amount) || 0);
       if (amount <= 0) return err("Amount must be above zero");
       const isIn = body.dropType === "cash_in";
-      const updated = await db.posRegisterSession.update({ where: { id: session.id }, data: isIn ? { cashInTotal: { increment: amount } } : { cashOutTotal: { increment: amount } } });
+      const updated = await db.$transaction(async (tx: any) => {
+        const counter = await accountFor("pos_counter_cash", tx);
+        const main = await accountFor("pos_sale_cash", tx);
+        await AccountsPostingService.post({
+          memo: `Cash drawer ${isIn ? "top-up from main cash" : "payout to main cash"} ${session.sessionNumber}: ${body.reason || ""}`.trim(),
+          refType: "pos_cash_drop", refId: session.id, postedBy: actor.name,
+          lines: isIn
+            ? [{ accountId: counter.id, debit: amount, credit: 0 }, { accountId: main.id, debit: 0, credit: amount }]
+            : [{ accountId: main.id, debit: amount, credit: 0 }, { accountId: counter.id, debit: 0, credit: amount }],
+          tx,
+        });
+        return tx.posRegisterSession.update({ where: { id: session.id }, data: isIn ? { cashInTotal: { increment: amount } } : { cashOutTotal: { increment: amount } } });
+      });
       await posAudit(actor, `Cash ${isIn ? "in" : "out (payout)"} PKR ${amount}: ${body.reason || ""}`, `PosRegisterSession:${session.id}`);
       return NextResponse.json({ success: true, session: updated });
     }
