@@ -3,7 +3,14 @@ import { NextRequest, NextResponse } from "next/server";
 import { HrmService } from "@/lib/services/HrmService";
 import { prisma } from "@/lib/prisma";
 import { resolveJobsActor, actorHasPermission } from "@/lib/auth/erpActor";
-import { pktParts } from "@/lib/pktTime";
+import { AuditService } from "@/lib/services/AuditService";
+
+async function auditLeave(actor: any, action: string, target: string, metadata: any = {}) {
+  await AuditService.logActivity({
+    actorName: actor.name, actorRole: actor.role, actorId: actor.id,
+    category: "DATA_MUTATION", action, target, metadata,
+  });
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -14,6 +21,10 @@ export async function GET(req: NextRequest) {
     const holidaysOnly = searchParams.get("holidaysOnly") === "true";
 
     const foundations = searchParams.get("foundations") === "true";
+
+    // Authenticate before any foundation data leaves (was any-caller).
+    const resolvedEarly = await resolveJobsActor(req);
+    if (resolvedEarly.error) return resolvedEarly.error;
 
     if (holidaysOnly) {
       const holidays = await HrmService.getCompanyHolidays();
@@ -33,8 +44,7 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ leaveTypes, holidays });
     }
 
-    const resolved = await resolveJobsActor(req);
-    if (resolved.error) return resolved.error;
+    const resolved = resolvedEarly;
     const canManage = actorHasPermission(resolved.actor, "hrm.manage_employees");
 
     let reportingManagerId = searchParams.get("reportingManagerId") || undefined;
@@ -43,12 +53,38 @@ export async function GET(req: NextRequest) {
       reportingManagerId = resolved.actor.id;
     }
 
-    if (!canManage && !reportingManagerId) {
-      if (employeeId && employeeId !== resolved.actor.id) {
-        return NextResponse.json({ error: "You can only view your own leave records or your direct reports." }, { status: 403 });
+    // IDOR fix (deep audit 2026-12-16): a non-HR caller may only scope to
+    // THEMSELVES as reporting manager (their direct reports) or view
+    // their own records. Passing someone else's manager id is refused.
+    if (!canManage) {
+      if (reportingManagerId && reportingManagerId !== resolved.actor.id) {
+        // The actor id may be an ERP user id; allow their linked employee id.
+        const linked = await prisma.employee.findFirst({
+          where: { erpUserId: resolved.actor.id },
+          select: { id: true },
+        });
+        if (!linked || linked.id !== reportingManagerId) {
+          return NextResponse.json(
+            { error: "You can only view leave for yourself or your direct reports." },
+            { status: 403 }
+          );
+        }
       }
-      employeeId = resolved.actor.id;
+      if (!reportingManagerId) {
+        if (employeeId && employeeId !== resolved.actor.id) {
+          const linked = await prisma.employee.findFirst({
+            where: { erpUserId: resolved.actor.id },
+            select: { id: true },
+          });
+          if (!linked || linked.id !== employeeId) {
+            return NextResponse.json({ error: "You can only view your own leave records or your direct reports." }, { status: 403 });
+          }
+        } else {
+          employeeId = resolved.actor.id;
+        }
+      }
     }
+    await HrmService.revertExpiredOnLeave().catch(() => null);
 
     const [requests, leaveTypes, holidays] = await Promise.all([
       HrmService.listLeaveRequests({ employeeId, status, reportingManagerId }),
@@ -109,20 +145,44 @@ export async function POST(req: NextRequest) {
         where: { name, NOT: { id } },
       });
       if (duplicate) return NextResponse.json({ error: "Another leave type with this name already exists." }, { status: 409 });
-      const leaveType = await prisma.leaveType.update({
-        where: { id },
-        data: { name, accrualRule, maxDays },
+      const before = await prisma.leaveType.findUnique({ where: { id } });
+      if (!before) return NextResponse.json({ error: "Leave type not found." }, { status: 404 });
+      const delta = maxDays - before.maxDays;
+      const leaveType = await prisma.$transaction(async (tx) => {
+        const updated = await tx.leaveType.update({
+          where: { id },
+          data: { name, accrualRule, maxDays },
+        });
+        if (delta !== 0) {
+          const balances = await tx.leaveBalance.findMany({ where: { leaveTypeId: id } });
+          for (const b of balances) {
+            const accrued = Math.max(0, b.accrued + delta);
+            await tx.leaveBalance.update({
+              where: { id: b.id },
+              data: { accrued, balance: accrued - b.taken },
+            });
+          }
+        }
+        return updated;
       });
+      await auditLeave(resolved.actor, "LEAVE_TYPE_UPDATED", `LeaveType: ${leaveType.name}`, { maxDays });
       return NextResponse.json({ leaveType });
     } else if (action === "delete_leave_type") {
       if (!canManage) return NextResponse.json({ error: "Only HR managers can delete leave types." }, { status: 403 });
       const id = String(body.id || "").trim();
       if (!id) return NextResponse.json({ error: "Leave type ID is required." }, { status: 400 });
+      const historyCount = await prisma.leaveRequest.count({ where: { leaveTypeId: id } });
+      if (historyCount > 0) {
+        return NextResponse.json(
+          { error: `This leave type has ${historyCount} leave request(s) in history and cannot be deleted. Rename it or set its allowance instead.` },
+          { status: 409 }
+        );
+      }
       await prisma.$transaction(async (tx) => {
-        await tx.leaveRequest.deleteMany({ where: { leaveTypeId: id } });
         await tx.leaveBalance.deleteMany({ where: { leaveTypeId: id } });
         await tx.leaveType.delete({ where: { id } });
       });
+      await auditLeave(resolved.actor, "LEAVE_TYPE_DELETED", `LeaveType: ${id}`);
       return NextResponse.json({ success: true, deletedId: id });
     } else if (action === "create_holiday") {
       if (!canManage) return NextResponse.json({ error: "Only HR managers can configure holidays." }, { status: 403 });
@@ -132,7 +192,10 @@ export async function POST(req: NextRequest) {
       if (!name || Number.isNaN(date.getTime())) {
         return NextResponse.json({ error: "Holiday name and date are required." }, { status: 400 });
       }
+      const dupHoliday = await prisma.companyHoliday.findFirst({ where: { date } });
+      if (dupHoliday) return NextResponse.json({ error: `A holiday already exists on this date (${dupHoliday.name}).` }, { status: 409 });
       const holiday = await prisma.companyHoliday.create({ data: { name, date, description: description || null } });
+      await auditLeave(resolved.actor, "HOLIDAY_CREATED", `Holiday: ${name}`, { date: date.toISOString().slice(0, 10) });
       return NextResponse.json({ holiday }, { status: 201 });
     } else if (action === "update_holiday") {
       if (!canManage) return NextResponse.json({ error: "Only HR managers can configure holidays." }, { status: 403 });
@@ -143,10 +206,13 @@ export async function POST(req: NextRequest) {
       if (!id || !name || Number.isNaN(date.getTime())) {
         return NextResponse.json({ error: "Holiday ID, name, and valid date are required." }, { status: 400 });
       }
+      const dupHoliday = await prisma.companyHoliday.findFirst({ where: { date, NOT: { id } } });
+      if (dupHoliday) return NextResponse.json({ error: `A holiday already exists on this date (${dupHoliday.name}).` }, { status: 409 });
       const holiday = await prisma.companyHoliday.update({
         where: { id },
         data: { name, date, description: description || null },
       });
+      await auditLeave(resolved.actor, "HOLIDAY_UPDATED", `Holiday: ${name}`, { date: date.toISOString().slice(0, 10) });
       return NextResponse.json({ holiday });
     } else if (action === "delete_holiday") {
       if (!canManage) return NextResponse.json({ error: "Only HR managers can delete holidays." }, { status: 403 });
@@ -156,38 +222,33 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: true, deletedId: id });
     } else if (action === "seed_defaults") {
       if (!canManage) return NextResponse.json({ error: "Only HR managers can restore defaults." }, { status: 403 });
+      // Safety (deep audit 2026-12-16): seeding is a first-run bootstrap
+      // only. If leave types already exist it is refused — the old button
+      // added a second, different entitlement set (22/15/7/5) beside the
+      // live one and invented Eid dates. Holidays are never auto-created;
+      // HR enters the real calendar.
+      const existingTypes = await prisma.leaveType.count();
+      if (existingTypes > 0) {
+        return NextResponse.json(
+          { error: "Leave types already exist — defaults seeding is disabled to protect live entitlements. Edit the existing types instead." },
+          { status: 409 }
+        );
+      }
       const defaultTypes = [
-        { name: "Annual Leave", accrualRule: "22 days/year (prorated)", maxDays: 22 },
-        { name: "Sick Leave", accrualRule: "15 days/year (certified)", maxDays: 15 },
-        { name: "Casual Leave", accrualRule: "7 days/year", maxDays: 7 },
-        { name: "Emergency Leave", accrualRule: "5 days/year", maxDays: 5 },
+        { name: "Annual Leave", accrualRule: "20 days/year", maxDays: 20 },
+        { name: "Casual Leave", accrualRule: "10 days/year", maxDays: 10 },
+        { name: "Sick Leave", accrualRule: "8 days/year", maxDays: 8 },
       ];
       const employees = await prisma.employee.findMany({ where: { active: true }, select: { id: true } });
       for (const dt of defaultTypes) {
-        const existing = await prisma.leaveType.findFirst({ where: { name: dt.name } });
-        if (!existing) {
-          const created = await prisma.leaveType.create({ data: dt });
-          for (const emp of employees) {
-            await prisma.leaveBalance.create({
-              data: { employeeId: emp.id, leaveTypeId: created.id, accrued: dt.maxDays, taken: 0, balance: dt.maxDays },
-            });
-          }
+        const created = await prisma.leaveType.create({ data: dt });
+        for (const emp of employees) {
+          await prisma.leaveBalance.create({
+            data: { employeeId: emp.id, leaveTypeId: created.id, accrued: dt.maxDays, taken: 0, balance: dt.maxDays },
+          });
         }
       }
-      const existingHolidaysCount = await prisma.companyHoliday.count();
-      if (existingHolidaysCount === 0) {
-        const year = pktParts().year;
-        const defaultHolidays = [
-          { name: "New Year's Day", date: new Date(`${year}-01-01T00:00:00.000Z`), description: "Federal Holiday" },
-          { name: "Eid Al-Fitr Holiday 1", date: new Date(`${year}-03-20T00:00:00.000Z`), description: "National Public Holiday" },
-          { name: "Eid Al-Fitr Holiday 2", date: new Date(`${year}-03-21T00:00:00.000Z`), description: "National Public Holiday" },
-          { name: "Eid Al-Adha Holiday", date: new Date(`${year}-05-27T00:00:00.000Z`), description: "National Public Holiday" },
-          { name: "Independence Day", date: new Date(`${year}-08-14T00:00:00.000Z`), description: "National Holiday" },
-        ];
-        for (const h of defaultHolidays) {
-          await prisma.companyHoliday.create({ data: h });
-        }
-      }
+      await auditLeave(resolved.actor, "LEAVE_DEFAULTS_SEEDED", "LeaveType: defaults");
       const [leaveTypes, holidays] = await Promise.all([
         prisma.leaveType.findMany({ orderBy: { name: "asc" } }),
         HrmService.getCompanyHolidays(),
@@ -201,6 +262,7 @@ export async function POST(req: NextRequest) {
         endDate: body.endDate,
         reason: body.reason,
       });
+      await auditLeave(resolved.actor, "LEAVE_REQUESTED", `LeaveRequest: ${result.id}`, { employeeId: result.employeeId, daysCount: result.daysCount });
       return NextResponse.json({ leaveRequest: result }, { status: 201 });
     } else if (action === "hr_add") {
       // HR records leave for an employee directly (default: already
@@ -220,11 +282,12 @@ export async function POST(req: NextRequest) {
         approved: body.approved !== false,
         actorName: resolved.actor.name,
       });
+      await auditLeave(resolved.actor, "LEAVE_HR_ADDED", `LeaveRequest: ${result.id}`, { employeeId: result.employeeId, daysCount: result.daysCount, approved: result.status === "Approved" });
       return NextResponse.json({ leaveRequest: result }, { status: 201 });
     } else if (action === "approve") {
       const reqRecord = await prisma.leaveRequest.findUnique({
         where: { id: body.requestId },
-        include: { employee: true },
+        include: { employee: { select: { id: true, reportingManagerId: true } } },
       });
       if (!reqRecord) return NextResponse.json({ error: "Leave request not found." }, { status: 404 });
 
@@ -241,11 +304,12 @@ export async function POST(req: NextRequest) {
         body.requestId,
         approverTitle
       );
+      await auditLeave(resolved.actor, "LEAVE_APPROVED", `LeaveRequest: ${result.id}`, { employeeId: result.employeeId, daysCount: result.daysCount });
       return NextResponse.json({ leaveRequest: result });
     } else if (action === "reject") {
       const reqRecord = await prisma.leaveRequest.findUnique({
         where: { id: body.requestId },
-        include: { employee: true },
+        include: { employee: { select: { id: true, reportingManagerId: true } } },
       });
       if (!reqRecord) return NextResponse.json({ error: "Leave request not found." }, { status: 404 });
 
@@ -263,6 +327,7 @@ export async function POST(req: NextRequest) {
         approverTitle,
         body.reason
       );
+      await auditLeave(resolved.actor, "LEAVE_REJECTED", `LeaveRequest: ${result.id}`, { employeeId: result.employeeId });
       return NextResponse.json({ leaveRequest: result });
     }
 

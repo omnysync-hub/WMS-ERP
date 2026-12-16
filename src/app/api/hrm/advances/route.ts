@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { requirePermission } from "@/lib/auth/erpActor";
+import { AuditService } from "@/lib/services/AuditService";
 
 export async function GET(req: NextRequest) {
   try {
@@ -15,9 +16,16 @@ export async function GET(req: NextRequest) {
       orderBy: { createdAt: "desc" },
     });
 
+    // C1 (deep audit 2026-12-16): select whitelist — the old include shipped
+    // full Employee rows (mobilePasswordHash, faceEmbedding, session/device
+    // ids, CNIC, bank, address, live lat/lng) to every hrm.advances holder.
     const employees = await prisma.employee.findMany({
       where: { active: true },
-      include: { advances: true },
+      select: {
+        id: true, name: true, phone: true, designation: true, department: true,
+        role: true, status: true, active: true, reportingManagerId: true,
+        advances: true,
+      },
       orderBy: { name: "asc" },
     });
 
@@ -91,6 +99,12 @@ export async function POST(req: NextRequest) {
       return created;
     });
 
+    await AuditService.logActivity({
+      actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+      category: "DATA_MUTATION", action: "EMPLOYEE_ADVANCE_GRANTED",
+      target: `Employee: ${employee.name} (${employee.id})`,
+      metadata: { advanceId: advance.id, amount: advAmount },
+    });
     return NextResponse.json(advance, { status: 201 });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });

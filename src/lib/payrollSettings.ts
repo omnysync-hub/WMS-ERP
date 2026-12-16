@@ -335,12 +335,18 @@ export function computeAbsentDeductions(input: {
     deductedDays: 0,
     perDayRate: 0,
   };
-  if (!settings.absentDeductionEnabled || gross <= 0) {
-    return { absentDeduction: 0, leaveDeduction: 0, perDayRate: 0, working: offWorking };
-  }
   const basisDays =
     settings.absentBasis === "26" ? 26 : settings.absentBasis === "30" ? 30 : daysInMonth;
-  const perDayRate = gross / basisDays;
+  const perDayRate = gross > 0 ? gross / basisDays : 0;
+  if (!settings.absentDeductionEnabled || gross <= 0) {
+    // Unpaid leave is its OWN policy (leavePaid): it deducts even when
+    // absent deduction is OFF (deep audit 2026-12-16 — previously the
+    // leavePaid=false setting silently did nothing until absent was on).
+    const leaveDeduction = settings.leavePaid || gross <= 0
+      ? 0
+      : r2(Math.min(gross, Math.max(0, leaveDays) * perDayRate));
+    return { absentDeduction: 0, leaveDeduction, perDayRate: r2(perDayRate), working: offWorking };
+  }
 
   let graceApplied = 0;
   let chargeableAbsentDays = absentDays;

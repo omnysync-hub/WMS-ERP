@@ -42,11 +42,28 @@ export function canSeeTechnicianPhone(actor: ErpActor): boolean {
  * (they need the address to attend) — see jobs/[id].
  */
 export function canSeeCustomerContact(actor: ErpActor): boolean {
+  // H5 (deep audit 2026-12-16): jobs.create_customer alone (feedback,
+  // salesman) no longer grants the whole customer directory's contact
+  // details. Intake (create_job), dispatch, billing/financials and
+  // collection roles keep detail-level contact; feedback reaches phone
+  // numbers through its own scoped queue, salesman through POS.
   return (
-    actorHasPermission(actor, "jobs.create_customer") ||
     actorHasPermission(actor, "jobs.create_job") ||
     actorHasPermission(actor, "jobs.view_financials") ||
     actorHasPermission(actor, "jobs.collect_payment") ||
+    actorHasPermission(actor, "dispatch.view_map")
+  );
+}
+
+/**
+ * Bulk-list variant: cashier/head_accounts (view_financials /
+ * collect_payment) keep contact on a single customer/job they are
+ * billing, but a one-request export of every customer's phone/address/
+ * geo is intake/dispatch work only.
+ */
+export function canSeeCustomerContactBulk(actor: ErpActor): boolean {
+  return (
+    actorHasPermission(actor, "jobs.create_job") ||
     actorHasPermission(actor, "dispatch.view_map")
   );
 }

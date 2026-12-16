@@ -113,7 +113,8 @@ async function directory(asOf: Date) {
       orderBy: { name: "asc" },
     }),
     prisma.employee.findMany({
-      include: {
+      select: {
+        id: true, name: true, phone: true, department: true, designation: true, role: true,
         advances: { orderBy: { createdAt: "asc" } },
         payslips: { include: { payrollRun: true }, orderBy: { createdAt: "asc" } },
       },
@@ -372,7 +373,7 @@ async function statement(type: PartyType, id: string, from: string | null, to: s
       }
     }
   } else if (type === "employee") {
-    const employee = await prisma.employee.findUnique({ where: { id }, include: { advances: { orderBy: { createdAt: "asc" } }, payslips: { include: { payrollRun: true }, orderBy: { createdAt: "asc" } } } });
+    const employee = await prisma.employee.findUnique({ where: { id }, select: { id: true, name: true, phone: true, email: true, department: true, designation: true, role: true, advances: { orderBy: { createdAt: "asc" } }, payslips: { include: { payrollRun: true }, orderBy: { createdAt: "asc" } } } });
     if (!employee) return null;
     party = { id, type, name: employee.name, phone: employee.phone, email: employee.email, department: employee.department, designation: employee.designation || employee.role };
     const opening = await prisma.partyOpeningBalance.findUnique({ where: { partyType_partyId: { partyType: "employee", partyId: id } } });

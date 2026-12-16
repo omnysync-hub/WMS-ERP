@@ -15,10 +15,11 @@ export const ERP_SESSION_COOKIE = "workman_erp_session";
  * Each authenticated request (at most hourly) pushes the expiry forward and the middleware
  * re-issues the cookie, so active users are never signed out.
  */
-export const ERP_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 30;
+// M7 (deep audit 2026-12-16): 7-day sliding idle window (was 30 days).
+export const ERP_SESSION_MAX_AGE_SECONDS = 60 * 60 * 24 * 7;
 const ERP_SESSION_RENEW_AFTER_MS = 60 * 60 * 1000;
 /** Concurrent browser sessions kept per account (shared logins, phone + PC). Oldest beyond this are revoked. */
-const ERP_MAX_SESSIONS_PER_USER = 20;
+const ERP_MAX_SESSIONS_PER_USER = 10;
 const MAX_FAILED_ATTEMPTS = 5;
 const LOCK_MINUTES = 15;
 
@@ -368,18 +369,30 @@ export async function verifyErpLogin(login: string, password: string) {
   });
 
   if (!user) {
-    await bcrypt.compare(password || "", "$2b$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalid");
+    // M5: a REAL cost-12 bcrypt hash so the compare takes the same time
+    // as a wrong-password attempt (the old malformed hash fast-failed,
+    // leaking account existence through timing).
+    await bcrypt.compare(password || "", "$2b$12$PlMoPECNrvvWc05Q0be1oelzfRMZOZwZ/14xSvo5x8XlO1EivlaSe");
     return { error: "Invalid username/email or password.", status: 401 as const };
   }
   if (user.isDemo && !demoLoginEnabled()) {
+    await bcrypt.compare(password || "", "$2b$12$PlMoPECNrvvWc05Q0be1oelzfRMZOZwZ/14xSvo5x8XlO1EivlaSe");
     return { error: "Invalid username/email or password.", status: 401 as const };
   }
-  if (user.status !== "active") return { error: "This account is suspended. Contact an administrator.", status: 403 as const };
-  if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
+  // M5: verify the password BEFORE disclosing suspended/locked state.
+  const valid = await bcrypt.compare(password || "", user.passwordHash);
+  if (valid && user.status !== "active") return { error: "This account is suspended. Contact an administrator.", status: 403 as const };
+  if (valid && user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
     return { error: `Too many attempts. Try again after ${formatPktTime(user.lockedUntil)}.`, status: 423 as const };
   }
-
-  const valid = await bcrypt.compare(password || "", user.passwordHash);
+  // M4: non-web (technician) and unknown roles cannot sign in to the web
+  // ERP even if such an account row exists.
+  if (valid) {
+    const { isAssignableWebRole } = await import("@/lib/auth/roleStore");
+    if (!(await isAssignableWebRole(user.role))) {
+      return { error: "Invalid username/email or password.", status: 401 as const };
+    }
+  }
   if (!valid) {
     const attempts = user.failedLoginAttempts + 1;
     await prisma.erpUser.update({

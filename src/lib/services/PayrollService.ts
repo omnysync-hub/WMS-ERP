@@ -42,6 +42,15 @@ export const PAYROLL_EMPLOYEE_SELECT = {
   eobiEmployerShare: true,
 } as const;
 
+/** Disburse-only payload (cashier): name + approved net, no CNIC/bank/salary. */
+export const PAYROLL_DISBURSE_EMPLOYEE_SELECT = {
+  id: true,
+  name: true,
+  role: true,
+  designation: true,
+  department: true,
+} as const;
+
 export interface PayrollDraftRow {
   employee: any;
   grossSalary: number;
@@ -567,7 +576,7 @@ export class PayrollService {
   static async approveRun(payrollRunId: string, approverName: string) {
     const run = await prisma.payrollRun.findUnique({
       where: { id: payrollRunId },
-      include: { payslips: { include: { employee: true } } },
+      include: { payslips: { include: { employee: { select: { id: true, role: true } } } } },
     });
     if (!run) throw new Error("Payroll run not found");
     if (run.status !== "Draft") {
@@ -703,7 +712,7 @@ export class PayrollService {
   static async disburseRun(payrollRunId: string, opts?: { paidFromAccountCode?: string | null; paidBy?: string }) {
     const run = await prisma.payrollRun.findUnique({
       where: { id: payrollRunId },
-      include: { payslips: { include: { employee: true } } },
+      include: { payslips: { include: { employee: { select: { id: true, role: true } } } } },
     });
     if (!run) throw new Error("Payroll run not found");
     if (run.status !== "Approved") {

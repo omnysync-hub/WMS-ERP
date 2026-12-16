@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { HrmService } from "@/lib/services/HrmService";
 import { requirePermission } from "@/lib/auth/erpActor";
+import { AuditService } from "@/lib/services/AuditService";
 
 export async function GET(req: NextRequest) {
   try {
@@ -34,19 +35,35 @@ export async function POST(req: NextRequest) {
         purchaseDate: body.purchaseDate,
         registrationNo: body.registrationNo,
       });
+      await AuditService.logActivity({
+        actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+        category: "DATA_MUTATION", action: "ASSET_CREATED",
+        target: `Asset: ${asset.tag} (${asset.id})`, metadata: { category: asset.category },
+      });
       return NextResponse.json({ asset }, { status: 201 });
     } else if (action === "assign") {
       const asset = await HrmService.assignAsset({
         assetId: body.assetId,
         employeeId: body.employeeId,
         conditionNotes: body.conditionNotes,
-        assignedBy: body.assignedBy || "Operations Asset Manager",
+        // assignedBy comes from the authenticated actor, never the body.
+        assignedBy: gate.actor.name,
+      });
+      await AuditService.logActivity({
+        actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+        category: "DATA_MUTATION", action: "ASSET_ASSIGNED",
+        target: `Asset: ${asset.tag} (${asset.id})`, metadata: { employeeId: body.employeeId },
       });
       return NextResponse.json({ asset });
     } else if (action === "return") {
       const asset = await HrmService.returnAsset({
         assetId: body.assetId,
         conditionNotes: body.conditionNotes,
+      });
+      await AuditService.logActivity({
+        actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+        category: "DATA_MUTATION", action: "ASSET_RETURNED",
+        target: `Asset: ${asset.tag} (${asset.id})`, metadata: {},
       });
       return NextResponse.json({ asset });
     }

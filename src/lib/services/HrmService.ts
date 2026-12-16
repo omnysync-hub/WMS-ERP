@@ -4,6 +4,128 @@ import { syncUserFromEmployee } from "@/lib/hr/userEmployeeLink";
 import { AccountsPostingService } from "./AccountsPostingService";
 import { AccountMappingService } from "./AccountMappingService";
 
+// --- Employee validation + payload hygiene (deep audit 2026-12-16) ---
+export const EMPLOYEE_ROLES = [
+  "technician", "dispatcher", "storekeeper", "accountant", "call_center",
+  "hr", "admin", "manager", "auditor", "purchasing", "cashier", "salesman",
+  "feedback", "warehouse_head", "head_accounts", "creator", "supervisor",
+] as const;
+export const EMPLOYEE_STATUSES = ["Active", "Inactive", "On Leave", "Terminated", "Resigning"] as const;
+export const EMPLOYMENT_TYPES = ["Full-time", "Part-time", "Contract", "Probation", "Intern"] as const;
+export const PROBATION_STATUSES = ["Confirmed", "On Probation"] as const;
+
+/** Fields that must never leave the API on an employee payload, any role. */
+const EMPLOYEE_NEVER_SHIP = [
+  "mobilePasswordHash", "faceEmbedding", "faceTemplateUrl", "mobileSessionId",
+  "mobileDeviceId", "mobileDeviceLabel", "failedLoginAttempts", "lockedUntil",
+  "lat", "lng", "lastPingAt", "lastPingAccuracy", "lastGoodFixAt",
+] as const;
+/** HR-record PII: only HR managers (or the employee themself) receive these. */
+const EMPLOYEE_HR_ONLY = [
+  "salary", "monthlyIncomeTax", "eobiEmployeeShare", "eobiEmployerShare",
+  "cnic", "bankName", "bankAccountTitle", "bankAccountNumber", "bankIban",
+  "emergencyContactName", "emergencyContactPhone", "address",
+] as const;
+
+export function stripEmployeePayload<T extends Record<string, any>>(emp: T, fullPii: boolean): T {
+  if (!emp || typeof emp !== "object") return emp;
+  const copy: Record<string, any> = { ...emp };
+  for (const k of EMPLOYEE_NEVER_SHIP) delete copy[k];
+  if (!fullPii) for (const k of EMPLOYEE_HR_ONLY) delete copy[k];
+  return copy as T;
+}
+
+function cleanStr(v: unknown): string {
+  return typeof v === "string" ? v.trim() : v == null ? "" : String(v).trim();
+}
+function digitsOf(v: unknown): string {
+  return cleanStr(v).replace(/\D/g, "");
+}
+function validateEmployeeFields(d: Record<string, any>, partial: boolean) {
+  const has = (k: string) => d[k] !== undefined;
+  if (!partial || has("name")) {
+    if (!cleanStr(d.name)) throw new Error("Employee name is required.");
+    if (cleanStr(d.name).length > 120) throw new Error("Employee name is too long.");
+  }
+  if (!partial || has("phone")) {
+    const phone = cleanStr(d.phone);
+    if (!phone) throw new Error("Employee phone is required.");
+    const digs = digitsOf(phone);
+    if (digs.length < 10 || digs.length > 15) throw new Error("Enter a valid phone number (10-15 digits).");
+  }
+  if (!partial || has("role")) {
+    if (!(EMPLOYEE_ROLES as readonly string[]).includes(cleanStr(d.role).toLowerCase()))
+      throw new Error(`Role must be one of: ${EMPLOYEE_ROLES.join(", ")}.`);
+  }
+  if (!partial || has("department")) {
+    if (!cleanStr(d.department)) throw new Error("Department is required.");
+  }
+  if (has("email") && cleanStr(d.email) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanStr(d.email)))
+    throw new Error("Enter a valid email address.");
+  if (has("cnic") && cleanStr(d.cnic) && digitsOf(d.cnic).length !== 13)
+    throw new Error("CNIC must be 13 digits.");
+  if (has("emergencyContactPhone") && cleanStr(d.emergencyContactPhone)) {
+    const digs = digitsOf(d.emergencyContactPhone);
+    if (digs.length < 10 || digs.length > 15) throw new Error("Emergency contact phone must be 10-15 digits.");
+  }
+  for (const k of ["salary", "monthlyIncomeTax", "eobiEmployeeShare", "eobiEmployerShare"]) {
+    if (has(k) && d[k] !== null && d[k] !== "") {
+      const n = Number(d[k]);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`${k} cannot be negative.`);
+      if (n > 100_000_000) throw new Error(`${k} looks too large — check the amount.`);
+    }
+  }
+  if (has("status") && cleanStr(d.status)) {
+    const norm = EMPLOYEE_STATUSES.find((x) => x.toLowerCase() === cleanStr(d.status).toLowerCase());
+    if (!norm) throw new Error(`Status must be one of: ${EMPLOYEE_STATUSES.join(", ")}.`);
+    d.status = norm;
+  }
+  if (has("employmentType") && cleanStr(d.employmentType) &&
+      !(EMPLOYMENT_TYPES as readonly string[]).includes(cleanStr(d.employmentType)))
+    throw new Error(`Employment type must be one of: ${EMPLOYMENT_TYPES.join(", ")}.`);
+  if (has("probationStatus") && cleanStr(d.probationStatus) &&
+      !(PROBATION_STATUSES as readonly string[]).includes(cleanStr(d.probationStatus)))
+    throw new Error(`Probation status must be one of: ${PROBATION_STATUSES.join(", ")}.`);
+}
+
+/** Duplicate CNIC (block) / phone (block unless explicitly allowed). */
+async function assertNoEmployeeDuplicates(
+  data: Record<string, any>,
+  excludeId: string | null,
+  allowDuplicatePhone: boolean
+) {
+  const notSelf = excludeId ? { NOT: { id: excludeId } } : {};
+  if (cleanStr(data.cnic)) {
+    const key = digitsOf(data.cnic);
+    const rows = await prisma.employee.findMany({
+      where: { cnic: { not: null }, ...notSelf },
+      select: { id: true, name: true, cnic: true },
+    });
+    const clash = rows.find((r) => digitsOf(r.cnic) === key);
+    if (clash) throw new Error(`CNIC already registered to ${clash.name}. Duplicate CNICs are not allowed.`);
+  }
+  if (cleanStr(data.phone) && !allowDuplicatePhone) {
+    const key = digitsOf(data.phone).slice(-10);
+    const rows = await prisma.employee.findMany({
+      where: { active: true, ...notSelf },
+      select: { id: true, name: true, phone: true },
+    });
+    const clash = rows.find((r) => digitsOf(r.phone).slice(-10) === key && key.length === 10);
+    if (clash)
+      throw new Error(
+        `Phone number already registered to ${clash.name}. If this is genuinely shared, resubmit with allowDuplicatePhone.`
+      );
+  }
+}
+
+/** Inclusive calendar-day count on PKT dates (time-of-day must not inflate). */
+export function leaveDaysCount(start: Date, end: Date): number {
+  const s = pktParts(start); const e = pktParts(end);
+  const sDay = Date.UTC(s.year, s.month, s.day);
+  const eDay = Date.UTC(e.year, e.month, e.day);
+  return Math.max(1, Math.round((eDay - sDay) / 86400000) + 1);
+}
+
 export class HrmService {
   // ==========================================
   // 1. CORE HR: EMPLOYEES & ORG CHART
@@ -13,6 +135,9 @@ export class HrmService {
     tab?: "all" | "technicians" | "office" | "on_leave";
     department?: string;
     search?: string;
+    /** HR managers get the full HR record; accountant/auditor directory
+     *  views are trimmed (no address/emergency/device/live location). */
+    fullPii?: boolean;
   }) {
     const where: any = {};
 
@@ -45,7 +170,7 @@ export class HrmService {
     // (mobilePasswordHash, mobileSessionId) that no list consumer reads and
     // a directory endpoint should never ship. The single-employee record
     // (getEmployee) still returns the full row where enrolment needs it.
-    return await prisma.employee.findMany({
+    const rows = await prisma.employee.findMany({
       where,
       select: {
         id: true,
@@ -106,9 +231,22 @@ export class HrmService {
       },
       orderBy: { name: "asc" },
     });
+    // H2: directory trim by need. Salary/CNIC/bank stay for payroll-adjacent
+    // directory holders, but address/emergency/device/session/location and
+    // face-template fields only go to HR managers.
+    return rows.map((r: any) => {
+      const copy = stripEmployeePayload(r, true);
+      if (!filter?.fullPii) {
+        for (const k of ["address", "emergencyContactName", "emergencyContactPhone",
+          "mobileSessionApp", "mobileSessionStartedAt", "lastMobileSessionAt",
+          "mobilePasswordSetAt", "faceEnrolledAt", "faceEnrollmentCount", "allowFaceReenrollment"])
+          delete (copy as any)[k];
+      }
+      return copy;
+    });
   }
 
-  static async getEmployee(id: string) {
+  static async getEmployee(id: string, opts?: { fullPii?: boolean }) {
     const employee = await prisma.employee.findUnique({
       where: { id },
       include: {
@@ -156,8 +294,9 @@ export class HrmService {
     });
 
     if (!employee) return null;
-    const { mobilePasswordHash, ...safeEmployee } = employee;
-    return safeEmployee;
+    // Face embedding/session/device/location never ship; salary/CNIC/bank/
+    // address/emergency only for HR managers or the employee themself.
+    return stripEmployeePayload(employee as any, Boolean(opts?.fullPii));
   }
 
   static async createEmployee(data: {
@@ -179,17 +318,39 @@ export class HrmService {
     bankAccountTitle?: string;
     bankAccountNumber?: string;
     bankIban?: string;
+    joinDate?: Date | string;
+    monthlyIncomeTax?: number;
+    eobiEmployeeShare?: number;
+    eobiEmployerShare?: number;
+    status?: string;
+    allowDuplicatePhone?: boolean;
   }) {
+    validateEmployeeFields(data as any, false);
+    await assertNoEmployeeDuplicates(data as any, null, Boolean(data.allowDuplicatePhone));
+    if (data.reportingManagerId) {
+      const mgr = await prisma.employee.findUnique({
+        where: { id: data.reportingManagerId },
+        select: { id: true, active: true },
+      });
+      if (!mgr) throw new Error("The selected reporting manager was not found.");
+      if (!mgr.active) throw new Error("The selected reporting manager is inactive.");
+    }
+    const joinDate = data.joinDate ? new Date(data.joinDate) : null;
+    if (joinDate && isNaN(joinDate.getTime())) throw new Error("Join date is invalid.");
     const employee = await prisma.employee.create({
       data: {
-        name: data.name,
-        phone: data.phone,
-        email: data.email,
-        role: data.role,
-        department: data.department,
-        designation: data.designation || data.role,
+        name: cleanStr(data.name),
+        phone: cleanStr(data.phone),
+        email: cleanStr(data.email) || null,
+        role: cleanStr(data.role).toLowerCase(),
+        department: cleanStr(data.department),
+        designation: cleanStr(data.designation) || cleanStr(data.role),
         employmentType: data.employmentType || "Full-time",
-        salary: data.salary || 0,
+        salary: Math.max(0, Number(data.salary) || 0),
+        monthlyIncomeTax: Math.max(0, Number(data.monthlyIncomeTax) || 0),
+        eobiEmployeeShare: Math.max(0, Number(data.eobiEmployeeShare) || 0),
+        eobiEmployerShare: Math.max(0, Number(data.eobiEmployerShare) || 0),
+        ...(joinDate ? { joinDate } : {}),
         reportingManagerId: data.reportingManagerId || null,
         status: "Active",
         probationStatus: data.probationEndDate ? "On Probation" : "Confirmed",
@@ -208,11 +369,23 @@ export class HrmService {
     // Auto-seed default leave balances
     await this.initEmployeeLeaveBalances(employee.id);
 
-    const { mobilePasswordHash, ...safeEmployee } = employee;
-    return safeEmployee;
+    return stripEmployeePayload(employee as any, true);
   }
 
   static async updateEmployee(id: string, data: any) {
+    validateEmployeeFields(data, true);
+    const existing = await prisma.employee.findUnique({
+      where: { id },
+      select: { id: true, phone: true, cnic: true },
+    });
+    if (!existing) throw new Error("Employee not found.");
+    // Duplicate checks only when the identity fields actually change, so
+    // legacy duplicate rows do not block unrelated edits.
+    const dupCheck: Record<string, any> = {};
+    if (data.cnic !== undefined && digitsOf(data.cnic) !== digitsOf(existing.cnic)) dupCheck.cnic = data.cnic;
+    if (data.phone !== undefined && digitsOf(data.phone) !== digitsOf(existing.phone)) dupCheck.phone = data.phone;
+    if (Object.keys(dupCheck).length)
+      await assertNoEmployeeDuplicates(dupCheck, id, Boolean(data.allowDuplicatePhone));
     const {
       name,
       phone,
@@ -240,14 +413,19 @@ export class HrmService {
     } = data;
 
     const updatePayload: any = {};
-    if (name !== undefined) updatePayload.name = name;
-    if (phone !== undefined) updatePayload.phone = phone;
-    if (email !== undefined) updatePayload.email = email;
-    if (role !== undefined) updatePayload.role = role;
-    if (department !== undefined) updatePayload.department = department;
+    if (name !== undefined) updatePayload.name = cleanStr(name);
+    if (phone !== undefined) updatePayload.phone = cleanStr(phone);
+    if (email !== undefined) updatePayload.email = cleanStr(email) || null;
+    if (role !== undefined) updatePayload.role = cleanStr(role).toLowerCase();
+    if (department !== undefined) updatePayload.department = cleanStr(department);
     if (designation !== undefined) updatePayload.designation = designation;
     if (employmentType !== undefined) updatePayload.employmentType = employmentType;
-    if (salary !== undefined) updatePayload.salary = Number(salary) || 0;
+    if (salary !== undefined) updatePayload.salary = Math.max(0, Number(salary) || 0);
+    if (data.joinDate !== undefined) {
+      const jd = data.joinDate ? new Date(data.joinDate) : null;
+      if (jd && isNaN(jd.getTime())) throw new Error("Join date is invalid.");
+      if (jd) updatePayload.joinDate = jd;
+    }
     // Payroll statutory deductions (WHT Sec 149, EOBI / PESSI) used by every payroll run.
     if (monthlyIncomeTax !== undefined) updatePayload.monthlyIncomeTax = Math.max(0, Number(monthlyIncomeTax) || 0);
     if (eobiEmployeeShare !== undefined) updatePayload.eobiEmployeeShare = Math.max(0, Number(eobiEmployeeShare) || 0);
@@ -290,8 +468,7 @@ export class HrmService {
       await syncUserFromEmployee(tx, emp);
       return emp;
     });
-    const { mobilePasswordHash, ...safeEmployee } = updated;
-    return safeEmployee;
+    return stripEmployeePayload(updated as any, true);
   }
 
   static async getOrgHierarchy() {
@@ -401,50 +578,52 @@ export class HrmService {
       throw new Error("Leave end date cannot be before start date.");
     }
 
-    const diffTime = end.getTime() - start.getTime();
-    const daysCount = Math.max(1, Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1);
+    if (!cleanStr(data.reason)) throw new Error("A reason is required.");
+    const daysCount = leaveDaysCount(start, end);
+    await this.initEmployeeLeaveBalances(data.employeeId);
 
-    // Check balance
-    let balanceRecord = await prisma.leaveBalance.findFirst({
-      where: { employeeId: data.employeeId, leaveTypeId: data.leaveTypeId },
-    });
-
-    if (!balanceRecord) {
-      await this.initEmployeeLeaveBalances(data.employeeId);
-      balanceRecord = await prisma.leaveBalance.findFirst({
+    // Balance check + overlap check + create in ONE transaction with the
+    // balance row locked, so parallel submissions cannot overdraw or
+    // double-book the same dates (deep audit 2026-12-16).
+    return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "LeaveBalance" WHERE "employeeId" = ${data.employeeId} AND "leaveTypeId" = ${data.leaveTypeId} FOR UPDATE`;
+      const overlap = await tx.leaveRequest.findFirst({
+        where: {
+          employeeId: data.employeeId,
+          status: { in: ["Pending", "Approved"] },
+          startDate: { lte: end },
+          endDate: { gte: start },
+        },
+        select: { id: true, status: true },
+      });
+      if (overlap)
+        throw new Error(`Leave overlaps an existing ${overlap.status.toLowerCase()} leave request for these dates.`);
+      const balanceRecord = await tx.leaveBalance.findFirst({
         where: { employeeId: data.employeeId, leaveTypeId: data.leaveTypeId },
       });
-    }
-
-    // Deduct pending leave requests to prevent overdrawing through multiple submissions
-    const pendingRequests = await prisma.leaveRequest.findMany({
-      where: {
-        employeeId: data.employeeId,
-        leaveTypeId: data.leaveTypeId,
-        status: "Pending",
-      },
-      select: { daysCount: true },
-    });
-    const pendingDays = pendingRequests.reduce((sum, r) => sum + (r.daysCount || 0), 0);
-    const availableBalance = Math.max(0, (balanceRecord?.balance || 0) - pendingDays);
-
-    if (daysCount > availableBalance) {
-      throw new Error(
-        `Insufficient leave balance. Total entitlement: ${balanceRecord?.balance || 0} days (${pendingDays} days pending approval), Available: ${availableBalance} days, Requested: ${daysCount} days.`
-      );
-    }
-
-    return await prisma.leaveRequest.create({
-      data: {
-        employeeId: data.employeeId,
-        leaveTypeId: data.leaveTypeId,
-        startDate: start,
-        endDate: end,
-        daysCount,
-        reason: data.reason,
-        status: "Pending",
-      },
-      include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
+      const pendingRequests = await tx.leaveRequest.findMany({
+        where: { employeeId: data.employeeId, leaveTypeId: data.leaveTypeId, status: "Pending" },
+        select: { daysCount: true },
+      });
+      const pendingDays = pendingRequests.reduce((sum, r) => sum + (r.daysCount || 0), 0);
+      const availableBalance = Math.max(0, (balanceRecord?.balance || 0) - pendingDays);
+      if (daysCount > availableBalance) {
+        throw new Error(
+          `Insufficient leave balance. Total entitlement: ${balanceRecord?.balance || 0} days (${pendingDays} days pending approval), Available: ${availableBalance} days, Requested: ${daysCount} days.`
+        );
+      }
+      return tx.leaveRequest.create({
+        data: {
+          employeeId: data.employeeId,
+          leaveTypeId: data.leaveTypeId,
+          startDate: start,
+          endDate: end,
+          daysCount,
+          reason: cleanStr(data.reason),
+          status: "Pending",
+        },
+        include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
+      });
     });
   }
 
@@ -468,12 +647,13 @@ export class HrmService {
         where: { employeeId: req.employeeId, leaveTypeId: req.leaveTypeId },
       });
       if (balance) {
+        const newTaken = balance.taken + req.daysCount;
         await tx.leaveBalance.update({
           where: { id: balance.id },
-          data: {
-            taken: { increment: req.daysCount },
-            balance: Math.max(0, balance.balance - req.daysCount),
-          },
+          // Keep balance = accrued - taken exact (may go negative for
+          // HR-recorded over-entitlement leave instead of silently
+          // clamping and breaking the invariant).
+          data: { taken: newTaken, balance: balance.accrued - newTaken },
         });
       }
 
@@ -529,10 +709,20 @@ export class HrmService {
     });
     if (!leaveType) throw new Error("Leave type not found.");
 
-    const diffTime = end.getTime() - start.getTime();
-    const daysCount = Math.max(1, Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1);
+    const daysCount = leaveDaysCount(start, end);
 
     return prisma.$transaction(async (tx) => {
+      const overlap = await tx.leaveRequest.findFirst({
+        where: {
+          employeeId: data.employeeId,
+          status: { in: ["Pending", "Approved"] },
+          startDate: { lte: end },
+          endDate: { gte: start },
+        },
+        select: { id: true, status: true },
+      });
+      if (overlap)
+        throw new Error(`Leave overlaps an existing ${overlap.status.toLowerCase()} leave request for these dates.`);
       const created = await tx.leaveRequest.create({
         data: {
           employeeId: data.employeeId,
@@ -559,12 +749,10 @@ export class HrmService {
           });
         }
         if (balance) {
+          const newTaken = balance.taken + daysCount;
           await tx.leaveBalance.update({
             where: { id: balance.id },
-            data: {
-              taken: { increment: daysCount },
-              balance: Math.max(0, balance.balance - daysCount),
-            },
+            data: { taken: newTaken, balance: balance.accrued - newTaken },
           });
         }
         const now = new Date();
@@ -595,6 +783,24 @@ export class HrmService {
       where: { id: requestId },
       include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
     });
+  }
+
+  /** Employees whose approved leave has ended go back to Active. Called
+   *  from the leave list + directory reads (no cron in this stack). */
+  static async revertExpiredOnLeave() {
+    const now = new Date();
+    const stale = await prisma.employee.findMany({
+      where: { status: "On Leave", active: true },
+      select: { id: true },
+    });
+    for (const emp of stale) {
+      const current = await prisma.leaveRequest.findFirst({
+        where: { employeeId: emp.id, status: "Approved", startDate: { lte: now }, endDate: { gte: now } },
+        select: { id: true },
+      });
+      if (!current)
+        await prisma.employee.update({ where: { id: emp.id }, data: { status: "Active" } });
+    }
   }
 
   static async getCompanyHolidays() {
@@ -654,17 +860,26 @@ export class HrmService {
     purchaseDate?: string;
     registrationNo?: string;
   }) {
+    const tag = cleanStr(data.tag);
+    const name = cleanStr(data.name);
+    const category = cleanStr(data.category);
+    if (!tag || !name || !category) throw new Error("Asset tag, name and category are required.");
+    const registrationNo = cleanStr(data.registrationNo)
+      ? cleanStr(data.registrationNo).toUpperCase().replace(/\s+/g, " ")
+      : null;
+    const tagClash = await prisma.asset.findFirst({ where: { tag }, select: { id: true } });
+    if (tagClash) throw new Error(`An asset with tag ${tag} already exists.`);
+    if (registrationNo) {
+      const plateClash = await prisma.asset.findFirst({
+        where: { registrationNo },
+        select: { id: true, tag: true },
+      });
+      if (plateClash) throw new Error(`Registration ${registrationNo} is already on asset ${plateClash.tag}.`);
+    }
+    const purchaseDate = data.purchaseDate ? new Date(data.purchaseDate) : new Date();
+    if (isNaN(purchaseDate.getTime())) throw new Error("Purchase date is invalid.");
     return await prisma.asset.create({
-      data: {
-        tag: data.tag,
-        name: data.name,
-        category: data.category,
-        status: "In Storage",
-        registrationNo: data.registrationNo?.trim()
-          ? data.registrationNo.trim().toUpperCase()
-          : null,
-        purchaseDate: data.purchaseDate ? new Date(data.purchaseDate) : new Date(),
-      },
+      data: { tag, name, category, status: "In Storage", registrationNo, purchaseDate },
     });
   }
 
@@ -674,39 +889,42 @@ export class HrmService {
     conditionNotes?: string;
     assignedBy: string;
   }) {
-    const asset = await prisma.asset.findUnique({ where: { id: data.assetId } });
-    if (!asset) throw new Error("Asset not found");
-
-    // Close any previous open assignment
-    await prisma.assetAssignment.updateMany({
-      where: { assetId: data.assetId, returnedAt: null },
-      data: { returnedAt: new Date() },
-    });
-
-    // Create new immutable assignment
-    await prisma.assetAssignment.create({
-      data: {
-        assetId: data.assetId,
-        employeeId: data.employeeId,
-        conditionNotes: data.conditionNotes || "Issued in working condition",
-        assignedBy: data.assignedBy,
-      },
-    });
-
-    // Update asset status
-    return await prisma.asset.update({
-      where: { id: data.assetId },
-      data: {
-        status: "Assigned",
-        currentEmployeeId: data.employeeId,
-      },
-      include: {
-        assignments: {
-          include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
-          take: 1,
-          orderBy: { assignedAt: "desc" },
+    // Atomic assign (deep audit 2026-12-16): validate employee + asset
+    // state, close old, create new and flip status in one transaction.
+    return prisma.$transaction(async (tx) => {
+      const asset = await tx.asset.findUnique({ where: { id: data.assetId } });
+      if (!asset) throw new Error("Asset not found");
+      if (asset.status === "Under Repair")
+        throw new Error("This asset is Under Repair and cannot be assigned.");
+      const employee = await tx.employee.findUnique({
+        where: { id: data.employeeId },
+        select: { id: true, active: true },
+      });
+      if (!employee) throw new Error("Employee not found");
+      if (!employee.active) throw new Error("Cannot assign an asset to an inactive employee.");
+      await tx.assetAssignment.updateMany({
+        where: { assetId: data.assetId, returnedAt: null },
+        data: { returnedAt: new Date() },
+      });
+      await tx.assetAssignment.create({
+        data: {
+          assetId: data.assetId,
+          employeeId: data.employeeId,
+          conditionNotes: data.conditionNotes || "Issued in working condition",
+          assignedBy: data.assignedBy,
         },
-      },
+      });
+      return tx.asset.update({
+        where: { id: data.assetId },
+        data: { status: "Assigned", currentEmployeeId: data.employeeId },
+        include: {
+          assignments: {
+            include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
+            take: 1,
+            orderBy: { assignedAt: "desc" },
+          },
+        },
+      });
     });
   }
 
@@ -714,20 +932,23 @@ export class HrmService {
     assetId: string;
     conditionNotes?: string;
   }) {
-    await prisma.assetAssignment.updateMany({
-      where: { assetId: data.assetId, returnedAt: null },
-      data: {
-        returnedAt: new Date(),
-        conditionNotes: data.conditionNotes ? `[Return condition: ${data.conditionNotes}]` : "Returned in good condition",
-      },
-    });
-
-    return await prisma.asset.update({
-      where: { id: data.assetId },
-      data: {
-        status: "In Storage",
-        currentEmployeeId: null,
-      },
+    return prisma.$transaction(async (tx) => {
+      const open = await tx.assetAssignment.findFirst({
+        where: { assetId: data.assetId, returnedAt: null },
+      });
+      if (!open) throw new Error("This asset is not currently assigned.");
+      await tx.assetAssignment.update({
+        where: { id: open.id },
+        data: {
+          returnedAt: new Date(),
+          // Append the return note; never overwrite the issue condition.
+          conditionNotes: `${open.conditionNotes || ""} [Return condition: ${data.conditionNotes || "Returned in good condition"}]`.trim(),
+        },
+      });
+      return tx.asset.update({
+        where: { id: data.assetId },
+        data: { status: "In Storage", currentEmployeeId: null },
+      });
     });
   }
 

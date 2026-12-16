@@ -591,7 +591,7 @@ export class AttendanceService {
         result: action === "approve" ? "pass" : "dismissed",
       },
       include: {
-        employee: true,
+        employee: { select: { id: true, name: true, role: true, department: true, designation: true } },
         geofenceZone: true,
       },
     });

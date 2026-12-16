@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireJobsPermission, requireOfficePermission } from "@/lib/auth/erpActor";
-import { canSeeCustomerContact, stripCustomerContact } from "@/lib/auth/exposure";
+import { canSeeCustomerContactBulk, stripCustomerContact } from "@/lib/auth/exposure";
 import { AuditService } from "@/lib/services/AuditService";
 
 /**
@@ -76,7 +76,7 @@ export async function GET(req: NextRequest) {
     const hasMore = page.length > limit;
     const customers = hasMore ? page.slice(0, limit) : page;
 
-    const visibleCustomers = canSeeCustomerContact(gate.actor)
+    const visibleCustomers = canSeeCustomerContactBulk(gate.actor)
       ? customers
       : customers.map((c) => stripCustomerContact(c));
     return NextResponse.json(visibleCustomers, {

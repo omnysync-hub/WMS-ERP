@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { HrmService } from "@/lib/services/HrmService";
 import { requirePermission, resolveJobsActor, actorHasPermission } from "@/lib/auth/erpActor";
+import { AuditService } from "@/lib/services/AuditService";
 
 export async function GET(
   req: NextRequest,
@@ -25,7 +26,11 @@ export async function GET(
         return NextResponse.json({ error: "You can only view your own employee profile." }, { status: 403 });
       }
     }
-    const employee = await HrmService.getEmployee(params.id);
+    const isSelf = callerId === params.id ||
+      (await prisma.employee.findUnique({ where: { id: params.id }, select: { erpUserId: true } }))?.erpUserId === resolved.actor?.id;
+    const employee = await HrmService.getEmployee(params.id, {
+      fullPii: isSelf || actorHasPermission(resolved.actor, "hrm.manage_employees"),
+    });
     if (!employee) {
       return NextResponse.json({ error: "Employee not found" }, { status: 404 });
     }
@@ -45,6 +50,13 @@ export async function PATCH(
     const params = await context.params;
     const body = await req.json();
     const updated = await HrmService.updateEmployee(params.id, body);
+    await AuditService.logActivity({
+      actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+      category: "DATA_MUTATION", action: "EMPLOYEE_UPDATED",
+      target: `Employee: ${updated.name} (${updated.id})`,
+      // Field names only — never CNIC/bank/salary values in the audit log.
+      metadata: { changedFields: Object.keys(body || {}), salaryChanged: body?.salary !== undefined },
+    });
     return NextResponse.json({ employee: updated });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 400 });

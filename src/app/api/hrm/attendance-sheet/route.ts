@@ -27,7 +27,9 @@ function filterPunchesBySource(
 ): UnifiedPunch[] {
   if (view === "combined") return punches;
   const want: UnifiedPunchSource = view === "geofence" ? "app" : "machine";
-  return punches.filter((p) => p.sources.includes(want));
+  // Manual (HR-entered) punches are real presence: keep them in both
+  // filtered views instead of silently dropping them.
+  return punches.filter((p) => p.sources.includes(want) || p.sources.includes("manual"));
 }
 import { pktDateString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
@@ -100,6 +102,9 @@ export async function GET(req: NextRequest) {
     //     and slip agree. Join date after month end with no punches
     //     in the month = not employed that month: all blank/zero.
     const monthParam = searchParams.get("month");
+    if (monthParam && !/^\d{4}-(0[1-9]|1[0-2])$/.test(monthParam)) {
+      return NextResponse.json({ error: "month must be YYYY-MM with month 01-12." }, { status: 400 });
+    }
     if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
       const [my, mm] = monthParam.split("-").map(Number);
       const daysInMonth = new Date(Date.UTC(my, mm, 0)).getUTCDate();

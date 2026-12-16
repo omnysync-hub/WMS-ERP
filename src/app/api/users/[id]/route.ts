@@ -83,7 +83,20 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ i
   let nextOverrides: Record<string, boolean> = sanitizePermissionMap(current.permissionOverrides);
   if (body.permissionOverrides !== undefined) {
     if (isSelf && !ctx.isAdmin) return NextResponse.json({ error: "You cannot change your own permission overrides." }, { status: 409 });
-    nextOverrides = sanitizePermissionMap(body.permissionOverrides);
+    // M3 (deep audit 2026-12-16): merge instead of replace, so a partial
+    // save cannot silently wipe other grants. A caller that truly wants
+    // a full replace sends permissionOverridesMode: "replace". Optional
+    // expectedUpdatedAt guards against two admins editing concurrently.
+    if (body.expectedUpdatedAt && new Date(body.expectedUpdatedAt).getTime() !== current.updatedAt.getTime()) {
+      return NextResponse.json(
+        { error: "This user was changed by someone else. Refresh and retry.", code: "VERSION_CONFLICT" },
+        { status: 409 }
+      );
+    }
+    const incoming = sanitizePermissionMap(body.permissionOverrides);
+    nextOverrides = body.permissionOverridesMode === "replace"
+      ? incoming
+      : { ...nextOverrides, ...incoming };
     data.permissionOverrides = Object.keys(nextOverrides).length ? nextOverrides : Prisma.DbNull;
   }
 

@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import {
-  canSeeCustomerContact,
+  canSeeCustomerContactBulk,
   canSeeJobFinancials,
   canSeeTechnicianPhone,
   stripCustomerContact,
@@ -214,7 +214,7 @@ export async function GET(req: NextRequest) {
       };
       const litePage = hasMore ? page.slice(0, limit) : page;
       const liteIsTechnician = gate.actor.role === "technician";
-      const liteSeeContact = liteIsTechnician || canSeeCustomerContact(gate.actor);
+      const liteSeeContact = liteIsTechnician || canSeeCustomerContactBulk(gate.actor);
       const liteSeePhone = liteIsTechnician || canSeeTechnicianPhone(gate.actor);
       const liteSeeMoney = liteIsTechnician || canSeeJobFinancials(gate.actor);
       const liteJobs =
@@ -513,7 +513,7 @@ export async function GET(req: NextRequest) {
     // technician's list is already scoped to their own jobs above, where
     // contact + collection amounts are their working data.
     const isTechnician = gate.actor.role === "technician";
-    const seeContact = isTechnician || canSeeCustomerContact(gate.actor);
+    const seeContact = isTechnician || canSeeCustomerContactBulk(gate.actor);
     const seePhone = isTechnician || canSeeTechnicianPhone(gate.actor);
     const seeMoney = isTechnician || canSeeJobFinancials(gate.actor);
     const visibleJobs = (!seeContact || !seePhone || !seeMoney)

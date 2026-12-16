@@ -60,7 +60,11 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    const employee = await HrmService.getEmployee(targetEmployeeId);
+    const isSelfProfile = targetEmployeeId === actor.id ||
+      (await prisma.employee.findUnique({ where: { id: targetEmployeeId }, select: { erpUserId: true } }))?.erpUserId === actor.id;
+    const employee = await HrmService.getEmployee(targetEmployeeId, {
+      fullPii: isSelfProfile || actorHasPermission(actor, "hrm.manage_employees"),
+    });
     if (!employee) {
       return NextResponse.json({ error: "Employee profile not found" }, { status: 404 });
     }

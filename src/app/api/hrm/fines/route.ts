@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { pktDayFromString, pktStartOfDay } from "@/lib/pktTime";
+import { AuditService } from "@/lib/services/AuditService";
 
 /**
  * Staff fines (client ask 2026-12-10: "How to add fines").
@@ -97,6 +98,11 @@ export async function POST(req: NextRequest) {
       },
     });
 
+    await AuditService.logActivity({
+      actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+      category: "DATA_MUTATION", action: "EMPLOYEE_FINE_CREATED",
+      target: `Employee: ${employeeId}`, metadata: { fineId: fine.id, amount },
+    });
     return NextResponse.json(fine, { status: 201 });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });

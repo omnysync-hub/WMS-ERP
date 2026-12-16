@@ -49,8 +49,11 @@ export async function GET(req: NextRequest) {
         stockQuantity: ledgerBalances.get(p.id) ?? 0,
       }));
 
-      // 2. Fetch customer directory for counter selector
-      const customers = await prisma.customer.findMany({
+      // 2. Customer directory for the counter selector — only roles that
+      // actually sell/quote/recover at the counter get phone/address;
+      // delivery/reports/warranty-only holders get name-only rows (H4).
+      const canSeeCounterCustomers = ["pos.sale", "pos.quotation", "pos.recoveries", "pos.refund", "pos.approve"].some((x) => actorHasPermission(gate.actor, x));
+      const customersRaw = await prisma.customer.findMany({
         orderBy: { name: "asc" },
         select: {
           id: true,
@@ -59,6 +62,9 @@ export async function GET(req: NextRequest) {
           addressText: true,
         },
       });
+      const customers = canSeeCounterCustomers
+        ? customersRaw
+        : customersRaw.map((c) => ({ ...c, phone: "", addressText: "" }));
 
       // 3. Fetch active register session
       const activeSession = await (prisma as any).posRegisterSession.findFirst({
@@ -160,7 +166,10 @@ async function postPos(req: NextRequest) {
     const body = await req.json();
     const { action } = body;
     // Refunds need their own permission (admin/manager by default); other actions need POS access.
-    const gate = requirePermission(req, action === "refund" ? "pos.refund" : "accounts.pos");
+    // H4 (deep audit 2026-12-16): checkout is a sale — gate on pos.sale,
+    // not the broader accounts.pos (feedback/storekeeper/warehouse_head
+    // hold accounts.pos for delivery/reports/warranty only).
+    const gate = requirePermission(req, action === "refund" ? "pos.refund" : action === "checkout" ? "pos.sale" : "accounts.pos");
     if (gate.error) return gate.error;
 
     if (action === "checkout") {

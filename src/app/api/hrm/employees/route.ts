@@ -1,7 +1,8 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { HrmService } from "@/lib/services/HrmService";
-import { requirePermission } from "@/lib/auth/erpActor";
+import { actorHasPermission, requirePermission } from "@/lib/auth/erpActor";
+import { AuditService } from "@/lib/services/AuditService";
 
 export async function GET(req: NextRequest) {
   try {
@@ -18,7 +19,11 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ hierarchy: tree });
     }
 
-    const employees = await HrmService.listEmployees({ tab, department, search });
+    await HrmService.revertExpiredOnLeave().catch(() => null);
+    const employees = await HrmService.listEmployees({
+      tab, department, search,
+      fullPii: actorHasPermission(gate.actor, "hrm.manage_employees"),
+    });
     return NextResponse.json({ employees });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
@@ -31,6 +36,12 @@ export async function POST(req: NextRequest) {
     if (gate.error) return gate.error;
     const body = await req.json();
     const employee = await HrmService.createEmployee(body);
+    await AuditService.logActivity({
+      actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+      category: "DATA_MUTATION", action: "EMPLOYEE_CREATED",
+      target: `Employee: ${employee.name} (${employee.id})`,
+      metadata: { role: employee.role, department: employee.department, salarySet: Number(employee.salary) > 0 },
+    });
     return NextResponse.json({ employee }, { status: 201 });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 400 });

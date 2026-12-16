@@ -87,9 +87,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (empCode.length > 32 || !/^[A-Za-z0-9._-]+$/.test(empCode)) {
+      return NextResponse.json({ error: "empCode format is invalid." }, { status: 400 });
+    }
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, name: true },
+      select: { id: true, name: true, active: true },
     });
     if (!employee) {
       return NextResponse.json(
@@ -97,27 +100,43 @@ export async function POST(req: NextRequest) {
         { status: 404 }
       );
     }
+    if (!employee.active) {
+      return NextResponse.json(
+        { error: "Cannot map a device code to an inactive employee." },
+        { status: 400 }
+      );
+    }
 
-    // empCode is the unique side. An employee may already hold other
-    // codes — that is a second enrolment, not a conflict, so a new
-    // code for an already-mapped employee simply creates another row.
-    const byCode = await prisma.zkbioEmployeeMap.findUnique({
-      where: { empCode },
-    });
-
-    const mapping = byCode
-      ? await prisma.zkbioEmployeeMap.update({
-          where: { id: byCode.id },
-          data: { employeeId, zkbioName },
-        })
-      : await prisma.zkbioEmployeeMap.create({
-          data: { empCode, employeeId, zkbioName },
-        });
-
-    // Backfill punches that arrived before this mapping existed.
-    const backfill = await prisma.devicePunch.updateMany({
-      where: { empCode, employeeId: null },
-      data: { employeeId },
+    // One transaction: mapping + punch relink together or not at all.
+    // Relink covers ALL punches under the code — when a code is
+    // reassigned from employee A to B, punches already linked to A move
+    // to B (deep audit 2026-12-16: 99 punches stranded on empCode 36).
+    const { mapping, backfill, previousEmployeeId } = await prisma.$transaction(async (tx) => {
+      const byCode = await tx.zkbioEmployeeMap.findUnique({ where: { empCode } });
+      const previousEmployeeId = byCode?.employeeId ?? null;
+      const mapping = byCode
+        ? await tx.zkbioEmployeeMap.update({
+            where: { id: byCode.id },
+            data: { employeeId, zkbioName },
+          })
+        : await tx.zkbioEmployeeMap.create({
+            data: { empCode, employeeId, zkbioName },
+          });
+      const backfill = await tx.devicePunch.updateMany({
+        where: { empCode, NOT: { employeeId } },
+        data: { employeeId },
+      });
+      // updateMany NOT excludes nulls in SQL semantics via Prisma? Cover
+      // unlinked rows explicitly as well.
+      const unlinked = await tx.devicePunch.updateMany({
+        where: { empCode, employeeId: null },
+        data: { employeeId },
+      });
+      return {
+        mapping,
+        backfill: { count: backfill.count + unlinked.count },
+        previousEmployeeId,
+      };
     });
 
     await AuditService.logActivity({
@@ -133,6 +152,7 @@ export async function POST(req: NextRequest) {
         callerId: caller.id,
         callerRole: caller.role,
         backfilledPunches: backfill.count,
+        previousEmployeeId,
       },
     });
 
@@ -145,6 +165,50 @@ export async function POST(req: NextRequest) {
   } catch (err: any) {
     return NextResponse.json(
       { error: err.message || "Failed to save mapping." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const auth = await requireAdminHr(req);
+    if (auth.error) return auth.error;
+    const caller = auth.caller!;
+    const empCode = String(new URL(req.url).searchParams.get("empCode") || "").trim();
+    if (!empCode) {
+      return NextResponse.json({ error: "empCode query parameter is required." }, { status: 400 });
+    }
+    const existing = await prisma.zkbioEmployeeMap.findUnique({ where: { empCode } });
+    if (!existing) {
+      return NextResponse.json({ error: "Mapping not found." }, { status: 404 });
+    }
+    // Unmap: remove the mapping and unlink its punches (they return to
+    // the unmapped review list) in one transaction.
+    const unlinked = await prisma.$transaction(async (tx) => {
+      await tx.zkbioEmployeeMap.delete({ where: { id: existing.id } });
+      return tx.devicePunch.updateMany({
+        where: { empCode },
+        data: { employeeId: null },
+      });
+    });
+    await AuditService.logActivity({
+      actorName: caller.name || "HR Administrator",
+      actorRole: caller.role,
+      actorId: caller.id,
+      category: "DATA_MUTATION",
+      action: "ZKBIO_EMPLOYEE_UNMAPPED",
+      target: `DeviceCode: ${empCode}`,
+      metadata: { empCode, previousEmployeeId: existing.employeeId, unlinkedPunches: unlinked.count },
+    });
+    return NextResponse.json({
+      success: true,
+      message: `ZKBio code ${empCode} unmapped. ${unlinked.count} punch(es) returned to unmapped.`,
+      unlinked: unlinked.count,
+    });
+  } catch (err: any) {
+    return NextResponse.json(
+      { error: err.message || "Failed to remove mapping." },
       { status: 500 }
     );
   }

@@ -145,6 +145,9 @@ export interface AppPunchInput {
   geofenceZone?: { name: string; address?: string | null } | null;
   /** AttendanceLog.source: "app" | "manual" (HR-entered). */
   source?: string | null;
+  /** AttendanceLog.result: "pass" | "flagged" | "superseded" | ... */
+  result?: string | null;
+  flagResolvedAt?: Date | string | null;
 }
 
 /** Minimal structural shape of a DevicePunch row this service needs. */
@@ -219,7 +222,12 @@ export class UnifiedAttendanceService {
       });
     }
 
-    const app: UnifiedPunch[] = appLogs.map((l) => ({
+    // Superseded (corrected-away) punches never count; flagged punches
+    // count only after HR resolves the flag (deep audit 2026-12-16).
+    const countableLogs = appLogs.filter(
+      (l) => l.result !== "superseded" && !(l.result === "flagged" && !l.flagResolvedAt)
+    );
+    const app: UnifiedPunch[] = countableLogs.map((l) => ({
       id: l.id,
       employeeId: l.employeeId,
       timestamp: l.timestamp,
@@ -311,7 +319,14 @@ export class UnifiedAttendanceService {
         : {};
     const [appLogs, devicePunches] = await Promise.all([
       prisma.attendanceLog.findMany({
-        where: { ...empFilter, timestamp: { gte: start, lte: end } },
+        where: {
+          ...empFilter,
+          timestamp: { gte: start, lte: end },
+          NOT: [
+            { result: "superseded" },
+            { result: "flagged", flagResolvedAt: null },
+          ],
+        },
         include: { geofenceZone: { select: { name: true, address: true } } },
         orderBy: { timestamp: "asc" },
       }),
@@ -506,6 +521,9 @@ export class UnifiedAttendanceService {
     appLogs: T[],
     devicePunches: DevicePunchInput[]
   ): any[] {
+    appLogs = appLogs.filter(
+      (l) => l.result !== "superseded" && !(l.result === "flagged" && !l.flagResolvedAt)
+    );
     if (devicePunches.length === 0) {
       return appLogs.map((l) => ({
         ...l,

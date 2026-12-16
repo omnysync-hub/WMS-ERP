@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { resolveJobsActor } from "@/lib/auth/erpActor";
+import { actorHasPermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import { accountingPolicyReadiness } from "@/lib/accountingConfig";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 
@@ -69,13 +69,33 @@ export async function GET(req: NextRequest) {
   const balanceByAccount = new Map(
     balanceRows.map((r) => [r.accountId, Math.round(((r._sum.debit || 0) - (r._sum.credit || 0)) * 100) / 100])
   );
+  // M1 (deep audit 2026-12-16): account names/codes feed pickers in many
+  // roles, but live cash/bank BALANCES are finance data. Roles without a
+  // finance permission get balance: null instead of the GL figure.
+  const canSeeBalances = [
+    "accounts.general_ledger",
+    "accounts.financial_reports",
+    "accounts.cashier_register",
+    "settings.accounting",
+    "hrm.payroll",
+    "hrm.payroll_disburse",
+    "hrm.advances",
+  ].some((k) => actorHasPermission(resolved.actor, k));
   const cashBankAccounts = cashBankLeaves.map((a) => ({
     id: a.id,
     code: a.code,
     name: a.name,
-    balance: balanceByAccount.get(a.id) ?? 0,
+    balance: canSeeBalances ? balanceByAccount.get(a.id) ?? 0 : null,
     isDefault: Boolean((a as any).financialAccount?.isDefault),
   }));
+  const visibleFinancialAccounts = canSeeBalances
+    ? financialAccounts
+    : financialAccounts.map((fa: any) => ({
+        ...fa,
+        ledgerAccount: fa.ledgerAccount
+          ? { id: fa.ledgerAccount.id, code: fa.ledgerAccount.code, name: fa.ledgerAccount.name }
+          : fa.ledgerAccount,
+      }));
 
   return NextResponse.json({
     invoice: {
@@ -87,7 +107,7 @@ export async function GET(req: NextRequest) {
     paymentMethods: readiness.paymentMethods,
     agingBuckets: readiness.agingBuckets,
     expenseCategories: readiness.expenseCategories.map((item) => ({ ...item, account: expenseAccountMap.get(item.accountId) || null })),
-    financialAccounts,
+    financialAccounts: visibleFinancialAccounts,
     cashBankAccounts,
     complete: readiness.complete && settings.financialAccountsCompleted,
   });

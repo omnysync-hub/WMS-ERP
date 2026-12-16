@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { corsHeadersFor } from "@/lib/cors";
 import { prisma } from "@/lib/prisma";
 import { actorHasPermission, resolveJobsActor } from "@/lib/auth/erpActor";
+import { canSeeCustomerContactBulk, canSeeTechnicianPhone } from "@/lib/auth/exposure";
 import { workshopParticipantGate } from "@/lib/auth/workshopGate";
 import { InventoryService } from "@/lib/services/InventoryService";
 
@@ -70,18 +71,21 @@ export async function GET(req: NextRequest) {
       stockQuantity: ledgerBalances.get(p.id) ?? 0,
     }));
 
+    // H5: workshop pickers need names, not every staff/customer phone.
+    const seeStaffPhone = canSeeTechnicianPhone(resolved.actor);
+    const seeCustomerContact = canSeeCustomerContactBulk(resolved.actor);
     return NextResponse.json({
       success: true,
       data: {
-        staff,
+        staff: seeStaffPhone ? staff : staff.map((s) => ({ ...s, phone: "" })),
         products: canViewCosts
           ? productsWithLedgerStock
           : productsWithLedgerStock.map(({ costPrice: _costPrice, ...rest }) => rest),
         customers: customers.map((c) => ({
           id: c.id,
           name: c.name,
-          phone: c.phone,
-          address: c.addressText,
+          phone: seeCustomerContact ? c.phone : "",
+          address: seeCustomerContact ? c.addressText : "",
         })),
       },
     });

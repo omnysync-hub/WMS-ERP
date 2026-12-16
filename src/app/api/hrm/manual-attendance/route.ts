@@ -2,6 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
+import { AuditService } from "@/lib/services/AuditService";
 import {
   pktDateString,
   pktDayFromString,
@@ -100,12 +101,18 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    if (checkIn.getTime() > Date.now() + 5 * 60_000) {
+      return NextResponse.json({ error: "Manual attendance cannot be in the future." }, { status: 400 });
+    }
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true, name: true },
+      select: { id: true, name: true, active: true },
     });
     if (!employee) {
       return NextResponse.json({ error: "Employee not found." }, { status: 404 });
+    }
+    if (!employee.active) {
+      return NextResponse.json({ error: "Cannot add manual attendance for an inactive employee." }, { status: 400 });
     }
 
     // Duplicate guard: a second manual entry for the same employee + day
@@ -121,6 +128,24 @@ export async function POST(req: NextRequest) {
       select: { id: true, timestamp: true, notes: true },
       orderBy: { timestamp: "asc" },
     });
+    // Also warn when app/machine already recorded presence that day.
+    const [existingApp, existingMachine] = await Promise.all([
+      prisma.attendanceLog.count({
+        where: { employeeId, source: { not: "manual" }, result: { not: "superseded" }, timestamp: { gte: dayStart, lte: dayEnd } },
+      }),
+      prisma.devicePunch.count({
+        where: { employeeId, punchTime: { gte: dayStart, lte: dayEnd } },
+      }),
+    ]);
+    if ((existingApp > 0 || existingMachine > 0) && !force) {
+      return NextResponse.json(
+        {
+          error: `${employee.name} already has ${existingApp} app and ${existingMachine} machine punch(es) on ${pktDateString(dayStart)}. Add manual attendance only if this is a deliberate correction.`,
+          code: "ATTENDANCE_ALREADY_RECORDED",
+        },
+        { status: 409 }
+      );
+    }
     if (existingManual.length > 0 && !force) {
       return NextResponse.json(
         {
@@ -157,6 +182,12 @@ export async function POST(req: NextRequest) {
       return { inLog, outLog };
     });
 
+    await AuditService.logActivity({
+      actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+      category: "DATA_MUTATION", action: "MANUAL_ATTENDANCE_CREATED",
+      target: `Employee: ${employee.name} (${employee.id})`,
+      metadata: { date: pktDateString(dayStart), reason, forced: force },
+    });
     return NextResponse.json(
       { success: true, entries: [created.inLog, created.outLog].filter(Boolean) },
       { status: 201 }
@@ -185,6 +216,12 @@ export async function DELETE(req: NextRequest) {
       );
     }
     await prisma.attendanceLog.delete({ where: { id } });
+    await AuditService.logActivity({
+      actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+      category: "DATA_MUTATION", action: "MANUAL_ATTENDANCE_DELETED",
+      target: `AttendanceLog: ${id}`,
+      metadata: { employeeId: log.employeeId, timestamp: log.timestamp?.toISOString?.() || null, notes: log.notes || null },
+    });
     return NextResponse.json({ success: true, deletedId: id });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });

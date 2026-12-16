@@ -2,7 +2,9 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
-import { PAYROLL_EMPLOYEE_SELECT, PayrollService } from "@/lib/services/PayrollService";
+import { PAYROLL_DISBURSE_EMPLOYEE_SELECT, PAYROLL_EMPLOYEE_SELECT, PayrollService } from "@/lib/services/PayrollService";
+import { actorHasPermission } from "@/lib/auth/erpActor";
+import { AuditService } from "@/lib/services/AuditService";
 import { requirePermission } from "@/lib/auth/erpActor";
 
 /**
@@ -21,25 +23,48 @@ export async function GET(req: NextRequest) {
     // Read access: payroll staff (hrm.payroll) or salary-disbursement staff
     // (hrm.payroll_disburse, e.g. cashier) who must see approved runs to pay them.
     const gate = requirePermission(req, "hrm.payroll");
-    if (gate.error && requirePermission(req, "hrm.payroll_disburse").error) {
+    const disburseGate = requirePermission(req, "hrm.payroll_disburse");
+    if (gate.error && disburseGate.error) {
       return gate.error;
     }
+    // H1 (deep audit 2026-12-16): disburse-only holders (cashier) see
+    // approved runs with employee name + net amounts only — no CNIC,
+    // bank, salary, tax/EOBI, and no draft runs or employee directory.
+    const payrollStaff = !gate.error;
+    const actor = payrollStaff ? gate.actor : disburseGate.actor;
+    const employeeSelect = payrollStaff ? PAYROLL_EMPLOYEE_SELECT : PAYROLL_DISBURSE_EMPLOYEE_SELECT;
     const [runs, employees] = await Promise.all([
       prisma.payrollRun.findMany({
+        where: payrollStaff ? undefined : { status: { in: ["Approved", "Paid", "Disbursing"] } },
         include: {
           payslips: {
-            include: { employee: { select: PAYROLL_EMPLOYEE_SELECT } },
+            include: { employee: { select: employeeSelect } },
             orderBy: { createdAt: "asc" },
           },
         },
         orderBy: { createdAt: "desc" },
       }),
-      prisma.employee.findMany({
-        where: { active: true },
-        select: PAYROLL_EMPLOYEE_SELECT,
-        orderBy: { name: "asc" },
-      }),
+      payrollStaff
+        ? prisma.employee.findMany({
+            where: { active: true },
+            select: PAYROLL_EMPLOYEE_SELECT,
+            orderBy: { name: "asc" },
+          })
+        : Promise.resolve([]),
     ]);
+    if (!payrollStaff) {
+      // Strip deduction/gross detail from slips; net is what cashier pays.
+      for (const run of runs as any[]) {
+        for (const slip of run.payslips) {
+          for (const k of ["grossSalary", "advanceDeduction", "fineDeduction", "absentDeduction",
+            "leaveDeduction", "taxDeduction", "eobiDeduction", "employerEobi", "expenseAdjustment"])
+            delete slip[k];
+        }
+        delete run.options;
+      }
+      return NextResponse.json({ runs, employees });
+    }
+    void actor;
 
     // For Draft runs, attach each slip's outstanding advance / active fine
     // totals so the edit screen can warn when an edited deduction exceeds
@@ -111,9 +136,17 @@ export async function POST(req: NextRequest) {
     const options =
       body.options && typeof body.options === "object" ? body.options : null;
 
+    const auditPayroll = async (act: string, target: string, metadata: any = {}) => {
+      await AuditService.logActivity({
+        actorName: gate.actor.name, actorRole: gate.actor.role, actorId: gate.actor.id,
+        category: "DATA_MUTATION", action: act, target, metadata,
+      });
+    };
     switch (action) {
       case "preview": {
         const preview = await PayrollService.previewDraft(periodInput, options);
+        if (options && Object.keys(options).length)
+          await auditPayroll("PAYROLL_PREVIEW_OVERRIDE", "Payroll: preview", { options });
         return NextResponse.json(preview);
       }
 
@@ -123,6 +156,10 @@ export async function POST(req: NextRequest) {
           Boolean(overwrite),
           options
         );
+        await auditPayroll("PAYROLL_DRAFT_CREATED", `PayrollRun: ${run.id}`, {
+          period: (run as any).period, overwrite: Boolean(overwrite),
+          overrideOptions: options && Object.keys(options).length ? options : null,
+        });
         return NextResponse.json(run, { status: 201 });
       }
 
@@ -138,21 +175,31 @@ export async function POST(req: NextRequest) {
           expenseAdjustment: body.expenseAdjustment,
           note: body.note,
         });
+        await auditPayroll("PAYROLL_PAYSLIP_EDITED", `Payslip: ${String(body.payslipId || "")}`, {
+          changedFields: ["grossSalary", "advanceDeduction", "fineDeduction", "absentDeduction",
+            "leaveDeduction", "taxDeduction", "eobiDeduction", "expenseAdjustment"]
+            .filter((k) => body[k] !== undefined),
+        });
         return NextResponse.json(run);
       }
 
       case "update_payroll_setup": {
         const employees = await PayrollService.updatePayrollSetup(body.rows);
+        await auditPayroll("PAYROLL_SETUP_UPDATED", "Payroll: setup", {
+          rows: Array.isArray(body.rows) ? body.rows.length : 0,
+        });
         return NextResponse.json({ employees });
       }
 
       case "delete_draft": {
         const run = await PayrollService.deleteDraftRun(runId);
+        await auditPayroll("PAYROLL_DRAFT_DELETED", `PayrollRun: ${runId}`);
         return NextResponse.json(run);
       }
 
       case "approve": {
         const run = await PayrollService.approveRun(runId, gate.actor.name);
+        await auditPayroll("PAYROLL_APPROVED", `PayrollRun: ${runId}`);
         return NextResponse.json(run);
       }
 
@@ -162,6 +209,7 @@ export async function POST(req: NextRequest) {
           paidFromAccountCode: typeof body.paidFromAccountCode === "string" && body.paidFromAccountCode.trim() ? body.paidFromAccountCode.trim() : null,
           paidBy: gate.actor.name,
         });
+        await auditPayroll("PAYROLL_DISBURSED", `PayrollRun: ${runId}`);
         return NextResponse.json(run);
       }
 

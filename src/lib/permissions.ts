@@ -1401,6 +1401,27 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "projects.assign_team": false,
     "projects.boq_approve": false,
     "projects.manage": false,
+    // H3 (deep audit 2026-12-16): auditor is truly read-only — the
+    // spread-all above previously left POS write/approve, voucher
+    // approval, rate/late-claim approval, expense voiding and project
+    // billing granted. jobs.verify / projects.audit_completion stay:
+    // auditing completion is the role's function.
+    "pos.refund": false,
+    "pos.sale": false,
+    "pos.delivery": false,
+    "pos.approve": false,
+    "pos.settings": false,
+    "pos.price_list": false,
+    "pos.quotation": false,
+    "pos.returns": false,
+    "pos.recoveries": false,
+    "pos.warranty": false,
+    "accounts.approve_vouchers": false,
+    "jobs.approve_rate_change": false,
+    "jobs.approve_late_claim": false,
+    "jobs.void_expense_claim": false,
+    "jobs.feedback_override": false,
+    "projects.create_bill": false,
   },
 
   hr: {
