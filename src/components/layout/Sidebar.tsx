@@ -58,6 +58,7 @@ import {
 import { cn } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import { PROJECT_SECTIONS } from "@/components/projects/projectSections";
+import { POS_SECTIONS } from "@/components/pos/posSections";
 
 interface SidebarProps {
   onOpenMobileSim?: () => void;
@@ -84,6 +85,7 @@ export default function Sidebar({
   const isHrmActive = pathname.startsWith("/hrm");
   const isSettingsActive = pathname.startsWith("/settings");
   const isProjectsActive = pathname === "/projects" || pathname.startsWith("/projects/");
+  const isPosActive = pathname === "/pos" || pathname.startsWith("/pos/");
 
   // Single open menu state for strict accordion behavior (opening one collapses others)
   const [openMenu, setOpenMenu] = useState<string | null>(() => {
@@ -93,6 +95,7 @@ export default function Sidebar({
     if (isProcurementActive) return "procurement";
     if (isJobsActive) return "jobs";
     if (isProjectsActive) return "projects";
+    if (isPosActive) return "pos";
     if (isDashboardsActive && activeRole === "admin") return "dashboards";
     return null;
   });
@@ -188,12 +191,14 @@ export default function Sidebar({
       setOpenMenu("hrm");
     } else if (isProjectsActive) {
       setOpenMenu("projects");
+    } else if (isPosActive) {
+      setOpenMenu("pos");
     } else if (isJobsActive) {
       setOpenMenu("jobs");
     } else if (isDashboardsActive && isAdmin) {
       setOpenMenu("dashboards");
     }
-  }, [pathname, isJobsActive, isDashboardsActive, isProcurementActive, isHrmActive, isAccountsActive, isSettingsActive, isProjectsActive, isAdmin, isHr]);
+  }, [pathname, isJobsActive, isDashboardsActive, isProcurementActive, isHrmActive, isAccountsActive, isSettingsActive, isProjectsActive, isPosActive, isAdmin, isHr]);
 
   const toggleMenu = (menuId: string) => {
     setOpenMenu((prev) => (prev === menuId ? null : menuId));
@@ -206,6 +211,7 @@ export default function Sidebar({
   const isHrmOpen = openMenu === "hrm";
   const isSettingsOpen = openMenu === "settings";
   const isProjectsOpen = openMenu === "projects";
+  const isPosOpen = openMenu === "pos";
 
   useEffect(() => {
     try {
@@ -418,8 +424,7 @@ export default function Sidebar({
   const allOperationsItems = [
     { label: "Customer 360°", href: "/customers", icon: Users, roles: ["admin", "accountant", "dispatcher", "call_center", "cashier", "auditor", "manager", "purchasing"] },
     { label: "Projects & BOQ", href: "/projects", icon: FolderKanban, roles: ["admin", "accountant", "dispatcher", "storekeeper", "cashier", "manager", "auditor", "purchasing"], perm: "projects.view" },
-    { label: "Point of Sale (POS)", href: "/pos", icon: ShoppingBag, roles: ["admin", "cashier", "accountant", "call_center", "auditor"], perm: "accounts.pos" },
-    { label: "AC Hub POS Flow", href: "/pos/hub", icon: ShoppingBag, roles: ["admin", "cashier", "accountant", "call_center", "auditor", "manager", "salesman", "warehouse_head", "head_accounts", "feedback", "storekeeper", "dispatcher"], perm: "accounts.pos" },
+    { label: "Point of Sale (POS)", href: "/pos", icon: ShoppingBag, roles: ["admin", "cashier", "accountant", "call_center", "auditor", "manager", "salesman", "warehouse_head", "head_accounts", "feedback", "storekeeper", "dispatcher"], perm: "accounts.pos" },
     { label: "Tax Report", href: "/accounts/tax-report", icon: CreditCard, roles: ["admin", "accountant", "manager", "auditor"], perm: "accounts.financial_reports|settings.taxes" },
     { label: "Warehouse & Stock", href: "/inventory", icon: Package, roles: ["admin", "storekeeper", "accountant", "auditor"], perm: "inventory.view_stock" },
     { label: "Workshops", href: "/workshops", icon: Wrench, roles: ["admin", "accountant", "auditor"], perm: "jobs.reports" },
@@ -452,6 +457,27 @@ export default function Sidebar({
     href: sec.slug === "overview" ? "/projects" : `/projects/${sec.slug}`,
     icon: projectSectionIcons[sec.slug] || FolderKanban,
   }));
+
+  // Point of Sale (POS) accordion sub-items — counter terminal + one page
+  // per AC Hub section, grouped. Same permission gate as before
+  // (accounts.pos via operationsItems).
+  const posSectionIcons: Record<string, any> = {
+    overview: LayoutDashboard, quotation: FileText, bookings: Calendar,
+    "sale-payment": ShoppingCart, "delivery-gate-pass": PackageCheck,
+    "serials-stock": Package, warranty: ShieldCheck, returns: RotateCcw,
+    recoveries: Wallet, "shift-z-close": Receipt, approvals: CheckCircle2,
+    "price-list": Percent, reports: BarChart3, settings: Settings,
+  };
+  const posSubItems = [
+    { slug: "counter", label: "Counter Terminal", group: "Counter", href: "/pos", icon: ShoppingBag },
+    ...POS_SECTIONS.map((sec) => ({
+      slug: sec.slug,
+      label: sec.label,
+      group: sec.group,
+      href: `/pos/hub/${sec.slug}`,
+      icon: posSectionIcons[sec.slug] || ShoppingBag,
+    })),
+  ];
 
   const preAccountsOperations = operationsItems.filter((item) =>
     ["/customers", "/projects", "/pos"].includes(item.href)
@@ -860,6 +886,95 @@ export default function Sidebar({
                         const isSubActive =
                           sub.slug === "overview" ? pathname === "/projects" : pathname === sub.href;
                         const showGroup = sub.group !== lastGroup && sub.slug !== "overview";
+                        lastGroup = sub.group;
+                        return (
+                          <React.Fragment key={sub.slug}>
+                            {showGroup && (
+                              <div className="px-2.5 pt-2 pb-0.5 text-[9px] font-bold uppercase tracking-widest text-zinc-500">
+                                {sub.group}
+                              </div>
+                            )}
+                            <Link
+                              href={sub.href}
+                              className={cn(
+                                "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group w-full",
+                                isSubActive
+                                  ? "bg-[#27272A] text-emerald-400 font-bold"
+                                  : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+                              )}
+                            >
+                              <SubIcon
+                                className={cn(
+                                  "w-3.5 h-3.5 shrink-0 transition",
+                                  isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
+                                )}
+                              />
+                              <span className="truncate flex-1">{sub.label}</span>
+                            </Link>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            }
+            if (item.href === "/pos") {
+              const isPrimary = isModulePrimary(item.label);
+              let lastGroup = "";
+              return (
+                <div key={item.href}>
+                  <div
+                    onClick={() => {
+                      if (isCollapsed) {
+                        window.location.href = "/pos";
+                      } else {
+                        toggleMenu("pos");
+                      }
+                    }}
+                    title={isCollapsed ? "Point of Sale (POS)" : undefined}
+                    className={cn(
+                      "flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer group select-none",
+                      isPosActive
+                        ? "bg-[#27272A] text-white"
+                        : "text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-[#27272A]/40"
+                    )}
+                  >
+                    <div className="flex items-center gap-3">
+                      <ShoppingBag
+                        className={cn(
+                          "w-4 h-4 shrink-0 transition",
+                          isPosActive ? "text-[#0D7A5F]" : "text-[#A1A1AA] group-hover:text-white"
+                        )}
+                      />
+                      {!isCollapsed && (
+                        <div className="flex items-center gap-2">
+                          <span>Point of Sale (POS)</span>
+                          {isPrimary && activeRole !== "admin" && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {!isCollapsed && (
+                      <ChevronDown
+                        className={cn(
+                          "w-3.5 h-3.5 text-zinc-400 transition-transform duration-200",
+                          isPosOpen ? "rotate-0" : "-rotate-90"
+                        )}
+                      />
+                    )}
+                  </div>
+                  {isPosOpen && !isCollapsed && (
+                    <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
+                      {posSubItems.map((sub) => {
+                        const SubIcon = sub.icon;
+                        const isSubActive =
+                          sub.slug === "counter"
+                            ? pathname === "/pos"
+                            : pathname === sub.href ||
+                              (sub.slug === "overview" && pathname === "/pos/hub");
+                        const showGroup = sub.group !== lastGroup && sub.slug !== "counter";
                         lastGroup = sub.group;
                         return (
                           <React.Fragment key={sub.slug}>
