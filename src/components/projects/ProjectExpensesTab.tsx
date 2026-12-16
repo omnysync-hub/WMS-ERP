@@ -223,7 +223,7 @@ export default function ProjectExpensesTab({
           <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
             Total Expenses
           </span>
-          <span className="font-mono font-bold text-sm text-rose-700 mt-1 block">
+          <span className="font-mono font-bold text-sm text-rose-700 mt-1 block [overflow-wrap:anywhere]">
             {formatCurrency(displayExpensesTotal)}
           </span>
         </div>
@@ -231,7 +231,12 @@ export default function ProjectExpensesTab({
           <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
             Petty Cash Balance
           </span>
-          <span className="font-mono font-bold text-sm text-[#0D7A5F] mt-1 block">
+          <span
+            className={cn(
+              "font-mono font-bold text-sm mt-1 block [overflow-wrap:anywhere]",
+              displayPettyBalance < 0 ? "text-rose-700" : "text-[#0D7A5F]"
+            )}
+          >
             {formatCurrency(displayPettyBalance)}
           </span>
         </div>
@@ -281,7 +286,7 @@ export default function ProjectExpensesTab({
                     </span>
                     <div className="flex-1 min-w-0">
                       <p className="text-xs font-bold text-[#18181B] truncate">{e.title}</p>
-                      <p className="text-[10px] text-[#71717A]">
+                      <p className="text-[10px] text-[#71717A] break-words">
                         {e.category ? `${e.category} · ` : ""}
                         {e.notes ? `${e.notes} · ` : ""}
                         {e.createdAt ? formatDate(e.createdAt) : ""}
@@ -289,7 +294,7 @@ export default function ProjectExpensesTab({
                     </div>
                     <span
                       className={cn(
-                        "font-mono font-bold text-xs",
+                        "font-mono font-bold text-xs shrink-0 whitespace-nowrap",
                         e.kind === "petty_topup" ? "text-emerald-700" : "text-rose-700"
                       )}
                     >
@@ -338,7 +343,7 @@ export default function ProjectExpensesTab({
                     <input type="number" min="0" value={pettyAmount} onChange={(e) => setPettyAmount(e.target.value)} placeholder="Amount" className={inputCls} />
                     <input value={pettyNotes} onChange={(e) => setPettyNotes(e.target.value)} placeholder="Notes (optional)" className={inputCls} />
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button type="button" onClick={() => handlePetty("petty_topup")} disabled={busy} className={btnPrimary}>
                       <ArrowDownCircle className="w-3.5 h-3.5" /> Top Up
                     </button>
@@ -359,7 +364,7 @@ export default function ProjectExpensesTab({
 
       {/* Hisaab */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between gap-3">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
             <Scale className="w-4 h-4 text-[#0D7A5F]" />
             Project Hisaab (Settlement Summary)
@@ -380,7 +385,7 @@ export default function ProjectExpensesTab({
                   <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
                     {HISAAB_LABELS[key]}
                   </span>
-                  <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">
+                  <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block [overflow-wrap:anywhere]">
                     {key === "retentionPercent" ? `${value}%` : formatCurrency(value)}
                   </span>
                 </div>

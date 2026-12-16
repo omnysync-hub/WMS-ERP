@@ -269,6 +269,17 @@ export default function ProjectsPage() {
     | "completionAudit"
   >("flow");
   const [boqSearch, setBoqSearch] = useState("");
+  // Track & Control totals for the selected project (GET /api/projects/flow),
+  // so the header strip matches the Track & Control tab instead of showing
+  // BOQ-actualCost-only figures. Null until loaded / on fetch failure.
+  const [trackTotals, setTrackTotals] = useState<{
+    projectId: string;
+    actual: number;
+    budget: number;
+    budgetHeadsApproved: boolean;
+    hasBudgetHeads: boolean;
+  } | null>(null);
+  const [trackFetchFailed, setTrackFetchFailed] = useState(false);
   const [taskStatusFilter, setTaskStatusFilter] = useState<string>("ALL");
 
   // Procurement & BOQ Multi-select states
@@ -433,6 +444,49 @@ export default function ProjectsPage() {
     return projects.find((p) => p.id === selectedProjectId) || null;
   }, [projects, selectedProjectId]);
 
+  // Fetch Track & Control totals whenever the selected project (or its data,
+  // e.g. after a tab mutation calls loadData) changes.
+  useEffect(() => {
+    if (!selectedProjectId) {
+      setTrackTotals(null);
+      setTrackFetchFailed(false);
+      return;
+    }
+    let cancelled = false;
+    setTrackFetchFailed(false);
+    fetch(`/api/projects/flow?projectId=${encodeURIComponent(selectedProjectId)}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`flow fetch ${res.status}`);
+        return res.json();
+      })
+      .then((data) => {
+        if (cancelled) return;
+        const totals = data?.trackControl?.totals;
+        if (!totals || typeof totals.actual !== "number") {
+          throw new Error("flow response missing trackControl.totals");
+        }
+        const heads: any[] = Array.isArray(data?.budgetHeads) ? data.budgetHeads : [];
+        setTrackTotals({
+          projectId: selectedProjectId,
+          actual: Number(totals.actual) || 0,
+          budget: Number(totals.budget) || 0,
+          hasBudgetHeads: heads.length > 0,
+          budgetHeadsApproved:
+            heads.length > 0 && heads.every((h) => String(h?.status || "").toLowerCase() === "approved"),
+        });
+        setTrackFetchFailed(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        // Honest fallback: header falls back to BOQ-only figures, labelled so.
+        setTrackTotals((prev) => (prev?.projectId === selectedProjectId ? prev : null));
+        setTrackFetchFailed(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedProjectId, projects]);
+
   // Derived Calculations for Selected Project
   const scheduledBOQTotal = useMemo(() => {
     if (!selectedProject?.boqItems) return 0;
@@ -442,7 +496,9 @@ export default function ProjectsPage() {
     );
   }, [selectedProject]);
 
-  const actualCostTotal = useMemo(() => {
+  // BOQ actualCost only — used ONLY as the labelled fallback when the
+  // Track & Control flow fetch is unavailable.
+  const boqActualCostTotal = useMemo(() => {
     if (!selectedProject?.boqItems) return 0;
     return selectedProject.boqItems.reduce(
       (sum, item) => sum + (Number(item.actualCost) || 0),
@@ -450,15 +506,29 @@ export default function ProjectsPage() {
     );
   }, [selectedProject]);
 
+  const hasTrackTotals = !!trackTotals && trackTotals.projectId === selectedProjectId;
+  // Reconciled actual: Track & Control total (BOQ actual + delivered
+  // material + petty + expenses) when available, else BOQ-only fallback.
+  const actualCostTotal = hasTrackTotals ? trackTotals!.actual : boqActualCostTotal;
+  const budgetHeadsTotal = hasTrackTotals ? trackTotals!.budget : 0;
+  // Variance is judged against the same basis Track & Control uses:
+  // budget heads when they exist, otherwise the planned BOQ value.
+  const varianceBasis =
+    hasTrackTotals && budgetHeadsTotal > 0 ? budgetHeadsTotal : scheduledBOQTotal;
+  const varianceBasisLabel =
+    hasTrackTotals && budgetHeadsTotal > 0 ? "budget heads" : "planned BOQ";
+
   const costVariance = useMemo(() => {
-    return scheduledBOQTotal - actualCostTotal;
-  }, [scheduledBOQTotal, actualCostTotal]);
+    return varianceBasis - actualCostTotal;
+  }, [varianceBasis, actualCostTotal]);
 
   const effectiveContract = useMemo(() => {
     return selectedProject?.contractValue || selectedProject?.totalBudget || scheduledBOQTotal;
   }, [selectedProject, scheduledBOQTotal]);
 
   const projectedMargin = useMemo(() => {
+    // Same reconciled actual as the header strip (Track & Control when
+    // available); planned BOQ only before any actual cost exists.
     const currentCost = actualCostTotal > 0 ? actualCostTotal : scheduledBOQTotal;
     return effectiveContract - currentCost;
   }, [effectiveContract, actualCostTotal, scheduledBOQTotal]);
@@ -1088,7 +1158,7 @@ export default function ProjectsPage() {
   };
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto pb-16">
+    <div className="space-y-6 w-full min-w-0 max-w-7xl mx-auto pb-16">
       {/* Enterprise Page Header */}
       <PageHeader
         breadcrumbs={[{ label: "Commercial Operations" }, { label: "Projects & BOQ" }]}
@@ -1128,7 +1198,7 @@ export default function ProjectsPage() {
 
       {/* High-Level Executive KPI Stat Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between">
+        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
           <div>
             <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
               Active Contracts
@@ -1148,7 +1218,7 @@ export default function ProjectsPage() {
           </div>
         </div>
 
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between">
+        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
           <div>
             <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
               Total Contract Budget
@@ -1165,7 +1235,7 @@ export default function ProjectsPage() {
           </div>
         </div>
 
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between">
+        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
           <div>
             <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
               Scheduled BOQ Value
@@ -1186,7 +1256,7 @@ export default function ProjectsPage() {
           </div>
         </div>
 
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between">
+        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
           <div>
             <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
               Milestone Velocity
@@ -1205,12 +1275,12 @@ export default function ProjectsPage() {
       </div>
 
       {/* Main Two-Column Enterprise Workspace */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 min-w-0">
         {/* ================================================================= */}
         {/* LEFT COLUMN: COMMERCIAL CONTRACTS DIRECTORY                       */}
         {/* ================================================================= */}
-        <div className="lg:col-span-4 space-y-4">
-          <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs space-y-3.5">
+        <div className="lg:col-span-4 space-y-4 min-w-0">
+          <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs space-y-3.5 min-w-0 max-w-full">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
                 <Briefcase className="w-4 h-4 text-[#0D7A5F]" />
@@ -1243,7 +1313,7 @@ export default function ProjectsPage() {
             </div>
 
             {/* Status Filter Tabs */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-1 text-[11px] scrollbar-none border-b border-[#E4E4E7]">
+            <div className="flex flex-wrap items-center gap-1 pb-1 text-[11px] border-b border-[#E4E4E7]">
               {[
                 { key: "all", label: "All" },
                 { key: "planning", label: "Planning" },
@@ -1345,7 +1415,7 @@ export default function ProjectsPage() {
                         </div>
                       </div>
 
-                      <h4 className="text-xs font-bold text-[#18181B] mt-2 leading-snug">
+                      <h4 className="text-xs font-bold text-[#18181B] mt-2 leading-snug break-words">
                         {proj.name}
                       </h4>
                       <p className="text-[11px] text-[#71717A] mt-0.5 flex items-center gap-1 truncate">
@@ -1391,11 +1461,11 @@ export default function ProjectsPage() {
         {/* ================================================================= */}
         {/* RIGHT COLUMN: SELECTED PROJECT DEEP DIVE WORKSPACE               */}
         {/* ================================================================= */}
-        <div className="lg:col-span-8 space-y-6">
+        <div className="lg:col-span-8 space-y-6 min-w-0 max-w-full">
           {selectedProject ? (
             <>
               {/* Project Overview Master Card */}
-              <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs">
+              <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs min-w-0 max-w-full">
                 <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-5 pb-5 border-b border-[#E4E4E7]">
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
@@ -1415,7 +1485,7 @@ export default function ProjectsPage() {
                       </select>
                     </div>
 
-                    <h2 className="text-lg font-bold text-[#18181B] mt-2">
+                    <h2 className="text-lg font-bold text-[#18181B] mt-2 break-words">
                       {selectedProject.name}
                     </h2>
 
@@ -1440,7 +1510,7 @@ export default function ProjectsPage() {
                   </div>
 
                   {/* Actions & Progress */}
-                  <div className="flex items-center gap-4 shrink-0">
+                  <div className="flex flex-wrap items-center gap-4 shrink-0 min-w-0">
                     <div className="text-center">
                       <ProgressRing
                         percentage={milestoneProgress}
@@ -1483,9 +1553,9 @@ export default function ProjectsPage() {
                 </div>
 
                 {/* Financial Headroom & Variance Strip */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-4 text-xs">
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7]">
-                    <div className="flex items-center justify-between">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3 pt-4 text-xs min-w-0">
+                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
+                    <div className="flex items-center justify-between gap-1">
                       <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider">
                         Contract Value
                       </span>
@@ -1501,40 +1571,66 @@ export default function ProjectsPage() {
                     </span>
                   </div>
 
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7]">
+                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
                     <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                      Planned BOQ Cost
+                      {hasTrackTotals
+                        ? trackTotals!.budgetHeadsApproved
+                          ? "Approved Budget Heads"
+                          : "Budget Heads (Track & Control)"
+                        : "Project Budget"}
                     </span>
-                    <span className="font-mono font-bold text-sm text-[#0D7A5F] mt-1 block">
-                      {formatCurrency(scheduledBOQTotal)}
+                    <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block break-words">
+                      {formatCurrency(hasTrackTotals ? budgetHeadsTotal : selectedProject.totalBudget || 0)}
                     </span>
                     <span className="text-[10px] text-[#71717A] mt-0.5 block">
-                      {selectedProject.boqItems?.length || 0} scheduled items
+                      {hasTrackTotals
+                        ? trackTotals!.hasBudgetHeads
+                          ? "Material + labour + petty + transport + other"
+                          : "No budget heads set yet"
+                        : trackFetchFailed
+                        ? "Budget heads unavailable — project budget shown"
+                        : "Loading budget heads…"}
                     </span>
                   </div>
 
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7]">
+                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
                     <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                      Actual Cost Incurred
+                      Planned BOQ Value
                     </span>
-                    <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">
+                    <span className="font-mono font-bold text-sm text-[#0D7A5F] mt-1 block break-words">
+                      {formatCurrency(scheduledBOQTotal)}
+                    </span>
+                    <span className="text-[10px] text-[#71717A] mt-0.5 block">
+                      {selectedProject.boqItems?.length || 0} scheduled items at sale rates
+                    </span>
+                  </div>
+
+                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
+                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
+                      {hasTrackTotals ? "Actual Cost (Track & Control)" : "Actual Cost (BOQ only)"}
+                    </span>
+                    <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block break-words">
                       {formatCurrency(actualCostTotal)}
                     </span>
                     <span className="text-[10px] text-[#71717A] mt-0.5 block">
-                      Site labor & material
+                      {hasTrackTotals
+                        ? "Material + petty + expenses + BOQ actual"
+                        : trackFetchFailed
+                        ? "Track & Control unavailable — BOQ actual only"
+                        : "Loading Track & Control…"}
                     </span>
                   </div>
 
                   <div
                     className={cn(
-                      "rounded-xl p-3 border",
+                      "rounded-xl p-3 border min-w-0",
                       costVariance >= 0
                         ? "bg-emerald-50/70 border-emerald-200 text-emerald-900"
                         : "bg-rose-50 border-rose-200 text-rose-900"
                     )}
                   >
                     <span className="text-[10px] font-bold uppercase tracking-wider block">
-                      {costVariance >= 0 ? "Cost Savings Margin" : "Cost Overrun"}
+                      {costVariance >= 0 ? (hasTrackTotals && budgetHeadsTotal > 0 ? "Budget Headroom" : "Cost Savings Margin") : "Cost Overrun"}
                     </span>
                     <div className="flex items-center gap-1.5 mt-1">
                       <span className="font-mono font-bold text-sm">
@@ -1542,13 +1638,13 @@ export default function ProjectsPage() {
                       </span>
                     </div>
                     <span className="text-[10px] font-medium opacity-80 mt-0.5 block">
-                      {scheduledBOQTotal > 0
-                        ? `${Math.abs(Math.round((costVariance / scheduledBOQTotal) * 100))}% vs planned`
+                      {varianceBasis > 0
+                        ? `${Math.abs(Math.round((costVariance / varianceBasis) * 100))}% vs ${varianceBasisLabel}`
                         : "0%"}
                     </span>
                   </div>
 
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7]">
+                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
                     <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
                       Projected Margin
                     </span>
@@ -1556,26 +1652,26 @@ export default function ProjectsPage() {
                       {formatCurrency(projectedMargin)}
                     </span>
                     <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
-                      {marginPercent}% Gross Profit
+                      {marginPercent}% of contract vs actual cost
                     </span>
                   </div>
                 </div>
               </div>
 
               {/* Workspace Navigation Tabs */}
-              <div className="flex items-center justify-between border-b border-[#E4E4E7] overflow-x-auto">
-                <div className="flex items-center gap-1 min-w-max">
+              <div className="border-b border-[#E4E4E7] min-w-0 max-w-full">
+                <div className="flex flex-wrap items-center gap-x-1 gap-y-1 min-w-0">
                   <button
                     type="button"
                     onClick={() => setActiveTab("boq")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "boq"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <Layers className="w-4 h-4" />
+                    <Layers className="w-3.5 h-3.5 shrink-0" />
                     <span>Bill of Quantities (BOQ)</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                       {selectedProject.boqItems?.length || 0}
@@ -1586,13 +1682,13 @@ export default function ProjectsPage() {
                     type="button"
                     onClick={() => setActiveTab("gantt")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "gantt"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <Clock className="w-4 h-4" />
+                    <Clock className="w-3.5 h-3.5 shrink-0" />
                     <span>Interactive Timeline & Gantt</span>
                   </button>
 
@@ -1600,13 +1696,13 @@ export default function ProjectsPage() {
                     type="button"
                     onClick={() => setActiveTab("tasks")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "tasks"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <ListTodo className="w-4 h-4" />
+                    <ListTodo className="w-3.5 h-3.5 shrink-0" />
                     <span>Tasks Execution</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                       {selectedProject.tasks?.length || 0}
@@ -1617,13 +1713,13 @@ export default function ProjectsPage() {
                     type="button"
                     onClick={() => setActiveTab("billing")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "billing"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <Receipt className="w-4 h-4" />
+                    <Receipt className="w-3.5 h-3.5 shrink-0" />
                     <span>Progress Billing & Invoices</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-blue-50 text-blue-700">
                       {selectedProject.milestones?.length || 0}
@@ -1634,13 +1730,13 @@ export default function ProjectsPage() {
                     type="button"
                     onClick={() => setActiveTab("changeOrders")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "changeOrders"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <FolderKanban className="w-4 h-4" />
+                    <FolderKanban className="w-3.5 h-3.5 shrink-0" />
                     <span>BOQ Revisions & Variations</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-purple-50 text-purple-700">
                       Rev {selectedProject.revision || 1}
@@ -1651,13 +1747,13 @@ export default function ProjectsPage() {
                     type="button"
                     onClick={() => setActiveTab("team")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "team"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <Users className="w-4 h-4" />
+                    <Users className="w-3.5 h-3.5 shrink-0" />
                     <span>Team & PM</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                       {selectedProject.teamMembers?.length || 0}
@@ -1668,13 +1764,13 @@ export default function ProjectsPage() {
                     type="button"
                     onClick={() => setActiveTab("documents")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "documents"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <FileText className="w-4 h-4" />
+                    <FileText className="w-3.5 h-3.5 shrink-0" />
                     <span>Documents & DO</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                       {selectedProject.documents?.length || 0}
@@ -1685,38 +1781,38 @@ export default function ProjectsPage() {
                     type="button"
                     onClick={() => setActiveTab("expenses")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "expenses"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <Wallet className="w-4 h-4" />
+                    <Wallet className="w-3.5 h-3.5 shrink-0" />
                     <span>Expenses & Hisaab</span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                       {selectedProject.expenses?.length || 0}
                     </span>
                   </button>
 
-                  <button type="button" onClick={() => setActiveTab("flow")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "flow" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><GitBranch className="w-4 h-4" /><span>Project Flow</span></button>
-                  <button type="button" onClick={() => setActiveTab("revisions")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "revisions" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><FileText className="w-4 h-4" /><span>BOQ Revisions R0/R1</span></button>
-                  <button type="button" onClick={() => setActiveTab("trackControl")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "trackControl" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><AlertTriangle className="w-4 h-4" /><span>Track &amp; Control</span></button>
-                  <button type="button" onClick={() => setActiveTab("pettyCash")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "pettyCash" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><Wallet className="w-4 h-4" /><span>Petty Cash Daily</span></button>
-                  <button type="button" onClick={() => setActiveTab("material")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "material" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><ShoppingCart className="w-4 h-4" /><span>Material Requests</span></button>
-                  <button type="button" onClick={() => setActiveTab("dailyProgress")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "dailyProgress" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><TrendingUp className="w-4 h-4" /><span>Daily Progress</span></button>
-                  <button type="button" onClick={() => setActiveTab("completionAudit")} className={cn("pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2", activeTab === "completionAudit" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><CheckCircle2 className="w-4 h-4" /><span>Completion &amp; Audit</span></button>
+                  <button type="button" onClick={() => setActiveTab("flow")} className={cn("px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap", activeTab === "flow" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><GitBranch className="w-3.5 h-3.5 shrink-0" /><span>Project Flow</span></button>
+                  <button type="button" onClick={() => setActiveTab("revisions")} className={cn("px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap", activeTab === "revisions" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><FileText className="w-3.5 h-3.5 shrink-0" /><span>BOQ Revisions R0/R1</span></button>
+                  <button type="button" onClick={() => setActiveTab("trackControl")} className={cn("px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap", activeTab === "trackControl" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><AlertTriangle className="w-3.5 h-3.5 shrink-0" /><span>Track &amp; Control</span></button>
+                  <button type="button" onClick={() => setActiveTab("pettyCash")} className={cn("px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap", activeTab === "pettyCash" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><Wallet className="w-3.5 h-3.5 shrink-0" /><span>Petty Cash Daily</span></button>
+                  <button type="button" onClick={() => setActiveTab("material")} className={cn("px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap", activeTab === "material" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><ShoppingCart className="w-3.5 h-3.5 shrink-0" /><span>Material Requests</span></button>
+                  <button type="button" onClick={() => setActiveTab("dailyProgress")} className={cn("px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap", activeTab === "dailyProgress" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><TrendingUp className="w-3.5 h-3.5 shrink-0" /><span>Daily Progress</span></button>
+                  <button type="button" onClick={() => setActiveTab("completionAudit")} className={cn("px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap", activeTab === "completionAudit" ? "border-[#0D7A5F] text-[#0D7A5F]" : "border-transparent text-[#71717A] hover:text-[#18181B]")}><CheckCircle2 className="w-3.5 h-3.5 shrink-0" /><span>Completion &amp; Audit</span></button>
 
                   <button
                     type="button"
                     onClick={() => setActiveTab("analytics")}
                     className={cn(
-                      "pb-2.5 px-3 text-xs font-bold transition border-b-2 flex items-center gap-2",
+                      "px-2 py-1.5 text-[11px] font-bold transition border-b-2 flex items-center gap-1.5 whitespace-nowrap",
                       activeTab === "analytics"
                         ? "border-[#0D7A5F] text-[#0D7A5F]"
                         : "border-transparent text-[#71717A] hover:text-[#18181B]"
                     )}
                   >
-                    <PieChart className="w-4 h-4" />
+                    <PieChart className="w-3.5 h-3.5 shrink-0" />
                     <span>Cost Analysis</span>
                   </button>
                 </div>
@@ -1726,7 +1822,7 @@ export default function ProjectsPage() {
               {/* TAB 1: BILL OF QUANTITIES (BOQ)                               */}
               {/* ============================================================= */}
               {activeTab === "boq" && (
-                <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden space-y-0">
+                <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden space-y-0 min-w-0 max-w-full">
                   {/* BOQ Approval Banner */}
                   {(() => {
                     const boqStatus = (selectedProject.boqStatus || "draft").toLowerCase();
@@ -1835,7 +1931,7 @@ export default function ProjectsPage() {
                       </button>
                     </div>
 
-                    <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                    <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
                       {selectedBoqIds.length > 0 && hasPermission("procurement.pr.create") && (
                         <button
                           type="button"
@@ -1859,8 +1955,8 @@ export default function ProjectsPage() {
                   </div>
 
                   {/* BOQ Dense Table */}
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs border-collapse">
+                  <div className="max-w-full overflow-x-auto">
+                    <table className="w-full min-w-[900px] text-left text-xs border-collapse">
                       <thead>
                         <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
                           <th className="py-2.5 px-3 text-center w-10">
@@ -1880,16 +1976,16 @@ export default function ProjectsPage() {
                               className="rounded border-[#D4D4D8] text-[#0D7A5F] focus:ring-[#0D7A5F]"
                             />
                           </th>
-                          <th className="py-2.5 px-4">Item Code</th>
-                          <th className="py-2.5 px-4 min-w-[180px]">Description & Scope</th>
-                          <th className="py-2.5 px-4 text-center">Unit</th>
-                          <th className="py-2.5 px-4 text-center">Planned Qty</th>
-                          <th className="py-2.5 px-4 text-right">Unit Rate</th>
-                          <th className="py-2.5 px-4 text-right">Planned Total</th>
-                          <th className="py-2.5 px-4 text-right">Actual Incurred</th>
-                          <th className="py-2.5 px-4 text-center">Status</th>
-                          <th className="py-2.5 px-4 text-center">Tasks</th>
-                          <th className="py-2.5 px-4 text-right">Actions</th>
+                          <th className="py-2.5 px-2.5">Item Code</th>
+                          <th className="py-2.5 px-2.5 min-w-[160px]">Description & Scope</th>
+                          <th className="py-2.5 px-2.5 text-center">Unit</th>
+                          <th className="py-2.5 px-2.5 text-center">Planned Qty</th>
+                          <th className="py-2.5 px-2.5 text-right">Unit Rate</th>
+                          <th className="py-2.5 px-2.5 text-right">Planned Total</th>
+                          <th className="py-2.5 px-2.5 text-right">Actual Incurred</th>
+                          <th className="py-2.5 px-2.5 text-center">Status</th>
+                          <th className="py-2.5 px-2.5 text-center">Tasks</th>
+                          <th className="py-2.5 px-2.5 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#E4E4E7]">
@@ -1946,7 +2042,7 @@ export default function ProjectsPage() {
                                     className="rounded border-[#D4D4D8] text-[#0D7A5F] focus:ring-[#0D7A5F]"
                                   />
                                 </td>
-                                <td className="py-3 px-4 font-mono font-bold text-[#18181B]">
+                                <td className="py-3 px-2.5 font-mono font-bold text-[#18181B]">
                                   <div className="flex items-center gap-1.5">
                                     <span>{item.itemCode}</span>
                                     {item.version && item.version > 1 && (
@@ -1959,7 +2055,7 @@ export default function ProjectsPage() {
                                     {item.category || "material"}
                                   </div>
                                 </td>
-                                <td className="py-3 px-4">
+                                <td className="py-3 px-2.5">
                                   <p className="font-medium text-[#18181B]">{item.description}</p>
                                   {item.changeOrderRef && (
                                     <span className="text-[10px] text-purple-700 font-mono">
@@ -1967,21 +2063,21 @@ export default function ProjectsPage() {
                                     </span>
                                   )}
                                 </td>
-                                <td className="py-3 px-4 text-center">
+                                <td className="py-3 px-2.5 text-center">
                                   <span className="font-mono text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
                                     {item.unit}
                                   </span>
                                 </td>
-                                <td className="py-3 px-4 text-center font-mono font-bold text-[#18181B]">
+                                <td className="py-3 px-2.5 text-center font-mono font-bold text-[#18181B]">
                                   {item.plannedQty}
                                 </td>
-                                <td className="py-3 px-4 text-right font-mono text-[#52525B]">
+                                <td className="py-3 px-2.5 text-right font-mono text-[#52525B]">
                                   {formatCurrency(item.unitRate)}
                                 </td>
-                                <td className="py-3 px-4 text-right font-mono font-bold text-[#0D7A5F]">
+                                <td className="py-3 px-2.5 text-right font-mono font-bold text-[#0D7A5F]">
                                   {formatCurrency(rowTotal)}
                                 </td>
-                                <td className="py-3 px-4 text-right font-mono">
+                                <td className="py-3 px-2.5 text-right font-mono">
                                   {item.actualCost !== undefined && item.actualCost > 0 ? (
                                     <div>
                                       <span
@@ -2000,7 +2096,7 @@ export default function ProjectsPage() {
                                     <span className="text-[#A1A1AA] italic text-[11px]">-</span>
                                   )}
                                 </td>
-                                <td className="py-3 px-4 text-center">
+                                <td className="py-3 px-2.5 text-center">
                                   <span
                                     className={cn(
                                       "text-[10px] font-bold px-2 py-0.5 rounded-full capitalize inline-block",
@@ -2062,7 +2158,7 @@ export default function ProjectsPage() {
                                     </div>
                                   )}
                                 </td>
-                                <td className="py-3 px-4 text-center">
+                                <td className="py-3 px-2.5 text-center">
                                   {tasksCount > 0 ? (
                                     <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
                                       <CheckCircle2 className="w-3 h-3 text-[#0D7A5F]" />
@@ -2079,7 +2175,7 @@ export default function ProjectsPage() {
                                     </button>
                                   )}
                                 </td>
-                                <td className="py-3 px-4 text-right">
+                                <td className="py-3 px-2.5 text-right">
                                   <div className="flex items-center justify-end gap-1.5">
                                     <button
                                       type="button"
@@ -2129,16 +2225,16 @@ export default function ProjectsPage() {
                       {filteredBOQItems.length > 0 && (
                         <tfoot>
                           <tr className="border-t-2 border-[#E4E4E7] bg-[#FAFAFA] font-bold text-xs text-[#18181B]">
-                            <td className="py-3 px-4 uppercase text-[11px]" colSpan={3}>
+                            <td className="py-3 px-2.5 uppercase text-[11px]" colSpan={4}>
                               Total Scheduled Items ({filteredBOQItems.length})
                             </td>
-                            <td className="py-3 px-4 text-center font-mono">
+                            <td className="py-3 px-2.5 text-center font-mono">
                               {filteredBOQItems.reduce((s, it) => s + Number(it.plannedQty), 0)}
                             </td>
-                            <td className="py-3 px-4 text-right text-[11px] text-[#71717A]">
+                            <td className="py-3 px-2.5 text-right text-[11px] text-[#71717A]">
                               Scheduled Sum:
                             </td>
-                            <td className="py-3 px-4 text-right font-mono text-[#0D7A5F] text-sm font-black">
+                            <td className="py-3 px-2.5 text-right font-mono text-[#0D7A5F] text-sm font-black">
                               {formatCurrency(
                                 filteredBOQItems.reduce(
                                   (s, it) => s + (Number(it.plannedQty) || 0) * (Number(it.unitRate) || 0),
@@ -2146,7 +2242,7 @@ export default function ProjectsPage() {
                                 )
                               )}
                             </td>
-                            <td colSpan={2} />
+                            <td colSpan={4} />
                           </tr>
                         </tfoot>
                       )}
@@ -2159,7 +2255,7 @@ export default function ProjectsPage() {
               {/* TAB 2: MILESTONE TASKS EXECUTION                             */}
               {/* ============================================================= */}
               {activeTab === "tasks" && (
-                <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+                <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden min-w-0 max-w-full">
                   <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                     <div>
                       <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
@@ -2170,7 +2266,7 @@ export default function ProjectsPage() {
                       </p>
                     </div>
 
-                    <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end">
+                    <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto justify-end">
                       {/* Filter by Status */}
                       <select
                         value={taskStatusFilter}
@@ -2221,9 +2317,9 @@ export default function ProjectsPage() {
                           key={task.id}
                           className="p-4 hover:bg-[#FAFAFA] transition flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
                         >
-                          <div className="space-y-1">
-                            <div className="flex items-center gap-2 flex-wrap">
-                              <h4 className="text-xs font-bold text-[#18181B]">{task.title}</h4>
+                          <div className="space-y-1 min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap min-w-0">
+                              <h4 className="text-xs font-bold text-[#18181B] break-words min-w-0">{task.title}</h4>
                               {task.boqItem && (
                                 <span className="font-mono text-[10px] font-bold text-[#0D7A5F] bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
                                   Linked: {task.boqItem.itemCode}
@@ -2232,12 +2328,12 @@ export default function ProjectsPage() {
                             </div>
 
                             {task.description && (
-                              <p className="text-[11px] text-[#52525B] max-w-xl">
+                              <p className="text-[11px] text-[#52525B] max-w-xl break-words">
                                 {task.description}
                               </p>
                             )}
 
-                            <div className="flex items-center gap-3 text-[11px] text-[#71717A] pt-0.5">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#71717A] pt-0.5">
                               <span className="flex items-center gap-1">
                                 <User className="w-3 h-3 text-[#A1A1AA]" />
                                 <span>
@@ -2252,7 +2348,7 @@ export default function ProjectsPage() {
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-2.5 shrink-0 self-end sm:self-auto">
+                          <div className="flex flex-wrap items-center gap-2.5 shrink-0 self-end sm:self-auto justify-end">
                             <StatusBadge status={task.status} />
 
                             {/* State Machine Transition Dropdown */}
@@ -2299,10 +2395,10 @@ export default function ProjectsPage() {
               {/* TAB 3: FINANCIAL & BUDGET ANALYSIS                           */}
               {/* ============================================================= */}
               {activeTab === "analytics" && (
-                <div className="space-y-6">
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="space-y-6 min-w-0 max-w-full">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 min-w-0">
                     {/* Top 5 High Value BOQ Items */}
-                    <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-4">
+                    <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-4 min-w-0 max-w-full">
                       <div className="flex items-center justify-between">
                         <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
                           <PieChart className="w-4 h-4 text-[#0D7A5F]" />
@@ -2325,11 +2421,11 @@ export default function ProjectsPage() {
 
                             return (
                               <div key={item.id} className="space-y-1 text-xs">
-                                <div className="flex items-center justify-between">
-                                  <span className="font-semibold text-[#18181B] truncate max-w-[220px]">
+                                <div className="flex items-center justify-between gap-2 min-w-0">
+                                  <span className="font-semibold text-[#18181B] truncate min-w-0 flex-1">
                                     {idx + 1}. {item.itemCode} - {item.description}
                                   </span>
-                                  <span className="font-mono font-bold text-[#0D7A5F]">
+                                  <span className="font-mono font-bold text-[#0D7A5F] shrink-0 whitespace-nowrap">
                                     {formatCurrency(val)} ({share}%)
                                   </span>
                                 </div>
@@ -2346,7 +2442,7 @@ export default function ProjectsPage() {
                     </div>
 
                     {/* Milestone State Machine Distribution */}
-                    <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-4">
+                    <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-4 min-w-0 max-w-full">
                       <div className="flex items-center justify-between">
                         <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
                           <CheckCircle2 className="w-4 h-4 text-[#0D7A5F]" />
@@ -2362,12 +2458,12 @@ export default function ProjectsPage() {
 
                           return (
                             <div key={st} className="space-y-1">
-                              <div className="flex items-center justify-between">
-                                <div className="flex items-center gap-2">
+                              <div className="flex items-center justify-between gap-2 min-w-0">
+                                <div className="flex items-center gap-2 min-w-0">
                                   <StatusBadge status={st} />
                                   <span className="text-[#52525B] font-medium">{st}</span>
                                 </div>
-                                <span className="font-mono font-bold text-[#18181B]">
+                                <span className="font-mono font-bold text-[#18181B] shrink-0 whitespace-nowrap">
                                   {count} tasks ({pct}%)
                                 </span>
                               </div>
@@ -2411,7 +2507,7 @@ export default function ProjectsPage() {
               {/* TAB 5: PROGRESS BILLING & INVOICES                            */}
               {/* ============================================================= */}
               {activeTab === "billing" && (
-                <div className="space-y-4">
+                <div className="space-y-4 min-w-0 max-w-full">
                   <ProjectCompletionPanel
                     projectId={selectedProject.id}
                     projectStatus={selectedProject.status}
@@ -2493,13 +2589,13 @@ export default function ProjectsPage() {
                   showToast={showToast}
                 />
               )}
-              {activeTab === "flow" && (<ProjectFlowTab projectId={selectedProject.id} project={selectedProject as any} fallbackEmployees={technicians as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
-              {activeTab === "revisions" && (<ProjectBoqRevisionsTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
-              {activeTab === "trackControl" && (<ProjectTrackControlTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
-              {activeTab === "pettyCash" && (<ProjectPettyCashTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
-              {activeTab === "material" && (<ProjectMaterialTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
-              {activeTab === "dailyProgress" && (<ProjectDailyProgressTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
-              {activeTab === "completionAudit" && (<ProjectCompletionAuditTab projectId={selectedProject.id} documents={selectedProject.documents || []} projectStatus={selectedProject.status} stage={(selectedProject as any).stage} completionStatus={selectedProject.completionStatus} auditStatus={(selectedProject as any).auditStatus} finalBillInvoiceId={selectedProject.finalBillInvoiceId} contractValue={selectedProject.contractValue} invoicedAmount={selectedProject.invoicedAmount} paidAmount={selectedProject.paidAmount} advanceAmount={(selectedProject as any).advanceAmount} retentionPercent={selectedProject.retentionPercent} retentionAmount={(selectedProject as any).retentionAmount} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} />)}
+              {activeTab === "flow" && (<div className="min-w-0 max-w-full"><ProjectFlowTab projectId={selectedProject.id} project={selectedProject as any} fallbackEmployees={technicians as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {activeTab === "revisions" && (<div className="min-w-0 max-w-full"><ProjectBoqRevisionsTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {activeTab === "trackControl" && (<div className="min-w-0 max-w-full"><ProjectTrackControlTab projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {activeTab === "pettyCash" && (<div className="min-w-0 max-w-full"><ProjectPettyCashTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {activeTab === "material" && (<div className="min-w-0 max-w-full"><ProjectMaterialTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {activeTab === "dailyProgress" && (<div className="min-w-0 max-w-full"><ProjectDailyProgressTab projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {activeTab === "completionAudit" && (<div className="min-w-0 max-w-full"><ProjectCompletionAuditTab projectId={selectedProject.id} documents={selectedProject.documents || []} projectStatus={selectedProject.status} stage={(selectedProject as any).stage} completionStatus={selectedProject.completionStatus} auditStatus={(selectedProject as any).auditStatus} finalBillInvoiceId={selectedProject.finalBillInvoiceId} contractValue={selectedProject.contractValue} invoicedAmount={selectedProject.invoicedAmount} paidAmount={selectedProject.paidAmount} advanceAmount={(selectedProject as any).advanceAmount} retentionPercent={selectedProject.retentionPercent} retentionAmount={(selectedProject as any).retentionAmount} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
             </>
           ) : (
             <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-xs text-[#71717A] shadow-xs">

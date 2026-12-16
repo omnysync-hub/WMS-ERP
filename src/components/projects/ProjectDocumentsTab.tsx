@@ -210,7 +210,7 @@ export default function ProjectDocumentsTab({
                       >
                         {meta.label}
                       </span>
-                      <span className="text-xs font-bold text-[#18181B]">{doc.title}</span>
+                      <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{doc.title}</span>
                       {docStatusChip(doc.status)}
                       {doc.url && (
                         <a
@@ -222,7 +222,7 @@ export default function ProjectDocumentsTab({
                           <ExternalLink className="w-3 h-3" /> Open file
                         </a>
                       )}
-                      <span className="ml-auto flex items-center gap-1.5">
+                      <span className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
                         {canApproveDocs && status !== "approved" && status !== "rejected" && (
                           <>
                             <button
@@ -256,7 +256,7 @@ export default function ProjectDocumentsTab({
                       </span>
                     </div>
                     {(doc.notes || doc.signedByName || doc.createdAt) && (
-                      <p className="text-[11px] text-[#71717A]">
+                      <p className="text-[11px] text-[#71717A] break-words">
                         {doc.notes && <span>{doc.notes} </span>}
                         {doc.signedByName && (
                           <span className="text-emerald-700 font-semibold">
@@ -279,7 +279,7 @@ export default function ProjectDocumentsTab({
               Add Document
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-              <select value={docKind} onChange={(e) => setDocKind(e.target.value)} className={cn(selectCls, "sm:col-span-2")}>
+              <select value={docKind} onChange={(e) => setDocKind(e.target.value)} className={cn(selectCls, "w-full min-w-0 sm:col-span-2")}>
                 <option value="drawing">Drawing</option>
                 <option value="wcc">WCC</option>
                 <option value="mir">MIR</option>
@@ -341,9 +341,9 @@ export default function ProjectDocumentsTab({
                   </div>
                   <ul className="mt-1.5 space-y-0.5">
                     {(d.items || []).map((it, idx) => (
-                      <li key={idx} className="text-[11px] text-[#52525B] flex items-center gap-1.5">
-                        <ClipboardList className="w-3 h-3 text-[#A1A1AA]" />
-                        {it.description} — <span className="font-mono font-bold">{it.qty} {it.unit}</span>
+                      <li key={idx} className="text-[11px] text-[#52525B] flex flex-wrap items-center gap-1.5">
+                        <ClipboardList className="w-3 h-3 text-[#A1A1AA] shrink-0" />
+                        <span className="min-w-0 break-words">{it.description}</span> — <span className="font-mono font-bold shrink-0">{it.qty} {it.unit}</span>
                       </li>
                     ))}
                   </ul>
@@ -367,7 +367,7 @@ export default function ProjectDocumentsTab({
                         setDoRows((prev) => prev.map((r, i) => (i === idx ? { ...r, description: e.target.value } : r)))
                       }
                       placeholder="Material description"
-                      className={cn(inputCls, "col-span-6")}
+                      className={cn(inputCls, "col-span-12 sm:col-span-6 min-w-0")}
                     />
                     <input
                       type="number"
@@ -377,7 +377,7 @@ export default function ProjectDocumentsTab({
                         setDoRows((prev) => prev.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
                       }
                       placeholder="Qty"
-                      className={cn(inputCls, "col-span-2")}
+                      className={cn(inputCls, "col-span-4 sm:col-span-2 min-w-0")}
                     />
                     <input
                       value={row.unit}
@@ -385,20 +385,20 @@ export default function ProjectDocumentsTab({
                         setDoRows((prev) => prev.map((r, i) => (i === idx ? { ...r, unit: e.target.value } : r)))
                       }
                       placeholder="Unit"
-                      className={cn(inputCls, "col-span-2")}
+                      className={cn(inputCls, "col-span-4 sm:col-span-2 min-w-0")}
                     />
                     <button
                       type="button"
                       onClick={() => setDoRows((prev) => prev.filter((_, i) => i !== idx))}
                       disabled={doRows.length === 1}
-                      className={cn(btnGhost, "col-span-2 justify-center")}
+                      className={cn(btnGhost, "col-span-4 sm:col-span-2 justify-center whitespace-nowrap")}
                     >
                       <X className="w-3 h-3" /> Remove
                     </button>
                   </div>
                 ))}
               </div>
-              <div className="flex items-center gap-2 mt-3">
+              <div className="flex flex-wrap items-center gap-2 mt-3">
                 <button
                   type="button"
                   onClick={() => setDoRows((prev) => [...prev, { description: "", qty: "1", unit: "pcs" }])}

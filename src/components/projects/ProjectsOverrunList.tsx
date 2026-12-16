@@ -109,7 +109,7 @@ function normalize(entry: AnyRecord): OverrunRow | null {
     marginQuoted: num(totals?.marginQuoted ?? entry?.marginQuoted),
     marginForecast: num(totals?.marginForecast ?? entry?.marginForecast),
     worstItems: [...flagged]
-      .sort((a, b) => num(b?.variance) - num(a?.variance))
+      .sort((a, b) => num(a?.variance) - num(b?.variance))
       .slice(0, 3)
       .map((i) => ({
         itemCode: str(i?.itemCode),
@@ -160,7 +160,7 @@ export default function ProjectsOverrunList({
           (a, b) =>
             b.exceedingCount - a.exceedingCount ||
             b.openIssueCount - a.openIssueCount ||
-            b.variance - a.variance
+            a.variance - b.variance
         );
       setRows(normalized);
     } catch (e: any) {
@@ -199,7 +199,7 @@ export default function ProjectsOverrunList({
         <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
           <Gauge className="w-4 h-4 text-[#0D7A5F]" /> Track &amp; Control — Projects Needing Attention
         </h3>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2">
           {summary.exceeding > 0 && (
             <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 inline-flex items-center gap-1">
               <AlertOctagon className="w-3 h-3" /> {summary.exceeding} exceeding
@@ -251,7 +251,7 @@ export default function ProjectsOverrunList({
                         {row.projectNumber}
                       </span>
                     )}
-                    <span className="text-xs font-bold text-[#18181B] truncate">{row.name}</span>
+                    <span className="text-xs font-bold text-[#18181B] truncate min-w-0 max-w-full">{row.name}</span>
                     {row.stage && (
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#0D7A5F]/10 text-[#0D7A5F] border border-[#0D7A5F]/20">
                         {titleCase(row.stage)}
@@ -274,7 +274,7 @@ export default function ProjectsOverrunList({
                     )}
                   </div>
                   {row.worstItems.length > 0 && (
-                    <p className="mt-1 text-[11px] text-[#71717A] truncate">
+                    <p className="mt-1 text-[11px] text-[#71717A] truncate max-w-full">
                       Worst:{" "}
                       {row.worstItems
                         .map((i) => `${i.itemCode || i.description} (${signedCurrency(i.variance)})`)
@@ -285,7 +285,7 @@ export default function ProjectsOverrunList({
                 <div className="flex items-center gap-5 shrink-0 text-xs">
                   <span className="text-right">
                     <span className="block text-[10px] uppercase font-bold text-[#71717A]">Variance</span>
-                    <strong className={row.variance > 0 ? "text-red-700" : "text-emerald-700"}>
+                    <strong className={row.variance < 0 ? "text-red-700" : "text-emerald-700"}>
                       {signedCurrency(row.variance)}
                       <span className="font-semibold text-[10px]"> ({row.variancePercent.toFixed(1)}%)</span>
                     </strong>
@@ -296,8 +296,8 @@ export default function ProjectsOverrunList({
                   </span>
                   <span className="text-right hidden md:block">
                     <span className="block text-[10px] uppercase font-bold text-[#71717A]">Margin erosion</span>
-                    <strong className={erosion > 0 ? "text-red-700" : "text-emerald-700"}>
-                      {erosion > 0 ? "−" : "+"}{formatCurrency(Math.abs(erosion))}
+                    <strong className={erosion > 0 ? "text-red-700" : erosion < 0 ? "text-emerald-700" : "text-[#18181B]"}>
+                      {erosion > 0 ? "−" : erosion < 0 ? "+" : ""}{formatCurrency(Math.abs(erosion))}
                     </strong>
                   </span>
                   {onSelectProject && <ChevronRight className="w-4 h-4 text-[#A1A1AA]" />}

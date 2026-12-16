@@ -72,11 +72,11 @@ export default function ProjectCompletionPanel({
   return (
     <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
       <div className="p-4 flex flex-col sm:flex-row sm:items-center gap-3">
-        <div className="flex-1">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <ClipboardCheck className="w-4 h-4 text-[#0D7A5F]" />
+        <div className="flex-1 min-w-0">
+          <h3 className="text-xs font-bold text-[#18181B] flex flex-wrap items-center gap-2">
+            <ClipboardCheck className="w-4 h-4 text-[#0D7A5F] shrink-0" />
             Project Completion & Final Bill
-            <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full", meta.cls)}>
+            <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0", meta.cls)}>
               {meta.label}
             </span>
           </h3>
@@ -88,7 +88,7 @@ export default function ProjectCompletionPanel({
             )}
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
           {canSubmit && (
             <button
               type="button"

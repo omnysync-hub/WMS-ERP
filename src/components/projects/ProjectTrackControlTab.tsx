@@ -47,7 +47,7 @@ const btnPrimary =
   "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
 const btnGhost =
   "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
-const cardCls = "bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden";
+const cardCls = "bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden min-w-0 max-w-full";
 
 const num = (v: unknown): number => {
   const n = Number(v);
@@ -96,7 +96,7 @@ function UsageBar({ used, base, status }: { used: number; base: number; status: 
   const ratio = base > 0 ? used / base : used > 0 ? 1 : 0;
   const s = trackStatus(status);
   return (
-    <div className="min-w-[90px]">
+    <div className="min-w-[72px]">
       <div className="h-1.5 rounded-full bg-[#F4F4F5] overflow-hidden">
         <div
           className={cn(
@@ -111,9 +111,13 @@ function UsageBar({ used, base, status }: { used: number; base: number; status: 
   );
 }
 
+/**
+ * Lib convention: variance = basis − exposure, so positive = under budget
+ * (favourable, green) and negative = overrun (red). Zero is neutral.
+ */
 function varianceCls(v: unknown): string {
   const n = num(v);
-  return n > 0 ? "text-red-700" : n < 0 ? "text-emerald-700" : "text-[#52525B]";
+  return n < 0 ? "text-red-700" : n > 0 ? "text-emerald-700" : "text-[#52525B]";
 }
 
 export default function ProjectTrackControlTab({
@@ -254,14 +258,14 @@ export default function ProjectTrackControlTab({
     );
   }
 
-  const kpis: Array<{ label: string; value: string; sub?: string; cls?: string }> = [
+  const kpis: Array<{ label: string; value: string; sub?: string; cls?: string; subCls?: string }> = [
     { label: "Quoted sale (contract)", value: formatCurrency(quotedSale), sub: `Quoted cost ${formatCurrency(quotedCost)}` },
     { label: "Budget (all heads)", value: formatCurrency(num(totals.budget)), sub: `Committed ${formatCurrency(num(totals.committed))}` },
     {
       label: "Actual cost so far",
       value: formatCurrency(num(totals.actual)),
       sub: `Variance ${signedCurrency(totals.variance)} (${pct(totals.variancePercent)})`,
-      cls: varianceCls(totals.variance),
+      subCls: cn("font-semibold", varianceCls(totals.variance)),
     },
     {
       label: "Forecast final cost",
@@ -269,12 +273,17 @@ export default function ProjectTrackControlTab({
       sub: forecastCost > quotedCost && quotedCost > 0
         ? `${signedCurrency(forecastCost - quotedCost)} vs quoted cost`
         : "Within quoted cost",
-      cls: forecastCost > quotedCost && quotedCost > 0 ? "text-red-700" : "text-emerald-700",
+      cls:
+        quotedCost > 0 && forecastCost > quotedCost
+          ? "text-red-700"
+          : quotedCost > 0 && forecastCost < quotedCost
+            ? "text-emerald-700"
+            : "text-[#18181B]",
     },
   ];
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0 max-w-full">
       {/* ------------------------------------------------------------ header */}
       <div className="bg-white p-4 sm:p-5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="space-y-1">
@@ -288,7 +297,7 @@ export default function ProjectTrackControlTab({
             setting below. No manual sheet.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
           {num(totals.exceedingCount ?? totals.overrunCount) > 0 && (
             <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200">
               {num(totals.exceedingCount ?? totals.overrunCount)} exceeding
@@ -317,12 +326,12 @@ export default function ProjectTrackControlTab({
       ) : (
         <>
           {/* ---------------------------------------------------------- KPIs */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="grid grid-cols-1 min-[480px]:grid-cols-2 lg:grid-cols-4 gap-3 min-w-0">
             {kpis.map((k) => (
-              <div key={k.label} className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4">
+              <div key={k.label} className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 min-w-0">
                 <div className="text-[10px] uppercase font-bold tracking-wide text-[#71717A]">{k.label}</div>
                 <div className={cn("mt-1 text-base sm:text-lg font-bold text-[#18181B] break-words", k.cls)}>{k.value}</div>
-                {k.sub && <div className="mt-0.5 text-[11px] text-[#71717A]">{k.sub}</div>}
+                {k.sub && <div className={cn("mt-0.5 text-[11px] text-[#71717A] break-words", k.subCls)}>{k.sub}</div>}
               </div>
             ))}
           </div>
@@ -332,7 +341,7 @@ export default function ProjectTrackControlTab({
             <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
               <TrendingDown className="w-4 h-4 text-[#0D7A5F]" /> Margin — Quoted vs Forecast
             </h4>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs min-w-0">
               <div>
                 <div className="text-[10px] uppercase font-bold text-[#71717A]">Quoted margin</div>
                 <div className="text-base font-bold text-[#18181B]">{formatCurrency(marginQuoted)}</div>
@@ -342,7 +351,7 @@ export default function ProjectTrackControlTab({
               </div>
               <div>
                 <div className="text-[10px] uppercase font-bold text-[#71717A]">Forecast margin</div>
-                <div className={cn("text-base font-bold", marginForecast >= 0 ? "text-emerald-700" : "text-red-700")}>
+                <div className={cn("text-base font-bold break-words", marginForecast > 0 ? "text-emerald-700" : marginForecast < 0 ? "text-red-700" : "text-[#18181B]")}>
                   {formatCurrency(marginForecast)}
                 </div>
                 <div className="text-[11px] text-[#71717A]">
@@ -351,8 +360,8 @@ export default function ProjectTrackControlTab({
               </div>
               <div>
                 <div className="text-[10px] uppercase font-bold text-[#71717A]">Margin erosion</div>
-                <div className={cn("text-base font-bold", marginErosion > 0 ? "text-red-700" : "text-emerald-700")}>
-                  {marginErosion > 0 ? "−" : "+"}{formatCurrency(Math.abs(marginErosion))}
+                <div className={cn("text-base font-bold break-words", marginErosion > 0 ? "text-red-700" : marginErosion < 0 ? "text-emerald-700" : "text-[#18181B]")}>
+                  {marginErosion > 0 ? "−" : marginErosion < 0 ? "+" : ""}{formatCurrency(Math.abs(marginErosion))}
                 </div>
                 <div className="text-[11px] text-[#71717A]">
                   {marginErosion > 0 ? "Forecast cost is eating the quoted margin" : "Margin holding or improving"}
@@ -386,54 +395,54 @@ export default function ProjectTrackControlTab({
               <h4 className="text-xs font-bold text-[#52525B]">Variance by Budget Head</h4>
               <span className="text-xs text-[#71717A]">{perHead.length} heads</span>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[780px] text-xs">
+            <div className="overflow-x-auto max-w-full min-w-0">
+              <table className="w-full min-w-[640px] text-xs">
                 <thead>
                   <tr className="text-left text-[10px] uppercase tracking-wide text-[#71717A] border-b border-[#F4F4F5]">
-                    <th className="px-4 py-2 font-bold">Head</th>
-                    <th className="px-3 py-2 font-bold text-right">Budget</th>
-                    <th className="px-3 py-2 font-bold text-right">Quoted</th>
-                    <th className="px-3 py-2 font-bold text-right">Committed</th>
-                    <th className="px-3 py-2 font-bold text-right">Actual</th>
-                    <th className="px-3 py-2 font-bold text-right">Variance</th>
-                    <th className="px-3 py-2 font-bold">Usage</th>
-                    <th className="px-4 py-2 font-bold">Status</th>
+                    <th className="px-3 py-2 font-bold whitespace-nowrap">Head</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Budget</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Quoted</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Committed</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Actual</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Variance</th>
+                    <th className="px-2 py-2 font-bold whitespace-nowrap">Usage</th>
+                    <th className="px-3 py-2 font-bold whitespace-nowrap">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F4F4F5]">
                   {perHead.map((h, i) => (
                     <tr key={str(h?.head) || i} className="hover:bg-[#FAFAFA]">
-                      <td className="px-4 py-2.5 font-bold text-[#18181B] whitespace-nowrap">
+                      <td className="px-3 py-2.5 font-bold text-[#18181B] whitespace-nowrap">
                         {HEAD_LABELS[str(h?.head)] ?? titleCase(h?.head)}
                       </td>
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(h?.budget))}</td>
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(h?.quoted))}</td>
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(h?.committed))}</td>
-                      <td className="px-3 py-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(num(h?.actual))}</td>
-                      <td className={cn("px-3 py-2.5 text-right whitespace-nowrap font-bold", varianceCls(h?.variance))}>
+                      <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(h?.budget))}</td>
+                      <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(h?.quoted))}</td>
+                      <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(h?.committed))}</td>
+                      <td className="px-2 py-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(num(h?.actual))}</td>
+                      <td className={cn("px-2 py-2.5 text-right whitespace-nowrap font-bold", varianceCls(h?.variance))}>
                         {signedCurrency(h?.variance)}
                         <span className="block text-[10px] font-semibold">{pct(h?.variancePercent)}</span>
                       </td>
-                      <td className="px-3 py-2.5">
+                      <td className="px-2 py-2.5">
                         <UsageBar used={num(h?.actual) + num(h?.committed)} base={num(h?.budget) || num(h?.quoted)} status={h?.status} />
                       </td>
-                      <td className="px-4 py-2.5"><StatusChip status={h?.status} /></td>
+                      <td className="px-3 py-2.5"><StatusChip status={h?.status} /></td>
                     </tr>
                   ))}
                   <tr className="bg-[#FAFAFA] border-t border-[#E4E4E7] font-bold text-[#18181B]">
-                    <td className="px-4 py-2.5">Total</td>
-                    <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.budget))}</td>
-                    <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(quotedCost)}</td>
-                    <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.committed))}</td>
-                    <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.actual))}</td>
-                    <td className={cn("px-3 py-2.5 text-right whitespace-nowrap", varianceCls(totals.variance))}>
+                    <td className="px-3 py-2.5">Total</td>
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.budget))}</td>
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(quotedCost)}</td>
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.committed))}</td>
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.actual))}</td>
+                    <td className={cn("px-2 py-2.5 text-right whitespace-nowrap", varianceCls(totals.variance))}>
                       {signedCurrency(totals.variance)}
                       <span className="block text-[10px]">{pct(totals.variancePercent)}</span>
                     </td>
-                    <td className="px-3 py-2.5">
+                    <td className="px-2 py-2.5">
                       <UsageBar used={num(totals.actual) + num(totals.committed)} base={num(totals.budget) || quotedCost} status={totals.status} />
                     </td>
-                    <td className="px-4 py-2.5"><StatusChip status={totals.status} /></td>
+                    <td className="px-3 py-2.5"><StatusChip status={totals.status} /></td>
                   </tr>
                 </tbody>
               </table>
@@ -447,10 +456,10 @@ export default function ProjectTrackControlTab({
                 Variance by BOQ Item <span className="font-normal text-[#71717A]">({visibleItems.length} of {perItem.length})</span>
               </h4>
               <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
+                <div className="relative min-w-0 flex-1 sm:flex-none">
                   <Search className="w-3.5 h-3.5 text-[#A1A1AA] absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input
-                    className={cn(inputCls, "pl-8 w-44")}
+                    className={cn(inputCls, "pl-8 w-full sm:w-44 min-w-0")}
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
                     placeholder="Search code / item…"
@@ -473,20 +482,20 @@ export default function ProjectTrackControlTab({
                 ))}
               </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full min-w-[1080px] text-xs">
+            <div className="overflow-x-auto max-w-full min-w-0">
+              <table className="w-full min-w-[920px] text-xs">
                 <thead>
                   <tr className="text-left text-[10px] uppercase tracking-wide text-[#71717A] border-b border-[#F4F4F5]">
-                    <th className="px-4 py-2 font-bold">BOQ Item</th>
-                    <th className="px-3 py-2 font-bold text-right">Quoted</th>
-                    <th className="px-3 py-2 font-bold text-right">Quoted cost</th>
-                    <th className="px-3 py-2 font-bold text-right">Committed</th>
-                    <th className="px-3 py-2 font-bold text-right">Actual</th>
-                    <th className="px-3 py-2 font-bold text-right">Variance</th>
-                    <th className="px-3 py-2 font-bold text-right">Forecast</th>
-                    <th className="px-3 py-2 font-bold text-right">Margin Q → F</th>
-                    <th className="px-3 py-2 font-bold">Usage</th>
-                    <th className="px-4 py-2 font-bold">Status</th>
+                    <th className="px-3 py-2 font-bold whitespace-nowrap">BOQ Item</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Quoted</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Quoted cost</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Committed</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Actual</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Variance</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Forecast</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Margin Q → F</th>
+                    <th className="px-2 py-2 font-bold whitespace-nowrap">Usage</th>
+                    <th className="px-3 py-2 font-bold whitespace-nowrap">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#F4F4F5]">
@@ -499,7 +508,7 @@ export default function ProjectTrackControlTab({
                   ) : (
                     visibleItems.map((item, i) => (
                       <tr key={str(item?.boqItemId) || str(item?.itemCode) || i} className="hover:bg-[#FAFAFA]">
-                        <td className="px-4 py-2.5 min-w-[200px]">
+                        <td className="px-3 py-2.5 min-w-[160px] max-w-[220px] break-words">
                           <span className="font-mono font-bold text-[#0D7A5F]">{str(item?.itemCode) || "—"}</span>
                           <span className="block text-[#18181B] font-medium">{str(item?.description) || "—"}</span>
                           <span className="block text-[10px] text-[#71717A]">
@@ -508,25 +517,25 @@ export default function ProjectTrackControlTab({
                               .join(" · ")}
                           </span>
                         </td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.quotedAmount))}</td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.costQuoted))}</td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.committed))}</td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(num(item?.actual))}</td>
-                        <td className={cn("px-3 py-2.5 text-right whitespace-nowrap font-bold", varianceCls(item?.variance))}>
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.quotedAmount))}</td>
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.costQuoted))}</td>
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.committed))}</td>
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(num(item?.actual))}</td>
+                        <td className={cn("px-2 py-2.5 text-right whitespace-nowrap font-bold", varianceCls(item?.variance))}>
                           {signedCurrency(item?.variance)}
                           <span className="block text-[10px] font-semibold">{pct(item?.variancePercent)}</span>
                         </td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.forecast))}</td>
-                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.forecast))}</td>
+                        <td className="px-2 py-2.5 text-right whitespace-nowrap">
                           {formatCurrency(num(item?.marginQuoted))}
-                          <span className={cn("block font-bold", num(item?.marginForecast) < num(item?.marginQuoted) ? "text-red-700" : "text-emerald-700")}>
+                          <span className={cn("block font-bold", num(item?.marginForecast) < num(item?.marginQuoted) ? "text-red-700" : num(item?.marginForecast) > num(item?.marginQuoted) ? "text-emerald-700" : "text-[#52525B]")}>
                             → {formatCurrency(num(item?.marginForecast))}
                           </span>
                         </td>
-                        <td className="px-3 py-2.5">
+                        <td className="px-2 py-2.5">
                           <UsageBar used={num(item?.actual) + num(item?.committed)} base={num(item?.costQuoted) || num(item?.quotedAmount)} status={item?.status} />
                         </td>
-                        <td className="px-4 py-2.5"><StatusChip status={item?.status} /></td>
+                        <td className="px-3 py-2.5"><StatusChip status={item?.status} /></td>
                       </tr>
                     ))
                   )}
@@ -652,7 +661,7 @@ export default function ProjectTrackControlTab({
                     </p>
                   </div>
                   {status === "open" && canDecideOverrun && (
-                    <div className="flex gap-2 shrink-0">
+                    <div className="flex flex-wrap gap-2 min-w-0">
                       <button type="button" disabled={busy !== null} className={btnPrimary}
                         onClick={() => post("overrun_issue_decide",
                           { issueId: issue.id, overrunIssueId: issue.id, decision: "approve", approve: true },
@@ -687,14 +696,14 @@ export default function ProjectTrackControlTab({
             <div className="flex items-center gap-3">
               <input
                 type="number" min="1" max="100" step="1"
-                className={cn(inputCls, "w-24")}
+                className={cn(inputCls, "w-24 shrink-0")}
                 value={settingsForm.warnPercent}
                 disabled={!canManage}
                 onChange={(e) => setSettingsForm({ ...settingsForm, warnPercent: e.target.value })}
               />
               <input
                 type="range" min="50" max="100" step="1"
-                className="flex-1 accent-[#0D7A5F]"
+                className="flex-1 min-w-0 accent-[#0D7A5F]"
                 value={Math.min(100, Math.max(50, warnPercent))}
                 disabled={!canManage}
                 onChange={(e) => setSettingsForm({ ...settingsForm, warnPercent: e.target.value })}

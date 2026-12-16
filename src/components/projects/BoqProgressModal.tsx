@@ -107,21 +107,21 @@ export default function BoqProgressModal({
 
   return (
     <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-[#E4E4E7] space-y-5 animate-in fade-in zoom-in-95">
+      <div className="bg-white rounded-2xl max-w-lg w-full max-h-[calc(100vh-2rem)] overflow-y-auto p-6 shadow-2xl border border-[#E4E4E7] space-y-5 animate-in fade-in zoom-in-95">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#E4E4E7] pb-3">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-teal-50 text-teal-700 flex items-center justify-center font-bold">
+        <div className="flex items-center justify-between gap-3 border-b border-[#E4E4E7] pb-3">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <div className="w-9 h-9 rounded-xl bg-teal-50 text-teal-700 flex items-center justify-center font-bold shrink-0">
               <Calculator className="w-5 h-5" />
             </div>
-            <div>
-              <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+            <div className="min-w-0">
+              <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
                 <span>Update Progress & Cost Variance</span>
-                <span className="font-mono text-xs text-[#0D7A5F] bg-teal-50 px-2 py-0.5 rounded-md border border-teal-200">
+                <span className="font-mono text-xs text-[#0D7A5F] bg-teal-50 px-2 py-0.5 rounded-md border border-teal-200 shrink-0">
                   {boqItem.itemCode}
                 </span>
               </h3>
-              <p className="text-xs text-[#71717A] max-w-[320px] truncate" title={boqItem.description}>
+              <p className="text-xs text-[#71717A] max-w-full sm:max-w-[320px] truncate" title={boqItem.description}>
                 {boqItem.description}
               </p>
             </div>
@@ -129,7 +129,7 @@ export default function BoqProgressModal({
           <button
             type="button"
             onClick={onClose}
-            className="text-[#A1A1AA] hover:text-[#18181B] p-1 rounded-lg hover:bg-[#F4F4F5]"
+            className="text-[#A1A1AA] hover:text-[#18181B] p-1 rounded-lg hover:bg-[#F4F4F5] shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -139,7 +139,7 @@ export default function BoqProgressModal({
         <div className="grid grid-cols-3 gap-2.5 bg-[#FAFAFA] p-3.5 rounded-xl border border-[#E4E4E7]">
           <div>
             <div className="text-[10px] uppercase font-bold text-[#71717A]">Planned Budget</div>
-            <div className="text-xs font-bold text-[#18181B] mt-0.5">
+            <div className="text-xs font-bold text-[#18181B] mt-0.5 [overflow-wrap:anywhere]">
               {formatCurrency(plannedTotal)}
             </div>
             <div className="text-[10px] text-[#71717A] mt-0.5">
@@ -149,7 +149,7 @@ export default function BoqProgressModal({
 
           <div>
             <div className="text-[10px] uppercase font-bold text-[#71717A]">Actual Incurred</div>
-            <div className="text-xs font-bold text-[#18181B] mt-0.5">
+            <div className="text-xs font-bold text-[#18181B] mt-0.5 [overflow-wrap:anywhere]">
               {formatCurrency(currentActualCost)}
             </div>
             <div className="text-[10px] text-[#71717A] mt-0.5">
@@ -160,7 +160,7 @@ export default function BoqProgressModal({
           <div>
             <div className="text-[10px] uppercase font-bold text-[#71717A]">Variance (PKR)</div>
             <div
-              className={`text-xs font-bold mt-0.5 ${
+              className={`text-xs font-bold mt-0.5 [overflow-wrap:anywhere] ${
                 isOverrun ? "text-rose-600" : "text-emerald-700"
               }`}
             >
@@ -255,7 +255,7 @@ export default function BoqProgressModal({
             </select>
           </div>
 
-          <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[#E4E4E7]">
+          <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[#E4E4E7]">
             <button
               type="button"
               onClick={onClose}

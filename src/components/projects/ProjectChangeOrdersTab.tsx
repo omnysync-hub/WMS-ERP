@@ -190,9 +190,9 @@ export default function ProjectChangeOrdersTab({
       {/* Overview Banner */}
       <div className="bg-white p-5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <h3 className="text-sm font-bold text-[#18181B]">BOQ Versioning & Change Orders</h3>
-            <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold text-[#18181B] min-w-0">BOQ Versioning & Change Orders</h3>
+            <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 shrink-0">
               Current Baseline: Rev {currentRevision}.0
             </span>
           </div>
@@ -201,11 +201,11 @@ export default function ProjectChangeOrdersTab({
           </p>
         </div>
 
-        <div className="flex items-center gap-3 self-end md:self-auto">
+        <div className="flex flex-wrap items-center justify-end gap-3 self-end md:self-auto max-w-full">
           <div className="text-right">
             <div className="text-[10px] uppercase font-bold text-[#71717A]">Approved Variations</div>
-            <div className="text-sm font-bold text-emerald-700">
-              +{formatCurrency(totalVariationsAmount)}
+            <div className={`text-sm font-bold ${totalVariationsAmount < 0 ? "text-red-700" : "text-emerald-700"}`}>
+              {totalVariationsAmount < 0 ? "−" : "+"}{formatCurrency(Math.abs(totalVariationsAmount))}
             </div>
           </div>
 
@@ -222,7 +222,7 @@ export default function ProjectChangeOrdersTab({
 
       {/* Change Orders History List */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-xs font-bold text-[#52525B]">Approved Variation Orders Register</h4>
           <span className="text-xs text-[#71717A]">{changeOrders.length} Logged Variations</span>
         </div>
@@ -242,12 +242,12 @@ export default function ProjectChangeOrdersTab({
               return (
                 <div key={co.id} className="p-4.5 hover:bg-[#FAFAFA] transition space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
                           {co.changeNumber}
                         </span>
-                        <span className="text-sm font-bold text-[#18181B]">{co.title}</span>
+                        <span className="text-sm font-bold text-[#18181B] min-w-0 break-words">{co.title}</span>
                         {co.status === "approved" ? (
                           <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                             Approved
@@ -257,7 +257,7 @@ export default function ProjectChangeOrdersTab({
                             Rejected
                           </span>
                         ) : (
-                          <span className="flex items-center gap-2">
+                          <span className="flex flex-wrap items-center gap-2">
                             <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
                               Pending approval
                             </span>
@@ -281,13 +281,13 @@ export default function ProjectChangeOrdersTab({
                         )}
                       </div>
                       {co.description && (
-                        <p className="text-xs text-[#71717A]">{co.description}</p>
+                        <p className="text-xs text-[#71717A] break-words">{co.description}</p>
                       )}
                     </div>
 
-                    <div className="text-right sm:text-right">
-                      <div className="text-sm font-bold text-emerald-700">
-                        +{formatCurrency(co.amountImpact)}
+                    <div className="text-right sm:text-right shrink-0">
+                      <div className={`text-sm font-bold ${co.amountImpact < 0 ? "text-red-700" : "text-emerald-700"}`}>
+                        {co.amountImpact < 0 ? "−" : "+"}{formatCurrency(Math.abs(co.amountImpact))}
                       </div>
                       <div className="text-[11px] text-[#71717A]">
                         {co.daysImpact > 0 ? `+${co.daysImpact} days schedule extension` : "Zero schedule delay"}
@@ -295,7 +295,7 @@ export default function ProjectChangeOrdersTab({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-4 text-xs text-[#71717A]">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#71717A] break-words">
                     <span>Requested by: <strong className="text-[#18181B]">{co.requestedBy}</strong></span>
                     <span>•</span>
                     <span>{co.approvedAt ? `Approved: ${formatDate(co.approvedAt)}` : `Raised: ${formatDate(co.createdAt)}`}</span>
@@ -336,7 +336,7 @@ export default function ProjectChangeOrdersTab({
           </div>
         }
         footer={
-          <div className="flex items-center justify-end gap-2 w-full">
+          <div className="flex flex-wrap items-center justify-end gap-2 w-full">
             <button
               type="button"
               onClick={() => setShowDrawer(false)}
@@ -448,14 +448,14 @@ export default function ProjectChangeOrdersTab({
                     value={item.itemCode}
                     onChange={(e) => handleItemChange(idx, "itemCode", e.target.value)}
                     placeholder="Code"
-                    className="w-28 p-1.5 text-xs bg-white border border-[#D4D4D8] rounded font-mono font-bold text-[#0D7A5F]"
+                    className="w-28 min-w-0 shrink p-1.5 text-xs bg-white border border-[#D4D4D8] rounded font-mono font-bold text-[#0D7A5F]"
                   />
                   <input
                     type="text"
                     value={item.description}
                     onChange={(e) => handleItemChange(idx, "description", e.target.value)}
                     placeholder="Scope Description..."
-                    className="grow p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
+                    className="grow min-w-0 p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
                   />
                   <button
                     type="button"
@@ -471,21 +471,21 @@ export default function ProjectChangeOrdersTab({
                     value={item.unit}
                     onChange={(e) => handleItemChange(idx, "unit", e.target.value)}
                     placeholder="Unit (e.g. sq.m, pcs)"
-                    className="p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
+                    className="w-full min-w-0 p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
                   />
                   <input
                     type="number"
                     value={item.plannedQty}
                     onChange={(e) => handleItemChange(idx, "plannedQty", e.target.value)}
                     placeholder="Qty"
-                    className="p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
+                    className="w-full min-w-0 p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
                   />
                   <input
                     type="number"
                     value={item.unitRate}
                     onChange={(e) => handleItemChange(idx, "unitRate", e.target.value)}
                     placeholder="Rate (PKR)"
-                    className="p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
+                    className="w-full min-w-0 p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
                   />
                 </div>
               </div>

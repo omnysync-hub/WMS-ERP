@@ -200,7 +200,7 @@ export default function ProjectBoqRevisionsTab({
       {/* ---------------------------------------------------------- header */}
       <div className="bg-white p-4 sm:p-5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+          <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
             <GitBranch className="w-4 h-4 text-[#0D7A5F]" />
             BOQ Revisions R0 · R1 · R2…
             {contractRevision && (
@@ -254,7 +254,7 @@ export default function ProjectBoqRevisionsTab({
             onChange={(e) => setNewNotes(e.target.value)}
             placeholder="Revision note — e.g. Client asked 5% discount on units"
           />
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               disabled={busy !== null}
@@ -342,7 +342,7 @@ export default function ProjectBoqRevisionsTab({
                     </span>
                   </button>
 
-                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs shrink-0 pl-7 lg:pl-0">
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs shrink-0 max-w-full pl-7 lg:pl-0">
                     <span className="text-[#71717A]">
                       Cost <strong className="block text-sm text-[#18181B]">{formatCurrency(totalCost)}</strong>
                     </span>
@@ -360,7 +360,7 @@ export default function ProjectBoqRevisionsTab({
 
                 {/* approval history + actions */}
                 <div className="px-4 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="text-[11px] text-[#71717A] space-y-0.5 pl-7 sm:pl-10">
+                  <div className="text-[11px] text-[#71717A] space-y-0.5 pl-7 sm:pl-10 min-w-0 break-words">
                     <div>
                       Manager:{" "}
                       {rev?.managerApprovedBy
@@ -417,7 +417,7 @@ export default function ProjectBoqRevisionsTab({
 
                 {/* items snapshot */}
                 {isOpen && (
-                  <div className="border-t border-[#E4E4E7] overflow-x-auto">
+                  <div className="border-t border-[#E4E4E7] overflow-x-auto max-w-full min-w-0">
                     {items.length === 0 ? (
                       <p className="p-4 text-xs text-[#71717A]">This revision has no item snapshot.</p>
                     ) : (
@@ -442,7 +442,7 @@ export default function ProjectBoqRevisionsTab({
                             return (
                               <tr key={str(item?.itemCode) + i} className="hover:bg-[#FAFAFA]">
                                 <td className="px-4 py-2 font-mono font-bold text-[#0D7A5F] whitespace-nowrap">{str(item?.itemCode) || "—"}</td>
-                                <td className="px-3 py-2 text-[#18181B]">{str(item?.description) || "—"}</td>
+                                <td className="px-3 py-2 text-[#18181B] min-w-[180px] break-words">{str(item?.description) || "—"}</td>
                                 <td className="px-3 py-2 text-[#71717A]">{str(item?.category) || "—"}</td>
                                 <td className="px-3 py-2 text-right whitespace-nowrap">{qty.toLocaleString("en-PK")} {str(item?.unit)}</td>
                                 <td className="px-3 py-2 text-right whitespace-nowrap">{formatCurrency(num(item?.costRate))}</td>

@@ -370,7 +370,7 @@ export default function ProjectDailyProgressTab({
       {loadError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 flex flex-wrap items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-          <p className="text-xs text-rose-800 flex-1">{loadError}</p>
+          <p className="text-xs text-rose-800 flex-1 min-w-0 break-words">{loadError}</p>
           <button type="button" onClick={load} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Retry
           </button>
@@ -389,7 +389,7 @@ export default function ProjectDailyProgressTab({
               return (
                 <div key={boqId}>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-[#18181B] truncate">
+                    <span className="text-[11px] font-semibold text-[#18181B] truncate min-w-0 flex-1">
                       {boqLabel(boqId) || "BOQ line"}
                     </span>
                     <span className="font-mono text-[11px] font-bold text-[#0D7A5F] shrink-0">
@@ -399,7 +399,7 @@ export default function ProjectDailyProgressTab({
                   <div className="h-1.5 rounded-full bg-[#F4F4F5] mt-1 overflow-hidden">
                     <div className="h-full rounded-full bg-[#0D7A5F]" style={{ width: `${pct}%` }} />
                   </div>
-                  <p className="text-[10px] text-[#A1A1AA] mt-0.5">
+                  <p className="text-[10px] text-[#A1A1AA] mt-0.5 break-words">
                     {post.date ? formatDate(post.date) : ""}
                     {post.postedBy ? ` · ${post.postedBy}` : ""}
                   </p>
@@ -460,9 +460,9 @@ export default function ProjectDailyProgressTab({
                         ? "Completion % for this BOQ line"
                         : "Only the supervisor sets completion %"
                     }
-                    className={inputCls}
+                    className={cn(inputCls, "min-w-0 flex-1")}
                   />
-                  <span className="text-xs font-bold text-[#71717A]">%</span>
+                  <span className="text-xs font-bold text-[#71717A] shrink-0">%</span>
                 </div>
               </div>
               {!canSetCompletion && (
@@ -513,7 +513,7 @@ export default function ProjectDailyProgressTab({
                     value={photoUrl}
                     onChange={(e) => setPhotoUrl(e.target.value)}
                     placeholder="…or paste a photo URL"
-                    className={cn(inputCls, "sm:max-w-[260px]")}
+                    className={cn(inputCls, "min-w-0 sm:max-w-[260px]")}
                   />
                   <button
                     type="button"
@@ -574,7 +574,7 @@ export default function ProjectDailyProgressTab({
 
       {/* Timeline */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between gap-3">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-xs font-bold text-[#18181B]">Progress Timeline & WIR</h3>
           <button type="button" onClick={load} disabled={loading} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Refresh
@@ -600,7 +600,7 @@ export default function ProjectDailyProgressTab({
                       {post.date ? formatDate(post.date) : post.createdAt ? formatDate(post.createdAt) : "Progress"}
                     </span>
                     {boqLabel(post.boqItemId) && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] max-w-full break-words">
                         {boqLabel(post.boqItemId)}
                       </span>
                     )}
@@ -617,12 +617,12 @@ export default function ProjectDailyProgressTab({
                     </div>
                   </div>
                   <div className="px-3 py-2.5 space-y-2">
-                    <p className="text-xs text-[#18181B] whitespace-pre-wrap">{post.workDone}</p>
+                    <p className="text-xs text-[#18181B] whitespace-pre-wrap break-words">{post.workDone}</p>
                     {names.length > 0 && (
                       <p className="text-[11px] text-[#52525B] flex flex-wrap items-center gap-1.5">
                         <Users className="w-3.5 h-3.5 text-[#A1A1AA]" />
                         {names.map((n, i) => (
-                          <span key={i} className="px-1.5 py-0.5 rounded bg-[#F4F4F5] font-semibold">
+                          <span key={i} className="px-1.5 py-0.5 rounded bg-[#F4F4F5] font-semibold max-w-full break-words">
                             {n}
                           </span>
                         ))}
@@ -631,7 +631,7 @@ export default function ProjectDailyProgressTab({
                     {post.problems && (
                       <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 flex gap-1.5">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-px" />
-                        <span><span className="font-bold">Problem:</span> {post.problems}</span>
+                        <span className="min-w-0 break-words"><span className="font-bold">Problem:</span> {post.problems}</span>
                       </p>
                     )}
                     {urls.length > 0 && (
@@ -648,7 +648,7 @@ export default function ProjectDailyProgressTab({
                         ))}
                       </div>
                     )}
-                    <p className="text-[10px] text-[#A1A1AA]">
+                    <p className="text-[10px] text-[#A1A1AA] break-words">
                       {post.postedBy ? `Posted by ${post.postedBy}` : ""}
                       {post.wirNotes ? ` · WIR note: ${post.wirNotes}` : ""}
                     </p>
@@ -658,7 +658,7 @@ export default function ProjectDailyProgressTab({
                       value={wirNotes[post.id] || ""}
                       onChange={(e) => setWirNotes((prev) => ({ ...prev, [post.id]: e.target.value }))}
                       placeholder="WIR note (optional)"
-                      className={cn(inputCls, "sm:max-w-[240px]")}
+                      className={cn(inputCls, "min-w-0 sm:max-w-[240px]")}
                     />
                     {(wir === "none" || wir === "rejected") && canRequestWir && (
                       <button

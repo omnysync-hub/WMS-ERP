@@ -95,7 +95,7 @@ const btnPrimary =
   "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
 const btnGhost =
   "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
-const cardCls = "bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-4";
+const cardCls = "bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-4 min-w-0 max-w-full";
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -361,7 +361,7 @@ export default function ProjectFlowTab({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 min-w-0 max-w-full">
       {/* ------------------------------------------------ stage stepper */}
       <div className={cardCls}>
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -388,14 +388,14 @@ export default function ProjectFlowTab({
           </div>
         </div>
 
-        <div className="overflow-x-auto pb-1 -mx-1 px-1">
-          <ol className="flex min-w-[980px]">
+        <div className="min-w-0 max-w-full">
+          <ol className="grid grid-cols-2 gap-x-2 gap-y-4 min-[480px]:grid-cols-3 md:grid-cols-4 lg:grid-cols-7">
             {STEPS.map((s, idx) => {
               const skipped = s.optional && !drawingsRequired && step > s.n;
               const done = s.n < step || skipped;
               const current = s.n === step;
               return (
-                <li key={s.n} className="flex-1 min-w-0">
+                <li key={s.n} className="min-w-0" title={`${s.n}. ${s.label} — ${s.hint}`}>
                   <div className="flex items-center">
                     <span
                       className={cn(
@@ -411,12 +411,19 @@ export default function ProjectFlowTab({
                       {done ? <Check className="w-3.5 h-3.5" /> : s.n}
                     </span>
                     {idx < STEPS.length - 1 && (
-                      <span className={cn("h-0.5 flex-1 mx-1 rounded", s.n < step ? "bg-[#0D7A5F]" : "bg-[#E4E4E7]")} />
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          "h-0.5 flex-1 min-w-2 mx-1 rounded",
+                          idx % 7 === 6 && "lg:hidden",
+                          s.n < step ? "bg-[#0D7A5F]" : "bg-[#E4E4E7]"
+                        )}
+                      />
                     )}
                   </div>
                   <div
                     className={cn(
-                      "mt-1.5 pr-2 text-[10px] leading-tight font-semibold",
+                      "mt-1.5 pr-1 text-[11px] leading-tight font-semibold break-words",
                       current ? "text-[#0D7A5F]" : done ? "text-[#18181B]" : "text-[#A1A1AA]"
                     )}
                   >
@@ -433,7 +440,7 @@ export default function ProjectFlowTab({
         </p>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start min-w-0 max-w-full">
         {/* ------------------------------------------------ inquiry + survey */}
         <section className={cardCls}>
           <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
@@ -560,27 +567,43 @@ export default function ProjectFlowTab({
           <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
             <UserCog className="w-4 h-4 text-[#0D7A5F]" /> 5–6 · Project Roles
           </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 gap-3 min-w-0">
             {(
               [
                 ["pmId", "Project Manager"],
                 ["assistantManagerId", "Assistant Manager"],
                 ["supervisorId", "Supervisor (one only)"],
               ] as const
-            ).map(([key, label]) => (
-              <div key={key}>
-                <label className={labelCls}>{label}</label>
-                <select className={inputCls} value={roles[key]} disabled={!canAssign}
-                  onChange={(e) => setRoles({ ...roles, [key]: e.target.value })}>
-                  <option value="">— Not assigned —</option>
-                  {staffOptions.map((e) => (
-                    <option key={e.id} value={e.id}>
-                      {e.name}{e.designation ? ` (${e.designation})` : ""}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
+            ).map(([key, label]) => {
+              const selected = staffOptions.find((e) => e.id === roles[key]);
+              const selectedLabel = selected
+                ? `${selected.name}${selected.designation ? ` (${selected.designation})` : ""}`
+                : "Not assigned";
+              return (
+                <div key={key} className="min-w-0">
+                  <label className={labelCls}>{label}</label>
+                  <select
+                    className={cn(inputCls, "min-w-0 max-w-full")}
+                    value={roles[key]}
+                    disabled={!canAssign}
+                    title={selectedLabel}
+                    aria-label={`${label}: ${selectedLabel}`}
+                    onChange={(e) => setRoles({ ...roles, [key]: e.target.value })}
+                  >
+                    <option value="">— Not assigned —</option>
+                    {staffOptions.map((e) => (
+                      <option
+                        key={e.id}
+                        value={e.id}
+                        title={`${e.name}${e.designation ? ` (${e.designation})` : ""}`}
+                      >
+                        {e.name}{e.designation ? ` (${e.designation})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })}
           </div>
           <p className="text-[11px] text-[#71717A]">
             Only the supervisor holds petty cash, raises material requests and marks work completed.

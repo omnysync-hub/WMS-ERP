@@ -190,7 +190,7 @@ export default function ProjectTeamTab({
       <div className="p-4 space-y-5">
         {/* Project Manager */}
         <div className="flex flex-col sm:flex-row sm:items-end gap-3">
-          <div className="flex-1">
+          <div className="flex-1 min-w-0">
             <label className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block mb-1">
               Project Manager
             </label>
@@ -210,13 +210,13 @@ export default function ProjectTeamTab({
             </select>
           </div>
           {canAssign && (
-            <button type="button" onClick={handleAssignPm} disabled={busy} className={btnPrimary}>
+            <button type="button" onClick={handleAssignPm} disabled={busy} className={cn(btnPrimary, "shrink-0")}>
               <Crown className="w-3.5 h-3.5" />
               Assign PM
             </button>
           )}
           {managerId && (
-            <span className="text-[11px] text-[#52525B]">
+            <span className="text-[11px] text-[#52525B] min-w-0 break-words">
               Current PM: <span className="font-bold text-[#18181B]">{staffName(managerId)}</span>
             </span>
           )}
@@ -239,15 +239,17 @@ export default function ProjectTeamTab({
                   className="flex flex-col sm:flex-row sm:items-center gap-2 px-3 py-2.5 bg-white"
                 >
                   <div className="flex-1 min-w-0">
-                    <p className="text-xs font-bold text-[#18181B] truncate">
-                      {member.employee?.name || staffName(member.employeeId)}
+                    <p className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+                      <span className="truncate min-w-0">
+                        {member.employee?.name || staffName(member.employeeId)}
+                      </span>
                       {member.employeeId === managerId && (
-                        <span className="ml-2 text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 uppercase">
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 uppercase shrink-0">
                           PM
                         </span>
                       )}
                     </p>
-                    <p className="text-[10px] text-[#71717A]">
+                    <p className="text-[10px] text-[#71717A] break-words">
                       {member.employee?.designation || staffOptions.find((s) => s.id === member.employeeId)?.designation || ""}
                     </p>
                   </div>
@@ -261,7 +263,7 @@ export default function ProjectTeamTab({
                         `Role updated to ${roleLabel(e.target.value)}.`
                       )
                     }
-                    className={selectCls}
+                    className={cn(selectCls, "w-full sm:w-auto max-w-full shrink-0")}
                   >
                     {PROJECT_ROLES.map((r) => (
                       <option key={r.value} value={r.value}>
@@ -295,7 +297,7 @@ export default function ProjectTeamTab({
         {/* Add member */}
         {canAssign && (
           <div className="flex flex-col sm:flex-row sm:items-end gap-3 pt-1 border-t border-dashed border-[#E4E4E7]">
-            <div className="flex-1">
+            <div className="flex-1 min-w-0">
               <label className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block mb-1">
                 Add Team Member
               </label>
@@ -313,14 +315,14 @@ export default function ProjectTeamTab({
                 ))}
               </select>
             </div>
-            <div>
+            <div className="w-full sm:w-auto">
               <label className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block mb-1">
                 Project Role
               </label>
               <select
                 value={newMemberRole}
                 onChange={(e) => setNewMemberRole(e.target.value)}
-                className={selectCls}
+                className={cn(selectCls, "w-full sm:w-auto max-w-full")}
               >
                 {PROJECT_ROLES.map((r) => (
                   <option key={r.value} value={r.value}>
@@ -329,7 +331,7 @@ export default function ProjectTeamTab({
                 ))}
               </select>
             </div>
-            <button type="button" onClick={handleAddMember} disabled={busy} className={btnPrimary}>
+            <button type="button" onClick={handleAddMember} disabled={busy} className={cn(btnPrimary, "shrink-0")}>
               <UserPlus className="w-3.5 h-3.5" />
               Add Member
             </button>

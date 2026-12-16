@@ -98,9 +98,9 @@ export default function ProjectGanttTab({
       {/* Schedule Header & Overall Progress */}
       <div className="bg-white p-5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <h3 className="text-sm font-bold text-[#18181B]">Interactive Timeline & Gantt Schedule</h3>
-            <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-sm font-bold text-[#18181B] min-w-0">Interactive Timeline & Gantt Schedule</h3>
+            <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">
               {avgProgress}% Project Completion
             </span>
           </div>
@@ -121,7 +121,7 @@ export default function ProjectGanttTab({
 
       {/* Task Gantt Matrix */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs font-bold text-[#52525B]">Work Breakdown Structure & Progress Matrix</span>
           <span className="text-xs text-[#71717A]">{tasks.length} Scheduled Tasks</span>
         </div>
@@ -148,35 +148,35 @@ export default function ProjectGanttTab({
               return (
                 <div key={task.id} className="p-4.5 hover:bg-[#FAFAFA] transition space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-[#18181B]">{task.title}</span>
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-[#18181B] min-w-0 break-words">{task.title}</span>
                         {task.boqItem && (
-                          <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-[#F4F4F5] text-[#0D7A5F] border border-[#E4E4E7]">
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-[#F4F4F5] text-[#0D7A5F] border border-[#E4E4E7] shrink-0">
                             {task.boqItem.itemCode}
                           </span>
                         )}
-                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border ${priorityColor}`}>
+                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border shrink-0 ${priorityColor}`}>
                           {task.priority || "Normal"} Priority
                         </span>
                       </div>
                       {task.description && (
-                        <p className="text-xs text-[#71717A]">{task.description}</p>
+                        <p className="text-xs text-[#71717A] break-words">{task.description}</p>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
                       {task.assignedTechnician ? (
-                        <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 font-medium">
-                          <User className="w-3.5 h-3.5" />
-                          <span>{task.assignedTechnician.name}</span>
+                        <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-50 text-teal-800 border border-teal-200 font-medium max-w-full">
+                          <User className="w-3.5 h-3.5 shrink-0" />
+                          <span className="min-w-0 break-words">{task.assignedTechnician.name}</span>
                         </span>
                       ) : (
                         <span className="text-[11px] text-[#A1A1AA] italic">Unassigned</span>
                       )}
 
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
                           task.status === "Completed"
                             ? "bg-emerald-100 text-emerald-800"
                             : task.status === "InProgress"
@@ -191,7 +191,7 @@ export default function ProjectGanttTab({
 
                   {/* Dates & Hours Bar */}
                   <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-[#71717A]">
-                    <div className="flex items-center gap-4">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 min-w-0">
                       <span className="flex items-center gap-1">
                         <Calendar className="w-3.5 h-3.5 text-[#A1A1AA]" />
                         <span>Start: {task.startDate ? formatDate(task.startDate) : "Not set"}</span>
@@ -211,7 +211,7 @@ export default function ProjectGanttTab({
                       <span className="text-[11px] font-bold text-[#18181B] w-8">
                         {currentProgress}%
                       </span>
-                      <div className="grow relative">
+                      <div className="grow min-w-0 relative">
                         <input
                           type="range"
                           min="0"

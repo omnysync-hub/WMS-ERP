@@ -6,7 +6,8 @@
  * (Projects flow).
  *
  * Gate before submit_work_completion: signed WCC + signed MIR + signed DC
- * documents, all issued assets returned, petty cash closed. Then audit:
+ * documents, all issued assets returned, petty cash fully closed (every
+ * day cleared / claim paid). Then audit:
  * audit_start seeds the checklist, each check is cleared/returned
  * (audit_check_update), audit_clear / audit_return finish it. Final bill
  * uses the existing create_final_bill action (audit must be cleared);
@@ -274,10 +275,42 @@ export default function ProjectCompletionAuditTab({
     const assetsOut = assetCustody.filter(
       (a) => (a.status || "issued") !== "returned" && !a.returnedAt
     );
-    const pettyOpen = pettyDays.filter((d) => (d.status || "open") === "open");
-    const pettyUncleared = pettyDays.filter((d) =>
-      ["closed", "pm_approved", "claim_submitted"].includes(d.status || "")
+    // Petty cash must be FULLY closed before completion: a day only stops
+    // blocking once it is cleared (petty float) or claim_paid (own pocket).
+    // open / closed / pm_approved / claim_submitted all block — mirrors the
+    // server submit_work_completion gate exactly.
+    const pettyByStatus = (status: string) =>
+      pettyDays.filter((d) => (d.status || "open") === status);
+    const pettyOpen = pettyByStatus("open");
+    const pettyAwaitingPm = pettyByStatus("closed");
+    const pettyAwaitingAccounts = pettyByStatus("pm_approved");
+    const pettyAwaitingClaimPayment = pettyByStatus("claim_submitted");
+    const pettyUncleared = [
+      ...pettyAwaitingPm,
+      ...pettyAwaitingAccounts,
+      ...pettyAwaitingClaimPayment,
+    ];
+    const pettyOtherUnfinished = pettyDays.filter(
+      (d) =>
+        !["open", "closed", "pm_approved", "claim_submitted", "cleared", "claim_paid"].includes(
+          d.status || "open"
+        )
     );
+    const pettyHintParts: string[] = [];
+    if (pettyOpen.length > 0)
+      pettyHintParts.push(`${pettyOpen.length} petty-cash day(s) still open`);
+    if (pettyAwaitingPm.length > 0)
+      pettyHintParts.push(`${pettyAwaitingPm.length} closed day(s) awaiting PM approval`);
+    if (pettyAwaitingAccounts.length > 0)
+      pettyHintParts.push(
+        `${pettyAwaitingAccounts.length} PM-approved day(s) awaiting accounts clearing`
+      );
+    if (pettyAwaitingClaimPayment.length > 0)
+      pettyHintParts.push(
+        `${pettyAwaitingClaimPayment.length} own-pocket claim(s) awaiting claim payment`
+      );
+    if (pettyOtherUnfinished.length > 0)
+      pettyHintParts.push(`${pettyOtherUnfinished.length} day(s) not yet cleared / claim paid`);
     const items = [
       {
         key: "wcc",
@@ -332,14 +365,14 @@ export default function ProjectCompletionAuditTab({
       },
       {
         key: "petty",
-        label: "Petty cash closed",
-        ok: pettyOpen.length === 0,
+        label: "Petty cash fully closed (cleared / claim paid)",
+        ok: pettyOpen.length === 0 && pettyUncleared.length === 0 && pettyOtherUnfinished.length === 0,
         hint:
-          pettyOpen.length > 0
-            ? `${pettyOpen.length} petty-cash day(s) still open — close them in the Petty Cash tab.`
-            : pettyUncleared.length > 0
-              ? "Closed, but a statement/claim is still awaiting PM approval, accounts clearing or claim payment."
-              : "No open petty-cash days.",
+          pettyHintParts.length > 0
+            ? `${pettyHintParts.join("; ")} — finish them in the Petty Cash tab.`
+            : pettyDays.length > 0
+              ? "All petty-cash days are cleared / claims paid."
+              : "No petty-cash days on this project.",
       },
     ];
     return { items, missing: items.filter((i) => !i.ok), pettyUncleared };
@@ -606,7 +639,7 @@ export default function ProjectCompletionAuditTab({
       {loadError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 flex flex-wrap items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-          <p className="text-xs text-rose-800 flex-1">{loadError}</p>
+          <p className="text-xs text-rose-800 flex-1 min-w-0 break-words">{loadError}</p>
           <button type="button" onClick={load} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Retry
           </button>
@@ -630,7 +663,7 @@ export default function ProjectCompletionAuditTab({
             {stage && statusChip(`Stage: ${String(stage).replace(/_/g, " ")}`, "bg-blue-100 text-blue-800")}
             {projectStatus && statusChip(String(projectStatus).replace(/_/g, " "), "bg-[#F4F4F5] text-[#52525B]")}
           </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">
+          <p className="text-[11px] text-[#71717A] mt-0.5 break-words">
             Work completion can only be submitted when every item below is green. The server
             re-checks the same gate and lists anything missing.
           </p>
@@ -644,16 +677,16 @@ export default function ProjectCompletionAuditTab({
                 ) : (
                   <X className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 )}
-                <div className="min-w-0">
+                <div className="min-w-0 flex-1">
                   <p
                     className={cn(
-                      "text-xs font-bold",
+                      "text-xs font-bold break-words",
                       item.ok ? "text-[#18181B]" : "text-rose-700"
                     )}
                   >
                     {item.label}
                   </p>
-                  <p className="text-[11px] text-[#71717A]">{item.hint}</p>
+                  <p className="text-[11px] text-[#71717A] break-words">{item.hint}</p>
                 </div>
                 <span
                   className={cn(
@@ -801,7 +834,7 @@ export default function ProjectCompletionAuditTab({
                     ) : (
                       <span className="w-4 h-4 rounded-full border-2 border-[#D4D4D8] shrink-0" />
                     )}
-                    <span className="text-xs font-bold text-[#18181B]">{check.label}</span>
+                    <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{check.label}</span>
                     <span
                       className={cn(
                         "text-[10px] font-bold px-2 py-0.5 rounded-full capitalize",
@@ -821,7 +854,7 @@ export default function ProjectCompletionAuditTab({
                       </span>
                     )}
                   </div>
-                  {check.notes && <p className="text-[11px] text-[#71717A]">{check.notes}</p>}
+                  {check.notes && <p className="text-[11px] text-[#71717A] break-words">{check.notes}</p>}
                   {(canAudit || canManage) && auditStatus !== "cleared" && (
                     <div className="flex flex-wrap items-center gap-2">
                       <input
@@ -830,7 +863,7 @@ export default function ProjectCompletionAuditTab({
                           setCheckNotes((prev) => ({ ...prev, [check.id]: e.target.value }))
                         }
                         placeholder="Auditor note (optional)"
-                        className={cn(inputCls, "sm:max-w-[260px]")}
+                        className={cn(inputCls, "min-w-0 sm:max-w-[260px]")}
                       />
                       <button
                         type="button"
@@ -982,7 +1015,7 @@ export default function ProjectCompletionAuditTab({
                 </span>
                 <span
                   className={cn(
-                    "font-mono text-xs shrink-0",
+                    "font-mono text-xs shrink-0 whitespace-nowrap",
                     row.bold ? "font-bold" : "font-semibold",
                     row.cls || "text-[#18181B]"
                   )}
@@ -1012,7 +1045,7 @@ export default function ProjectCompletionAuditTab({
               {documents.length}
             </span>
           </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">
+          <p className="text-[11px] text-[#71717A] mt-0.5 break-words">
             Every project document in one place — survey to retention. Signed WCC, MIR and DC
             feed the completion gate above.
           </p>
@@ -1042,7 +1075,7 @@ export default function ProjectCompletionAuditTab({
                     return (
                       <div key={doc.id} className="px-3 py-2.5">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-bold text-[#18181B]">{doc.title}</span>
+                          <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{doc.title}</span>
                           {doc.revisionNo ? (
                             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B]">
                               Rev {doc.revisionNo}
@@ -1070,7 +1103,7 @@ export default function ProjectCompletionAuditTab({
                               <ExternalLink className="w-3 h-3" /> Open file
                             </a>
                           )}
-                          <span className="ml-auto flex items-center gap-1.5">
+                          <span className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
                             {(canDocsApprove || isProjectManager) &&
                               status !== "approved" &&
                               status !== "rejected" && (
@@ -1118,7 +1151,7 @@ export default function ProjectCompletionAuditTab({
                           </span>
                         </div>
                         {(doc.notes || doc.signedByName || doc.uploadedBy || doc.createdAt) && (
-                          <p className="text-[11px] text-[#71717A] mt-0.5">
+                          <p className="text-[11px] text-[#71717A] mt-0.5 break-words">
                             {doc.notes && <span>{doc.notes} </span>}
                             {doc.signedByName && (
                               <span className="text-emerald-700 font-semibold">
@@ -1189,11 +1222,11 @@ export default function ProjectCompletionAuditTab({
                       setDocFileName("");
                     }}
                     placeholder="…or paste file URL"
-                    className={cn(inputCls, "sm:max-w-[320px]")}
+                    className={cn(inputCls, "min-w-0 sm:max-w-[320px]")}
                   />
                   {docFileName && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
-                      <Check className="w-3.5 h-3.5" /> {docFileName}
+                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
+                      <Check className="w-3.5 h-3.5 shrink-0" /> {docFileName}
                       <button
                         type="button"
                         aria-label="Remove file"
@@ -1202,7 +1235,7 @@ export default function ProjectCompletionAuditTab({
                           setDocFileName("");
                           if (docFileInputRef.current) docFileInputRef.current.value = "";
                         }}
-                        className="text-[#A1A1AA] hover:text-rose-600"
+                        className="text-[#A1A1AA] hover:text-rose-600 shrink-0"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>

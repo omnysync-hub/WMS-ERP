@@ -184,7 +184,7 @@ export default function ProjectBillingTab({
           <div className="text-xl font-bold text-[#18181B] mt-2">
             {formatCurrency(effectiveContract)}
           </div>
-          <div className="text-[11px] text-[#71717A] mt-1 flex items-center gap-1.5">
+          <div className="text-[11px] text-[#71717A] mt-1 flex flex-wrap items-center gap-1.5">
             <span>Retention: {retentionPercent}%</span>
             <span>({formatCurrency(retentionDeduction)})</span>
           </div>
@@ -238,9 +238,9 @@ export default function ProjectBillingTab({
 
       {/* Milestones Section */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between">
-          <div>
-            <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
               <span>Progress Billing Milestones</span>
               <span className="text-xs font-normal text-[#71717A]">
                 ({milestones.length} defined)
@@ -256,7 +256,7 @@ export default function ProjectBillingTab({
               setShowAddMilestone(true);
               if (effectiveContract > 0) setAmount(Math.round(0.2 * effectiveContract));
             }}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs"
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>Add Milestone</span>
@@ -280,18 +280,18 @@ export default function ProjectBillingTab({
                   key={ms.id}
                   className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#FAFAFA] transition"
                 >
-                  <div className="flex items-start gap-3">
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
                     <div className="w-8 h-8 rounded-full bg-[#F4F4F5] border border-[#E4E4E7] flex items-center justify-center text-xs font-bold text-[#52525B] shrink-0 mt-0.5">
                       {index + 1}
                     </div>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-bold text-[#18181B]">{ms.title}</span>
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-[#18181B] min-w-0 break-words">{ms.title}</span>
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 shrink-0">
                           {ms.percentage}% of Contract
                         </span>
                         {isBilled ? (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1">
+                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1 max-w-full">
                             <CheckCircle2 className="w-3 h-3" />
                             <span>Billed ({ms.invoiceNumber || "Invoice Created"})</span>
                           </span>
@@ -302,9 +302,9 @@ export default function ProjectBillingTab({
                         )}
                       </div>
                       {ms.description && (
-                        <p className="text-xs text-[#71717A] mt-1">{ms.description}</p>
+                        <p className="text-xs text-[#71717A] mt-1 break-words">{ms.description}</p>
                       )}
-                      <div className="flex items-center gap-4 text-xs text-[#71717A] mt-1.5 font-medium">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#71717A] mt-1.5 font-medium">
                         <span className="flex items-center gap-1">
                           <Calendar className="w-3.5 h-3.5 text-[#A1A1AA]" />
                           <span>{ms.targetDate ? formatDate(ms.targetDate) : "Flexible date"}</span>
@@ -341,8 +341,8 @@ export default function ProjectBillingTab({
 
       {/* Generated Invoices List */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between">
-          <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
             <span>Project Invoices & Tax Billings</span>
             <span className="text-xs font-normal text-[#71717A]">
               ({invoices.length} posted)
@@ -350,14 +350,14 @@ export default function ProjectBillingTab({
           </h3>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        <div className="overflow-x-auto max-w-full min-w-0">
+          <table className="w-full min-w-[560px] text-left border-collapse text-xs">
             <thead>
               <tr className="bg-[#F4F4F5] text-[#71717A] font-bold border-b border-[#E4E4E7]">
-                <th className="py-2.5 px-4">Invoice #</th>
-                <th className="py-2.5 px-4">Created Date</th>
-                <th className="py-2.5 px-4 text-right">Invoice Amount</th>
-                <th className="py-2.5 px-4 text-center">Status</th>
+                <th className="py-2.5 px-4 whitespace-nowrap">Invoice #</th>
+                <th className="py-2.5 px-4 whitespace-nowrap">Created Date</th>
+                <th className="py-2.5 px-4 text-right whitespace-nowrap">Invoice Amount</th>
+                <th className="py-2.5 px-4 text-center whitespace-nowrap">Status</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#E4E4E7]">
@@ -370,16 +370,16 @@ export default function ProjectBillingTab({
               ) : (
                 invoices.map((inv) => (
                   <tr key={inv.id} className="hover:bg-[#FAFAFA]">
-                    <td className="py-3 px-4 font-mono font-bold text-[#0D7A5F]">
+                    <td className="py-3 px-4 font-mono font-bold text-[#0D7A5F] whitespace-nowrap">
                       {inv.invoiceNumber}
                     </td>
-                    <td className="py-3 px-4 text-[#52525B]">
+                    <td className="py-3 px-4 text-[#52525B] whitespace-nowrap">
                       {formatDate(inv.createdAt)}
                     </td>
-                    <td className="py-3 px-4 text-right font-bold text-[#18181B]">
+                    <td className="py-3 px-4 text-right font-bold text-[#18181B] whitespace-nowrap">
                       {formatCurrency(inv.amount)}
                     </td>
-                    <td className="py-3 px-4 text-center">
+                    <td className="py-3 px-4 text-center whitespace-nowrap">
                       <span
                         className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
                           inv.status === "paid"
@@ -401,7 +401,7 @@ export default function ProjectBillingTab({
       {/* Modal: Add Milestone */}
       {showAddMilestone && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-[#E4E4E7] space-y-4 animate-in fade-in zoom-in-95">
+          <div className="bg-white rounded-2xl max-w-md w-full max-h-[calc(100vh-2rem)] overflow-y-auto p-6 shadow-2xl border border-[#E4E4E7] space-y-4 animate-in fade-in zoom-in-95">
             <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
               <Receipt className="w-4 h-4 text-[#0D7A5F]" />
               <span>Define Billing Milestone</span>
@@ -478,7 +478,7 @@ export default function ProjectBillingTab({
                 />
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
                 <button
                   type="button"
                   onClick={() => setShowAddMilestone(false)}
@@ -502,7 +502,7 @@ export default function ProjectBillingTab({
       {/* Modal: Confirm Invoice Generation */}
       {billingMilestone && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-[#E4E4E7] space-y-4 animate-in fade-in zoom-in-95">
+          <div className="bg-white rounded-2xl max-w-md w-full max-h-[calc(100vh-2rem)] overflow-y-auto p-6 shadow-2xl border border-[#E4E4E7] space-y-4 animate-in fade-in zoom-in-95">
             <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
               <Receipt className="w-5 h-5 text-blue-600" />
               <span>Generate Customer Tax Invoice</span>
@@ -526,7 +526,7 @@ export default function ProjectBillingTab({
               />
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
               <button
                 type="button"
                 onClick={() => setBillingMilestone(null)}

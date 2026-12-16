@@ -345,8 +345,8 @@ export default function ProjectMaterialTab({
             <Upload className="w-3.5 h-3.5" /> {label}
           </button>
           {name && (
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
-              <Check className="w-3.5 h-3.5" /> {name}
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
+              <Check className="w-3.5 h-3.5 shrink-0" /> {name}
             </span>
           )}
         </div>
@@ -380,7 +380,7 @@ export default function ProjectMaterialTab({
               value={rowInput(req.id, "decisionNote")}
               onChange={(e) => setRowInput(req.id, "decisionNote", e.target.value)}
               placeholder="PM note (optional)"
-              className={cn(inputCls, "sm:max-w-[240px]")}
+              className={cn(inputCls, "min-w-0 sm:max-w-[240px]")}
             />
             <button
               type="button"
@@ -529,7 +529,7 @@ export default function ProjectMaterialTab({
                 value={rowInput(req.id, "returnNote")}
                 onChange={(e) => setRowInput(req.id, "returnNote", e.target.value)}
                 placeholder="Return note (qty / condition)"
-                className={cn(inputCls, "sm:max-w-[280px]")}
+                className={cn(inputCls, "min-w-0 sm:max-w-[280px]")}
               />
               <button
                 type="button"
@@ -594,7 +594,7 @@ export default function ProjectMaterialTab({
       {loadError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 flex flex-wrap items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-          <p className="text-xs text-rose-800 flex-1">{loadError}</p>
+          <p className="text-xs text-rose-800 flex-1 min-w-0 break-words">{loadError}</p>
           <button type="button" onClick={load} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Retry
           </button>
@@ -673,7 +673,7 @@ export default function ProjectMaterialTab({
                 />
               </div>
               {selectedBoq && (
-                <p className="text-[11px] text-[#71717A]">
+                <p className="text-[11px] text-[#71717A] break-words">
                   Quoted on this BOQ line:{" "}
                   <span className="font-bold text-[#18181B]">
                     {num(selectedBoq.plannedQty)} {selectedBoq.unit || ""}
@@ -713,7 +713,7 @@ export default function ProjectMaterialTab({
       {/* List */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] space-y-3">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <h3 className="text-xs font-bold text-[#18181B]">Requests & Delivery Trail</h3>
             <button type="button" onClick={load} disabled={loading} className={btnGhost}>
               <RefreshCw className="w-3.5 h-3.5" /> Refresh
@@ -756,7 +756,7 @@ export default function ProjectMaterialTab({
               return (
                 <div key={req.id} className="border border-[#E4E4E7] rounded-lg overflow-hidden">
                   <div className="px-3 py-2.5 flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-bold text-[#18181B]">{req.title}</span>
+                    <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{req.title}</span>
                     <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full", meta.cls)}>
                       {meta.label}
                     </span>
@@ -765,7 +765,7 @@ export default function ProjectMaterialTab({
                         MIR {req.mirStatus}
                       </span>
                     )}
-                    <span className="ml-auto font-mono text-[11px] text-[#52525B]">
+                    <span className="ml-auto font-mono text-[11px] text-[#52525B] min-w-0 break-words">
                       <span className="font-bold text-[#18181B]">
                         {num(req.qty)} {req.unit || ""}
                       </span>
@@ -773,7 +773,7 @@ export default function ProjectMaterialTab({
                     </span>
                   </div>
                   <div className="px-3 pb-2 space-y-1">
-                    <p className="text-[11px] text-[#71717A]">
+                    <p className="text-[11px] text-[#71717A] break-words">
                       {boqLabel(req.boqItemId) ? <>BOQ: {boqLabel(req.boqItemId)} · </> : null}
                       {req.requestedBy ? <>Requested by {req.requestedBy} · </> : null}
                       {req.approvedBy ? <>Approved by {req.approvedBy} · </> : null}

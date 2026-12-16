@@ -411,8 +411,8 @@ export default function ProjectPettyCashTab({
           />
         </label>
         {name && (
-          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
-            <CheckCircle2 className="w-3.5 h-3.5" /> {name}
+          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> {name}
             <button
               type="button"
               aria-label="Remove receipt"
@@ -421,7 +421,7 @@ export default function ProjectPettyCashTab({
                 setName("");
                 if (inputRef.current) inputRef.current.value = "";
               }}
-              className="text-[#A1A1AA] hover:text-rose-600"
+              className="text-[#A1A1AA] hover:text-rose-600 shrink-0"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -530,10 +530,10 @@ export default function ProjectPettyCashTab({
           >
             {isClaim ? "Own Pocket" : "Petty Cash"}
           </span>
-          <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full", meta.cls)}>
+          <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full max-w-full break-words", meta.cls)}>
             {meta.label}
           </span>
-          <span className="ml-auto font-mono text-[11px] text-[#52525B]">
+          <span className="ml-auto font-mono text-[11px] text-[#52525B] min-w-0 break-words">
             {isClaim ? (
               <>Claim <span className="font-bold text-[#18181B]">{formatCurrency(spent)}</span></>
             ) : (
@@ -555,7 +555,7 @@ export default function ProjectPettyCashTab({
               <div key={e.id} className="px-3 py-2 flex items-center gap-3">
                 <div className="flex-1 min-w-0">
                   <p className="text-xs font-semibold text-[#18181B] truncate">{e.title}</p>
-                  <p className="text-[10px] text-[#71717A]">
+                  <p className="text-[10px] text-[#71717A] break-words">
                     {HEADS.find((h) => h.value === e.head)?.label || e.head || "Petty Cash"}
                     {boqLabel(e.boqItemId) ? ` · ${boqLabel(e.boqItemId)}` : ""}
                     {e.createdBy ? ` · ${e.createdBy}` : ""}
@@ -581,13 +581,13 @@ export default function ProjectPettyCashTab({
           </div>
         )}
         <div className="px-3 py-2 flex flex-wrap items-center gap-2 border-t border-[#F4F4F5]">
-          <p className="text-[10px] text-[#A1A1AA]">
+          <p className="text-[10px] text-[#A1A1AA] min-w-0 break-words">
             {day.submittedBy ? `Submitted by ${day.submittedBy} ` : ""}
             {day.approvedBy ? `· Approved by ${day.approvedBy} ` : ""}
             {day.clearedBy ? `· Cleared by ${day.clearedBy}` : ""}
             {day.notes ? ` ${day.notes}` : ""}
           </p>
-          <span className="ml-auto">{dayActions(day)}</span>
+          <span className="ml-auto max-w-full">{dayActions(day)}</span>
         </div>
       </div>
     );
@@ -623,7 +623,7 @@ export default function ProjectPettyCashTab({
             <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
               {f.label}
             </span>
-            <span className={cn("font-mono font-bold text-sm mt-1 block", f.cls)}>{f.value}</span>
+            <span className={cn("font-mono font-bold text-sm mt-1 block [overflow-wrap:anywhere]", f.cls)}>{f.value}</span>
           </div>
         ))}
       </div>
@@ -656,7 +656,7 @@ export default function ProjectPettyCashTab({
       {loadError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 flex flex-wrap items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
-          <p className="text-xs text-rose-800 flex-1">{loadError}</p>
+          <p className="text-xs text-rose-800 flex-1 min-w-0 break-words">{loadError}</p>
           <button type="button" onClick={load} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Retry
           </button>
@@ -666,8 +666,8 @@ export default function ProjectPettyCashTab({
       {/* Issue + entry */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <Wallet className="w-4 h-4 text-[#0D7A5F]" />
+          <h3 className="text-xs font-bold text-[#18181B] flex flex-wrap items-center gap-2">
+            <Wallet className="w-4 h-4 text-[#0D7A5F] shrink-0" />
             Daily Petty Cash{supervisorName ? ` — Supervisor: ${supervisorName}` : ""}
           </h3>
           <p className="text-[11px] text-[#71717A] mt-0.5">
@@ -812,7 +812,7 @@ export default function ProjectPettyCashTab({
         <div className="p-4">
           {canPetty || canManageOrPm ? (
             <div className="flex flex-wrap items-center gap-2">
-              <div className="w-40">
+              <div className="w-40 max-w-full">
                 <DateField
                   value={claimDate}
                   onChange={(e) => setClaimDate(e.target.value)}
@@ -837,7 +837,7 @@ export default function ProjectPettyCashTab({
 
       {/* Day statements */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between gap-3">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-xs font-bold text-[#18181B]">Daily Statements & Claims</h3>
           <button type="button" onClick={load} disabled={loading} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Refresh

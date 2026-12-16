@@ -34,7 +34,7 @@ const BUDGET_HEADS = ["material", "labour", "petty_cash", "transport", "other"] 
 const AUDIT_CHECKLIST: Array<{ checkKey: string; label: string }> = [
   { checkKey: "boq_vs_actual", label: "BOQ quantities vs actual usage verified" },
   { checkKey: "material_dc_mir", label: "Material DCs signed and MIRs approved" },
-  { checkKey: "petty_cash", label: "Petty cash days closed, approved and cleared" },
+  { checkKey: "petty_cash", label: "Petty cash days closed, approved and cleared / claims paid" },
   { checkKey: "assets_returned", label: "All issued assets/tools returned" },
   { checkKey: "documents", label: "Drawings, WCC, reports and as-builts on file" },
   { checkKey: "billing_advance_retention", label: "Advance, progress bills and retention reconciled" },
@@ -1125,7 +1125,11 @@ export async function POST(req: NextRequest) {
           prisma.projectDocument.findMany({ where: { projectId } }),
           db.projectMaterialRequest.findMany({ where: { projectId } }),
           db.projectAssetCustody.findMany({ where: { projectId, status: "issued" } }),
-          db.projectPettyCashDay.findMany({ where: { projectId, status: "open" } }),
+          // Petty cash must be FULLY closed: only cleared (petty float) and
+          // claim_paid (own pocket) days stop blocking completion.
+          db.projectPettyCashDay.findMany({
+            where: { projectId, status: { notIn: ["cleared", "claim_paid"] } },
+          }),
         ]);
         const signedDoc = (kind: string) =>
           documents.some((d: any) => d.kind === kind && (d.signedAt || d.signedByName) && d.status !== "rejected");
@@ -1143,7 +1147,25 @@ export async function POST(req: NextRequest) {
           if (pending.length) missing.push(`${pending.length} material request(s) not yet delivered/installed`);
         }
         if (assets.length) missing.push(`${assets.length} asset(s) not returned: ${assets.map((a: any) => a.assetName).join(", ")}`);
-        if (pettyDays.length) missing.push(`${pettyDays.length} petty cash day(s) still open — close them first`);
+        if (pettyDays.length) {
+          const pettyCount = (status: string) =>
+            pettyDays.filter((d: any) => (d.status || "open") === status).length;
+          const pettyParts: string[] = [];
+          if (pettyCount("open")) pettyParts.push(`${pettyCount("open")} still open`);
+          if (pettyCount("closed"))
+            pettyParts.push(`${pettyCount("closed")} closed awaiting PM approval`);
+          if (pettyCount("pm_approved"))
+            pettyParts.push(`${pettyCount("pm_approved")} PM-approved awaiting accounts clearing`);
+          if (pettyCount("claim_submitted"))
+            pettyParts.push(`${pettyCount("claim_submitted")} claim(s) awaiting claim payment`);
+          const pettyKnown =
+            pettyCount("open") + pettyCount("closed") + pettyCount("pm_approved") + pettyCount("claim_submitted");
+          if (pettyDays.length > pettyKnown)
+            pettyParts.push(`${pettyDays.length - pettyKnown} not yet cleared / claim paid`);
+          missing.push(
+            `Petty cash not fully closed: ${pettyParts.join(", ")} — finish them in the Petty Cash tab first`
+          );
+        }
         if (missing.length) {
           return err("Work completion cannot be submitted yet. Missing items listed.", 400, { code: "COMPLETION_GATE", missing });
         }
@@ -1166,7 +1188,8 @@ export async function POST(req: NextRequest) {
               where: { projectId_checkKey: { projectId, checkKey: c.checkKey } },
               create: { projectId, checkKey: c.checkKey, label: c.label, status: "pending" },
               // Re-audit after a return: returned items go back to pending, cleared stay.
-              update: {},
+              // Refresh the label so seeded rows stay consistent with AUDIT_CHECKLIST.
+              update: { label: c.label },
             });
           }
           await tx.projectAuditCheck.updateMany({ where: { projectId, status: "returned" }, data: { status: "pending" } });
