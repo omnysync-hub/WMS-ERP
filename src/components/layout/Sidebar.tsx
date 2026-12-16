@@ -410,6 +410,7 @@ export default function Sidebar({
     { label: "Customer 360°", href: "/customers", icon: Users, roles: ["admin", "accountant", "dispatcher", "call_center", "cashier", "auditor", "manager", "purchasing"] },
     { label: "Projects & BOQ", href: "/projects", icon: FolderKanban, roles: ["admin", "accountant", "dispatcher", "storekeeper", "cashier", "manager", "auditor", "purchasing"], perm: "projects.view" },
     { label: "Point of Sale (POS)", href: "/pos", icon: ShoppingBag, roles: ["admin", "cashier", "accountant", "call_center", "auditor"], perm: "accounts.pos" },
+    { label: "AC Hub POS Flow", href: "/pos/hub", icon: ShoppingBag, roles: ["admin", "cashier", "accountant", "call_center", "auditor", "manager", "salesman", "warehouse_head", "head_accounts", "feedback", "storekeeper", "dispatcher"], perm: "accounts.pos" },
     { label: "Tax Report", href: "/accounts/tax-report", icon: CreditCard, roles: ["admin", "accountant", "manager", "auditor"], perm: "accounts.financial_reports|settings.taxes" },
     { label: "Warehouse & Stock", href: "/inventory", icon: Package, roles: ["admin", "storekeeper", "accountant", "auditor"], perm: "inventory.view_stock" },
     { label: "Workshops", href: "/workshops", icon: Wrench, roles: ["admin", "accountant", "auditor"], perm: "jobs.reports" },

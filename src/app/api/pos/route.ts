@@ -218,12 +218,12 @@ async function postPos(req: NextRequest) {
         // forDirectSale decides which stock account the COGS credit hits
         // (1210 direct-sale vs 1200 materials) — omitting it credited the
         // wrong account for every direct-sale product.
-        select: { id: true, name: true, unitPrice: true, costPrice: true, forDirectSale: true },
+        select: { id: true, name: true, unitPrice: true, costPrice: true, forDirectSale: true, minPrice: true } as any,
       });
       if (products.length !== normalizedQuantities.size) {
         return NextResponse.json({ error: "One or more cart products no longer exist" }, { status: 400 });
       }
-      const productById = new Map(products.map((product) => [product.id, product]));
+      const productById = new Map<string, any>(products.map((product: any) => [product.id, product]));
       const normalizedItems = [...normalizedQuantities.entries()].map(([productId, quantity]) => ({
         productId,
         quantity,
@@ -231,6 +231,24 @@ async function postPos(req: NextRequest) {
         discountAmount: 0,
       }));
 
+      // POS AC Hub controls (2026-12-16): no sale on a closed register,
+      // PKR 0 items are unsellable, below-minimum needs Manager (pos.approve).
+      const openSession = await (prisma as any).posRegisterSession.findFirst({ where: { status: "open" } });
+      if (!openSession) {
+        return NextResponse.json({ error: "No sale on a closed register — open the shift with float first (AC Hub POS Flow / register)." }, { status: 409 });
+      }
+      for (const item of normalizedItems) {
+        const prod: any = productById.get(item.productId);
+        if (!(item.unitPrice > 0)) {
+          return NextResponse.json({ error: `"${prod?.name}" has no selling price (PKR 0 items cannot be sold). Set it in AC Hub Price List.` }, { status: 409 });
+        }
+        if (prod?.minPrice > 0 && item.unitPrice < prod.minPrice) {
+          const { actorHasPermission } = await import("@/lib/auth/erpActor");
+          if (!actorHasPermission(gate.actor, "pos.approve")) {
+            return NextResponse.json({ error: `"${prod.name}" is below its minimum price PKR ${prod.minPrice} — Manager approval required.` }, { status: 409 });
+          }
+        }
+      }
       let calculatedSubtotal = 0;
       for (const item of normalizedItems) {
         if (!Number.isFinite(item.unitPrice) || item.unitPrice < 0) {
@@ -407,8 +425,10 @@ async function postPos(req: NextRequest) {
 
       const [cashAccount, bankAccount, arAccount, revenueAccount, cogsAccount, inventoryAccount] =
         await Promise.all([
-          AccountMappingService.resolveAccount({ transactionType: "pos_sale_cash" }),
-          AccountMappingService.resolveAccount({ transactionType: "pos_sale_bank" }),
+          AccountMappingService.resolveAccountOptional({ transactionType: "pos_counter_cash" }).then((a) => a || AccountMappingService.resolveAccount({ transactionType: "pos_sale_cash" })),
+          paymentMethod === "card" || paymentMethod === "split"
+            ? AccountMappingService.resolveAccountOptional({ transactionType: "pos_card_clearing" }).then((a) => a || AccountMappingService.resolveAccount({ transactionType: "pos_sale_bank" }))
+            : AccountMappingService.resolveAccount({ transactionType: "pos_sale_bank" }),
           AccountMappingService.resolveAccount({ transactionType: "pos_sale_receivable" }),
           AccountMappingService.resolveAccount({ transactionType: "pos_sale_revenue" }),
           AccountMappingService.resolveAccount({ transactionType: "pos_cogs_expense" }),

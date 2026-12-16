@@ -606,6 +606,16 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         description: "Allow cashier opening cash float, daily drawer close, and hissab verification",
         module: "accounts",
       },
+      { key: "pos.quotation", label: "POS Quotations & Bookings", description: "Create quotations and bookings with advance and reserved units (Salesman)", module: "accounts" },
+      { key: "pos.sale", label: "POS AC Hub Sale & Payment", description: "Create AC Hub sales, take split/cheque/card/bank payment, print FBR invoice (Cashier/Salesman)", module: "accounts" },
+      { key: "pos.delivery", label: "POS Delivery, Serials & Gate Pass", description: "Delivery notes with indoor/outdoor serials and gate pass; serial register at GRN (AC Warehouse Head)", module: "accounts" },
+      { key: "pos.approve", label: "POS Manager Approvals", description: "Approve discounts above limit, below-minimum price, credit above limit, returns and cash variance (Manager)", module: "accounts" },
+      { key: "pos.returns", label: "POS Returns & Credit Notes", description: "Raise returns/exchanges against an invoice and receive returned units", module: "accounts" },
+      { key: "pos.recoveries", label: "POS Recoveries & Ageing", description: "Credit ageing by customer/salesman and recovery receipts (Accountants)", module: "accounts" },
+      { key: "pos.price_list", label: "POS Price List & Credit Limits", description: "Sale/minimum/cost price list, discount and credit limits (Head of Accounts)", module: "accounts" },
+      { key: "pos.reports", label: "POS Reports", description: "Daily sales, X/Z, variance, discounts, units/serials, bookings, ageing, returns, installation pending, warranty register", module: "accounts" },
+      { key: "pos.settings", label: "POS Settings", description: "POS policy settings: discount/credit/tax defaults, locations, FBR mode", module: "accounts" },
+      { key: "pos.warranty", label: "POS Warranty Register & Claims", description: "Warranty lookup by serial and parts claim log for brand claim", module: "accounts" },
       {
         key: "accounts.financial_reports",
         label: "Access Financial Statements & P&L",
@@ -731,6 +741,14 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   admin: ALL_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {}),
 
   accountant: {
+    "pos.quotation": true,
+    "pos.sale": true,
+    "pos.returns": true,
+    "pos.recoveries": true,
+    "pos.price_list": true,
+    "pos.reports": true,
+    "pos.settings": true,
+    "pos.warranty": true,
     "projects.hisaab": true,
     "projects.view": true,
     "hrm.payroll_disburse": true,
@@ -838,6 +856,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   storekeeper: {
+    "pos.delivery": true,
+    "pos.warranty": true,
+    "pos.reports": true,
+    "accounts.pos": true,
     // Jobs (STRICT PRICE MASKING)
     "jobs.view_directory": true,
     "jobs.view_financials": false, // STRICTLY MASKED
@@ -900,7 +922,6 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
 // Accounts
     "accounts.general_ledger": false,
     "accounts.chart_of_accounts": false,
-    "accounts.pos": false,
     "accounts.cashier_register": false,
     "accounts.financial_reports": false,
     // HRM
@@ -918,6 +939,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   call_center: {
+    "pos.quotation": true,
+    "pos.warranty": true,
+    "pos.reports": true,
     // Jobs
     "jobs.view_directory": true,
     "jobs.view_financials": false,
@@ -998,6 +1022,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   cashier: {
+    "pos.sale": true,
+    "pos.quotation": true,
+    "pos.reports": true,
+    "pos.warranty": true,
     "projects.hisaab": true,
     "projects.view": true,
     "hrm.payroll_disburse": true,
@@ -1079,6 +1107,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   dispatcher: {
+    "pos.reports": true,
+    "pos.warranty": true,
+    "accounts.pos": true,
     // Jobs
     "jobs.view_directory": true,
     "jobs.view_financials": false,
@@ -1140,7 +1171,6 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
 // Accounts
     "accounts.general_ledger": false,
     "accounts.chart_of_accounts": false,
-    "accounts.pos": false,
     "accounts.cashier_register": false,
     "accounts.financial_reports": false,
     // HRM
@@ -1193,6 +1223,18 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   manager: {
+    "accounts.pos": true,
+    "accounts.cashier_register": true,
+    "pos.quotation": true,
+    "pos.sale": true,
+    "pos.delivery": true,
+    "pos.approve": true,
+    "pos.returns": true,
+    "pos.recoveries": true,
+    "pos.price_list": true,
+    "pos.reports": true,
+    "pos.settings": true,
+    "pos.warranty": true,
     "projects.create_bill": true,
     "projects.audit_completion": true,
     "projects.delivery_order": true,
@@ -1407,6 +1449,28 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "procurement.create_pr": false,
   },
 
+  salesman: {
+    "accounts.pos": true, "pos.quotation": true, "pos.sale": true, "pos.returns": true,
+    "pos.recoveries": true, "pos.reports": true, "pos.warranty": true,
+    "jobs.view_directory": true, "jobs.create_customer": true, "inventory.view_stock": true,
+  },
+  warehouse_head: {
+    "accounts.pos": true, "pos.delivery": true, "pos.returns": true, "pos.reports": true, "pos.warranty": true,
+    "inventory.view_stock": true, "inventory.restock": true, "inventory.branch_transfers": true,
+    "inventory.adjustments": true, "inventory.storekeeper_queue": true, "procurement.grn": true, "procurement.grn.create": true,
+    "jobs.view_directory": true,
+  },
+  head_accounts: {
+    "accounts.pos": true, "accounts.cashier_register": true, "accounts.general_ledger": true,
+    "accounts.post_entries": true, "accounts.chart_of_accounts": true, "accounts.financial_reports": true,
+    "pos.quotation": true, "pos.sale": true, "pos.approve": true, "pos.returns": true, "pos.recoveries": true,
+    "pos.price_list": true, "pos.reports": true, "pos.settings": true, "pos.warranty": true, "pos.refund": true,
+    "settings.accounting": true, "settings.taxes": true, "audit.view_logs": true, "jobs.view_directory": true, "jobs.view_financials": true,
+  },
+  feedback: {
+    "accounts.pos": true, "pos.warranty": true, "pos.reports": true,
+    "jobs.view_directory": true, "jobs.create_customer": true, "jobs.feedback": true, "jobs.reports": true,
+  },
   creator: {
     // Spec role 'Creator': job creation only.
     "jobs.view_directory": true,

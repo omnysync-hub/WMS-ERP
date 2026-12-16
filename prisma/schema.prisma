@@ -188,6 +188,14 @@ model Customer {
   taxExempt             Boolean               @default(false)
   ntnNumber             String?
   strnNumber            String?
+  /// POS AC Hub (2026-12-16): CNIC for tax invoice, credit approval/limit/terms,
+  /// per-customer tax-inclusive pricing, salesman who owns recovery.
+  cnic                  String?
+  creditApproved        Boolean               @default(false)
+  creditLimit           Float                 @default(0)
+  creditTermsDays       Int                   @default(0)
+  taxInclusive          Boolean               @default(false)
+  salesmanName          String?
 
   // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
   // already in production (or fixes/indexes.sql for the new ones), so
@@ -583,6 +591,14 @@ model Product {
   stockQuantity        Float                     @default(0)
   forDirectSale        Boolean                   @default(false) // stock held for POS/direct sale -> 1210
   reorderLevel         Float                     @default(5)
+  /// POS AC Hub price list (2026-12-16): minimum selling price (below = Manager
+  /// approval), category for counter grouping, serialized AC units carry
+  /// indoor+outdoor serial pairs, default warranty months for the model.
+  minPrice             Float                     @default(0)
+  category             String?
+  isSerialized         Boolean                   @default(false)
+  warrantyMonths       Int                       @default(0)
+  unitSerials          PosUnitSerial[]
   stockEntries         StockLedger[]
   stockTransfers       StockTransfer[]
   prItems              PurchaseRequisitionItem[]
@@ -1014,7 +1030,26 @@ model PosSale {
   sessionId      String? // register session the sale was rung up in (refunds adjust this one)
   cashAmount     Float? // cash part of the tender (split sales)
   cardAmount     Float? // card/transfer part of the tender (split sales)
+  /// POS AC Hub (2026-12-16)
+  customerId     String?
+  salesmanId     String?
+  salesmanName   String?
+  branch         String? // location/branch label; aligns with multi-branch later
+  bookingId      String?
+  quotationId    String?
+  fbrInvoiceNumber String?
+  fbrStatus      String? @default("local") // local | manual | submitted | not_applicable
+  taxInclusive   Boolean @default(false)
+  installationTotal Float @default(0)
+  amountPaid     Float   @default(0)
+  balanceDue     Float   @default(0)
+  dueDate        DateTime?
+  deliveryStatus String  @default("pending") // pending | partial | delivered | not_required
+  isTestData     Boolean @default(false)
   items          PosSaleItem[]
+  payments       PosPayment[]
+  deliveryNotes  PosDeliveryNote[]
+  returns        PosReturn[]
   createdAt      DateTime      @default(now())
 }
 
@@ -1022,8 +1057,8 @@ model PosSaleItem {
   id        String  @id @default(uuid())
   saleId    String
   sale      PosSale @relation(fields: [saleId], references: [id], onDelete: Cascade)
-  productId String
-  product   Product @relation(fields: [productId], references: [id])
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id])
   quantity  Float
   unitPrice Float
   /// Per-line discount (FIX-ALL #6, 2026-12-01): PKR amount discounted off
@@ -1031,6 +1066,12 @@ model PosSaleItem {
   /// PosSale.discountAmount stays the sum of the line discounts; the total
   /// posts through the `pos_discount` account mapping.
   discountAmount Float @default(0)
+  /// POS AC Hub: per-AC-line installation choice + charge, service lines
+  /// (installation kit / extra pipe) carry description without a product.
+  description    String?
+  withInstallation Boolean @default(false)
+  installationCharge Float @default(0)
+  lineType       String @default("product") // product | service
 }
 
 model PosRegisterSession {
@@ -1051,6 +1092,324 @@ model PosRegisterSession {
   openedAt         DateTime  @default(now())
   closedAt         DateTime?
   notes            String?
+  /// POS AC Hub Z close (2026-12-16): denomination count, tender totals,
+  /// variance approval, next-morning bank deposit against the Z report.
+  branch           String?
+  cashierId        String?
+  denominationCount Json?
+  cardTotal        Float     @default(0)
+  bankTotal        Float     @default(0)
+  chequeTotal      Float     @default(0)
+  creditTotal      Float     @default(0)
+  refundsTotal     Float     @default(0)
+  varianceStatus   String    @default("none") // none | pending | approved | rejected
+  varianceReason   String?
+  varianceApprovedBy String?
+  varianceApprovedAt DateTime?
+  depositStatus    String    @default("pending") // pending | deposited
+  depositAmount    Float?
+  depositDate      DateTime?
+  depositReference String?
+  depositedBy      String?
+}
+
+
+// ==========================================
+// POS AC HUB FLOW (2026-12-16, client PDF)
+// Quotation -> booking/advance/reserve -> sale -> payment -> FBR invoice ->
+// delivery (serials + gate pass) -> installation job -> warranty ->
+// returns/credit note -> recoveries ageing -> Z close/variance/deposit.
+// Branch is a location label on current prod main; it aligns with the
+// feature/multi-branch branch entity when that merges (not merged here).
+// ==========================================
+
+model PosQuotation {
+  id              String   @id @default(uuid())
+  quotationNumber String   @unique
+  customerId      String
+  customerName    String
+  salesmanId      String?
+  salesmanName    String?
+  branch          String?
+  status          String   @default("draft") // draft | pending_approval | approved | rejected | converted | expired
+  subtotal        Float    @default(0)
+  discountAmount  Float    @default(0)
+  discountPercent Float    @default(0)
+  taxAmount       Float    @default(0)
+  taxInclusive    Boolean  @default(false)
+  installationTotal Float  @default(0)
+  totalAmount     Float    @default(0)
+  validUntil      DateTime?
+  notes           String?
+  approvedBy      String?
+  approvedAt      DateTime?
+  isTestData      Boolean  @default(false)
+  items           PosQuotationItem[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @default(now()) @updatedAt
+  @@index([status, createdAt])
+  @@index([customerId])
+}
+
+model PosQuotationItem {
+  id            String @id @default(uuid())
+  quotationId   String
+  quotation     PosQuotation @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  productId     String?
+  description   String
+  quantity      Float
+  unitPrice     Float
+  discountAmount Float @default(0)
+  withInstallation Boolean @default(false)
+  installationCharge Float @default(0)
+  lineType      String @default("product")
+}
+
+model PosBooking {
+  id            String   @id @default(uuid())
+  bookingNumber String   @unique
+  quotationId   String?
+  customerId    String
+  customerName  String
+  salesmanId    String?
+  salesmanName  String?
+  branch        String?
+  status        String   @default("reserved") // reserved | partially_sold | completed | cancelled
+  subtotal      Float    @default(0)
+  discountAmount Float   @default(0)
+  taxAmount     Float    @default(0)
+  taxInclusive  Boolean  @default(false)
+  installationTotal Float @default(0)
+  totalAmount   Float    @default(0)
+  advancePaid   Float    @default(0)
+  advanceAdjusted Float  @default(0)
+  deliveryDate  DateTime?
+  notes         String?
+  isTestData    Boolean  @default(false)
+  items         PosBookingItem[]
+  payments      PosPayment[]
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+  @@index([status, createdAt])
+  @@index([customerId])
+}
+
+model PosBookingItem {
+  id            String @id @default(uuid())
+  bookingId     String
+  booking       PosBooking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  productId     String?
+  description   String
+  quantity      Float
+  reservedQty   Float  @default(0)
+  soldQty       Float  @default(0)
+  unitPrice     Float
+  discountAmount Float @default(0)
+  withInstallation Boolean @default(false)
+  installationCharge Float @default(0)
+  lineType      String @default("product")
+}
+
+/// Every tender against a booking advance, a sale, or a credit recovery.
+/// Split payment = several rows. Cheque/bank carry reference + clearance.
+model PosPayment {
+  id            String   @id @default(uuid())
+  paymentNumber String   @unique
+  saleId        String?
+  sale          PosSale? @relation(fields: [saleId], references: [id])
+  bookingId     String?
+  booking       PosBooking? @relation(fields: [bookingId], references: [id])
+  sessionId     String?
+  customerId    String?
+  customerName  String?
+  salesmanName  String?
+  branch        String?
+  kind          String   @default("sale") // advance | sale | recovery | refund | card_settlement | deposit
+  method        String   // cash | card | bank | cheque | credit | advance
+  amount        Float
+  reference     String?
+  bankName      String?
+  chequeDate    DateTime?
+  status        String   @default("received") // received | pending_clearance | cleared | bounced | refunded
+  whtAmount     Float    @default(0)
+  receivedBy    String?
+  journalEntryId String?
+  isTestData    Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  @@index([saleId])
+  @@index([bookingId])
+  @@index([sessionId])
+  @@index([customerId, createdAt])
+}
+
+/// One Midea AC unit = indoor + outdoor serial pair, GRN to warranty.
+model PosUnitSerial {
+  id            String   @id @default(uuid())
+  productId     String
+  product       Product  @relation(fields: [productId], references: [id])
+  indoorSerial  String   @unique
+  outdoorSerial String   @unique
+  status        String   @default("available") // available | reserved | sold | delivered | installed | returned | damaged | brand_claim
+  location      String   @default("Head Office Warehouse")
+  grnId         String?
+  grnItemId     String?
+  bookingId     String?
+  saleId        String?
+  customerId    String?
+  customerName  String?
+  costPrice     Float    @default(0)
+  receivedAt    DateTime @default(now())
+  reservedAt    DateTime?
+  soldAt        DateTime?
+  deliveredAt   DateTime?
+  installedAt   DateTime?
+  notes         String?
+  isTestData    Boolean  @default(false)
+  warranty      PosWarranty?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+  @@index([status, location])
+  @@index([productId, status])
+  @@index([saleId])
+  @@index([bookingId])
+}
+
+model PosDeliveryNote {
+  id              String   @id @default(uuid())
+  deliveryNumber  String   @unique
+  gatePassNumber  String   @unique
+  saleId          String
+  sale            PosSale  @relation(fields: [saleId], references: [id])
+  customerId      String?
+  customerName    String
+  branch          String?
+  status          String   @default("delivered") // pending | delivered | returned
+  driverName      String?
+  vehicleNumber   String?
+  signatureName   String?
+  signedAt        DateTime?
+  deliveredBy     String?
+  notes           String?
+  isTestData      Boolean  @default(false)
+  items           PosDeliveryItem[]
+  createdAt       DateTime @default(now())
+  @@index([saleId])
+}
+
+model PosDeliveryItem {
+  id            String @id @default(uuid())
+  deliveryId    String
+  delivery      PosDeliveryNote @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  saleItemId    String?
+  productId     String?
+  description   String
+  quantity      Float
+  serialId      String?
+  indoorSerial  String?
+  outdoorSerial String?
+}
+
+model PosWarranty {
+  id              String   @id @default(uuid())
+  serialId        String   @unique
+  serial          PosUnitSerial @relation(fields: [serialId], references: [id])
+  productId       String
+  customerId      String?
+  customerName    String?
+  saleId          String?
+  invoiceNumber   String?
+  startDate       DateTime @default(now())
+  endDate         DateTime
+  warrantyMonths  Int      @default(0)
+  status          String   @default("active") // active | expired | void
+  installationJobId String?
+  isTestData      Boolean  @default(false)
+  claims          PosWarrantyClaim[]
+  createdAt       DateTime @default(now())
+  @@index([customerId])
+  @@index([endDate])
+}
+
+model PosWarrantyClaim {
+  id              String   @id @default(uuid())
+  warrantyId      String
+  warranty        PosWarranty @relation(fields: [warrantyId], references: [id], onDelete: Cascade)
+  jobId           String?
+  partDescription String
+  quantity        Float    @default(1)
+  claimStatus     String   @default("logged") // logged | submitted | approved | rejected | replaced
+  claimedAmount   Float    @default(0)
+  notes           String?
+  createdBy       String?
+  createdAt       DateTime @default(now())
+  @@index([warrantyId])
+}
+
+model PosReturn {
+  id              String   @id @default(uuid())
+  returnNumber    String   @unique
+  creditNoteNumber String? @unique
+  fbrCreditNoteNumber String?
+  saleId          String
+  sale            PosSale  @relation(fields: [saleId], references: [id])
+  customerId      String?
+  customerName    String?
+  salesmanName    String?
+  branch          String?
+  status          String   @default("pending_approval") // pending_approval | approved | rejected | received | completed
+  reason          String
+  returnType      String   @default("return") // return | exchange
+  exchangeSaleId  String?
+  totalRefund     Float    @default(0)
+  taxAmount       Float    @default(0)
+  refundMethod    String   @default("original") // original | cash | card | bank | cheque | credit
+  approvedBy      String?
+  approvedAt      DateTime?
+  receivedBy      String?
+  receivedAt      DateTime?
+  journalEntryId  String?
+  isTestData      Boolean  @default(false)
+  items           PosReturnItem[]
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @default(now()) @updatedAt
+  @@index([saleId])
+  @@index([status, createdAt])
+}
+
+model PosReturnItem {
+  id            String @id @default(uuid())
+  returnId      String
+  return        PosReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  saleItemId    String?
+  productId     String?
+  description   String
+  quantity      Float
+  unitPrice     Float
+  serialId      String?
+  indoorSerial  String?
+  outdoorSerial String?
+  condition     String @default("available") // available | damaged | brand_claim
+}
+
+/// Generic Manager approval queue: discount / below-min / credit / return /
+/// cash variance. Nothing above a limit posts without an approved row.
+model PosApproval {
+  id            String   @id @default(uuid())
+  type          String   // discount | below_min | credit | return | cash_variance
+  refType       String   // quotation | booking | sale | return | register_session
+  refId         String
+  refNumber     String?
+  requestedBy   String?
+  amount        Float    @default(0)
+  percent       Float    @default(0)
+  reason        String?
+  status        String   @default("pending") // pending | approved | rejected
+  decidedBy     String?
+  decidedAt     DateTime?
+  decisionNote  String?
+  createdAt     DateTime @default(now())
+  @@index([status, type])
+  @@index([refType, refId])
 }
 
 // ==========================================

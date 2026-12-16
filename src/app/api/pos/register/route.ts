@@ -3,6 +3,9 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "@/lib/services/AuditService";
 import { requirePermission } from "@/lib/auth/erpActor";
+import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
+import { AccountMappingService } from "@/lib/services/AccountMappingService";
+import { ensurePosAccounts } from "@/lib/pos/posFlow";
 
 export async function GET(req: NextRequest) {
   try {
@@ -81,6 +84,15 @@ export async function POST(req: NextRequest) {
         },
       });
 
+      // Float journal: Dr Cash in Hand – Counter / Cr Cash in Hand – Main
+      if (numFloat > 0) {
+        await ensurePosAccounts().catch(() => null);
+        const counter = await AccountMappingService.resolveAccountOptional({ transactionType: "pos_counter_cash" });
+        const main = await AccountMappingService.resolveAccountOptional({ transactionType: "pos_sale_cash" });
+        if (counter && main) {
+          await AccountsPostingService.post({ memo: `Shift opened with float ${sessionNumber}`, refType: "pos_shift_float", refId: session.id, postedBy: gate.actor.name, lines: [{ accountId: counter.id, debit: numFloat, credit: 0 }, { accountId: main.id, debit: 0, credit: numFloat }] });
+        }
+      }
       await AuditService.logActivity({
         actorName: gate.actor.name,
         actorRole: "cashier",
@@ -162,7 +174,8 @@ export async function POST(req: NextRequest) {
         activeSession.openingFloat +
         activeSession.cashSalesAmount +
         activeSession.cashInTotal -
-        activeSession.cashOutTotal;
+        activeSession.cashOutTotal -
+        (activeSession.refundsTotal || 0);
 
       const discrepancy = numClosingCash - expectedCash;
 
@@ -174,10 +187,15 @@ export async function POST(req: NextRequest) {
           closingCash: numClosingCash,
           expectedCash,
           discrepancy,
+          varianceStatus: discrepancy === 0 ? "none" : "pending",
+          varianceReason: discrepancy !== 0 ? (notes || "Z variance — Manager approval required") : null,
           notes: notes ? notes.trim() : activeSession.notes,
         },
       });
 
+      if (discrepancy !== 0) {
+        await (prisma as any).posApproval.create({ data: { type: "cash_variance", refType: "register_session", refId: activeSession.id, refNumber: activeSession.sessionNumber, requestedBy: gate.actor.name, amount: discrepancy, reason: notes || `Z variance PKR ${discrepancy}` } }).catch(() => null);
+      }
       await AuditService.logActivity({
         actorName: gate.actor.name,
         actorRole: "cashier",

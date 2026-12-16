@@ -82,12 +82,14 @@ export const STANDARD_COA_DEFINITIONS: CoaDefinition[] = [
   { code: "11103", name: "Operating Bank Account (Meezan etc.)", type: "asset", level: 4, parentCode: "1110", isGroup: false, legacyCode: "1010", description: "Main bank account: transfers, cheques, card sales, vendor and salary payments" },
   { code: "11104", name: "Mobile Wallet (JazzCash / Easypaisa)", type: "asset", level: 4, parentCode: "1110", isGroup: false, description: "Customer receipts and payments through JazzCash / Easypaisa" },
   { code: "11105", name: "Cash with Technicians (Field Collection)", type: "asset", level: 4, parentCode: "1110", isGroup: false, description: "Clearing account: cash collected by technicians in the field and not yet surrendered to the vault (closes at zero after Daily Hisaab)" },
+  { code: "11109", name: "Cash in Hand – Counter", type: "asset", level: 4, parentCode: "1110", isGroup: false, description: "POS counter cash: shift float, cash sales and recoveries until bank deposit (one per branch when multi-branch merges)" },
   // Receivables
   { code: "11201", name: "Accounts Receivable – Trade Clients", type: "asset", level: 4, parentCode: "1120", isGroup: false, legacyCode: "1100", description: "Amounts customers and care-of companies owe us for invoices (a ledger is kept per party)" },
   { code: "11202", name: "Employee & Technician Advances", type: "asset", level: 4, parentCode: "1120", isGroup: false, legacyCode: "1150", description: "Cash advances given to employees and technicians, recovered from salary or claims" },
   { code: "11203", name: "Advance Income Tax (WHT deducted by customers)", type: "asset", level: 4, parentCode: "1120", isGroup: false, legacyCode: "1160", description: "Income tax withheld by customers from their payments to us; adjustable against our income tax" },
   { code: "11204", name: "Input Sales Tax Recoverable", type: "asset", level: 4, parentCode: "1120", isGroup: false, legacyCode: "1170", description: "Sales tax paid on supplier bills that can be claimed back against output sales tax" },
   { code: "11205", name: "Prepaid Expenses & Security Deposits", type: "asset", level: 4, parentCode: "1120", isGroup: false, description: "Advance rent, deposits and other prepayments" },
+  { code: "11206", name: "Card Clearing", type: "asset", level: 4, parentCode: "1120", isGroup: false, description: "Card sales awaiting bank settlement; cleared on settlement net of card charges" },
   // Inventory
   { code: "11301", name: "Inventory – Materials & Spares", type: "asset", level: 4, parentCode: "1130", isGroup: false, legacyCode: "1200", description: "Stock of materials and spare parts held in the store (used on jobs)" },
   { code: "11302", name: "Inventory – Goods for Direct Sale", type: "asset", level: 4, parentCode: "1130", isGroup: false, legacyCode: "1210", description: "Goods held for direct sale to customers" },
@@ -162,6 +164,8 @@ export const STANDARD_COA_DEFINITIONS: CoaDefinition[] = [
   { code: "64103", name: "Bank Charges", type: "expense", level: 4, parentCode: "6410", isGroup: false, legacyCode: "6500", description: "Bank fees and charges" },
   { code: "64104", name: "Marketing & Advertising", type: "expense", level: 4, parentCode: "6410", isGroup: false, legacyCode: "6600", description: "Marketing and advertising spend" },
   { code: "64105", name: "Income Tax Expense", type: "expense", level: 4, parentCode: "6410", isGroup: false, description: "Company income tax charge" },
+  { code: "64106", name: "Card Charges", type: "expense", level: 4, parentCode: "6410", isGroup: false, description: "Bank card acceptance charges on POS card settlements" },
+  { code: "64107", name: "Cash Short & Over", type: "expense", level: 4, parentCode: "6410", isGroup: false, description: "Approved Z-close cash differences: short debited, over credited" },
   { code: "64109", name: "Miscellaneous Expenses", type: "expense", level: 4, parentCode: "6410", isGroup: false, legacyCode: "6900", description: "Anything that does not fit another expense account" },
 ];
 

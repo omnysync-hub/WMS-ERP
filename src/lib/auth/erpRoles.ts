@@ -9,6 +9,10 @@ export const ERP_ROLE_OPTIONS = [
   { key: "hr", label: "Human Resources", description: "Employees, attendance, payroll, and people operations." },
   { key: "cashier", label: "Cashier", description: "Counter collections, cash settlements, and POS." },
   { key: "auditor", label: "Auditor", description: "Read-only oversight, verification, and audit trails." },
+  { key: "salesman", label: "Salesman", description: "Quotations, bookings, sale lines, discount requests; owns recovery on his invoices." },
+  { key: "warehouse_head", label: "AC Warehouse Head", description: "Delivery notes with indoor/outdoor serials, gate pass, delivery returns, serials at GRN." },
+  { key: "head_accounts", label: "Head of Accounts", description: "Price list, discount limits, credit limits, daily sales and cash review." },
+  { key: "feedback", label: "Feedback", description: "Calls the customer after delivery or installation; warranty lookup." },
   { key: "creator", label: "Creator", description: "Job creation only (client role spec)." },
 ] as const;
 
