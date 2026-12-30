@@ -37,6 +37,7 @@ import {
 } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
+import { finalBillRemaining, retentionHeld, safeHref, isValidFileUrl, readUploadAsDataUrl, UPLOAD_ACCEPT, printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
 
 export interface CompletionDocument {
   id: string;
@@ -45,6 +46,8 @@ export interface CompletionDocument {
   url?: string | null;
   notes?: string | null;
   status?: string | null;
+  subtype?: string | null;
+  result?: string | null;
   signedByName?: string | null;
   signedAt?: string | null;
   uploadedBy?: string | null;
@@ -76,6 +79,9 @@ interface ProjectCompletionAuditTabProps {
   advanceAmount?: number | null;
   retentionPercent?: number | null;
   retentionAmount?: number | null;
+  defectPeriodEnd?: string | null;
+  /** Status of the "Retention release" milestone, if one exists. */
+  retentionMilestoneStatus?: string | null;
   /** Optional permission overrides; falls back to the signed-in role. */
   permissions?: Partial<Record<string, boolean>>;
   /** True when the signed-in user is this project's PM (document upload/sign). */
@@ -93,19 +99,27 @@ const btnPrimary =
 const btnGhost =
   "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
-const FILE_DATA_URL_MAX_LENGTH = 2_700_000;
-const FILE_TYPES = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
+// Uploads (incl. HEIC phone photos + compression) go through projectUiUtils.
 
 /** Canonical document kinds for the project register (contract list). */
+// Mirror of PROJECT_DOC_KINDS in src/lib/projects/projectDocs.ts (slice20).
 const DOC_KINDS: Array<{ kind: string; label: string }> = [
   { kind: "survey", label: "Survey" },
   { kind: "heat_load", label: "Heat Load" },
+  { kind: "boq_quotation", label: "BOQ / Quotation" },
   { kind: "drawing", label: "Drawings" },
   { kind: "submittal", label: "Submittals" },
   { kind: "po", label: "Client PO / Work Order" },
+  { kind: "budget_team", label: "Budget + Team" },
+  { kind: "asset_note", label: "Asset Issue / Return" },
+  { kind: "attendance", label: "Attendance Sheet" },
+  { kind: "petty_statement", label: "Petty Cash Statement" },
+  { kind: "inventory_request", label: "Inventory Request" },
   { kind: "dc", label: "Delivery Challans (DC)" },
   { kind: "mir", label: "MIR" },
+  { kind: "material_return", label: "Material Return" },
   { kind: "wir", label: "WIR" },
+  { kind: "daily_progress", label: "Daily Progress" },
   { kind: "test_report", label: "Test Reports" },
   { kind: "snag", label: "Snag List" },
   { kind: "as_built", label: "As-Built Drawings" },
@@ -114,6 +128,7 @@ const DOC_KINDS: Array<{ kind: string; label: string }> = [
   { kind: "feedback", label: "Client Feedback" },
   { kind: "audit", label: "Audit" },
   { kind: "final_bill", label: "Final Bill" },
+  { kind: "party_ledger", label: "Party Ledger" },
   { kind: "retention", label: "Retention" },
   { kind: "other", label: "Other" },
 ];
@@ -133,6 +148,32 @@ const KIND_ALIASES: Record<string, string> = {
   asbuilt: "as_built",
   as_built_drawing: "as_built",
   finalbill: "final_bill",
+  survey_report: "survey",
+  boq: "boq_quotation",
+  quotation: "boq_quotation",
+  design_drawing: "drawing",
+  shop_drawing: "drawing",
+  letter_of_award: "po",
+  budget: "budget_team",
+  team_list: "budget_team",
+  asset_issue: "asset_note",
+  asset_return: "asset_note",
+  attendance_sheet: "attendance",
+  petty_cash_statement: "petty_statement",
+  material_request: "inventory_request",
+  return_note: "material_return",
+  material_return_note: "material_return",
+  daily_progress_report: "daily_progress",
+  pressure_test: "test_report",
+  commissioning: "test_report",
+  warranty_certificate: "warranty",
+  feedback_form: "feedback",
+  audit_report: "audit",
+  material_reconciliation: "final_bill",
+  party_ledger_statement: "party_ledger",
+  retention_release: "retention",
+  retention_request: "retention",
+  report: "other",
 };
 
 function canonicalKind(kind?: string | null): string {
@@ -147,11 +188,21 @@ function num(v: unknown): number {
 }
 
 function isSigned(doc: CompletionDocument): boolean {
-  // Mirrors the server gate: a signature (name/date), not just approval.
+  // Mirrors the server gate: approved AND signed (name/date), with the file
+  // attached — a signed record with no document proves nothing.
   return (
     Boolean(doc.signedByName || doc.signedAt) &&
-    (doc.status || "").toLowerCase() !== "rejected"
+    (doc.status || "").toLowerCase() === "approved" &&
+    Boolean(safeHref(doc.url))
   );
+}
+
+/** First present numeric value; a genuine 0 is kept, not treated as missing. */
+function pickNum(...values: unknown[]): number {
+  for (const v of values) {
+    if (v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v))) return Number(v);
+  }
+  return 0;
 }
 
 export default function ProjectCompletionAuditTab({
@@ -168,6 +219,8 @@ export default function ProjectCompletionAuditTab({
   advanceAmount: advanceAmountProp,
   retentionPercent: retentionPercentProp,
   retentionAmount: retentionAmountProp,
+  defectPeriodEnd: defectPeriodEndProp,
+  retentionMilestoneStatus,
   permissions,
   isProjectManager,
   onRefresh,
@@ -182,8 +235,12 @@ export default function ProjectCompletionAuditTab({
   const canManage = can("projects.manage");
   const canAudit = can("projects.audit_completion");
   const canBill = can("projects.create_bill");
+  const canApproveFinalBill = can("projects.final_bill_approve");
   const canDocsApprove = can("projects.documents_approve");
-  const canAddDocument = canManage || isProjectManager === true;
+  const canCustody = canManage || isProjectManager === true || can("projects.asset_custody") || can("projects.delivery_order");
+  const canAddDocument =
+    canManage || isProjectManager === true || can("projects.tasks") ||
+    can("projects.feedback_record") || can("projects.asset_custody") || can("projects.delivery_order");
 
   const [flow, setFlow] = useState<Record<string, any> | null>(null);
   const [hisaab, setHisaab] = useState<Record<string, any> | null>(null);
@@ -199,8 +256,18 @@ export default function ProjectCompletionAuditTab({
   const [docFileName, setDocFileName] = useState("");
   const [docNotes, setDocNotes] = useState("");
   const docFileInputRef = useRef<HTMLInputElement>(null);
+  const docTitleInputRef = useRef<HTMLInputElement>(null);
+  const [assetName, setAssetName] = useState("");
+  const [assetIssuedTo, setAssetIssuedTo] = useState("");
+  const [assetRegisterId, setAssetRegisterId] = useState("");
+  const [registerAssets, setRegisterAssets] = useState<any[]>([]);
+  const [docSubtype, setDocSubtype] = useState("");
+  const [docResult, setDocResult] = useState("pass");
 
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
+    const stale = () => seq !== loadSeq.current;
     try {
       setLoading(true);
       setLoadError(null);
@@ -210,12 +277,15 @@ export default function ProjectCompletionAuditTab({
         throw new Error(err.error || err.message || "Could not load completion / audit data.");
       }
       const data = await res.json().catch(() => ({}));
+      if (stale()) return;
       setFlow(data?.data || data?.flow || data || {});
     } catch (e: any) {
+      if (stale()) return;
       setLoadError(e.message || "Could not load completion / audit data.");
       setFlow(null);
+      setHisaab(null);
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
     // Party-ledger fallback figures from the existing hisaab action.
     try {
@@ -224,10 +294,11 @@ export default function ProjectCompletionAuditTab({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "project_hisaab", projectId }),
       });
+      if (stale()) return;
       if (res.ok) {
         const data = await res.json().catch(() => null);
-        setHisaab(data?.summary || data || null);
-      }
+        if (!stale()) setHisaab(data?.summary || data || null);
+      } else if (!stale()) setHisaab(null);
     } catch {
       /* hisaab is a fallback only */
     }
@@ -237,6 +308,15 @@ export default function ProjectCompletionAuditTab({
     load();
   }, [load]);
 
+  useEffect(() => {
+    if (!canCustody) return;
+    fetch("/api/hrm/assets")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => setRegisterAssets(Array.isArray(d?.assets) ? d.assets : []))
+      .catch(() => setRegisterAssets([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const project: Record<string, any> = flow?.project || {};
   const stage = stageProp || project.stage || null;
   const completionStatus = (completionStatusProp || project.completionStatus || "none").toLowerCase();
@@ -244,9 +324,13 @@ export default function ProjectCompletionAuditTab({
   const finalBillInvoiceId = finalBillInvoiceIdProp || project.finalBillInvoiceId || null;
 
   const documents: CompletionDocument[] = useMemo(() => {
-    const fromFlow = flow?.documents || project.documents;
-    const list = Array.isArray(fromFlow) && fromFlow.length > 0 ? fromFlow : documentsProp;
-    return Array.isArray(list) ? list : [];
+    // One source: once the flow payload has loaded it is authoritative,
+    // even when empty (deleted documents must not reappear from props).
+    if (flow) {
+      const fromFlow = flow.documents || project.documents;
+      return Array.isArray(fromFlow) ? fromFlow : [];
+    }
+    return documentsProp;
   }, [flow, project.documents, documentsProp]);
 
   const auditChecks: AuditCheck[] = useMemo(() => {
@@ -268,13 +352,37 @@ export default function ProjectCompletionAuditTab({
       (r) => !["rejected", "returned"].includes(r.status || "")
     );
     const pendingMaterials = activeMaterials.filter((r) =>
-      ["pending_pm", "pm_approved", "issued", "purchased"].includes(r.status || "")
+      ["pending_pm", "pm_approved", "issued", "purchased", "delivered"].includes(r.status || "")
     );
-    const signedDcFromMaterial = activeMaterials.some((r) => r.signedDcUrl);
-    const mirApprovedFromMaterial = activeMaterials.some((r) => r.mirStatus === "approved");
-    const assetsOut = assetCustody.filter(
-      (a) => (a.status || "issued") !== "returned" && !a.returnedAt
+    // Per-request completeness (mirrors server): EVERY active material must
+    // be installed with a signed DC and an approved MIR — one good request
+    // does not cover the rest, and "delivered" is not "installed".
+    const incompleteMaterials = activeMaterials.filter(
+      (r) => r.status !== "installed" || r.mirStatus !== "approved" || !r.signedDcUrl
     );
+    const incompleteNames = incompleteMaterials
+      .map((r) => r.title || "material")
+      .slice(0, 4)
+      .join(", ");
+    const assetsOut = assetCustody.filter((a) =>
+      ["issued", "acknowledged", "return_requested"].includes(a.status || "issued")
+    );
+    const approvedDoc = (kind: string, subtype?: string, result?: string) =>
+      documents.some(
+        (d) =>
+          canonicalKind(d.kind) === kind &&
+          (d.status || "").toLowerCase() === "approved" &&
+          Boolean(safeHref(d.url)) &&
+          (!subtype || (d as any).subtype === subtype) &&
+          (!result || (d as any).result === result)
+      );
+    const signedDoc = (kind: string, subtype?: string) =>
+      documents.some(
+        (d) =>
+          canonicalKind(d.kind) === kind &&
+          isSigned(d) &&
+          (!subtype || (d as any).subtype === subtype)
+      );
     // Petty cash must be FULLY closed before completion: a day only stops
     // blocking once it is cleared (petty float) or claim_paid (own pocket).
     // open / closed / pm_approved / claim_submitted all block — mirrors the
@@ -317,37 +425,39 @@ export default function ProjectCompletionAuditTab({
         label: "Signed WCC (Work Completion Certificate)",
         ok: signedOfKind("wcc"),
         hint: anyOfKind("wcc")
-          ? "WCC uploaded but not signed yet (approval alone is not enough — use Sign)."
-          : "Upload the WCC below and get it signed.",
+          ? "WCC must be approved, signed, and have its file attached (approval alone is not enough — use Sign)."
+          : "Upload the WCC file below and get it signed.",
       },
       {
         key: "mir",
-        label: "Approved MIR (Material Inspection Report)",
-        ok: activeMaterials.length === 0 || signedOfKind("mir") || mirApprovedFromMaterial,
+        label: "Approved MIR for every material request",
+        ok: incompleteMaterials.length === 0,
         hint:
           activeMaterials.length === 0
             ? "No material requests on this project — not required."
-            : anyOfKind("mir")
-              ? "MIR uploaded but not signed yet (approval alone is not enough — use Sign)."
-              : "Approve an MIR in the Material tab, or upload a signed MIR below.",
+            : incompleteMaterials.length === 0
+              ? "Every material request is installed with signed DC + approved MIR."
+              : `Not installed / MIR not approved / no signed DC: ${incompleteNames}${incompleteMaterials.length > 4 ? "…" : ""} — finish each one in the Material tab.`,
       },
       {
         key: "dc",
-        label: "Signed DC (Delivery Challan)",
-        ok: activeMaterials.length === 0 || signedOfKind("dc") || signedDcFromMaterial,
+        label: "Signed DC for every material request",
+        ok: activeMaterials.every((r) => Boolean(r.signedDcUrl)),
         hint:
           activeMaterials.length === 0
             ? "No material requests on this project — not required."
-            : "Record signed DCs in the Material tab, or upload a signed DC below.",
+            : activeMaterials.every((r) => Boolean(r.signedDcUrl))
+              ? "Every material request has its signed DC recorded."
+              : "Record the signed DC for each request in the Material tab (one signed DC does not cover all material).",
       },
       {
         key: "material_pending",
-        label: "All material requests delivered / installed",
+        label: "All material requests installed (delivered is not enough)",
         ok: pendingMaterials.length === 0,
         hint:
           pendingMaterials.length === 0
-            ? "No material request is still waiting, approved-only or in transit."
-            : `${pendingMaterials.length} request(s) still pending PM / DC / delivery — finish them in the Material tab.`,
+            ? "No material request is still waiting, in transit or only delivered."
+            : `${pendingMaterials.length} request(s) not yet installed — finish them in the Material tab.`,
       },
       {
         key: "assets",
@@ -364,6 +474,62 @@ export default function ProjectCompletionAuditTab({
                 .join(", ")}${assetsOut.length > 4 ? "…" : ""}`,
       },
       {
+        key: "tests",
+        label: "Test reports passed (pressure/vacuum/gas + T&C)",
+        ok:
+          project.completionTestsRequired === false ||
+          (approvedDoc("test_report", "pressure_vacuum_gas", "pass") &&
+            approvedDoc("test_report", "tc", "pass")),
+        hint:
+          project.completionTestsRequired === false
+            ? "Marked not applicable for this project (PM setting, logged)."
+            : "Upload each test as its own approved pass report with its subtype below — one file does not cover both.",
+      },
+      {
+        key: "snag",
+        label: "Snag list closed and signed",
+        ok:
+          project.completionSnagRequired === false ||
+          (approvedDoc("snag", "snag_list") && signedDoc("snag", "snag_closure")),
+        hint:
+          project.completionSnagRequired === false
+            ? "Marked not applicable for this project (PM setting, logged)."
+            : "Approved snag list plus a signed snag-closure document dated on/after the list.",
+      },
+      {
+        key: "warranty_docs",
+        label: "Warranty certificate + O&M manual",
+        ok:
+          project.completionWarrantyRequired === false ||
+          (approvedDoc("warranty", "warranty_cert") && approvedDoc("warranty", "om_manual")),
+        hint:
+          project.completionWarrantyRequired === false
+            ? "Marked not applicable for this project (PM setting, logged)."
+            : "Two separate approved documents: warranty certificate and O&M manual.",
+      },
+      {
+        key: "as_built",
+        label: "As-built drawings",
+        ok:
+          !(
+            project.drawingsRequired ||
+            documents.some((d) => canonicalKind(d.kind) === "drawing" && (d.status || "").toLowerCase() === "approved")
+          ) || approvedDoc("as_built"),
+        hint: "Required when drawings were required or any approved drawing exists.",
+      },
+      {
+        key: "feedback",
+        label: "Client feedback (before audit clearance)",
+        ok:
+          project.completionFeedbackRequired === false ||
+          Boolean(project.feedbackRecordedAt) ||
+          approvedDoc("feedback"),
+        hint:
+          project.completionFeedbackRequired === false
+            ? "Marked not applicable for this project (PM setting, logged)."
+            : "Record feedback in the Flow tab (client rep + signed form) — audit cannot clear without it.",
+      },
+      {
         key: "petty",
         label: "Petty cash fully closed (cleared / claim paid)",
         ok: pettyOpen.length === 0 && pettyUncleared.length === 0 && pettyOtherUnfinished.length === 0,
@@ -376,23 +542,43 @@ export default function ProjectCompletionAuditTab({
       },
     ];
     return { items, missing: items.filter((i) => !i.ok), pettyUncleared };
-  }, [documents, materialRequests, assetCustody, pettyDays]);
+  }, [documents, materialRequests, assetCustody, pettyDays, project]);
 
   // ---- Party ledger ----
   const ledger = useMemo(() => {
-    const contract =
-      num(contractValueProp) || num(project.contractValue) || num(hisaab?.contractValue);
-    const invoiced =
-      num(invoicedAmountProp) || num(project.invoicedAmount) || num(hisaab?.invoicedAmount);
-    const paid = num(paidAmountProp) || num(project.paidAmount) || num(hisaab?.paidAmount);
-    const advance = num(advanceAmountProp) || num(project.advanceAmount);
-    const retentionPercent = num(retentionPercentProp) || num(project.retentionPercent);
-    const retention =
-      num(retentionAmountProp) ||
-      num(project.retentionAmount) ||
-      (retentionPercent > 0 ? (contract * retentionPercent) / 100 : 0);
-    const remainingToBill = Math.max(0, contract - retention - invoiced);
-    const advanceAdjusted = num(project.advanceAdjustedAmount) || num(hisaab?.advanceAdjustedAmount);
+    const server = flow?.partyLedger;
+    if (server && typeof server.contract === "number") {
+      return {
+        contract: server.contract,
+        invoiced: server.invoiced,
+        paid: server.paid,
+        advance: server.advance,
+        retention: server.retention,
+        retentionPercent: server.retentionPercent || 0,
+        retentionBilled: server.retentionBilled || 0,
+        retentionHeldNow: server.retentionHeld ?? server.retention,
+        tax: server.tax || 0,
+        invoicedTotal: server.invoicedTotal ?? server.invoiced,
+        remainingToBill: server.finalBillRemaining,
+        excessAdvance: server.excessAdvanceLiability || 0,
+        received: server.paid + Math.max(0, server.advance - (server.advanceAdjusted || 0)),
+        balanceReceivable: server.balanceReceivable,
+        overReceived: server.overReceived || 0,
+      };
+    }
+    const contract = pickNum(contractValueProp, project.contractValue, hisaab?.contractValue);
+    const invoiced = pickNum(invoicedAmountProp, project.invoicedAmount, hisaab?.invoicedAmount);
+    const paid = pickNum(paidAmountProp, project.paidAmount, hisaab?.paidAmount);
+    const advance = pickNum(advanceAmountProp, project.advanceAmount, hisaab?.advanceAmount);
+    const retentionPercent = pickNum(retentionPercentProp, project.retentionPercent);
+    const retention = retentionHeld(
+      contract,
+      retentionPercent,
+      pickNum(retentionAmountProp, project.retentionAmount, hisaab?.retentionAmount) || null
+    );
+    // Single final-bill definition, signed (negative = over-billed).
+    const remainingToBill = finalBillRemaining(contract, retention, invoiced);
+    const advanceAdjusted = pickNum(project.advanceAdjustedAmount, hisaab?.advanceAdjustedAmount);
     const unadjustedAdvance = Math.max(0, advance - advanceAdjusted);
     const excessAdvance = Math.max(0, unadjustedAdvance - Math.max(0, invoiced - paid));
     // Paid = receipts against invoices (incl. advance adjustments);
@@ -407,6 +593,10 @@ export default function ProjectCompletionAuditTab({
       advance,
       retention,
       retentionPercent,
+      retentionBilled: 0,
+      retentionHeldNow: retention,
+      tax: 0,
+      invoicedTotal: invoiced,
       remainingToBill,
       excessAdvance,
       received,
@@ -414,6 +604,7 @@ export default function ProjectCompletionAuditTab({
       overReceived,
     };
   }, [
+    flow,
     contractValueProp,
     invoicedAmountProp,
     paidAmountProp,
@@ -440,6 +631,7 @@ export default function ProjectCompletionAuditTab({
     extra: Record<string, any>,
     successMsg: string
   ): Promise<boolean> {
+    if (busy) return false;
     try {
       setBusy(true);
       const res = await fetch("/api/projects/flow", {
@@ -469,6 +661,7 @@ export default function ProjectCompletionAuditTab({
     extra: Record<string, any>,
     successMsg: string
   ): Promise<boolean> {
+    if (busy) return false;
     try {
       setBusy(true);
       const res = await fetch("/api/projects", {
@@ -492,29 +685,16 @@ export default function ProjectCompletionAuditTab({
     }
   }
 
-  function readDocFile(file: File | undefined | null) {
+  async function readDocFile(file: File | undefined | null) {
     if (!file) return;
-    if (!FILE_TYPES.includes(file.type)) {
-      showToast("Document must be a JPEG, PNG, WebP image or a PDF.", "error");
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : "";
-      if (!dataUrl) {
-        showToast("Could not read the selected file.", "error");
-        return;
-      }
-      if (dataUrl.length > FILE_DATA_URL_MAX_LENGTH) {
-        showToast("File is too large. Please choose a smaller file (under ~2 MB) or paste a URL.", "error");
-        return;
-      }
+    try {
+      const dataUrl = await readUploadAsDataUrl(file);
       setDocUrl(dataUrl);
       setDocFileName(file.name);
       if (!docTitle.trim()) setDocTitle(file.name.replace(/\.[^.]+$/, ""));
-    };
-    reader.onerror = () => showToast("Could not read the selected file.", "error");
-    reader.readAsDataURL(file);
+    } catch (e: any) {
+      showToast(e.message || "Could not read the selected file.", "error");
+    }
   }
 
   const handleAddDocument = async () => {
@@ -522,10 +702,24 @@ export default function ProjectCompletionAuditTab({
       showToast("Document title is required.", "error");
       return;
     }
+    if (docUrl.trim() && !isValidFileUrl(docUrl.trim())) {
+      showToast("Document URL must be an http(s) link or an uploaded file.", "error");
+      return;
+    }
+    if (["wcc", "mir", "dc", "test_report", "snag", "warranty", "as_built", "feedback"].includes(docKind) && !docUrl.trim()) {
+      showToast("This document needs the actual file attached (upload or URL) — it feeds the completion gate.", "error");
+      return;
+    }
+    if (["test_report", "snag", "warranty"].includes(docKind) && !docSubtype) {
+      showToast("Select the document subtype — the completion gate checks each subtype separately.", "error");
+      return;
+    }
     const ok = await postProjects(
       "add_document",
       {
         kind: docKind,
+        subtype: docSubtype || undefined,
+        result: docKind === "test_report" ? docResult : undefined,
         title: docTitle.trim(),
         url: docUrl.trim() || undefined,
         notes: docNotes.trim() || undefined,
@@ -541,10 +735,23 @@ export default function ProjectCompletionAuditTab({
     }
   };
 
+  const defectPeriodEnd = defectPeriodEndProp || project.defectPeriodEnd || null;
+  const retentionAlreadyBilled = ["billed", "paid"].includes((retentionMilestoneStatus || "").toLowerCase()) || (ledger as any).retentionBilled > 0;
+  const retentionReady = Boolean(finalBillInvoiceId) && !retentionAlreadyBilled;
   const handleRetentionBill = async () => {
+    if (busy) return;
+    if (!finalBillInvoiceId) {
+      showToast("Retention is billed after the final bill. Create the final bill first.", "error");
+      return;
+    }
+    if (retentionAlreadyBilled) {
+      showToast("Retention has already been billed.", "error");
+      return;
+    }
     if (
       !window.confirm(
-        `Prepare the retention bill of ${formatCurrency(ledger.retention)}? This creates the retention milestone; billing it posts through the Billing tab progress invoice.`
+        `Bill retention of ${formatCurrency(ledger.retention)} now? This prepares and posts the retention invoice to the party ledger in one step.` +
+          (defectPeriodEnd ? ` Defect period ends ${formatDate(defectPeriodEnd)}.` : "")
       )
     )
       return;
@@ -561,15 +768,43 @@ export default function ProjectCompletionAuditTab({
       };
       let { res, data } = await send({});
       if (!res.ok && data?.code === "RETENTION_NOT_DUE") {
-        const force = window.confirm(
-          `${data.error || "Defect period is not over yet."}\n\nBill the retention early anyway?`
+        const reason = window.prompt(
+          `${data.error || "Defect period is not over yet."}\n\nReason for billing retention early (required):`,
+          ""
         );
-        if (!force) return;
-        ({ res, data } = await send({ force: true }));
+        if (reason === null) return;
+        if (!reason.trim()) {
+          showToast("A reason is required to bill retention before the defect period ends.", "error");
+          return;
+        }
+        ({ res, data } = await send({ force: true, notes: `Early retention: ${reason.trim()}` }));
       }
       if (!res.ok) throw new Error(data?.error || data?.message || "Retention bill failed");
+      const warnings: string[] = Array.isArray(data?.warnings) ? data.warnings : [];
+      // One click: immediately post the invoice for the prepared milestone.
+      const milestoneId = data?.milestone?.id;
+      if (milestoneId) {
+        const billRes = await fetch("/api/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "generate_progress_invoice",
+            projectId,
+            milestoneId,
+            force: Boolean(data?.earlyRelease),
+            forceReason: data?.earlyRelease ? "Early retention approved in retention step" : undefined,
+            notes: "Retention release",
+          }),
+        });
+        const billData = await billRes.json().catch(() => ({}));
+        if (!billRes.ok) {
+          throw new Error(
+            `Retention milestone prepared, but invoicing failed: ${billData?.error || billData?.message || "unknown error"} — bill it from the Billing tab.`
+          );
+        }
+      }
       showToast(
-        "Retention milestone ready — bill it from the Billing tab (progress invoice) so it posts to the party ledger.",
+        `Retention billed.${warnings.length ? ` Note: ${warnings.join("; ")}` : ""}`,
         "success"
       );
       await load();
@@ -582,6 +817,14 @@ export default function ProjectCompletionAuditTab({
   };
 
   const handleSign = async (doc: CompletionDocument) => {
+    if ((doc.status || "").toLowerCase() === "rejected") {
+      showToast("A rejected document cannot be signed. Upload a corrected document.", "error");
+      return;
+    }
+    if (!safeHref(doc.url)) {
+      showToast("Attach the document file before signing it off.", "error");
+      return;
+    }
     const name = window.prompt(`Sign-off name for "${doc.title}" (site owner / client rep):`, "");
     if (name === null) return;
     if (!name.trim()) {
@@ -616,15 +859,19 @@ export default function ProjectCompletionAuditTab({
   };
 
   const canSubmitCompletion =
-    canManage &&
+    (canManage || isProjectManager === true) &&
     !["submitted", "auditor_approved", "billed"].includes(completionStatus) &&
     auditStatus !== "cleared";
   const auditStartAllowed =
     completionStatus === "submitted" || stage === "work_completed" || stage === "audit" || auditChecks.length > 0;
+  const finalBillStatus = String(project.finalBillStatus || "none").toLowerCase();
+  const finalBillPending = finalBillStatus === "pending_approval" && !finalBillInvoiceId;
   const canCreateFinalBill =
     canBill &&
     !finalBillInvoiceId &&
-    (auditStatus === "cleared" || completionStatus === "auditor_approved") &&
+    !finalBillPending &&
+    auditStatus === "cleared" &&
+    completionStatus === "auditor_approved" &&
     ledger.remainingToBill > 0;
 
   if (loading) {
@@ -705,6 +952,37 @@ export default function ProjectCompletionAuditTab({
               Still missing: {gate.missing.map((m) => m.label).join(" · ")}
             </p>
           )}
+          {(canManage || isProjectManager === true) && (
+            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#52525B]">
+              <span className="font-bold">Gate applicability:</span>
+              {([
+                ["testsRequired", "Tests", project.completionTestsRequired !== false],
+                ["snagRequired", "Snag", project.completionSnagRequired !== false],
+                ["warrantyRequired", "Warranty/O&M", project.completionWarrantyRequired !== false],
+                ["feedbackRequired", "Feedback", project.completionFeedbackRequired !== false],
+              ] as Array<[string, string, boolean]>).map(([key, label, on]) => (
+                <button
+                  key={key}
+                  type="button"
+                  disabled={busy}
+                  className={cn(btnGhost, "h-7 px-2 text-[11px]", on ? "text-emerald-700 border-emerald-200" : "text-rose-700 border-rose-200")}
+                  onClick={() => {
+                    const reason = on
+                      ? window.prompt(`Mark ${label} not applicable for this project — reason (required, logged):`, "")
+                      : "";
+                    if (on && !reason?.trim()) return;
+                    postFlow(
+                      "update_completion_requirements",
+                      { [key]: !on, reason: reason?.trim() || undefined },
+                      `${label} ${on ? "marked not applicable" : "required again"}.`
+                    );
+                  }}
+                >
+                  {label}: {on ? "Required" : "N/A"}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="flex flex-wrap items-center gap-2">
             {canSubmitCompletion && (
               <button
@@ -727,9 +1005,12 @@ export default function ProjectCompletionAuditTab({
                 <Send className="w-3.5 h-3.5" /> Submit Work Completion
               </button>
             )}
-            {!canManage && completionStatus !== "billed" && (
+            {!canSubmitCompletion && completionStatus !== "billed" && (
               <p className="text-[11px] text-[#A1A1AA] italic">
-                Work completion is submitted by the PM (projects manage permission).
+                Supervisor reports completion from the app; PM/AM then gets signatures and submits here.
+                {project.completionReportedAt
+                  ? ` Reported ${formatDate(project.completionReportedAt)}${project.completionReportedBy ? ` by ${project.completionReportedBy}` : ""}.`
+                  : ""}
               </p>
             )}
             {completionStatus === "submitted" && (
@@ -738,6 +1019,162 @@ export default function ProjectCompletionAuditTab({
               </p>
             )}
           </div>
+        </div>
+      </div>
+
+      {/* Site asset/tool requests from the app (module 15) */}
+      {(flow?.assetRequests || []).length > 0 && (
+        <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+          <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
+            <h3 className="text-xs font-bold text-[#18181B]">Asset / Tool Requests (from site app)</h3>
+            <p className="text-[11px] text-[#71717A] mt-0.5">PM/AM approves, then Store issues on custody below.</p>
+          </div>
+          <div className="divide-y divide-[#F4F4F5]">
+            {(flow?.assetRequests || []).map((r: any) => (
+              <div key={r.id} className="px-4 py-2.5 flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-[#18181B]">{r.assetName} ×{r.quantity}</span>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700">{r.status}</span>
+                <span className="text-[11px] text-[#71717A]">{r.requestedByName || ""}{r.purpose ? ` · ${r.purpose}` : ""}{r.decisionNote ? ` · ${r.decisionNote}` : ""}</span>
+                {r.status === "requested" && (canManage || isProjectManager === true) && (
+                  <span className="ml-auto flex gap-1.5">
+                    <button type="button" disabled={busy} className={btnPrimary}
+                      onClick={() => postFlow("asset_request_decide", { requestId: r.id, decision: "approve" }, "Asset request approved — Store can issue it below.")}>
+                      Approve
+                    </button>
+                    <button type="button" disabled={busy} className={btnGhost}
+                      onClick={() => {
+                        const note = window.prompt("Reason for rejecting this asset request:");
+                        if (!note?.trim()) return;
+                        postFlow("asset_request_decide", { requestId: r.id, decision: "reject", note: note.trim() }, "Asset request rejected.");
+                      }}>
+                      Reject
+                    </button>
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Asset custody — issue/return here so the gate is never a dead-end */}
+      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
+          <h3 className="text-xs font-bold text-[#18181B]">Asset Custody</h3>
+          <p className="text-[11px] text-[#71717A] mt-0.5">Tools/assets issued to site must be returned before work completion can be submitted.</p>
+        </div>
+        <div className="p-4 space-y-3">
+          {assetCustody.length === 0 ? (
+            <p className="text-xs text-[#71717A] italic">No assets issued on this project.</p>
+          ) : (
+            <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden">
+              {assetCustody.map((a: any) => {
+                const open = ["issued", "acknowledged", "return_requested"].includes(a.status || "issued");
+                const statusLabel =
+                  a.status === "return_requested" ? "Return requested — confirm take-back"
+                  : a.status === "acknowledged" ? "Acknowledged — still out"
+                  : a.status === "lost" ? "Lost (confirmed)"
+                  : a.status === "damaged" ? "Damaged (confirmed)"
+                  : open ? "Issued — still out" : "Returned";
+                return (
+                  <div key={a.id} className="px-3 py-2.5 flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">
+                      {a.assetName || "Asset"}{a.assetTag ? ` (${a.assetTag})` : a.assetId ? "" : " · unregistered"}
+                    </span>
+                    <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full", open ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800")}>
+                      {statusLabel}
+                    </span>
+                    <span className="text-[11px] text-[#71717A] break-words">
+                      {a.issuedToName ? `To ${a.issuedToName}` : ""}{a.issuedBy ? ` · by ${a.issuedBy}` : ""}
+                      {a.acknowledgedAt ? ` · acknowledged ${formatDate(a.acknowledgedAt)}` : ""}
+                      {a.returnedAt ? ` · returned ${formatDate(a.returnedAt)}` : ""}
+                      {a.returnedBy ? ` · take-back by ${a.returnedBy}` : ""}
+                      {a.conditionNotes ? ` · ${a.conditionNotes}` : ""}
+                    </span>
+                    {open && canCustody && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className={cn(btnGhost, "ml-auto")}
+                        onClick={() => {
+                          const verdict = (window.prompt(
+                            `Confirm take-back of "${a.assetName || "asset"}". Type ok, damaged or lost:`,
+                            "ok"
+                          ) || "").trim().toLowerCase();
+                          if (!verdict) return;
+                          if (!["ok", "damaged", "lost"].includes(verdict)) {
+                            showToast("Type ok, damaged or lost.", "error");
+                            return;
+                          }
+                          const note = window.prompt("Condition note on take-back:", "");
+                          if (note === null) return;
+                          postFlow(
+                            "return_asset",
+                            { custodyId: a.id, verdict, conditionNotes: note.trim() || undefined },
+                            verdict === "ok" ? "Take-back confirmed." : `Asset confirmed ${verdict}.`
+                          );
+                        }}
+                      >
+                        <Check className="w-3.5 h-3.5" /> Confirm Take-Back
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {canCustody && (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={assetRegisterId}
+                onChange={(e) => setAssetRegisterId(e.target.value)}
+                className={cn(selectCls, "min-w-0 sm:max-w-[260px]")}
+                aria-label="Registered asset"
+              >
+                <option value="">Unregistered tool / PPE (type name)</option>
+                {registerAssets
+                  .filter((a: any) => a.status !== "Under Repair")
+                  .map((a: any) => (
+                    <option key={a.id} value={a.id}>
+                      {a.tag} — {a.name} ({a.status})
+                    </option>
+                  ))}
+              </select>
+              {!assetRegisterId && (
+                <input value={assetName} onChange={(e) => setAssetName(e.target.value)} placeholder="Asset / tool name (unregistered)" className={cn(inputCls, "min-w-0 sm:max-w-[240px]")} />
+              )}
+              <select
+                value={assetIssuedTo}
+                onChange={(e) => setAssetIssuedTo(e.target.value)}
+                className={cn(selectCls, "min-w-0 sm:max-w-[220px]")}
+                aria-label="Issued to"
+              >
+                <option value="">Issued to (project team)…</option>
+                {(flow?.siteAttendance?.team || []).map((m: any) => (
+                  <option key={m.employeeId} value={m.employeeId}>
+                    {m.name} ({String(m.projectRole || "").replace(/_/g, " ")})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={busy || !assetIssuedTo || (!assetRegisterId && !assetName.trim())}
+                className={btnPrimary}
+                onClick={async () => {
+                  const ok = await postFlow(
+                    "issue_asset",
+                    assetRegisterId
+                      ? { assetId: assetRegisterId, issuedToId: assetIssuedTo }
+                      : { assetName: assetName.trim(), issuedToId: assetIssuedTo },
+                    "Asset issued — holder acknowledges in the app."
+                  );
+                  if (ok) { setAssetName(""); setAssetRegisterId(""); }
+                }}
+              >
+                <Plus className="w-3.5 h-3.5" /> Issue Asset
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -754,18 +1191,33 @@ export default function ProjectCompletionAuditTab({
             )}
           </h3>
           <span className="ml-auto flex flex-wrap items-center gap-2">
-            {(canAudit || canManage) && auditStatus !== "cleared" && (
+            {canAudit && auditStatus !== "cleared" && (
               <button
                 type="button"
                 disabled={busy || !auditStartAllowed}
                 title={
                   auditStartAllowed
                     ? auditChecks.length > 0
-                      ? "Restart audit (returned checks go back to pending)"
+                      ? "Restart audit (cleared checks are wiped back to pending)"
                       : "Start audit and create the checklist"
                     : "Audit starts after work completion is submitted"
                 }
-                onClick={() => postFlow("audit_start", {}, "Audit started — checklist created.")}
+                onClick={() => {
+                  if (auditChecks.length > 0) {
+                    const reason = window.prompt(
+                      "Restarting the audit wipes every cleared/returned check back to pending. Reason for restart (required):",
+                      ""
+                    );
+                    if (reason === null) return;
+                    if (!reason.trim()) {
+                      showToast("A reason is required to restart the audit.", "error");
+                      return;
+                    }
+                    postFlow("audit_start", { notes: reason.trim(), reason: reason.trim() }, "Audit restarted — checklist reset.");
+                    return;
+                  }
+                  postFlow("audit_start", {}, "Audit started — checklist created.");
+                }}
                 className={btnPrimary}
               >
                 <ShieldCheck className="w-3.5 h-3.5" />{" "}
@@ -789,8 +1241,12 @@ export default function ProjectCompletionAuditTab({
                   type="button"
                   disabled={busy}
                   onClick={() => {
-                    const note = window.prompt("Reason for returning the audit (optional):", "");
+                    const note = window.prompt("Reason for returning the audit (required):", "");
                     if (note === null) return;
+                    if (!note.trim()) {
+                      showToast("A reason is required when returning the audit.", "error");
+                      return;
+                    }
                     postFlow(
                       "audit_return",
                       { notes: note.trim() || undefined, note: note.trim() || undefined },
@@ -808,7 +1264,7 @@ export default function ProjectCompletionAuditTab({
         <div className="p-4 space-y-2">
           {auditChecks.length === 0 ? (
             <p className="text-xs text-[#71717A] italic">
-              {canAudit || canManage
+              {canAudit
                 ? auditStartAllowed
                   ? "No audit checklist yet. Start the audit to create the standard checklist."
                   : "Audit can start once work completion is submitted (gate above)."
@@ -856,7 +1312,7 @@ export default function ProjectCompletionAuditTab({
                     )}
                   </div>
                   {check.notes && <p className="text-[11px] text-[#71717A] break-words">{check.notes}</p>}
-                  {(canAudit || canManage) && auditStatus !== "cleared" && (
+                  {canAudit && auditStatus !== "cleared" && (
                     <div className="flex flex-wrap items-center gap-2">
                       <input
                         value={checkNotes[check.id] || ""}
@@ -888,18 +1344,22 @@ export default function ProjectCompletionAuditTab({
                       <button
                         type="button"
                         disabled={busy || status === "returned"}
-                        onClick={() =>
+                        onClick={() => {
+                          if (!checkNotes[check.id]?.trim()) {
+                            showToast("Add a note explaining why this check is returned.", "error");
+                            return;
+                          }
                           postFlow(
                             "audit_check_update",
                             {
                               ...payload,
                               status: "returned",
                               decision: "returned",
-                              notes: checkNotes[check.id]?.trim() || undefined,
+                              notes: checkNotes[check.id].trim(),
                             },
                             `Check returned: ${check.label}`
-                          )
-                        }
+                          );
+                        }}
                         className={cn(btnGhost, "text-rose-700 border-rose-200 hover:bg-rose-50")}
                       >
                         <X className="w-3.5 h-3.5" /> Return
@@ -925,24 +1385,34 @@ export default function ProjectCompletionAuditTab({
       </div>
 
       {/* Final bill + party ledger */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+      <div id="project-completion-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center gap-2">
           <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
             <Scale className="w-4 h-4 text-[#0D7A5F]" />
             Final Bill & Party Ledger
           </h3>
           <span className="ml-auto flex flex-wrap items-center gap-2">
-            {(canBill || canManage) && ledger.retention > 0 && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={handleRetentionBill}
-                className={btnGhost}
-              >
-                <Receipt className="w-3.5 h-3.5" /> Retention Bill
-              </button>
+            {retentionAlreadyBilled && statusChip("Retention Billed", "bg-blue-100 text-blue-800")}
+            {(canManage || canBill) && ledger.retention > 0 && !retentionAlreadyBilled && (
+              <span className="flex flex-col items-end gap-1">
+                <button
+                  type="button"
+                  disabled={busy || !retentionReady}
+                  title={retentionReady ? "Bill retention (posts the invoice)" : "Retention is billed after the final bill"}
+                  onClick={handleRetentionBill}
+                  className={btnGhost}
+                >
+                  <Receipt className="w-3.5 h-3.5" /> Retention Bill
+                </button>
+                {!finalBillInvoiceId && (
+                  <span className="max-w-[260px] text-right text-[11px] font-semibold text-amber-700">
+                    Blocked: retention is billed after the final bill{defectPeriodEnd ? ` (defect period ends ${formatDate(defectPeriodEnd)})` : ""}.
+                  </span>
+                )}
+              </span>
             )}
             {canBill && !finalBillInvoiceId && (
+              <span className="flex flex-col items-end gap-1">
               <button
                 type="button"
                 disabled={busy || !canCreateFinalBill}
@@ -956,17 +1426,76 @@ export default function ProjectCompletionAuditTab({
                 onClick={() => {
                   if (
                     window.confirm(
-                      `Create the final bill of ${formatCurrency(ledger.remainingToBill)} (remaining contract value)?`
+                      `Create the final bill of ${formatCurrency(ledger.remainingToBill)} (contract ${formatCurrency(ledger.contract)} - retention ${formatCurrency(ledger.retention)} - invoiced ${formatCurrency(ledger.invoiced)})? Retention is billed separately.`
                     )
                   )
-                    postProjects("create_final_bill", {}, "Final bill created.");
+                    postProjects("create_final_bill", {}, "Final bill created — sent to Head of Accounts for approval.");
                 }}
                 className={btnPrimary}
               >
                 <Receipt className="w-3.5 h-3.5" /> Create Final Bill
               </button>
+              {!canCreateFinalBill && (
+                <span className="max-w-[260px] text-right text-[11px] font-semibold text-amber-700">
+                  {auditStatus !== "cleared" && completionStatus !== "auditor_approved"
+                    ? "Blocked: audit must be cleared (or completion auditor-approved) before the final bill."
+                    : "Nothing left to bill."}
+                </span>
+              )}
+              </span>
+            )}
+            {finalBillPending && statusChip(`Final Bill Pending Head Approval${project.finalBillRequestedBy ? ` (${project.finalBillRequestedBy})` : ""}`, "bg-amber-100 text-amber-800")}
+            {finalBillPending && canApproveFinalBill && (
+              <>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    if (window.confirm(`Approve and post the final bill of ${formatCurrency(ledger.remainingToBill)}?`))
+                      postProjects("approve_final_bill", {}, "Final bill approved and posted.");
+                  }}
+                  className={btnPrimary}
+                >
+                  <Receipt className="w-3.5 h-3.5" /> Approve Final Bill (Head)
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => postProjects("reject_final_bill", {}, "Final bill request rejected.")}
+                  className={btnGhost}
+                >
+                  Reject
+                </button>
+              </>
             )}
             {finalBillInvoiceId && statusChip("Final Bill Created", "bg-blue-100 text-blue-800")}
+            <button
+              type="button"
+              className={btnGhost}
+              onClick={() => {
+                const rows = [
+                  ["Contract Value", ledger.contract],
+                  ["Advance Received", ledger.advance],
+                  ["Invoiced So Far", ledger.invoiced],
+                  ["Final Bill (contract - retention - invoiced)", ledger.remainingToBill],
+                  ["Retention Held", (ledger as any).retentionHeldNow ?? ledger.retention],
+                  ["Retention Billed", (ledger as any).retentionBilled || 0],
+                  ["Total Received from Party", ledger.received],
+                  ["Balance Receivable", ledger.balanceReceivable],
+                  ["Excess Advance — Liability", ledger.excessAdvance],
+                  ["Over-Received vs Contract", ledger.overReceived],
+                ]
+                  .map(([l, v]) => `<tr><td>${escapeHtml(l)}</td><td class="r">${escapeHtml(formatCurrency(Number(v)))}</td></tr>`)
+                  .join("");
+                const gateRows = gate.items
+                  .map((i) => `<tr><td>${escapeHtml(i.label)}</td><td>${i.ok ? "Ready" : "Missing"}</td></tr>`)
+                  .join("");
+                if (!printDocument("Completion Gate & Party Ledger", `<h1>Completion Gate & Party Ledger</h1><div class="sub">Completion: ${escapeHtml(completionStatus)} · Audit: ${escapeHtml(auditStatus)}</div><h2>Gate</h2><table>${gateRows}</table><h2>Party Ledger</h2><table>${rows}</table>`))
+                  showToast("Allow pop-ups to print.", "error");
+              }}
+            >
+              Print
+            </button>
           </span>
         </div>
         <div className="p-4">
@@ -976,16 +1505,21 @@ export default function ProjectCompletionAuditTab({
               { label: "Advance Received", value: ledger.advance },
               { label: "Invoiced So Far (progress bills)", value: ledger.invoiced },
               {
-                label: finalBillInvoiceId ? "Final Bill" : "Final Bill (remaining to bill)",
+                label: finalBillInvoiceId
+                  ? "Final Bill"
+                  : ledger.remainingToBill < 0
+                    ? "Final Bill (OVER-BILLED — invoiced exceeds contract minus retention)"
+                    : "Final Bill (contract - retention - invoiced)",
                 value: ledger.remainingToBill,
+                cls: ledger.remainingToBill < 0 ? "text-rose-700" : undefined,
               },
               {
-                label: `Retention Held${ledger.retentionPercent > 0 ? ` (${ledger.retentionPercent}%)` : ""}`,
-                value: ledger.retention,
+                label: `Retention Held${ledger.retentionPercent > 0 ? ` (${ledger.retentionPercent}%)` : ""}${(ledger as any).retentionBilled > 0 ? ` · billed ${formatCurrency((ledger as any).retentionBilled)}` : ""}`,
+                value: (ledger as any).retentionHeldNow ?? ledger.retention,
               },
               { label: "Total Received from Party", value: ledger.received },
               {
-                label: "Balance Receivable (contract − retention − received)",
+                label: "Balance Receivable (invoiced incl. tax − paid)",
                 value: ledger.balanceReceivable,
                 bold: true,
                 cls: ledger.balanceReceivable > 0 ? "text-[#0D7A5F]" : "text-[#18181B]",
@@ -1059,13 +1593,19 @@ export default function ProjectCompletionAuditTab({
                 <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                   {group.docs.length}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setDocKind(group.kind)}
-                  className="text-[10px] font-bold text-[#0D7A5F] hover:underline normal-case tracking-normal"
-                >
-                  Add here
-                </button>
+                {canAddDocument && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDocKind(group.kind);
+                      document.getElementById("project-completion-doc-create")?.scrollIntoView({ behavior: "smooth", block: "center" });
+                      window.setTimeout(() => docTitleInputRef.current?.focus({ preventScroll: true }), 350);
+                    }}
+                    className="text-[10px] font-bold text-[#0D7A5F] hover:underline normal-case tracking-normal"
+                  >
+                    Add here
+                  </button>
+                )}
               </h4>
               {group.docs.length === 0 ? (
                 <p className="text-[11px] text-[#A1A1AA] italic mt-1">No documents yet.</p>
@@ -1092,11 +1632,11 @@ export default function ProjectCompletionAuditTab({
                                   : "bg-amber-100 text-amber-800"
                             )}
                           >
-                            {status.replace(/_/g, " ")}
+                            {status === "am_approved" ? "AM approved — awaiting PM" : status.replace(/_/g, " ")}
                           </span>
-                          {doc.url && (
+                          {safeHref(doc.url) && (
                             <a
-                              href={doc.url}
+                              href={safeHref(doc.url) as string}
                               target="_blank"
                               rel="noreferrer"
                               className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0D7A5F] hover:underline"
@@ -1105,41 +1645,58 @@ export default function ProjectCompletionAuditTab({
                             </a>
                           )}
                           <span className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
-                            {(canDocsApprove || isProjectManager) &&
-                              status !== "approved" &&
-                              status !== "rejected" && (
+                            {canDocsApprove &&
+                              (status === "pending_approval" || status === "am_approved") && (
                                 <>
                                   <button
                                     type="button"
                                     disabled={busy}
-                                    onClick={() =>
+                                    onClick={() => {
+                                      if (!safeHref(doc.url)) {
+                                        showToast("Attach the document file before approving it.", "error");
+                                        return;
+                                      }
                                       postProjects(
                                         "approve_document",
                                         { documentId: doc.id },
-                                        "Document approved."
-                                      )
-                                    }
+                                        status === "am_approved"
+                                          ? "PM approval recorded (step 2 of 2) — drawing approved."
+                                          : doc.kind === "drawing" || doc.kind === "as_built"
+                                            ? "AM approval recorded (step 1 of 2) — now awaiting PM approval."
+                                            : "Document approved."
+                                      );
+                                    }}
                                     className={cn(btnGhost, "h-7 px-2 text-[11px] text-emerald-700 border-emerald-200 hover:bg-emerald-50")}
                                   >
-                                    <Check className="w-3 h-3" /> Approve
+                                    <Check className="w-3 h-3" /> {status === "am_approved" ? "Approve (PM step 2)" : doc.kind === "drawing" || doc.kind === "as_built" ? "Approve (AM step 1)" : "Approve"}
                                   </button>
                                   <button
                                     type="button"
                                     disabled={busy}
-                                    onClick={() =>
+                                    onClick={() => {
+                                      // Drawing rejects need a reason at
+                                      // either step (draftsman loop).
+                                      const isDrawing = doc.kind === "drawing" || doc.kind === "as_built";
+                                      const reason = isDrawing
+                                        ? window.prompt(`Reason for rejecting "${doc.title}" at ${status === "am_approved" ? "PM step 2" : "AM step 1"} (required — the draftsman sees it):`, "")
+                                        : null;
+                                      if (isDrawing && !reason?.trim()) return;
                                       postProjects(
                                         "reject_document",
-                                        { documentId: doc.id },
-                                        "Document rejected."
-                                      )
-                                    }
+                                        { documentId: doc.id, ...(reason?.trim() ? { reason: reason.trim() } : {}) },
+                                        "Document rejected with reason."
+                                      );
+                                    }}
                                     className={cn(btnGhost, "h-7 px-2 text-[11px] text-rose-700 border-rose-200 hover:bg-rose-50")}
                                   >
                                     <X className="w-3 h-3" /> Reject
                                   </button>
                                 </>
                               )}
-                            {(canDocsApprove || isProjectManager) && !doc.signedByName && (
+                            {status === "rejected" && (
+                              <span className="text-[11px] font-semibold text-rose-700">Rejected — upload a corrected document below.</span>
+                            )}
+                            {canDocsApprove && status !== "rejected" && !doc.signedByName && (
                               <button
                                 type="button"
                                 disabled={busy}
@@ -1173,16 +1730,16 @@ export default function ProjectCompletionAuditTab({
           ))}
 
           {/* Add document */}
-          <div className="pt-3 border-t border-dashed border-[#E4E4E7]">
+          <div id="project-completion-doc-create" className="pt-3 border-t border-dashed border-[#E4E4E7] scroll-mt-24">
             <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
               Add Document
             </h4>
-            {canAddDocument || isProjectManager === undefined ? (
+            {canAddDocument ? (
               <div className="space-y-2">
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
                   <select
                     value={docKind}
-                    onChange={(e) => setDocKind(e.target.value)}
+                    onChange={(e) => { setDocKind(e.target.value); setDocSubtype(""); }}
                     className={cn(selectCls, "sm:col-span-3")}
                     aria-label="Document kind"
                   >
@@ -1192,7 +1749,41 @@ export default function ProjectCompletionAuditTab({
                       </option>
                     ))}
                   </select>
+                  {["test_report", "snag", "warranty"].includes(docKind) && (
+                    <select
+                      value={docSubtype}
+                      onChange={(e) => setDocSubtype(e.target.value)}
+                      className={cn(selectCls, "sm:col-span-3")}
+                      aria-label="Document subtype"
+                    >
+                      <option value="">Subtype (required)…</option>
+                      {docKind === "test_report" && (<>
+                        <option value="pressure_vacuum_gas">Pressure / Vacuum / Gas test</option>
+                        <option value="tc">T&C (testing & commissioning)</option>
+                      </>)}
+                      {docKind === "snag" && (<>
+                        <option value="snag_list">Snag list</option>
+                        <option value="snag_closure">Snag closure (signed)</option>
+                      </>)}
+                      {docKind === "warranty" && (<>
+                        <option value="warranty_cert">Warranty certificate</option>
+                        <option value="om_manual">O&M manual</option>
+                      </>)}
+                    </select>
+                  )}
+                  {docKind === "test_report" && (
+                    <select
+                      value={docResult}
+                      onChange={(e) => setDocResult(e.target.value)}
+                      className={cn(selectCls, "sm:col-span-2")}
+                      aria-label="Test result"
+                    >
+                      <option value="pass">Result: Pass</option>
+                      <option value="fail">Result: Fail</option>
+                    </select>
+                  )}
                   <input
+                    ref={docTitleInputRef}
                     value={docTitle}
                     onChange={(e) => setDocTitle(e.target.value)}
                     placeholder="Title e.g. Signed WCC — ground floor"
@@ -1209,7 +1800,7 @@ export default function ProjectCompletionAuditTab({
                     <input
                       ref={docFileInputRef}
                       type="file"
-                      accept="image/jpeg,image/png,image/webp,application/pdf"
+                      accept={UPLOAD_ACCEPT}
                       className="hidden"
                       onChange={(e) => readDocFile(e.target.files?.[0])}
                     />
@@ -1249,7 +1840,7 @@ export default function ProjectCompletionAuditTab({
               </div>
             ) : (
               <p className="text-[11px] text-[#A1A1AA] italic">
-                Documents are added by the PM (projects manage permission).
+                Documents are added by the PM/AM, supervisor (site records), store (asset/DC/MIR) or feedback team.
               </p>
             )}
           </div>

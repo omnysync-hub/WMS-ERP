@@ -3,43 +3,123 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import PageHeader from "@/components/layout/PageHeader";
 import DataTable, { ColumnDef } from "@/components/ui/DataTable";
 import StatusBadge from "@/components/ui/StatusBadge";
 import ReassignTechDrawer from "@/components/drawers/ReassignTechDrawer";
 import RecordStockReturnDrawer from "@/components/drawers/RecordStockReturnDrawer";
-import ReceiveTechnicianCashDrawer from "@/components/drawers/ReceiveTechnicianCashDrawer";
+import JobsExportDialog from "@/components/jobs/JobsExportDialog";
 import JobsKpiDashboard from "@/components/jobs/JobsKpiDashboard";
 import StorekeeperKpiDashboard from "@/components/jobs/StorekeeperKpiDashboard";
-import { formatCurrency, formatDateTime, formatJobType, capitalizeWords, cn, isServiceItem } from "@/lib/utils";
-import { isJobCompleted } from "@/lib/jobStatus";
+import { formatCurrency, formatJobType, capitalizeWords, cn, isServiceItem } from "@/lib/utils";
 import {
   Plus,
-  User,
   AlertTriangle,
-  Building,
-  RefreshCw,
   Package,
   Receipt,
-  DollarSign,
-  ShieldCheck,
-  BarChart3,
-  Briefcase,
   Lock,
-  MapPin,
   ChevronRight,
-  ArrowUpRight,
   RotateCcw,
-  CheckCircle2,
-  Clock,
-  CheckCheck,
-  Banknote,
-  ArrowDownLeft,
+  Download,
 } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
 import { pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
+
+// Accountant ledger scope (module 09): completed-family jobs only.
+// In-progress / awaiting-feedback work never reaches the accountant list;
+// CompletedPendingVerification is shown as "Completed" (no pending-
+// verification / waiting-auditor wording), and disputed (auditor sent-back)
+// jobs stay visible so billing corrections can be made.
+const ACCOUNTANT_VISIBLE_STATUSES = [
+  "CompletedPendingVerification",
+  "Finalized",
+  "Verified",
+];
+const STATUS_LABELS: Record<string, string> = {
+  Created: "Created",
+  Assigned: "Assigned",
+  Accepted: "Accepted",
+  InProgress: "In Progress",
+  Paused: "Paused",
+  AwaitingFeedback: "Awaiting Feedback",
+  CompletedPendingVerification: "Pending Verification",
+  Finalized: "Finalized",
+  Verified: "Verified",
+  Cancelled: "Cancelled",
+  TechnicianReassigned: "Technician Reassigned",
+};
+const ALL_STATUS_OPTIONS = Object.entries(STATUS_LABELS).map(([value, label]) => ({
+  value,
+  label,
+}));
+const ACCOUNTANT_STATUS_OPTIONS = [
+  { value: "CompletedPendingVerification", label: "Completed" },
+  { value: "Finalized", label: "Finalized" },
+  { value: "Verified", label: "Verified" },
+];
+
+// Accountant notebook queues (2026-12-27), all inside the completed-family
+// scope above. Definitions mirror JobsKpiDashboard so tab counts, KPI card
+// counts and the filtered table always agree:
+//  - Uncollected Payments: customer/company balance still outstanding
+//    (invoice balance when invoiced, FOC/care-of due less received,
+//    settlement balanceDue, else net bill with nothing collected yet).
+//  - Receivables from Tech: cash the technician collected that has not
+//    been handed over to the accountant yet.
+//  - Tech Payments Collected: technician collection handed over / posted.
+function accountantDiscountRequested(j: any): boolean {
+  return Boolean(
+    j.discountRequests?.some((r: any) => r.status === "pending") ||
+      j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))
+  );
+}
+function accountantUncollectedOutstanding(j: any): number {
+  if (!ACCOUNTANT_VISIBLE_STATUSES.includes(j.status)) return 0;
+  const itemsTotal = (j.items || []).reduce(
+    (sum: number, it: any) =>
+      sum + (it.quantityActual ?? it.quantityPlanned) * (Number(it.unitRate) || 0),
+    0
+  );
+  const net = Math.max(0, itemsTotal - (Number(j.discountAmount) || 0));
+  if (j.isFoc || j.careOfPartyId) {
+    return Math.max(0, Math.round((net - (Number(j.focAmountReceived) || 0)) * 100) / 100);
+  }
+  if (j.invoiceOutstanding !== null && j.invoiceOutstanding !== undefined) {
+    return Math.max(0, Number(j.invoiceOutstanding) || 0);
+  }
+  const settlements = (j.hisaabSettlements || []).filter(
+    (st: any) => st.status !== "superseded"
+  );
+  if (settlements.length > 0) {
+    return Math.max(
+      0,
+      Math.round(
+        settlements.reduce((sum: number, st: any) => sum + (Number(st.balanceDue) || 0), 0) * 100
+      ) / 100
+    );
+  }
+  return Math.round(net * 100) / 100;
+}
+function accountantReceivableFromTech(j: any): boolean {
+  return Boolean(
+    j.hisaabSettlements?.some((st: any) => {
+      if (st.status === "superseded") return false;
+      const collected = Number(st.amountCollected) || 0;
+      const received = Number(st.amountReceivedByAccountant) || 0;
+      return collected > received;
+    })
+  );
+}
+function accountantTechPaymentsCollected(j: any): boolean {
+  return Boolean(
+    j.hisaabSettlements?.some(
+      (st: any) =>
+        st.status !== "superseded" &&
+        ((Number(st.amountReceivedByAccountant) || 0) > 0 || st.status === "posted")
+    )
+  );
+}
 
 export default function JobsListPage() {
   const { activeRole, currentPersona, hasPermission } = useRole();
@@ -56,7 +136,6 @@ export default function JobsListPage() {
   const canCreateJob = hasPermission("jobs.create_job");
   const canViewDirectory = hasPermission("jobs.view_directory");
   const canStockReturn = hasPermission("jobs.stock_return");
-  const canViewReports = hasPermission("jobs.reports") && !isStorekeeper;
   const router = useRouter();
   const [jobs, setJobs] = useState<any[]>([]);
   const [technicians, setTechnicians] = useState<any[]>([]);
@@ -72,42 +151,132 @@ export default function JobsListPage() {
       if (params.get("view") === "reports" || params.get("tab") === "reports") {
         router.replace("/jobs/reports");
       }
+      // Notification discount queue links here (?tab=discount_requests).
+      const tabParam = params.get("tab");
+      if (
+        tabParam &&
+        ["all", "discount_requests", "uncollected_payments", "receivables_from_tech", "tech_payments_collected", "pending_expenses", "completed"].includes(tabParam)
+      ) {
+        setActiveTab(tabParam);
+      }
     }
   }, [router]);
 
-  // The accountant ledger no longer carries the "Awaiting Feedback" /
-  // "Needs Finalization" tabs — if this session's tab state ever points at
-  // one of them (e.g. it was selected before switching to the accountant
-  // persona), fall back to the full ledger.
+  // Completed first for the accountant: entering the accountant persona
+  // lands on the Completed tab and drops filters that no longer exist for
+  // that role (pipeline / partially-cleared / technician-cash). Leaving it
+  // returns to All Jobs. Role transitions only — the user's own tab clicks
+  // (incl. "All Completed") are never overridden.
+  const prevRoleRef = React.useRef<string | null>(null);
   useEffect(() => {
-    if (isAccountant && (activeTab === "awaiting_feedback" || activeTab === "pending_clearance")) {
+    const prev = prevRoleRef.current;
+    prevRoleRef.current = activeRole;
+    if (prev === activeRole) return;
+    if (isAccountant) {
+      const tabParam =
+        typeof window !== "undefined"
+          ? new URLSearchParams(window.location.search).get("tab")
+          : null;
+      setActiveTab(
+        tabParam &&
+          ["all", "discount_requests", "uncollected_payments", "receivables_from_tech", "tech_payments_collected", "pending_expenses", "completed"].includes(tabParam)
+          ? tabParam
+          : "completed"
+      );
+      setKpiFilter((f) =>
+        f && ["completed", "pending_discount", "pending_expenses", "receivables", "pending_cash_handover", "cash_collected"].includes(f)
+          ? f
+          : null
+      );
+      setSelectedStatusFilter((f) =>
+        ACCOUNTANT_VISIBLE_STATUSES.includes(f) ? f : ""
+      );
+      setSelectedPaymentFilter((f) =>
+        ["receivables", "expenses_pending", "expenses_cleared", "has_expenses"].includes(f)
+          ? f
+          : ""
+      );
+      setSelectedQualityFilter("");
+    } else if (prev === "accountant") {
       setActiveTab("all");
     }
-  }, [isAccountant, activeTab]);
+  }, [activeRole, isAccountant]);
 
   // Reassign Drawer state
   const [reassignJob, setReassignJob] = useState<any>(null);
   const [returnJob, setReturnJob] = useState<any>(null);
-  const [receiveCashJob, setReceiveCashJob] = useState<any>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  // Server list cap (newest 500): surfaced, never silent (module 11).
+  const [listCap, setListCap] = useState<{ total: number; hasMore: boolean } | null>(null);
+  // Server notebook counts over the full completed set (P5-11); null
+  // until loaded, then KPI/tab counts use these instead of the window.
+  const [notebookCounts, setNotebookCounts] = useState<any>(null);
+  const fetchSeqRef = React.useRef(0);
 
   async function fetchJobs() {
+    // Pass5 fix-C: roles without jobs.view_directory (hr) get the
+    // restricted panel below — do not fire jobs/care-of fetches that
+    // only 403 into the console (and poll every 8s).
+    if (!canViewDirectory) {
+      setLoading(false);
+      return;
+    }
     // Care-Of master list fetch starts together with the jobs/technicians
     // fetch (below) instead of after it, so first paint is not serialized;
     // it is still awaited separately in its best-effort block further down.
     const coPromise = fetch("/api/care-of-parties");
     try {
       setLoading(true);
-      const [jobsRes, techRes] = await Promise.all([
-        fetch("/api/jobs"),
-        fetch("/api/technicians"),
-      ]);
-      const jobsData = await jobsRes.json();
-      const techData = await techRes.json();
+      // Technicians fetch gate (pass2-07 P3-2): mirror the API gate so
+      // roles without a roster need (e.g. accountant) never fire a 403
+      // fetch on every Jobs open / row click.
+      const canLoadTechnicians = ["jobs.create_job", "jobs.reassign_tech", "jobs.manage", "jobs.verify", "dispatch.view_map", "dispatch.assign_job", "dispatch.surveillance", "hrm.view_employees", "inventory.storekeeper_queue", "projects.assign_team", "projects.tasks"].some((k) => hasPermission(k));
+      // Retry + sequence guard (pass5-01 D2): one failed/slow first
+      // fetch left the accountant notebook at 0 jobs (API had 91) until
+      // the 8s poll, and overlapping fetches could let a stale empty
+      // response win. Only the latest fetch may write state; a failed
+      // attempt retries twice before giving up (existing rows kept).
+      const seq = ++fetchSeqRef.current;
+      let jobsRes: Response | null = null;
+      let jobsData: any = null;
+      let lastErr: any = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          jobsRes = await fetch("/api/jobs");
+          if (!jobsRes.ok) throw new Error(`Jobs request failed (${jobsRes.status})`);
+          jobsData = await jobsRes.json();
+          if (!Array.isArray(jobsData)) throw new Error("Jobs response was not a list");
+          lastErr = null;
+          break;
+        } catch (e: any) {
+          lastErr = e;
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        }
+      }
+      if (lastErr) throw lastErr;
+      if (seq !== fetchSeqRef.current) return;
+      const techRes = canLoadTechnicians ? await fetch("/api/technicians").catch(() => null) : null;
+      const techData = techRes ? await techRes.json().catch(() => null) : null;
+      const totalHeader = Number(jobsRes?.headers.get("X-Total-Count"));
+      setListCap({
+        total: Number.isFinite(totalHeader) ? totalHeader : Array.isArray(jobsData) ? jobsData.length : 0,
+        hasMore: jobsRes?.headers.get("X-Has-More") === "true",
+      });
 
       if (Array.isArray(jobsData)) setJobs(jobsData);
       if (techData?.technicians) setTechnicians(techData.technicians);
-    } catch (e) {
-      console.error("Failed loading jobs", e);
+      // Notebook counts (accountant): full-set KPI/tab numbers.
+      if (activeRole === "accountant") {
+        fetch("/api/jobs?view=notebook_counts")
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d && seq === fetchSeqRef.current) setNotebookCounts(d);
+          })
+          .catch(() => null);
+      }
+    } catch (e: any) {
+      // Handled load failure: no console spam on navigation aborts.
+      if (e?.name !== "AbortError") console.warn("Failed loading jobs", e?.message || e);
     } finally {
       setLoading(false);
     }
@@ -156,7 +325,11 @@ export default function JobsListPage() {
       clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, []);
+    // Refetch when the session role resolves (admin default ->
+    // accountant): the mount fetch can race session bootstrap and the
+    // notebook must not sit empty on that first response (D2).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canViewDirectory, activeRole]);
 
   // Filter states for individual chips
   const [selectedTechFilter, setSelectedTechFilter] = useState("");
@@ -276,6 +449,9 @@ export default function JobsListPage() {
       return true;
     }
 
+    // Accountant: completed-family only, whatever tab/filter/search says.
+    if (isAccountant && !ACCOUNTANT_VISIBLE_STATUSES.includes(j.status)) return false;
+
     if (kpiFilter) {
       if (kpiFilter === "unassigned") {
         // One status = one pipeline stage (see JobsKpiDashboard): Created only.
@@ -327,25 +503,15 @@ export default function JobsListPage() {
         if (!j.expenseClaims?.some((c: any) => c.status === "paid")) return false;
       } else if (kpiFilter === "pending_expenses") {
         if (!j.expenseClaims?.some((c: any) => c.status === "pending")) return false;
-      } else if (kpiFilter === "partially_cleared_expenses") {
-        const hasPaid = j.expenseClaims?.some((c: any) => c.status === "paid");
-        const hasPending = j.expenseClaims?.some((c: any) => c.status === "pending");
-        const hasPartialNote = j.expenseClaims?.some(
-          (c: any) =>
-            c.note?.includes("[Partially Cleared") || c.note?.includes("[Remaining Balance")
-        );
-        if (!((hasPaid && hasPending) || hasPartialNote)) return false;
       } else if (kpiFilter === "receivables") {
-        const hasBalanceDue = j.hisaabSettlements?.some(
-          (s: any) => s.status !== "superseded" && Number(s.balanceDue) > 0
-        );
-        const isCareOfReceivable = Boolean(j.careOfPartyId);
-        const isUnsettledCompleted =
-          ["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status) &&
-          (!j.hisaabSettlements ||
-            j.hisaabSettlements.length === 0 ||
-            j.hisaabSettlements.every((s: any) => Number(s.amountCollected) === 0));
-        if (!(hasBalanceDue || isCareOfReceivable || isUnsettledCompleted)) return false;
+        if (accountantUncollectedOutstanding(j) <= 0.005) return false;
+      } else if (kpiFilter === "partially_cleared_expenses") {
+        // Non-accountant only (card/dropdown hidden for accountant, module 09).
+        if (isAccountant) return false;
+        if (!j.expenseClaims?.some((c: any) => c.note?.includes("[Partially Cleared") || c.note?.includes("[Remaining Balance"))) return false;
+      } else if (kpiFilter === "pending_cash_handover") {
+        // Receivables from Tech: collected by the tech, not yet handed over.
+        if (!accountantReceivableFromTech(j)) return false;
       } else if (kpiFilter === "cash_collected") {
         const hasHandover = j.hisaabSettlements?.some(
           (s: any) =>
@@ -353,14 +519,6 @@ export default function JobsListPage() {
             ((Number(s.amountReceivedByAccountant) || 0) > 0 || s.status === "posted")
         );
         if (!hasHandover) return false;
-      } else if (kpiFilter === "pending_cash_handover") {
-        const hasPendingHandover = j.hisaabSettlements?.some((s: any) => {
-          if (s.status === "superseded") return false;
-          const collected = Number(s.amountCollected) || 0;
-          const received = Number(s.amountReceivedByAccountant) || 0;
-          return collected > received || (s.status === "field_reported" && received === 0 && collected > 0);
-        });
-        if (!hasPendingHandover) return false;
       }
     }
 
@@ -396,19 +554,14 @@ export default function JobsListPage() {
     if (activeTab === "all") return true;
 
     if (isAccountant) {
-      if (activeTab === "awaiting_feedback") return j.status === "AwaitingFeedback";
-      if (activeTab === "pending_clearance") return j.status === "CompletedPendingVerification";
-      if (activeTab === "discount_requests") return j.discountRequests?.some((r: any) => r.status === "pending") || j.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
+      // Base scope above already limits to completed-family; "completed"
+      // and "all" (All Completed) are that same set.
+      if (activeTab === "discount_requests") return accountantDiscountRequested(j);
+      if (activeTab === "uncollected_payments") return accountantUncollectedOutstanding(j) > 0.005;
+      if (activeTab === "receivables_from_tech") return accountantReceivableFromTech(j);
+      if (activeTab === "tech_payments_collected") return accountantTechPaymentsCollected(j);
       if (activeTab === "pending_expenses") return j.expenseClaims?.some((c: any) => c.status === "pending");
-      if (activeTab === "pending_cash") {
-        return j.hisaabSettlements?.some((s: any) => {
-          if (s.status === "superseded") return false;
-          const collected = Number(s.amountCollected) || 0;
-          const received = Number(s.amountReceivedByAccountant) || 0;
-          return collected > received || (s.status === "field_reported" && received === 0 && collected > 0);
-        });
-      }
-      if (activeTab === "completed") return ["Finalized", "Verified"].includes(j.status);
+      return true;
     } else if (isDispatcher) {
       if (activeTab === "unassigned") {
         return j.status === "Created";
@@ -455,7 +608,9 @@ export default function JobsListPage() {
 
     // Payment & Cash Clearance Filter
     if (selectedPaymentFilter) {
-      if (selectedPaymentFilter === "cash_collected") {
+      if (isAccountant && (selectedPaymentFilter === "cash_collected" || selectedPaymentFilter === "pending_cash")) {
+        // Technician-cash filters removed for accountant (module 09).
+      } else if (selectedPaymentFilter === "cash_collected") {
         const hasHandover = j.hisaabSettlements?.some((s: any) => s.status === "verified" || s.accountantVerifiedAt);
         if (!hasHandover) return false;
       } else if (selectedPaymentFilter === "pending_cash") {
@@ -535,21 +690,54 @@ export default function JobsListPage() {
       if (!matchEquip) return false;
     }
     if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.trim().toLowerCase();
     const formattedType = formatJobType(j.jobType).toLowerCase();
+    const statusLabel = (
+      isAccountant && j.status === "CompletedPendingVerification"
+        ? "Completed"
+        : STATUS_LABELS[j.status] || j.status || ""
+    ).toLowerCase();
+    // Phone: 0300… and +92 300… must find each other.
+    const digits = (v: any) => String(v || "").replace(/\D/g, "");
+    const phoneDigits = digits(j.customer?.phone);
+    const qDigits = digits(q);
+    const phoneHit =
+      qDigits.length >= 4 &&
+      phoneDigits.length > 0 &&
+      (phoneDigits.includes(qDigits) ||
+        phoneDigits.replace(/^92/, "0").includes(qDigits.replace(/^92/, "0")) ||
+        qDigits.replace(/^92/, "0").includes(phoneDigits.replace(/^92/, "0")));
+    const itemHit = (j.items || []).some((it: any) =>
+      `${it.equipmentType || ""} ${it.description || ""}`.toLowerCase().includes(q)
+    );
     return (
       j.jobNumber?.toLowerCase().includes(q) ||
       (!isStorekeeper && j.manualJobNumber?.toLowerCase().includes(q)) ||
       j.customer?.name?.toLowerCase().includes(q) ||
-      j.customer?.phone?.toLowerCase().includes(q) ||
+      phoneHit ||
+      j.customer?.addressText?.toLowerCase().includes(q) ||
       j.remarks?.toLowerCase().includes(q) ||
       (!isStorekeeper && j.careOfParty?.companyName?.toLowerCase().includes(q)) ||
       (!isStorekeeper && j.careOfParty?.personName?.toLowerCase().includes(q)) ||
       j.assignedTechnician?.name?.toLowerCase().includes(q) ||
+      statusLabel.includes(q) ||
+      itemHit ||
       j.jobType?.toLowerCase().includes(q) ||
       formattedType.includes(q)
     );
   }).sort((a, b) => {
+    if (isAccountant) {
+      // Completed first: Verified, then Finalized, then Completed;
+      // newest completion/creation first inside each group.
+      const rank = (j: any) =>
+        j.status === "Verified" ? 0 : j.status === "Finalized" ? 1 : 2;
+      const r = rank(a) - rank(b);
+      if (r !== 0) return r;
+      const doneA = new Date(a.verifiedAt || a.finalizedAt || a.createdAt || 0).getTime();
+      const doneB = new Date(b.verifiedAt || b.finalizedAt || b.createdAt || 0).getTime();
+      if (doneA !== doneB) return doneB - doneA;
+      return 0;
+    }
     const dateA = new Date(a.createdAt || a.created_at || a.jobDate || 0).getTime();
     const dateB = new Date(b.createdAt || b.created_at || b.jobDate || 0).getTime();
     if (dateA && dateB && dateA !== dateB) return dateB - dateA;
@@ -583,135 +771,99 @@ export default function JobsListPage() {
     return (
       <span
         className={cn(
-          "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium border tracking-tight shadow-2xs whitespace-nowrap",
+          "inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border tracking-tight shadow-2xs whitespace-nowrap max-w-[145px]",
           colorClasses
         )}
       >
-        <span className={cn("w-2 h-2 rounded-full shrink-0", dotColor)} />
-        <span>{formatted}</span>
+        <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", dotColor)} />
+        <span className="truncate">{formatted}</span>
       </span>
     );
   }
 
-  // Base columns
+  // Base columns — one line per row (module 11). Detail that used to stack
+  // in cells (address, badges, successor/parent, cash/expense amounts,
+  // created time) lives in the expanded row.
+  const materialBadges = (row: any) => {
+    const pendingCount = row.inventoryRequests?.filter((r: any) => r.status === "pending" || r.status === "partially_issued").length || 0;
+    const issuedCount = row.inventoryRequests?.filter((r: any) => r.status === "issued" || r.status === "fulfilled").length || 0;
+    const returns = row.stockReturns || [];
+    const pendingAckCount = returns.filter((r: any) => !r.acknowledgedAt).length;
+    const ackedCount = returns.filter((r: any) => r.acknowledgedAt).length;
+    const ackedQty = returns.filter((r: any) => r.acknowledgedAt).reduce((sum: number, r: any) => sum + (Number(r.qtyReturned) || 0), 0);
+    const isDone = ["AwaitingFeedback", "CompletedPendingVerification", "Finalized", "Verified", "Paused"].includes(row.status);
+    const returnableQty = row.items?.reduce((sum: number, it: any) => {
+      if (!isServiceItem(it) && it.quantityActual !== null && it.quantityActual !== undefined && it.quantityPlanned > it.quantityActual) {
+        return sum + (it.quantityPlanned - it.quantityActual);
+      }
+      return sum;
+    }, 0) || 0;
+    const remainingReturnable = Math.max(0, returnableQty - ackedQty);
+    const badges: { label: string; cls: string }[] = [];
+    if (pendingCount > 0) badges.push({ label: `Pending Req (${pendingCount})`, cls: "text-amber-800 bg-amber-50 border-amber-200" });
+    if (issuedCount > 0) badges.push({ label: `${issuedCount} Issued`, cls: "text-emerald-800 bg-emerald-50 border-emerald-200" });
+    if (pendingAckCount > 0) badges.push({ label: `${pendingAckCount} Awaiting Ack`, cls: "text-amber-900 bg-amber-50 border-amber-300" });
+    if (isDone && remainingReturnable > 0) badges.push({ label: `${remainingReturnable} Returnable`, cls: "text-purple-800 bg-purple-50 border-purple-200" });
+    if (ackedCount > 0) badges.push({ label: `${ackedCount} Return Logged`, cls: "text-blue-800 bg-blue-50 border-blue-200" });
+    if (!badges.length) return <span className="text-xs text-[#A1A1AA] italic">No Material Requests</span>;
+    return (
+      <span className="inline-flex items-center gap-1 whitespace-nowrap" title={badges.map((b) => b.label).join(" · ")}>
+        {badges.slice(0, 2).map((b) => (
+          <span key={b.label} className={cn("text-[11px] font-semibold border px-2 py-0.5 rounded-full", b.cls)}>{b.label}</span>
+        ))}
+        {badges.length > 2 && <span className="text-[11px] font-semibold text-[#71717A]">+{badges.length - 2}</span>}
+      </span>
+    );
+  };
+
   const allColumns: ColumnDef<any>[] = [
     {
       id: "jobNumber",
-      header: "Job # & External Ref",
+      header: "Job #",
       accessorKey: "jobNumber",
-      width: "215px",
-      cell: (row) => {
-        const successors = (row.childJobs || []).filter(
-          (c: any) => c && c.id
-        ) as { id: string; jobNumber: string; status?: string }[];
-        const openSuccessor =
-          successors.find((c) => c.status !== "TechnicianReassigned") || successors[0];
-        const parent = row.parentJob as
-          | { id: string; jobNumber: string; status?: string }
-          | null
-          | undefined;
-        const showParent =
-          parent?.id &&
-          (row.parentJobId || row.reassignedFromJobId || row.status !== "TechnicianReassigned");
-
-        return (
-          <div className="space-y-1">
-            <Link
-              href={`/jobs/${row.id}`}
-              scroll={false}
-              className="font-mono font-bold text-sm text-[#0D7A5F] hover:underline inline-block whitespace-nowrap focus-visible:outline-none"
-            >
-              {row.jobNumber}
-            </Link>
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {!isStorekeeper && row.manualJobNumber && (
-                <span className="text-[11px] text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded font-mono inline-block">
-                  Ext: #{row.manualJobNumber}
-                </span>
-              )}
-              {row.status === "TechnicianReassigned" && openSuccessor && (
-                <Link
-                  href={`/jobs/${openSuccessor.id}`}
-                  scroll={false}
-                  onClick={(e) => e.stopPropagation()}
-                  className="text-[11px] text-violet-800 bg-violet-50 border border-violet-200 px-2 py-0.5 rounded-full font-semibold inline-flex items-center gap-1 hover:bg-violet-100"
-                  title="Open successor work order"
-                >
-                  <ArrowUpRight className="w-3 h-3" />
-                  Successor {openSuccessor.jobNumber}
-                </Link>
-              )}
-              {showParent && parent && (
-                <Link
-                  href={`/jobs/${parent.id}`}
-                  scroll={false}
-                  onClick={(e) => e.stopPropagation()}
-                  className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 px-2 py-0.5 rounded-full font-semibold inline-flex items-center gap-1 hover:bg-slate-100"
-                  title="Open parent / reassigned-from work order"
-                >
-                  From {parent.jobNumber}
-                </Link>
-              )}
-              {row.isFoc && (
-                <span
-                  className="text-[10px] font-bold text-purple-900 bg-purple-100 border border-purple-300 px-2 py-0.5 rounded-full inline-flex items-center gap-1 shadow-2xs"
-                  title="FOC — referred by an external company (company pays later)"
-                >
-                  {Number(row.focAmountReceived) > 0 ? "FOC · paid" : "FOC · awaiting co."}
-                </span>
-              )}
-              {!row.isFoc && row.paymentCollectionMode === "office" && (
-                <span
-                  className="text-[10px] font-bold text-sky-900 bg-sky-100 border border-sky-300 px-2 py-0.5 rounded-full inline-flex items-center gap-1 shadow-2xs"
-                  title="Payment collected by office / accounts (technician collects nothing)"
-                >
-                  Office collect
-                </span>
-              )}
-            </div>
-            {!isStorekeeper && row.careOfParty && (
-              <div className="pt-0.5">
-                <span
-                  className="text-[11px] text-purple-700 bg-purple-50 border border-purple-200 px-1.5 py-0.5 rounded font-medium inline-flex items-center gap-1 max-w-full"
-                  title={`Care-Of: ${row.careOfParty.companyName}`}
-                >
-                  <Building className="w-3 h-3 text-purple-500 shrink-0" />
-                  <span className="truncate">c/o {row.careOfParty.companyName}</span>
-                </span>
-              </div>
-            )}
-          </div>
-        );
-      },
+      width: "165px",
+      cell: (row) => (
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap max-w-[165px]">
+          <Link
+            href={`/jobs/${row.id}`}
+            scroll={false}
+            className="font-mono font-bold text-[13px] text-[#0D7A5F] hover:underline focus-visible:outline-none"
+          >
+            {row.jobNumber}
+          </Link>
+          {!isStorekeeper && row.manualJobNumber && (
+            <span className="text-[11px] text-blue-700 font-mono truncate" title={`External ref #${row.manualJobNumber}`}>
+              #{row.manualJobNumber}
+            </span>
+          )}
+          {row.isFoc && (
+            <span className="text-[10px] font-bold text-purple-900 bg-purple-100 border border-purple-300 px-1.5 py-px rounded-full" title="FOC — referred by an external company (company pays later)">
+              FOC
+            </span>
+          )}
+          {!row.isFoc && row.paymentCollectionMode === "office" && (
+            <span className="text-[10px] font-bold text-sky-900 bg-sky-100 border border-sky-300 px-1.5 py-px rounded-full" title="Payment collected by office / accounts">
+              Office
+            </span>
+          )}
+        </span>
+      ),
     },
     {
       id: "customer",
       header: "Customer",
-      width: "230px",
+      width: "150px",
       cell: (row) => {
         const customerName = capitalizeWords(row.customer?.name || "Customer");
-        const address = row.customer?.addressText || "";
-        const formattedAddress = address.startsWith("GPS Location")
-          ? address.replace("GPS Location", "GPS: ")
-          : capitalizeWords(address);
-
+        const careOf = !isStorekeeper ? row.careOfParty?.companyName : null;
         return (
-          <div className="max-w-[230px]">
-            <p className="font-semibold text-[#18181B] text-sm truncate" title={customerName}>
-              {customerName}
-            </p>
-            {address ? (
-              <p
-                className="text-xs text-[#71717A] truncate flex items-center gap-1 mt-0.5"
-                title={address}
-              >
-                <MapPin className="w-3.5 h-3.5 text-[#A1A1AA] shrink-0" />
-                <span className="truncate">{formattedAddress}</span>
-              </p>
-            ) : (
-              <p className="text-xs text-[#A1A1AA] italic mt-0.5">No address on file</p>
-            )}
-          </div>
+          <span
+            className="block max-w-[170px] truncate font-semibold text-[#18181B] text-[13px]"
+            title={[customerName, row.customer?.addressText, careOf ? `c/o ${careOf}` : ""].filter(Boolean).join(" — ")}
+          >
+            {customerName}
+            {careOf && <span className="font-medium text-purple-700"> · c/o {careOf}</span>}
+          </span>
         );
       },
     },
@@ -719,308 +871,83 @@ export default function JobsListPage() {
       id: "type",
       header: "Job Type",
       accessorKey: "jobType",
-      width: "210px",
+      width: "135px",
       cell: (row) => getJobTypeBadge(row.jobType),
     },
     {
       id: "technician",
       header: "Technician",
-      width: "195px",
+      width: "135px",
       cell: (row) => {
-        const techName = row.assignedTechnician?.name
-          ? capitalizeWords(row.assignedTechnician.name)
-          : null;
-
-        const initials = techName
-          ? techName
-              .split(" ")
-              .map((n: string) => n[0])
-              .join("")
-              .slice(0, 2)
-              .toUpperCase()
-          : "";
-
+        const techName = row.assignedTechnician?.name ? capitalizeWords(row.assignedTechnician.name) : null;
+        if (!techName) return <span className="text-xs text-[#A1A1AA] italic">Unassigned</span>;
+        const isLead = row.assignments?.some(
+          (a: any) => a.technicianId === row.assignedTechnician?.id && a.role === "primary"
+        );
         return (
-          <div className="flex items-center">
-            {row.assignedTechnician ? (
-              <div className="inline-flex items-center gap-2 bg-white border border-[#E4E4E7] hover:border-emerald-300 rounded-full pl-1 pr-2.5 py-0.5 shadow-2xs transition group max-w-full">
-                <span className="w-6 h-6 rounded-full bg-emerald-100 text-[#0D7A5F] text-[10px] font-bold inline-flex items-center justify-center shrink-0 border border-emerald-200">
-                  {initials}
-                </span>
-                <span
-                  className="font-semibold text-[#18181B] truncate text-xs max-w-[115px]"
-                  title={techName || ""}
-                >
-                  {techName}
-                </span>
-                {row.assignments?.some((a: any) => a.technicianId === row.assignedTechnician?.id && a.role === "primary") && (
-                  <span className="text-[9px] bg-amber-100 text-amber-800 font-bold px-1 py-0.5 rounded border border-amber-200 shrink-0">
-                    ★ Lead
-                  </span>
-                )}
-                {canReassignTech && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setReassignJob(row);
-                    }}
-                    title="Change assigned technician"
-                    className="text-[11px] font-semibold text-[#71717A] hover:text-[#0D7A5F] bg-[#F4F4F5] hover:bg-emerald-50 px-2 py-0.5 rounded-full border border-[#E4E4E7] hover:border-emerald-200 transition shrink-0 ml-0.5"
-                  >
-                    Change
-                  </button>
-                )}
-              </div>
-            ) : canReassignTech ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setReassignJob(row);
-                }}
-                className="text-xs font-semibold text-[#0D7A5F] bg-emerald-50 hover:bg-emerald-100 px-3 py-1 rounded-full border border-emerald-200 transition inline-flex items-center gap-1.5 shadow-2xs group"
-              >
-                <Plus className="w-3.5 h-3.5 group-hover:scale-110 transition" />
-                <span>+ Assign Tech</span>
-              </button>
-            ) : (
-              <span className="text-xs text-[#A1A1AA] italic">Unassigned</span>
-            )}
-          </div>
+          <span className="block max-w-[145px] truncate text-[13px] font-medium text-[#18181B]" title={techName}>
+            {techName}
+            {isLead && <span className="text-amber-600 font-bold" title="Lead technician"> ★</span>}
+          </span>
         );
       },
     },
     {
       id: "status",
       header: isStorekeeper ? "Material Status" : "Status",
-      width: isStorekeeper ? "280px" : "180px",
+      width: isStorekeeper ? "235px" : "185px",
       cell: (row) => {
-        if (isStorekeeper) {
-          const pendingCount = row.inventoryRequests?.filter((r: any) => r.status === "pending" || r.status === "partially_issued").length || 0;
-          const issuedCount = row.inventoryRequests?.filter((r: any) => r.status === "issued" || r.status === "fulfilled").length || 0;
-          const returns = row.stockReturns || [];
-          const pendingAckCount = returns.filter((r: any) => !r.acknowledgedAt).length;
-          const ackedCount = returns.filter((r: any) => r.acknowledgedAt).length;
-          const ackedQty = returns.filter((r: any) => r.acknowledgedAt).reduce((s: number, r: any) => s + (Number(r.qtyReturned) || 0), 0);
-          const isDone = ["AwaitingFeedback", "CompletedPendingVerification", "Finalized", "Verified", "Paused"].includes(row.status);
-          const returnableQty = row.items?.reduce((sum: number, it: any) => {
-            if (!isServiceItem(it) && it.quantityActual !== null && it.quantityActual !== undefined && it.quantityPlanned > it.quantityActual) {
-              return sum + (it.quantityPlanned - it.quantityActual);
-            }
-            return sum;
-          }, 0) || 0;
-          const remainingReturnable = Math.max(0, returnableQty - ackedQty);
-
-          return (
-            <div className="space-y-1">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {pendingCount > 0 && (
-                  <span className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-full inline-flex items-center gap-1.5 animate-pulse shadow-2xs whitespace-nowrap shrink-0">
-                    <Package className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <span>Pending Req ({pendingCount})</span>
-                  </span>
-                )}
-                {issuedCount > 0 && (
-                  <span className="text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-full inline-flex items-center gap-1.5 shadow-2xs whitespace-nowrap shrink-0">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span>{issuedCount} {issuedCount === 1 ? "Item" : "Items"} Issued</span>
-                  </span>
-                )}
-                {pendingAckCount > 0 && (
-                  <span className="text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 px-2.5 py-1 rounded-full inline-flex items-center gap-1.5 animate-pulse shadow-2xs whitespace-nowrap shrink-0">
-                    <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <span>{pendingAckCount} Awaiting Ack</span>
-                  </span>
-                )}
-                {isDone && remainingReturnable > 0 && (
-                  <span className="text-xs font-semibold text-purple-800 bg-purple-50 border border-purple-200 px-2.5 py-1 rounded-full inline-flex items-center gap-1.5 shadow-2xs whitespace-nowrap shrink-0">
-                    <RotateCcw className="w-3.5 h-3.5 text-purple-600 shrink-0" />
-                    <span>{remainingReturnable} Returnable</span>
-                  </span>
-                )}
-                {ackedCount > 0 && (
-                  <span className="text-xs font-medium text-blue-800 bg-blue-50 border border-blue-200 px-2.5 py-1 rounded-full inline-flex items-center gap-1.5 shadow-2xs whitespace-nowrap shrink-0">
-                    <CheckCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                    <span>{ackedCount} Return Logged</span>
-                  </span>
-                )}
-                {pendingCount === 0 && issuedCount === 0 && !remainingReturnable && ackedCount === 0 && (
-                  <span className="text-xs text-[#71717A] italic whitespace-nowrap shrink-0">
-                    No Material Requests
-                  </span>
-                )}
-              </div>
-            </div>
-          );
-        }
-
-        const hasPendingReq = row.inventoryRequests?.some((r: any) => r.status === "pending");
-        const hasDiscountReq = row.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
-        const hasPendingExpense = row.expenseClaims?.some((c: any) => c.status === "pending");
-
+        if (isStorekeeper) return materialBadges(row);
+        const hasDiscountReq =
+          row.discountRequests?.some((r: any) => r.status === "pending") ||
+          row.items?.some((it: any) => it.description?.includes("[Discount Requested:"));
+        const pendingExpenseAmt = (row.expenseClaims || [])
+          .filter((c: any) => c.status === "pending")
+          .reduce((sum: number, c: any) => sum + (Number(c.amount) || 0), 0);
         return (
-          <div className="space-y-1">
-            <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+            {isAccountant && row.status === "CompletedPendingVerification" ? (
+              <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                Completed
+              </span>
+            ) : (
               <StatusBadge status={row.status} size="md" />
-              {row.qualityFlag === "disputed" && (
-                <span className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full flex items-center gap-1 shadow-2xs">
-                  <AlertTriangle className="w-3 h-3 text-rose-600" />
-                  Disputed
-                </span>
-              )}
-              {row.status === "TechnicianReassigned" &&
-                (row.childJobs || []).some((c: any) => c?.id) && (
-                  <Link
-                    href={`/jobs/${(row.childJobs.find((c: any) => c.status !== "TechnicianReassigned") || row.childJobs[0]).id}`}
-                    onClick={(e) => e.stopPropagation()}
-                    className="text-[11px] font-bold text-violet-800 bg-violet-50 border border-violet-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1 hover:bg-violet-100 shadow-2xs"
-                  >
-                    <ArrowUpRight className="w-3 h-3" />
-                    Open successor
-                  </Link>
-                )}
-              {(row.parentJob?.id || row.reassignedFromJobId) && row.parentJob?.jobNumber && (
-                <Link
-                    href={`/jobs/${row.parentJob.id}`}
-                    onClick={(e) => e.stopPropagation()}
-                    className="text-[11px] font-semibold text-slate-700 bg-slate-50 border border-slate-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1 hover:bg-slate-100 shadow-2xs"
-                  >
-                    Parent {row.parentJob.jobNumber}
-                  </Link>
-                )}
-            </div>
-            {isStorekeeper && hasPendingReq && (
-              <span className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1 shadow-2xs">
-                <Package className="w-3 h-3 text-amber-600" />
-                Material Req Pending
+            )}
+            {row.qualityFlag === "disputed" && (
+              <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-px rounded-full inline-flex items-center gap-0.5" title="Sent back for correction — open the job for the auditor note">
+                <AlertTriangle className="w-3 h-3 text-rose-600" />
+                Disputed
               </span>
             )}
             {isAccountant && hasDiscountReq && (
-              <span className="text-[11px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1 shadow-2xs">
-                Discount Requested
+              <Link
+                href={`/jobs/${row.id}#discount`}
+                onClick={(e) => e.stopPropagation()}
+                title="Open the discount request beside this job"
+                className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-px rounded-full hover:bg-amber-100 hover:underline"
+              >
+                Discount Req
+                {(row.discountRequests || []).some((r: any) => r.status === "pending") &&
+                  ` · ${formatCurrency((row.discountRequests || []).filter((r: any) => r.status === "pending").reduce((sum: number, r: any) => sum + (Number(r.requestedAmount) || 0), 0))}`}
+              </Link>
+            )}
+            {isAccountant && pendingExpenseAmt > 0 && (
+              <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-px rounded-full" title={`Pending expenses ${formatCurrency(pendingExpenseAmt)}`}>
+                Exp {formatCurrency(pendingExpenseAmt)}
               </span>
             )}
-            {isAccountant && (
-              (() => {
-                const pendingExpenseAmt = (row.expenseClaims || [])
-                  .filter((c: any) => c.status === "pending")
-                  .reduce((s: number, c: any) => s + (Number(c.amount) || 0), 0);
-                const hasPaidExpense = (row.expenseClaims || []).some((c: any) => c.status === "paid");
-                const pendingSettlement = (row.hisaabSettlements || []).find((s: any) => {
-                  if (s.status === "superseded") return false;
-                  const collected = Number(s.amountCollected) || 0;
-                  const received = Number(s.amountReceivedByAccountant) || 0;
-                  return collected > received || (s.status === "field_reported" && received === 0 && collected > 0);
-                });
-                const pendingCashAmt = pendingSettlement
-                  ? Math.max(0, (Number(pendingSettlement.amountCollected) || 0) - (Number(pendingSettlement.amountReceivedByAccountant) || 0))
-                  : 0;
-                const hasReceivedCash = (row.hisaabSettlements || []).some(
-                  (s: any) =>
-                    s.status !== "superseded" &&
-                    ((Number(s.amountReceivedByAccountant) || 0) > 0 || s.status === "posted")
-                );
-
-                return (
-                  <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
-                    {pendingExpenseAmt > 0 ? (
-                      <span className="text-[10px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1 shadow-2xs">
-                        <Receipt className="w-3 h-3 text-rose-600" />
-                        Exp Left: {formatCurrency(pendingExpenseAmt)}
-                      </span>
-                    ) : hasPaidExpense ? (
-                      <span className="text-[10px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1 shadow-2xs">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                        Exp Cleared
-                      </span>
-                    ) : null}
-
-                    {pendingCashAmt > 0 ? (
-                      <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-300 px-2 py-0.5 rounded-md inline-flex items-center gap-1 animate-pulse shadow-2xs">
-                        <ArrowDownLeft className="w-3 h-3 text-amber-600" />
-                        Cash Left: {formatCurrency(pendingCashAmt)}
-                      </span>
-                    ) : hasReceivedCash ? (
-                      <span className="text-[10px] font-medium text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-md inline-flex items-center gap-1 shadow-2xs">
-                        <Banknote className="w-3 h-3 text-teal-600" />
-                        Cash Collected
-                      </span>
-                    ) : null}
-                  </div>
-                );
-              })()
-            )}
-          </div>
-        );      },
+          </span>
+        );
+      },
     },
-    // Strictly hide Amount column if user lacks financial permission, showing warehouse material status instead
+    // Amount only with financial permission; warehouse summary otherwise.
     ...((!canViewFinancials || isDispatcher || isCallCenter) && !isStorekeeper
       ? [
           {
             id: "storeInventorySummary",
             header: "Warehouse Material Status",
-            width: "280px",
-            cell: (row: any) => {
-              const pendingCount = row.inventoryRequests?.filter((r: any) => r.status === "pending").length || 0;
-              const issuedCount = row.inventoryRequests?.filter((r: any) => r.status === "issued").length || 0;
-              const returns = row.stockReturns || [];
-              const returnedCount = returns.length;
-              const pendingAckCount = returns.filter((r: any) => !r.acknowledgedAt).length;
-              const ackedCount = returns.filter((r: any) => r.acknowledgedAt).length;
-              const ackedQty = returns.filter((r: any) => r.acknowledgedAt).reduce((s: number, r: any) => s + (Number(r.qtyReturned) || 0), 0);
-              const isDone = ["AwaitingFeedback", "CompletedPendingVerification", "Finalized", "Verified", "Paused"].includes(row.status);
-              const returnableQty = row.items?.reduce((sum: number, it: any) => {
-                if (!isServiceItem(it) && it.quantityActual !== null && it.quantityActual !== undefined && it.quantityPlanned > it.quantityActual) {
-                  return sum + (it.quantityPlanned - it.quantityActual);
-                }
-                return sum;
-              }, 0) || 0;
-              const remainingReturnable = Math.max(0, returnableQty - ackedQty);
-
-              return (
-                <div className="space-y-1">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {issuedCount > 0 && (
-                      <span className="bg-emerald-50 text-emerald-800 border border-emerald-200/90 font-medium px-2.5 py-1 rounded-full text-xs shadow-2xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                        <span>{issuedCount} Item{issuedCount === 1 ? "" : "s"} Issued</span>
-                      </span>
-                    )}
-                    {pendingCount > 0 && (
-                      <span className="bg-amber-50 text-amber-800 border border-amber-200/90 font-semibold px-2.5 py-1 rounded-full text-xs shadow-2xs inline-flex items-center gap-1.5 animate-pulse whitespace-nowrap shrink-0">
-                        <Package className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                        <span>{pendingCount} Pending Req</span>
-                      </span>
-                    )}
-                    {pendingAckCount > 0 && (
-                      <span className="bg-amber-50 text-amber-900 border border-amber-300 font-semibold px-2.5 py-1 rounded-full text-xs shadow-2xs inline-flex items-center gap-1.5 animate-pulse whitespace-nowrap shrink-0">
-                        <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                        <span>{pendingAckCount} Awaiting Ack</span>
-                      </span>
-                    )}
-                    {isDone && remainingReturnable > 0 && (
-                      <span className="bg-purple-50 text-purple-800 border border-purple-200/90 font-semibold px-2.5 py-1 rounded-full text-xs shadow-2xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
-                        <RotateCcw className="w-3.5 h-3.5 text-purple-600 shrink-0" />
-                        <span>{remainingReturnable} Returnable</span>
-                      </span>
-                    )}
-                    {ackedCount > 0 && (
-                      <span className="bg-blue-50 text-blue-800 border border-blue-200/90 font-medium px-2.5 py-1 rounded-full text-xs shadow-2xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
-                        <CheckCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        <span>{ackedCount} Return Recorded</span>
-                      </span>
-                    )}
-                    {returnedCount > 0 && ackedCount === 0 && pendingAckCount === 0 && (
-                      <span className="bg-blue-50 text-blue-800 border border-blue-200/90 font-medium px-2.5 py-1 rounded-full text-xs shadow-2xs inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
-                        <CheckCheck className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        <span>{returnedCount} Return Recorded</span>
-                      </span>
-                    )}
-                  </div>
-                </div>
-              );
-            },
+            width: "235px",
+            cell: (row: any) => materialBadges(row),
           },
         ]
       : !isDispatcher && !isCallCenter && (isAdmin || isAccountant || canViewFinancials)
@@ -1029,24 +956,30 @@ export default function JobsListPage() {
             id: "amount",
             header: "Amount",
             align: "right" as const,
-            width: "130px",
+            width: "165px",
             cell: (row: any) => {
               let total = 0;
               for (const it of row.items || []) {
-                total += (it.quantityActual ?? it.quantityPlanned) * it.unitRate;
+                total += (it.quantityActual ?? it.quantityPlanned) * (Number(it.unitRate) || 0);
               }
               const net = Math.max(0, total - (row.discountAmount || 0));
               return (
-                <div className="text-right">
-                  <span className="font-mono font-bold text-[#18181B] text-sm block">
-                    {formatCurrency(net)}
-                  </span>
+                <span
+                  className="font-mono font-bold text-[#18181B] text-[13px] whitespace-nowrap"
+                  title={row.discountAmount > 0 ? `Discount -${formatCurrency(row.discountAmount)}` : undefined}
+                >
+                  {formatCurrency(net)}
                   {row.discountAmount > 0 && (
-                    <span className="text-[11px] text-amber-700 font-mono inline-block bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded mt-0.5">
-                      -{formatCurrency(row.discountAmount)}
-                    </span>
+                    <Link
+                      href={`/jobs/${row.id}#discount`}
+                      onClick={(e) => e.stopPropagation()}
+                      title="Open the discount beside this job"
+                      className="text-[10px] font-semibold text-amber-700 hover:underline"
+                    >
+                      {" "}−{formatCurrency(row.discountAmount)}
+                    </Link>
                   )}
-                </div>
+                </span>
               );
             },
           },
@@ -1056,140 +989,104 @@ export default function JobsListPage() {
       id: "createdAt",
       header: "Created",
       align: "right",
-      width: "130px",
+      width: "85px",
       cell: (row) => {
         if (!row.createdAt) return <span className="text-xs text-[#A1A1AA] font-mono">—</span>;
         const d = new Date(row.createdAt);
         const dateStr = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Karachi", month: "short", day: "numeric" }).format(d);
         const timeStr = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Karachi", hour: "numeric", minute: "2-digit", hour12: true }).format(d);
         return (
-          <div className="text-right">
-            <span className="text-xs font-semibold text-[#3F3F46] block">{dateStr}</span>
-            <span className="text-[11px] text-[#A1A1AA] font-mono block mt-0.5">{timeStr}</span>
-          </div>
+          <span className="text-xs font-semibold text-[#3F3F46] whitespace-nowrap" title={`${dateStr}, ${timeStr} PKT`}>
+            {dateStr}
+          </span>
         );
       },
     },
     {
       id: "actions",
-      header: "Quick Action",
+      header: "Action",
       align: "right",
-      width: "140px",
+      width: "115px",
       cell: (row) => {
         const onReturnableTab =
           isStorekeeper &&
           (activeTab === "returnable" ||
             kpiFilter === "returnable_stock" ||
             kpiFilter === "returnable");
-        const showRecordReturn = onReturnableTab && canStockReturn;
-
-        if (showRecordReturn) {
+        if (onReturnableTab && canStockReturn) {
           return (
-            <div className="flex items-center justify-end gap-1.5">
+            <span className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
               <button
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
                   setReturnJob(row);
                 }}
-                className="text-xs font-bold px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white shadow-2xs transition inline-flex items-center gap-1.5"
+                className="text-xs font-bold px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white shadow-2xs transition inline-flex items-center gap-1"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
-                <span>Record return</span>
+                Record return
               </button>
               <Link
                 href={`/jobs/${row.id}`}
                 onClick={(e) => e.stopPropagation()}
-                className="text-xs font-semibold px-2.5 py-1.5 rounded-lg text-[#52525B] bg-[#F4F4F5] hover:bg-[#E4E4E7] border border-[#E4E4E7] transition"
+                className="text-xs font-semibold px-2 py-1 rounded-lg text-[#52525B] bg-[#F4F4F5] hover:bg-[#E4E4E7] border border-[#E4E4E7] transition"
                 title="Open job details / issue stock"
               >
                 Details
               </Link>
-            </div>
+            </span>
           );
         }
-
-        const isCompleted = isJobCompleted(row);
-        const pendingCashSettlement = (isAccountant && isCompleted)
-          ? row.hisaabSettlements?.find((s: any) => {
-              if (s.status === "superseded") return false;
-              const collected = Number(s.amountCollected) || 0;
-              const received = Number(s.amountReceivedByAccountant) || 0;
-              return collected > received || (s.status === "field_reported" && received === 0 && collected > 0);
-            })
-          : null;
-        const pendingCashAmt = pendingCashSettlement
-          ? Math.max(0, (Number(pendingCashSettlement.amountCollected) || 0) - (Number(pendingCashSettlement.amountReceivedByAccountant) || 0))
-          : 0;
-
+        // No Receive Cash on the list (module 11): technician-cash handover
+        // lives on job detail / Field Settlements only.
         return (
-          <div className="flex items-center justify-end gap-1.5">
-            {pendingCashAmt > 0 && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setReceiveCashJob(row);
-                }}
-                className="text-xs font-bold px-2.5 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white shadow-2xs transition inline-flex items-center gap-1.5 whitespace-nowrap"
-                title="Receive cash handover from technician"
-              >
-                <Banknote className="w-3.5 h-3.5" />
-                <span>Receive Cash</span>
-              </button>
+          <Link
+            href={`/jobs/${row.id}`}
+            scroll={false}
+            className={
+              isStorekeeper
+                ? "text-xs font-bold px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white shadow-2xs transition inline-flex items-center gap-1 whitespace-nowrap"
+                : isAccountant
+                ? "text-xs font-semibold px-2.5 py-1 rounded-lg text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition inline-flex items-center gap-1 shadow-2xs whitespace-nowrap"
+                : "text-xs font-semibold px-2.5 py-1 rounded-lg text-[#0D7A5F] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition inline-flex items-center gap-1 shadow-2xs whitespace-nowrap group"
+            }
+          >
+            {isStorekeeper ? (
+              <>
+                <Package className="w-3.5 h-3.5" />
+                Details & Issue
+              </>
+            ) : isAccountant ? (
+              <>
+                <Receipt className="w-3.5 h-3.5" />
+                Financials
+              </>
+            ) : (
+              <>
+                Details
+                <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+              </>
             )}
-            <Link
-              href={`/jobs/${row.id}`}
-              scroll={false}
-              className={
-                isStorekeeper
-                  ? "text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white shadow-2xs transition inline-flex items-center gap-1.5"
-                  : isAccountant
-                  ? "text-xs font-semibold px-3 py-1.5 rounded-lg text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 transition inline-flex items-center gap-1.5 shadow-2xs"
-                  : "text-xs font-semibold px-3 py-1.5 rounded-lg text-[#0D7A5F] bg-emerald-50 hover:bg-emerald-100 hover:text-emerald-900 border border-emerald-200 transition inline-flex items-center gap-1.5 shadow-2xs group"
-              }
-            >
-              {isStorekeeper ? (
-                <>
-                  <Package className="w-3.5 h-3.5" />
-                  <span>Details & Issue</span>
-                </>
-              ) : isAccountant ? (
-                <>
-                  <Receipt className="w-3.5 h-3.5" />
-                  <span>Financials</span>
-                </>
-              ) : (
-                <>
-                  <span>Details</span>
-                  <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform text-[#0D7A5F]" />
-                </>
-              )}
-            </Link>
-          </div>
+          </Link>
         );
       },
     },
   ];
 
   // Role-specific tab presets
+  const accountantJobs = jobs.filter((j) =>
+    ACCOUNTANT_VISIBLE_STATUSES.includes(j.status)
+  );
+  // Notebook order: Completed Jobs, Discount Requested, Uncollected
+  // Payments, Receivables from Tech, Tech Payments Collected.
   const accountantTabs = [
-    { id: "all", label: "All Jobs Ledger", count: jobs.length },
-    { id: "discount_requests", label: "Discount Requested", count: jobs.filter((j) => j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))).length },
-    { id: "pending_expenses", label: "Pending Expenses", count: jobs.filter((j) => j.expenseClaims?.some((c: any) => c.status === "pending")).length },
-    {
-      id: "pending_cash",
-      label: "Pending Cash Handover",
-      count: jobs.filter((j) =>
-        j.hisaabSettlements?.some((s: any) => {
-          if (s.status === "superseded") return false;
-          const collected = Number(s.amountCollected) || 0;
-          const received = Number(s.amountReceivedByAccountant) || 0;
-          return collected > received || (s.status === "field_reported" && received === 0 && collected > 0);
-        })
-      ).length,
-    },
-    { id: "completed", label: "Finalized / Verified", count: jobs.filter((j) => ["Finalized", "Verified"].includes(j.status)).length },
+    { id: "completed", label: "Completed Jobs", count: notebookCounts?.completed ?? accountantJobs.length },
+    { id: "discount_requests", label: "Discount Requested", count: notebookCounts?.discountRequested ?? accountantJobs.filter(accountantDiscountRequested).length },
+    { id: "uncollected_payments", label: "Uncollected Payments", count: notebookCounts?.uncollectedPayments ?? accountantJobs.filter((j) => accountantUncollectedOutstanding(j) > 0.005).length },
+    { id: "receivables_from_tech", label: "Receivables from Tech", count: notebookCounts?.receivablesFromTech ?? accountantJobs.filter(accountantReceivableFromTech).length },
+    { id: "tech_payments_collected", label: "Tech Payments Collected", count: notebookCounts?.techPaymentsCollected ?? accountantJobs.filter(accountantTechPaymentsCollected).length },
+    { id: "pending_expenses", label: "Pending Expenses", count: notebookCounts?.pendingExpensesTab ?? accountantJobs.filter((j) => j.expenseClaims?.some((c: any) => c.status === "pending")).length },
   ];
 
   const storekeeperJobs = jobs.filter((j) => {
@@ -1257,6 +1154,50 @@ export default function JobsListPage() {
     },
   ];
 
+  // Bulk "Export Selected" stays client-side (ticked rows only); the main
+  // Export button opens the period/status dialog backed by the server CSV
+  // endpoint, so it is never limited to the loaded newest-500 window.
+  const exportJobsCsv = (rows: any[], filename: string) => {
+    if (!rows.length) { notify.info("No jobs to export."); return; }
+    const esc = (v: any) => {
+      const text = String(v ?? "");
+      const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
+    const pkt = (v: any) =>
+      v
+        ? new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Asia/Karachi",
+            year: "numeric", month: "2-digit", day: "2-digit",
+            hour: "2-digit", minute: "2-digit", hour12: false,
+          }).format(new Date(v))
+        : "";
+    const header = ["Job Number", "Ext / Manual #", "Status", "Customer", "Phone", "Address", "Job Type", "Technician", "Care-Of", "Created (PKT)", "Amount (PKR)", "Discount (PKR)"];
+    const lines = rows.map((j) => {
+      const gross = (j.items || []).reduce(
+        (sum: number, it: any) => sum + (it.quantityActual ?? it.quantityPlanned ?? 0) * (Number(it.unitRate) || 0),
+        0
+      );
+      const status =
+        isAccountant && j.status === "CompletedPendingVerification"
+          ? "Completed"
+          : STATUS_LABELS[j.status] || j.status;
+      return [
+        j.jobNumber, j.manualJobNumber || "", status, j.customer?.name,
+        j.customer?.phone, j.customer?.addressText, formatJobType(j.jobType || ""),
+        j.assignedTechnician?.name, j.careOfParty?.companyName || j.careOfParty?.personName,
+        pkt(j.createdAt), Math.max(0, gross - (Number(j.discountAmount) || 0)),
+        Number(j.discountAmount) || 0,
+      ].map(esc).join(",");
+    });
+    const blob = new Blob(["\uFEFF" + [header.map(esc).join(","), ...lines].join("\r\n")], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = filename; a.click();
+    URL.revokeObjectURL(url);
+    notify.success(`Exported ${rows.length} job(s) to CSV.`);
+  };
+
   const activeTabsList = isAccountant
     ? accountantTabs
     : isStorekeeper
@@ -1265,8 +1206,12 @@ export default function JobsListPage() {
     ? dispatcherTabs
     : adminTabs;
 
+  // KPI cards restored (Muhammad 2026-12-24 23:50: do NOT remove KPI cards),
+  // compact size; compact table/toolbar/search/export below are kept.
+  // Accountant cards are scoped to accountantJobs and the dashboard drops
+  // partially-cleared / technician-cash / waiting-auditor for that role.
   return (
-    <div className="space-y-4">
+    <div className="space-y-2">
       {!canViewDirectory ? (
         <div className="bg-white border border-rose-200 rounded-xl p-8 text-center space-y-3 shadow-xs">
           <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
@@ -1281,35 +1226,25 @@ export default function JobsListPage() {
         </div>
       ) : (
         <>
-          {/* Role Banner / Context */}
-
-
-
-
-          {/* Page Header (Per 04-DESIGN.md Section 1) */}
-          <PageHeader
-            moduleName={isStorekeeper ? "Warehouse Material Dispatch" : isAccountant ? "Jobs Financial Ledger" : "Jobs"}
-            currentView={isStorekeeper ? "Active Work Orders" : isAccountant ? "Work Orders & Clearance" : "All Jobs"}
-            viewVariants={activeTabsList.map((tab) => ({
-              label: tab.label,
-              count: tab.count,
-              onClick: () => setActiveTab(tab.id),
-            }))}
-            primaryAction={
-              canCreateJob && !isAccountant
-                ? {
-                    label: "+ New Job",
-                    onClick: () => {
-                      window.location.href = "/jobs/new";
-                    },
-                  }
-                : undefined
-            }
-            onExport={() => notify.info("Exporting jobs list...")}
-          />
-
-
-          {/* Warehouse Storekeeper vs General / Dispatcher / Accountant KPI Dashboard Cards */}
+          {/* Compact header + restored KPI cards (compact size). */}
+          <div className="flex items-center gap-2">
+            <h1 className="text-base font-bold text-[#18181B] whitespace-nowrap">
+              {isStorekeeper
+                ? "Warehouse Material Dispatch"
+                : isAccountant
+                ? "Completed Jobs — Financial Ledger"
+                : "Jobs"}
+            </h1>
+            {kpiFilter && (
+              <button
+                type="button"
+                onClick={() => setKpiFilter(null)}
+                className="text-[11px] font-semibold text-[#71717A] hover:text-[#18181B] underline whitespace-nowrap"
+              >
+                Clear KPI filter
+              </button>
+            )}
+          </div>
           {isStorekeeper ? (
             <StorekeeperKpiDashboard
               jobs={jobs}
@@ -1318,14 +1253,23 @@ export default function JobsListPage() {
             />
           ) : (
             <JobsKpiDashboard
-              jobs={jobs}
+              jobs={isAccountant ? accountantJobs : jobs}
               activeFilter={kpiFilter}
               onFilterSelect={setKpiFilter}
               isAccountant={isAccountant || isAdmin || canViewFinancials}
               isAccountantStrict={isAccountant}
-              isDispatcher={isDispatcher}
+              isDispatcher={isDispatcher || isCallCenter}
               pipelineOnly={!isAccountant}
+              notebookCounts={isAccountant ? notebookCounts : null}
             />
+          )}
+
+          {listCap?.hasMore && (
+            <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+              Showing the newest {jobs.length} of {listCap.total} jobs — counts and
+              search cover this window. Use Export for a full period, or narrow
+              by timeframe/status.
+            </p>
           )}
 
           {/* Dense Data Table (Per 04-DESIGN.md Section 2) */}
@@ -1333,13 +1277,42 @@ export default function JobsListPage() {
             data={filteredJobs}
             columns={allColumns}
             moduleName="jobs"
+            compact
+            preserveOrder
+            primaryChipCount={3}
+            pageSize={50}
             tabs={activeTabsList}
             activeTab={activeTab}
             onTabChange={setActiveTab}
+            toolbarActions={
+              <>
+                <button
+                  type="button"
+                  onClick={() => setExportOpen(true)}
+                  className="h-9 px-3 rounded-lg text-xs font-bold bg-white border border-[#D4D4D8] text-[#27272A] hover:border-emerald-400 hover:text-[#0D7A5F] inline-flex items-center gap-1.5 shadow-2xs shrink-0"
+                  title="Export jobs by period and status (server CSV)"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export
+                </button>
+                {canCreateJob && !isAccountant && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.location.href = "/jobs/new";
+                    }}
+                    className="h-9 px-3 rounded-lg text-xs font-bold bg-[#0D7A5F] hover:bg-[#0A624C] text-white inline-flex items-center gap-1 shadow-2xs shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    New Job
+                  </button>
+                )}
+              </>
+            }
             searchPlaceholder={
               isStorekeeper
-                ? "Filter work orders by number, customer, materials..."
-                : "Filter jobs by number, customer, notes..."
+                ? "Search job #, customer, materials, technician…"
+                : "Search job #, customer, phone, address, technician, status…"
             }
             searchValue={searchQuery}
             onSearchChange={setSearchQuery}
@@ -1362,10 +1335,17 @@ export default function JobsListPage() {
                 onSelect: setSelectedDateFilter,
               },
               {
+                id: "status",
+                label: "Status",
+                options: isAccountant ? ACCOUNTANT_STATUS_OPTIONS : ALL_STATUS_OPTIONS,
+                selected: selectedStatusFilter,
+                onSelect: setSelectedStatusFilter,
+              },
+              {
                 id: "technician",
                 label: "Technician",
                 options: [
-                  { label: "Unassigned Jobs", value: "unassigned" },
+                  ...(isAccountant ? [] : [{ label: "Unassigned Jobs", value: "unassigned" }]),
                   ...technicians.map((t) => ({
                     label: capitalizeWords(t.name),
                     value: t.name,
@@ -1373,23 +1353,6 @@ export default function JobsListPage() {
                 ],
                 selected: selectedTechFilter,
                 onSelect: setSelectedTechFilter,
-              },
-              {
-                id: "status",
-                label: "Status",
-                options: [
-                  { label: "Created", value: "Created" },
-                  { label: "Assigned", value: "Assigned" },
-                  { label: "Accepted", value: "Accepted" },
-                  { label: "In Progress", value: "InProgress" },
-                  { label: "Paused", value: "Paused" },
-                  { label: "Awaiting Feedback", value: "AwaitingFeedback" },
-                  { label: "Pending Verification", value: "CompletedPendingVerification" },
-                  { label: "Finalized", value: "Finalized" },
-                  { label: "Verified", value: "Verified" },
-                ],
-                selected: selectedStatusFilter,
-                onSelect: setSelectedStatusFilter,
               },
               {
                 id: "jobType",
@@ -1425,11 +1388,15 @@ export default function JobsListPage() {
               // care-of, materials, quality, equipment) remain here.
               ...(!isStorekeeper && !isDispatcher ? [{
                 id: "paymentClearance",
-                label: "Financial & Cash",
+                label: isAccountant ? "Financial" : "Financial & Cash",
                 options: [
-                  { label: "Cash Collected / in Safe", value: "cash_collected" },
-                  { label: "Cash Pending with Tech", value: "pending_cash" },
-                  { label: "Receivables (AR / Credit)", value: "receivables" },
+                  ...(isAccountant
+                    ? []
+                    : [
+                        { label: "Cash Collected / in Safe", value: "cash_collected" },
+                        { label: "Cash Pending with Tech", value: "pending_cash" },
+                      ]),
+                  { label: "Customer Balance Due", value: "receivables" },
                   { label: "Expenses Pending Approval", value: "expenses_pending" },
                   { label: "Expenses Reimbursed / Cleared", value: "expenses_cleared" },
                   { label: "Has Expense Claim Logged", value: "has_expenses" },
@@ -1450,7 +1417,7 @@ export default function JobsListPage() {
                 selected: selectedMaterialFilter,
                 onSelect: setSelectedMaterialFilter,
               },
-              ...(!isStorekeeper ? [
+              ...(!isStorekeeper && !isAccountant ? [
                 {
                   id: "qualityAudit",
                   label: "Quality & Audit",
@@ -1485,73 +1452,120 @@ export default function JobsListPage() {
                 disabled: equipmentOptions.length === 0,
               }] : []),
             ]}
-            renderExpandedRow={(row) => (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs text-[#52525B]">
-                <div>
-                  <span className="font-semibold text-[#71717A] text-[10px] uppercase block">
-                    Site Address & Coordinates
-                  </span>
-                  <span className="text-[#18181B] font-medium">{row.customer?.addressText || "Physical site address verified on GPS"}</span>
-                  <span className="text-[11px] text-[#71717A] block font-mono mt-0.5">
-                    GPS Lat: 25.2048, Lng: 55.2708 (Verified geofence)
-                  </span>
-                </div>
-                <div>
-                  <span className="font-semibold text-[#71717A] text-[10px] uppercase block">
-                    {isStorekeeper ? "Materials & Stock Usage" : "Field Diagnostic Remarks"}
-                  </span>
-                  <span className="text-[#18181B]">{row.remarks || "No diagnostic remarks logged yet"}</span>
-                  <span className="text-[11px] text-[#71717A] block mt-0.5">
-                    Line Items: {row.items?.length || 0} items | Requests: {row.inventoryRequests?.length || 0}
-                  </span>
-                </div>
-                <div>
-                  {!isStorekeeper && (
-                    <>
-                      <span className="font-semibold text-[#71717A] text-[10px] uppercase block">
-                        Care-Of Party & Billing Entity
-                      </span>
-                      <span className="text-[#18181B]">
-                        {row.careOfParty?.companyName ? `c/o ${row.careOfParty.companyName}${row.careOfParty.personName ? ` (${row.careOfParty.personName})` : ""}` : "Direct Customer Work Order"}
-                      </span>
-                    </>
-                  )}
-                  <div className="flex items-center justify-between gap-2 mt-2 pt-1 border-t border-[#EDEDED]">
-                    <span className="text-[11px] text-[#71717A]">
-                      Tech: <strong className="text-[#18181B]">{row.assignedTechnician?.name || "Unassigned"}</strong>
+            renderExpandedRow={(row) => {
+              const successors = (row.childJobs || []).filter((c: any) => c && c.id);
+              const openSuccessor =
+                successors.find((c: any) => c.status !== "TechnicianReassigned") || successors[0];
+              const pendingExpenseAmt = (row.expenseClaims || [])
+                .filter((c: any) => c.status === "pending")
+                .reduce((sum: number, c: any) => sum + (Number(c.amount) || 0), 0);
+              return (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs text-[#52525B]">
+                  <div>
+                    <span className="font-semibold text-[#71717A] text-[10px] uppercase block">
+                      Site Address
                     </span>
-                    {!isStorekeeper ? (
-                      <button
-                        type="button"
-                        onClick={() => setReassignJob(row)}
-                        className="text-[11px] font-bold text-[#0D7A5F] hover:underline"
-                      >
-                        {row.assignedTechnician ? "Change Tech →" : "+ Assign Tech →"}
-                      </button>
-                    ) : activeTab === "returnable" && canStockReturn ? (
-                      <button
-                        type="button"
-                        onClick={() => setReturnJob(row)}
-                        className="text-[11px] font-bold text-blue-700 hover:underline"
-                      >
-                        Record unused return
-                      </button>
-                    ) : (
-                      <Link
-                        href={`/jobs/${row.id}`}
-                        className="text-[11px] font-bold text-[#0D7A5F] hover:underline"
-                      >
-                        Open Details & Issue Materials
-                      </Link>
+                    <span className="text-[#18181B] font-medium">
+                      {row.customer?.addressText || "No address on file"}
+                    </span>
+                    {row.customer?.phone && (
+                      <span className="text-[11px] text-[#71717A] block mt-0.5">
+                        Phone: {row.customer.phone}
+                      </span>
+                    )}
+                    <span className="text-[11px] text-[#71717A] block mt-0.5">
+                      Created:{" "}
+                      {row.createdAt
+                        ? new Intl.DateTimeFormat("en-GB", {
+                            timeZone: "Asia/Karachi",
+                            day: "2-digit", month: "short", year: "numeric",
+                            hour: "numeric", minute: "2-digit", hour12: true,
+                          }).format(new Date(row.createdAt)) + " PKT"
+                        : "—"}
+                      {!isStorekeeper && row.manualJobNumber
+                        ? ` · Ext #${row.manualJobNumber}`
+                        : ""}
+                    </span>
+                    {(openSuccessor || row.parentJob?.id) && (
+                      <span className="flex items-center gap-2 mt-1">
+                        {openSuccessor && (
+                          <Link href={`/jobs/${openSuccessor.id}`} className="text-[11px] font-bold text-violet-800 hover:underline">
+                            Successor {openSuccessor.jobNumber}
+                          </Link>
+                        )}
+                        {row.parentJob?.id && (
+                          <Link href={`/jobs/${row.parentJob.id}`} className="text-[11px] font-bold text-slate-700 hover:underline">
+                            From {row.parentJob.jobNumber}
+                          </Link>
+                        )}
+                      </span>
                     )}
                   </div>
+                  <div>
+                    <span className="font-semibold text-[#71717A] text-[10px] uppercase block">
+                      {isStorekeeper ? "Materials & Stock Usage" : "Field Diagnostic Remarks"}
+                    </span>
+                    <span className="text-[#18181B]">{row.remarks || "No diagnostic remarks logged yet"}</span>
+                    <span className="text-[11px] text-[#71717A] block mt-0.5">
+                      Line Items: {row.items?.length || 0} items | Requests: {row.inventoryRequests?.length || 0}
+                      {row.discountAmount > 0 ? ` | Discount: ${formatCurrency(row.discountAmount)}` : ""}
+                      {pendingExpenseAmt > 0 ? ` | Pending expenses: ${formatCurrency(pendingExpenseAmt)}` : ""}
+                    </span>
+                  </div>
+                  <div>
+                    {!isStorekeeper && (
+                      <>
+                        <span className="font-semibold text-[#71717A] text-[10px] uppercase block">
+                          Care-Of Party & Billing Entity
+                        </span>
+                        <span className="text-[#18181B]">
+                          {row.careOfParty?.companyName
+                            ? `c/o ${row.careOfParty.companyName}${row.careOfParty.personName ? ` (${row.careOfParty.personName})` : ""}`
+                            : row.isFoc
+                            ? "FOC — external company pays later"
+                            : row.paymentCollectionMode === "office"
+                            ? "Office collect — technician collects nothing"
+                            : "Direct Customer Work Order"}
+                        </span>
+                      </>
+                    )}
+                    <div className="flex items-center justify-between gap-2 mt-2 pt-1 border-t border-[#EDEDED]">
+                      <span className="text-[11px] text-[#71717A]">
+                        Tech: <strong className="text-[#18181B]">{row.assignedTechnician?.name || "Unassigned"}</strong>
+                      </span>
+                      {!isStorekeeper && !isAccountant && canReassignTech ? (
+                        <button
+                          type="button"
+                          onClick={() => setReassignJob(row)}
+                          className="text-[11px] font-bold text-[#0D7A5F] hover:underline"
+                        >
+                          {row.assignedTechnician ? "Change Tech →" : "+ Assign Tech →"}
+                        </button>
+                      ) : isStorekeeper && activeTab === "returnable" && canStockReturn ? (
+                        <button
+                          type="button"
+                          onClick={() => setReturnJob(row)}
+                          className="text-[11px] font-bold text-blue-700 hover:underline"
+                        >
+                          Record unused return
+                        </button>
+                      ) : (
+                        <Link
+                          href={`/jobs/${row.id}`}
+                          className="text-[11px] font-bold text-[#0D7A5F] hover:underline"
+                        >
+                          Open {isAccountant ? "Financials" : "Details"}
+                        </Link>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            )}
+              );
+            }}
             bulkActions={[
               {
                 label: "Export Selected",
-                onClick: (ids) => notify.info(`Exporting ${ids.length} jobs`),
+                onClick: (ids) => exportJobsCsv(filteredJobs.filter((j: any) => ids.includes(j.id)), `jobs-selected-${new Date().toISOString().slice(0, 10)}.csv`),
               },
             ]}
             emptyMessage={
@@ -1559,6 +1573,8 @@ export default function JobsListPage() {
                 ? "No unused or returnable stock in the queue. Completed/paused jobs with leftover materials or pending tech returns will appear here."
                 : isStorekeeper && activeTab === "pending_materials"
                 ? "No pending material requests. New technician inventory requests will show up here for fulfillment."
+                : isAccountant
+                ? "No completed jobs in this view yet. Completed jobs appear here once field work finishes."
                 : "There is no data to show in this view. Try adjusting filters."
             }
             onRefresh={fetchJobs}
@@ -1581,29 +1597,19 @@ export default function JobsListPage() {
             onSuccess={fetchJobs}
           />
 
-          {/* Receive Technician Cash Handover Drawer */}
-          {receiveCashJob && (
-            <ReceiveTechnicianCashDrawer
-              isOpen={Boolean(receiveCashJob)}
-              onClose={() => setReceiveCashJob(null)}
-              job={receiveCashJob}
-              settlement={
-                receiveCashJob.hisaabSettlements?.find(
-                  (s: any) =>
-                    s.status !== "superseded" &&
-                    ((Number(s.amountCollected) || 0) > (Number(s.amountReceivedByAccountant) || 0) ||
-                      (s.status === "field_reported" && (Number(s.amountCollected) || 0) > 0))
-                ) ||
-                receiveCashJob.hisaabSettlements?.[0] ||
-                null
-              }
-              currentAccountantName={`${currentPersona.name} (${currentPersona.designation || "Accountant"})`}
-              onSuccess={() => {
-                setReceiveCashJob(null);
-                fetchJobs();
-              }}
-            />
-          )}
+          <JobsExportDialog
+            isOpen={exportOpen}
+            onClose={() => setExportOpen(false)}
+            statusOptions={isAccountant ? ACCOUNTANT_STATUS_OPTIONS : ALL_STATUS_OPTIONS}
+            initialPreset={
+              ["today", "yesterday", "this_week", "last_week", "this_month", "last_month"].includes(selectedDateFilter)
+                ? selectedDateFilter
+                : selectedDateFilter === "all"
+                ? "all"
+                : "this_month"
+            }
+            initialStatuses={selectedStatusFilter ? [selectedStatusFilter] : []}
+          />
         </>
       )}
     </div>

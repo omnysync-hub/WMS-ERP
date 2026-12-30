@@ -46,6 +46,7 @@ interface PurchaseOrdersTabProps {
   onOpenGrnModal?: (po: any) => void;
   queueFilter?: string | null;
   initialAction?: string | null;
+  presetVendorForPo?: any | null;
 }
 
 export default function PurchaseOrdersTab({
@@ -57,6 +58,7 @@ export default function PurchaseOrdersTab({
   onOpenGrnModal,
   queueFilter = null,
   initialAction = null,
+  presetVendorForPo = null,
 }: PurchaseOrdersTabProps) {
   const { currentRole, activeRole, hasPermission, currentPersona, activeUser } = useRole();
   const canCreatePo = hasPermission("procurement.po.create");
@@ -84,6 +86,16 @@ export default function PurchaseOrdersTab({
       setShowCreateModal(true);
     }
   }, [initialAction, canCreatePo]);
+
+  // Vendors "+ Issue PO" preset (P-4): open the create drawer with the
+  // vendor preselected instead of landing on a bare PO list.
+  useEffect(() => {
+    if (presetVendorForPo?.id && canCreatePo) {
+      setVendorId(presetVendorForPo.id);
+      setShowCreateModal(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [presetVendorForPo?.id, canCreatePo]);
   const [poSourceMode, setPoSourceMode] = useState<"blank" | "from_pr">("blank");
   const [selectedPrIdsForPo, setSelectedPrIdsForPo] = useState<string[]>([]);
   const [selectedPrItemKeysForPo, setSelectedPrItemKeysForPo] = useState<string[]>([]);
@@ -677,7 +689,10 @@ export default function PurchaseOrdersTab({
                           </button>
 
                           {/* Approval / Workflow Action */}
-                          {po.status === "draft" && (
+                          {po.status === "draft" && !canApprovePo && (
+                            <span className="text-[10px] font-semibold text-[#71717A]">Awaiting manager approval</span>
+                          )}
+                          {po.status === "draft" && canApprovePo && (
                             <div className="flex items-center gap-1.5">
                               <button
                                 onClick={() => {
@@ -704,7 +719,7 @@ export default function PurchaseOrdersTab({
                             </div>
                           )}
 
-                          {po.status === "approved" && (
+                          {po.status === "approved" && canSendPo && (
                             <button
                               onClick={() => handleSendPo(po.id)}
                               disabled={isSubmitting || !canSendPo}
@@ -717,6 +732,7 @@ export default function PurchaseOrdersTab({
 
                           {(po.status === "sent_to_vendor" ||
                             po.status === "partially_received") &&
+                            canCreateGrn &&
                             onOpenGrnModal && (
                               <button
                                 onClick={() => onOpenGrnModal(po)}

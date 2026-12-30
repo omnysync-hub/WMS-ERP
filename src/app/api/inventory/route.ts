@@ -57,6 +57,8 @@ export async function GET(req: NextRequest) {
     "jobs.issue_stock",
     "jobs.create_job",
     "jobs.view_directory",
+    "projects.delivery_order",
+    "projects.manage",
   ]);
   if (gate.error) return gate.error;
   // QA 2026-12-14 (P1): costPrice shipped to technician/creator/cashier/
@@ -203,7 +205,9 @@ export async function GET(req: NextRequest) {
         },
         include: {
           assignments: {
-            include: { employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
+            // Pass4-10 D7: employee phones only for tool-crib/cost roles;
+            // salesman etc. get name/designation for custody display.
+            include: { employee: { select: { id: true, name: true, phone: seeCosts || actorHasPermission(gate.actor, "inventory.tool_crib"), designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
             orderBy: { assignedAt: "desc" },
           },
         },
@@ -446,6 +450,7 @@ export async function GET(req: NextRequest) {
 const INVENTORY_ACTION_PERMISSIONS: Record<string, string[]> = {
   acknowledge_return: ["jobs.stock_return", "inventory.storekeeper_queue"],
   fulfill_request: ["inventory.storekeeper_queue", "jobs.issue_stock"],
+  reject_request: ["inventory.storekeeper_queue", "jobs.issue_stock"],
   add_stock: ["inventory.restock"],
   set_opening_stock: ["inventory.opening_stock"],
   create_product: ["inventory.restock", "inventory.stock_units"],
@@ -473,7 +478,13 @@ export async function POST(req: NextRequest) {
 
 async function postInventory(req: NextRequest) {
   try {
-    const body = await req.json();
+    let body: any;
+    try { body = await req.json(); } catch {
+      return NextResponse.json({ error: "Request body must be valid JSON.", code: "INVALID_JSON" }, { status: 400 });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Request body must be a JSON object with an action.", code: "INVALID_JSON" }, { status: 400 });
+    }
     const { action, ...payload } = body;
 
     const required = INVENTORY_ACTION_PERMISSIONS[String(action)];
@@ -491,6 +502,68 @@ async function postInventory(req: NextRequest) {
           { productId: payload.productId || null }
         );
         return NextResponse.json(result);
+      }
+
+      case "reject_request": {
+        // Storekeeper approve/reject decision for job material requests
+        // (module 08 / G5): issue used to be the only decision, so a
+        // request that would not be issued sat pending forever and
+        // stranded once the job completed (issue requires InProgress/
+        // Paused). Reject closes a pending request — or the unissued
+        // remainder of a partially issued one — with a mandatory note.
+        // No decision columns exist (no schema change in this wave), so
+        // the note/decider are recorded in the job status history, which
+        // is also the audit trail; the queue reads status "rejected".
+        const { requestId, note } = payload;
+        if (!requestId || typeof requestId !== "string") {
+          return NextResponse.json({ error: "requestId is required." }, { status: 400 });
+        }
+        const reason = String(note || payload.reason || "").trim();
+        if (!reason) {
+          return NextResponse.json(
+            { error: "A rejection note is required so the technician knows why the material was not issued." },
+            { status: 400 }
+          );
+        }
+        const rejected = await prisma.$transaction(async (tx) => {
+          const existing = await tx.inventoryRequest.findUnique({ where: { id: requestId } });
+          if (!existing) throw new Error(`Inventory request '${requestId}' not found.`);
+          if (existing.status === "rejected") return existing; // idempotent replay
+          if (existing.status !== "pending" && existing.status !== "partially_issued") {
+            throw new Error(
+              `Inventory request cannot be rejected from status '${existing.status}'.`
+            );
+          }
+          const claimed = await tx.inventoryRequest.updateMany({
+            where: { id: requestId, status: existing.status, qtyIssued: existing.qtyIssued },
+            data: { status: "rejected" },
+          });
+          if (claimed.count === 0) {
+            throw new Error("Inventory request changed state before it could be rejected. Refresh and retry.");
+          }
+          const job = await tx.job.findUnique({
+            where: { id: existing.jobId },
+            select: { status: true, jobNumber: true },
+          });
+          await tx.jobStatusHistory.create({
+            data: {
+              jobId: existing.jobId,
+              fromStatus: job?.status || "unknown",
+              toStatus: job?.status || "unknown",
+              changedBy: actionGate.actor.name || "Storekeeper",
+              metaJson: JSON.stringify({
+                action: "inventory_request_rejected",
+                requestId,
+                item: existing.item,
+                qtyRequested: existing.qtyRequested,
+                qtyIssued: existing.qtyIssued,
+                note: reason,
+              }),
+            },
+          });
+          return tx.inventoryRequest.findUnique({ where: { id: requestId } });
+        });
+        return NextResponse.json({ success: true, request: rejected });
       }
 
       case "fulfill_request": {
@@ -762,13 +835,30 @@ async function postInventory(req: NextRequest) {
 
       case "add_stock": {
         const { productId, quantity, unitCost, notes, source, paidFromAccountCode } = payload;
+        if (!productId || typeof productId !== "string") return NextResponse.json({ error: "productId is required." }, { status: 400 });
+        if ((notes !== undefined && typeof notes !== "string") || (source !== undefined && typeof source !== "string")) return NextResponse.json({ error: "Notes/source must be text." }, { status: 400 });
         if (!String(notes || source || "").trim()) return NextResponse.json({ error: "Direct stock-in needs a reason/source note (purchase document reference)." }, { status: 400 });
-        if (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0) return NextResponse.json({ error: "Quantity must be a positive number." }, { status: 400 });
-        if (unitCost !== undefined && (!Number.isFinite(Number(unitCost)) || Number(unitCost) < 0)) return NextResponse.json({ error: "Unit cost must be a number of 0 or more." }, { status: 400 });
+        if (typeof quantity === "boolean" || !Number.isFinite(Number(quantity)) || Number(quantity) <= 0) return NextResponse.json({ error: "Quantity must be a positive number." }, { status: 400 });
+        if (unitCost !== undefined && (typeof unitCost === "boolean" || !Number.isFinite(Number(unitCost)) || Number(unitCost) < 0)) return NextResponse.json({ error: "Unit cost must be a number of 0 or more." }, { status: 400 });
         {
           const prod = await prisma.product.findUnique({ where: { id: productId }, select: { costPrice: true } });
-          const value = Number(quantity) * (unitCost !== undefined && Number(unitCost) > 0 ? Number(unitCost) : prod?.costPrice || 0);
-          if (value > 50000 && !canSeeCosts(actionGate.actor) && !actorHasPermission(actionGate.actor, "pos.approve")) {
+          if (!prod) return NextResponse.json({ error: "Product not found." }, { status: 404 });
+          const currentCost = Number(prod.costPrice) || 0;
+          const suppliedCost = unitCost !== undefined && Number(unitCost) > 0 ? Number(unitCost) : null;
+          const privileged = canSeeCosts(actionGate.actor) || actorHasPermission(actionGate.actor, "pos.approve");
+          // Pass4-10 D1 (P1): the 50k gate valued at the CLIENT unitCost,
+          // so 600 @ 0.01 on a cost-100 product sailed through and
+          // destroyed the moving-average cost (100 -> 2.45). Value the
+          // gate at max(supplied, current cost), and a non-privileged
+          // actor may not move the average with a unit cost outside
+          // 0.5x-2x of current cost at all — that needs a Manager/Head
+          // or a GRN against a PO (real purchase price evidence).
+          if (!privileged && suppliedCost !== null && currentCost > 0 &&
+              (suppliedCost < currentCost * 0.5 || suppliedCost > currentCost * 2)) {
+            return NextResponse.json({ error: `Unit cost PKR ${suppliedCost} is far from the current cost PKR ${currentCost}. A Manager/Head of Accounts must record this stock-in, or receive it via GRN against a purchase order.` }, { status: 403 });
+          }
+          const value = Number(quantity) * Math.max(suppliedCost ?? 0, currentCost);
+          if (value > 50000 && !privileged) {
             return NextResponse.json({ error: `Direct stock-in of PKR ${Math.round(value).toLocaleString()} needs a Manager/Head of Accounts (above PKR 50,000). Use a GRN against a purchase order instead.` }, { status: 403 });
           }
         }
@@ -785,12 +875,12 @@ async function postInventory(req: NextRequest) {
 
       case "set_opening_stock": {
         const { productId, quantity, unitCost, notes, openingDate } = payload;
-        if (!Number.isFinite(Number(quantity)) || Number(quantity) <= 0) return NextResponse.json({ error: "Opening stock quantity must be a positive number." }, { status: 400 });
-        if (unitCost !== undefined && (!Number.isFinite(Number(unitCost)) || Number(unitCost) < 0)) return NextResponse.json({ error: "Unit cost must be a number of 0 or more." }, { status: 400 });
+        if (typeof quantity === "boolean" || !Number.isFinite(Number(quantity)) || Number(quantity) <= 0) return NextResponse.json({ error: "Opening stock quantity must be a positive number." }, { status: 400 });
+        if (unitCost !== undefined && (typeof unitCost === "boolean" || !Number.isFinite(Number(unitCost)) || Number(unitCost) < 0)) return NextResponse.json({ error: "Unit cost must be a number of 0 or more." }, { status: 400 });
         const result = await InventoryService.setOpeningStock({
           productId,
           quantity: Number(quantity),
-          unitCost: Number(unitCost),
+          unitCost: unitCost === undefined ? undefined : Number(unitCost),
           notes,
           openingDate,
         });
@@ -798,6 +888,16 @@ async function postInventory(req: NextRequest) {
       }
 
       case "create_product": {
+        // Pass5 fix-C: product master creation is a store function. The
+        // accountant holds inventory.restock/stock_units for stock-value
+        // work, but must not create products (purchasing/auditor already
+        // 403); role-keyed like the accountant Accounts exclusions.
+        if (actionGate.actor.role === "accountant") {
+          return NextResponse.json(
+            { error: "Forbidden: the accountant role cannot create products. Ask the storekeeper or warehouse head to add the item.", code: "PERMISSION_DENIED" },
+            { status: 403 }
+          );
+        }
         // QA 2026-12-14 (P3): an invalid payload reached Prisma and
         // returned 500. Validate the required fields up front.
         const sku = typeof payload.sku === "string" ? payload.sku.trim() : "";
@@ -809,12 +909,20 @@ async function postInventory(req: NextRequest) {
           );
         }
         for (const field of ["unitPrice", "costPrice", "stockQuantity", "reorderLevel"] as const) {
-          if (payload[field] !== undefined && (!Number.isFinite(Number(payload[field])) || Number(payload[field]) < 0)) {
+          if (payload[field] !== undefined && (typeof payload[field] === "boolean" || !Number.isFinite(Number(payload[field])) || Number(payload[field]) < 0)) {
             return NextResponse.json(
               { error: `${field} must be a number of 0 or more.` },
               { status: 400 }
             );
           }
+        }
+        // Initial stock on create is opening stock (button sweep I-5):
+        // it must not bypass inventory.opening_stock via create_product.
+        if ((Number(payload.stockQuantity) || 0) > 0 && !actorHasPermission(actionGate.actor, "inventory.opening_stock")) {
+          return NextResponse.json(
+            { error: "Forbidden: initial opening stock requires inventory.opening_stock. Create the item with zero stock, or ask an opening-stock holder to record it.", code: "PERMISSION_DENIED" },
+            { status: 403 }
+          );
         }
         const existingSku = await prisma.product.findUnique({ where: { sku }, select: { id: true } });
         if (existingSku) {
@@ -848,7 +956,7 @@ async function postInventory(req: NextRequest) {
           return NextResponse.json({ error: "Product id is required." }, { status: 400 });
         }
         for (const [field, value] of [["unitPrice", unitPrice], ["costPrice", costPrice]] as const) {
-          if (value !== undefined && (!Number.isFinite(Number(value)) || Number(value) < 0)) {
+          if (value !== undefined && (typeof value === "boolean" || !Number.isFinite(Number(value)) || Number(value) < 0)) {
             return NextResponse.json(
               { error: `${field} must be a number of 0 or more.` },
               { status: 400 }
@@ -1021,14 +1129,17 @@ async function postInventory(req: NextRequest) {
           if (transfer.status === "received" || transfer.closedShortAt) {
             throw new Error(`Transfer ${transfer.transferNumber} is already closed.`);
           }
-          if (transfer.sentBy && transfer.sentBy === actionGate.actor.name && !canSeeCosts(actionGate.actor) && !actorHasPermission(actionGate.actor, "pos.approve")) {
-            throw new Error(`Transfer ${transfer.transferNumber} was sent by you — a second person must confirm receipt.`);
+          // Pass5 fix-C SoD: sender cannot confirm own receipt — the old
+          // canSeeCosts/pos.approve exemption let the manager self-receive.
+          // Admin (owner superuser) is the only exemption.
+          if (transfer.sentBy && transfer.sentBy === actionGate.actor.name && actionGate.actor.role !== "admin") {
+            throw new Error(`Segregation of duties: transfer ${transfer.transferNumber} was sent by you — a second person must confirm receipt.`);
           }
           const alreadyReceived = Number(transfer.quantityReceived) || 0;
           const outstanding = Math.round((Number(transfer.quantitySent) - alreadyReceived) * 1000) / 1000;
           if (recvQty > outstanding + 1e-9) {
             throw new Error(
-              `Cannot receive ${recvQty} against ${transfer.transferNumber}: only ${outstanding} unit(s) are outstanding.`
+              `Receiving ${recvQty} against ${transfer.transferNumber} cannot exceed the ${outstanding} unit(s) outstanding.`
             );
           }
 
@@ -1251,8 +1362,12 @@ async function postInventory(req: NextRequest) {
         const assignment = await prisma.$transaction(async (tx) => {
           const asset = await tx.asset.findUnique({ where: { id: assetId } });
           if (!asset) throw new Error("Asset not found");
-          const employee = await tx.employee.findUnique({ where: { id: employeeId }, select: { id: true } });
+          const employee = await tx.employee.findUnique({ where: { id: employeeId }, select: { id: true, active: true } });
           if (!employee) throw new Error("Employee not found");
+          if (!employee.active) throw new Error("Cannot check out equipment to an inactive employee.");
+          // Same custody guards as HR assign / project issue (module 08 /
+          // G7): tool-crib checkout used to allow Under Repair assets.
+          if (asset.status === "Under Repair") throw new Error("This asset is Under Repair and cannot be checked out.");
           const openAssignment = await tx.assetAssignment.findFirst({ where: { assetId, returnedAt: null } });
           if (openAssignment || asset.status === "Assigned") throw new Error(`Asset is already checked out (${asset.status})`);
           const claim = await tx.asset.updateMany({
@@ -1276,11 +1391,18 @@ async function postInventory(req: NextRequest) {
           const openAssignment = assignmentId
             ? await tx.assetAssignment.findUnique({ where: { id: assignmentId } })
             : await tx.assetAssignment.findFirst({ where: { assetId, returnedAt: null } });
-          if (!openAssignment || openAssignment.assetId !== assetId) throw new Error("No open assignment for this asset");
+          if (!openAssignment || openAssignment.assetId !== assetId) throw new Error("No open assignment for this asset — it was already returned or never checked out.");
           if (openAssignment.returnedAt) throw new Error("Assignment was already returned");
           const claim = await tx.assetAssignment.updateMany({
             where: { id: openAssignment.id, returnedAt: null },
-            data: { returnedAt: new Date(), conditionNotes: conditionNotes ? `Returned: ${conditionNotes}` : undefined },
+            // Append the return note; never overwrite the issue condition
+            // (same rule as HrmService.returnAsset).
+            data: {
+              returnedAt: new Date(),
+              conditionNotes: conditionNotes
+                ? `${openAssignment.conditionNotes || ""} [Return condition: ${conditionNotes}]`.trim()
+                : undefined,
+            },
           });
           if (claim.count !== 1) throw new Error("Assignment was already returned");
           await tx.asset.update({ where: { id: assetId }, data: { status: "In Storage", currentEmployeeId: null } });

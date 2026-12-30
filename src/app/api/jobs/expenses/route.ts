@@ -44,6 +44,173 @@ function pakistanDayRange(dateText?: unknown) {
   return { value, start, end };
 }
 
+// ── Module 12 (client meeting 2026-12-24) helpers ──────────────────────
+
+/** PKT calendar day (YYYY-MM-DD) of an instant. */
+function pktDayStringOf(date: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Karachi",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+/** The day a claim belongs to: its stamped expenseDate, else the PKT
+ *  day it was logged (legacy rows) — same fallback AutoExpenseService
+ *  uses. Date-wise views/filtering must use THIS, not createdAt. */
+function claimExpenseDay(c: { expenseDate?: string | null; createdAt: Date }): string {
+  return c.expenseDate && /^\d{4}-\d{2}-\d{2}$/.test(c.expenseDate)
+    ? c.expenseDate
+    : pktDayStringOf(c.createdAt);
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * Auditor confirmation rights (module 12 §11): the permission key, OR
+ * the auditor role itself. The auditor default for
+ * accounts.approve_vouchers is currently false (2026-12-16 read-only
+ * sweep), which left the confirmation queue admin-only; confirming
+ * vouchers IS the auditor's function, so the role passes here until
+ * permissions.ts restores the default (proposed in the build report).
+ * An explicit per-user override of false still revokes.
+ */
+function canConfirmVouchers(actor: { role: string; overrides?: Record<string, boolean> }): boolean {
+  if (actor.overrides?.["accounts.approve_vouchers"] === false) return false;
+  if (actorHasPermission(actor as any, "accounts.approve_vouchers")) return true;
+  return (actor.role || "").toLowerCase() === "auditor";
+}
+
+/**
+ * Cash pending with a technician (module 12 §8): customer cash he has
+ * collected in the field and not yet handed over to Accounts. That is
+ * exactly a field-reported hisaab settlement (technician-declared at
+ * completeJob, NO GL yet, accountantReceivedAt still null) — the same
+ * definition JobsService.isFieldReportedSettlement uses. The
+ * sub-ledger hisaab_received row posts only AT handover, so it cannot
+ * measure cash still in his pocket. Hisaab settlement itself is NOT
+ * blocked by this (it is the door that nets collection against
+ * expenses); only expense payout from this screen/API is.
+ */
+async function cashPendingForTechnicians(technicianIds: string[]) {
+  const byTech = new Map<string, { amount: number; count: number; oldestAt: Date | null }>();
+  const ids = [...new Set(technicianIds.filter(Boolean))];
+  if (ids.length === 0) return byTech;
+  const settlements = await prisma.hisaabSettlement.findMany({
+    where: {
+      technicianId: { in: ids },
+      status: { not: "superseded" },
+      amountCollected: { gt: 0 },
+      accountantReceivedAt: null,
+      OR: [
+        { status: "field_reported" },
+        { settledBy: { contains: "(field app", mode: "insensitive" } },
+      ],
+    },
+    select: { technicianId: true, amountCollected: true, settledAt: true },
+    orderBy: { settledAt: "asc" },
+  });
+  for (const st of settlements) {
+    const cur = byTech.get(st.technicianId) || { amount: 0, count: 0, oldestAt: null };
+    cur.amount = round2(cur.amount + (st.amountCollected || 0));
+    cur.count += 1;
+    if (!cur.oldestAt || st.settledAt < cur.oldestAt) cur.oldestAt = st.settledAt;
+    byTech.set(st.technicianId, cur);
+  }
+  return byTech;
+}
+
+function cashPendingBlock(technicianName: string, amount: number) {
+  return NextResponse.json(
+    {
+      error:
+        `Expense payout blocked: ${technicianName} is holding PKR ${amount.toLocaleString()} ` +
+        `of collected customer cash that has not been handed over to Accounts yet. ` +
+        `Record the cash handover (or settle hisaab) first, then clear the expenses.`,
+      code: "CASH_PENDING",
+      cashPendingAmount: amount,
+    },
+    { status: 400 }
+  );
+}
+
+/** 400 response when any of these technicians holds pending cash. */
+async function cashPendingGate(technicianIds: string[]) {
+  const pending = await cashPendingForTechnicians(technicianIds);
+  for (const [techId, info] of pending) {
+    if (info.amount > 0.005) {
+      const tech = await prisma.employee.findUnique({
+        where: { id: techId },
+        select: { name: true },
+      });
+      return cashPendingBlock(tech?.name || "This technician", info.amount);
+    }
+  }
+  return null;
+}
+
+/**
+ * Meter pictures for an auto-petrol claim (module 12 §5): the claim
+ * carries no receipt; its proof is the bike's morning (or carried
+ * previous-afternoon) + afternoon meter photos for the claim day,
+ * joined via sourceKey "petrol:<bikeRegNo>:<YYYY-MM-DD>".
+ */
+function parsePetrolSourceKey(sourceKey?: string | null) {
+  if (!sourceKey || !sourceKey.startsWith("petrol:")) return null;
+  const dateStr = sourceKey.slice(-10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return null;
+  const bikeRegNo = sourceKey.slice("petrol:".length, -11);
+  return bikeRegNo ? { bikeRegNo, dateStr } : null;
+}
+
+async function meterPicturesForClaim(
+  claim: { source?: string | null; sourceKey?: string | null },
+  includePhotos: boolean
+): Promise<Array<{ label: string; photo: string | null; odometerKm: number; bikeRegNo: string }>> {
+  if (claim.source !== "auto_petrol") return [];
+  const parsed = parsePetrolSourceKey(claim.sourceKey);
+  if (!parsed) return [];
+  const [y, m, d] = parsed.dateStr.split("-").map(Number);
+  const dayStart = new Date(Date.UTC(y, m - 1, d));
+  const prevStart = new Date(dayStart.getTime() - 24 * 60 * 60 * 1000);
+  const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+  const rows = await prisma.bikeMeterReading.findMany({
+    where: { bikeRegNo: parsed.bikeRegNo, readingDate: { gte: prevStart, lt: dayEnd } },
+    orderBy: { createdAt: "asc" },
+    select: {
+      period: true,
+      odometerKm: true,
+      readingDate: true,
+      bikeRegNo: true,
+      ...(includePhotos ? { photo: true } : {}),
+    } as any,
+  });
+  const inDay = (r: any) => r.readingDate >= dayStart && r.readingDate < dayEnd;
+  const morning = rows.find((r: any) => inDay(r) && r.period === "morning");
+  const afternoon = rows.find((r: any) => inDay(r) && r.period === "afternoon");
+  const prevAfternoon = rows.find((r: any) => !inDay(r) && r.period === "afternoon");
+  const start = morning || prevAfternoon;
+  const out: Array<{ label: string; photo: string | null; odometerKm: number; bikeRegNo: string }> = [];
+  if (start)
+    out.push({
+      label: morning
+        ? `Meter — morning (${parsed.bikeRegNo}, ${start.odometerKm} km)`
+        : `Meter — previous afternoon, carried start (${parsed.bikeRegNo}, ${start.odometerKm} km)`,
+      photo: (start as any).photo || null,
+      odometerKm: start.odometerKm,
+      bikeRegNo: parsed.bikeRegNo,
+    });
+  if (afternoon)
+    out.push({
+      label: `Meter — afternoon (${parsed.bikeRegNo}, ${afternoon.odometerKm} km)`,
+      photo: (afternoon as any).photo || null,
+      odometerKm: afternoon.odometerKm,
+      bikeRegNo: parsed.bikeRegNo,
+    });
+  return out;
+}
+
 export async function GET(req: NextRequest) {
   const gate = await requireJobsPermission(req, "jobs.view_financials");
   if (gate.error) return gate.error;
@@ -58,18 +225,37 @@ export async function GET(req: NextRequest) {
     if (receiptFor) {
       const claim = await prisma.jobExpenseClaim.findUnique({
         where: { id: receiptFor },
-        select: { id: true, receiptUrl: true, receiptUrls: true },
+        select: {
+          id: true,
+          receiptUrl: true,
+          receiptUrls: true,
+          source: true,
+          sourceKey: true,
+        },
       });
       if (!claim) {
         return NextResponse.json({ error: "Expense claim not found" }, { status: 404 });
       }
-      const receiptUrls =
+      let receiptUrls =
         claim.receiptUrls && claim.receiptUrls.length > 0
           ? claim.receiptUrls
           : claim.receiptUrl
             ? [claim.receiptUrl]
             : [];
-      return NextResponse.json({ claimId: claim.id, receiptUrl: claim.receiptUrl, receiptUrls });
+      let receiptLabels = receiptUrls.map((_, i) => `Receipt picture ${i + 1}`);
+      // Auto-petrol claims have no receipt of their own — their proof
+      // is the bike meter pictures for that day (module 12 §5).
+      if (receiptUrls.length === 0) {
+        const meter = await meterPicturesForClaim(claim, true);
+        receiptUrls = meter.map((m) => m.photo).filter(Boolean) as string[];
+        receiptLabels = meter.filter((m) => m.photo).map((m) => m.label);
+      }
+      return NextResponse.json({
+        claimId: claim.id,
+        receiptUrl: receiptUrls[0] || null,
+        receiptUrls,
+        receiptLabels,
+      });
     }
 
     // Auditor confirmation queue (item 11, 2026-12-08 batch): expense
@@ -77,20 +263,35 @@ export async function GET(req: NextRequest) {
     // posted with full ledger effect — that still await the auditor's
     // final confirmation (requiresApproval && !approvedBy).
     if (searchParams.get("auditorQueue") === "1") {
+      // Module 12 §11: the Waiting Auditor queue is for the auditor
+      // (and admin) only — the accountant who paid must not see it,
+      // in the UI or by calling this API directly.
+      if (!canConfirmVouchers(gate.actor)) {
+        return NextResponse.json(
+          {
+            error: "The auditor confirmation queue is visible to the auditor only.",
+            code: "PERMISSION_DENIED",
+          },
+          { status: 403 }
+        );
+      }
+      // Paginated (pass4 D-13): the old take:200 oldest-first cap hid
+      // every newer voucher once 200 were unconfirmed, with no flag.
+      const aqLimit = Math.min(Math.max(parseInt(searchParams.get("limit") || "200", 10) || 200, 1), 500);
+      const aqOffset = Math.max(parseInt(searchParams.get("offset") || "0", 10) || 0, 0);
+      const aqWhere = {
+        refType: { in: ["expense_reimbursement", "tech_expense_settlement"] },
+        requiresApproval: true,
+        approvedBy: null,
+        status: "posted",
+      };
+      const aqTotal = await prisma.journalEntry.count({ where: aqWhere as any });
       const journals = await prisma.journalEntry.findMany({
-        where: {
-          // Hisaab payouts post as tech_expense_settlement and used to
-          // bypass auditor confirmation entirely (deep audit
-          // 2026-12-16, expenses H4a). They are flagged
-          // requiresApproval at posting now and listed here too.
-          refType: { in: ["expense_reimbursement", "tech_expense_settlement"] },
-          requiresApproval: true,
-          approvedBy: null,
-          status: "posted",
-        },
-        orderBy: { postedAt: "asc" },
+        where: aqWhere as any,
+        orderBy: [{ postedAt: "asc" }, { id: "asc" }],
         include: { lines: true },
-        take: 200,
+        take: aqLimit,
+        skip: aqOffset,
       });
       const journalIds = journals.map((j) => j.id);
       const payments = journalIds.length
@@ -141,7 +342,14 @@ export async function GET(req: NextRequest) {
           technicianName: techNameById.get(p.claim.technicianId) || "Technician",
         })),
       }));
-      return NextResponse.json({ vouchers });
+      return NextResponse.json({
+        vouchers,
+        total: aqTotal,
+        limit: aqLimit,
+        offset: aqOffset,
+        truncated: aqOffset + vouchers.length < aqTotal,
+        nextOffset: aqOffset + vouchers.length < aqTotal ? aqOffset + vouchers.length : null,
+      });
     }
 
     // Slim clearance queue: one flat row per PENDING claim across all technicians,
@@ -179,6 +387,8 @@ export async function GET(req: NextRequest) {
           createdAt: true,
           accruedAt: true,
           source: true,
+          sourceKey: true,
+          expenseDate: true,
           receiptUrl: true,
           receiptUrls: true,
           lateAdjustment: true,
@@ -208,6 +418,7 @@ export async function GET(req: NextRequest) {
           })
         : [];
       const techNameById = new Map(techs.map((t) => [t.id, t.name]));
+      const queueCashPending = await cashPendingForTechnicians(techIds);
 
       // Client rule 2026-12-02: leftover-stock clearance state per job, so
       // the queue renders blocked claims as blocked (disabled + reason)
@@ -251,8 +462,12 @@ export async function GET(req: NextRequest) {
           note: c.note,
           category: c.category || "General",
           createdAt: c.createdAt,
+          expenseDate: claimExpenseDay(c),
           accruedAt: c.accruedAt,
           source: c.source || null,
+          // Module 12 §8: collected cash not handed over blocks payout.
+          cashPendingAmount: queueCashPending.get(c.technicianId)?.amount || 0,
+          cashPendingBlocked: (queueCashPending.get(c.technicianId)?.amount || 0) > 0.005,
           hasReceipt: receiptCount > 0,
           receiptCount,
           // A jobless (unallocated) auto claim has no job to complete —
@@ -329,11 +544,41 @@ export async function GET(req: NextRequest) {
     }
 
     const dateParam = searchParams.get("date") || undefined;
+    const fromParam = searchParams.get("from") || undefined;
+    const toParam = searchParams.get("to") || undefined;
+    const isValidDay = (v?: string) => Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
     // Default scope is ALL dates (expenses M4): the today-only default
     // hid 118 pending claims / PKR 19,037.50 from before today. A
-    // specific date still scopes to that day.
-    const isAllDates = dateParam === "all" || dateParam === undefined;
-    const day = isAllDates ? null : pakistanDayRange(dateParam);
+    // specific date scopes to that day; from/to scopes to a PKT range
+    // (module 12 §7).
+    const isRange = isValidDay(fromParam) || isValidDay(toParam);
+    const isAllDates = !isRange && (dateParam === "all" || dateParam === undefined);
+    const scopeFrom = isAllDates
+      ? null
+      : isRange
+        ? isValidDay(fromParam)
+          ? fromParam!
+          : toParam!
+        : pakistanDayRange(dateParam).value;
+    const scopeTo = isAllDates
+      ? null
+      : isRange
+        ? isValidDay(toParam)
+          ? toParam!
+          : fromParam!
+        : scopeFrom;
+    // Normalise a reversed range instead of returning nothing.
+    const [rangeFrom, rangeTo] =
+      scopeFrom && scopeTo && scopeFrom > scopeTo ? [scopeTo, scopeFrom] : [scopeFrom, scopeTo];
+    const day = isAllDates
+      ? null
+      : {
+          value: rangeFrom === rangeTo ? rangeFrom! : `${rangeFrom}..${rangeTo}`,
+          start: new Date(`${rangeFrom}T00:00:00+05:00`),
+          end: new Date(new Date(`${rangeTo}T00:00:00+05:00`).getTime() + 24 * 60 * 60 * 1000),
+        };
+    const inScopeDay = (dayStr: string) =>
+      !rangeFrom || !rangeTo || (dayStr >= rangeFrom && dayStr <= rangeTo);
     const technicianFilter = searchParams.get("technicianId");
 
     // Retrieve active technicians
@@ -353,12 +598,23 @@ export async function GET(req: NextRequest) {
       orderBy: { name: "asc" },
     });
 
-    // Build claim date filter
+    // Claim scope (module 12 §6/§7): a claim belongs to its EXPENSE
+    // day, and a cleared claim also belongs to the day it was PAID —
+    // so "what did we pay today" finds a claim filed last week and
+    // cleared today. Legacy rows without expenseDate fall back to the
+    // PKT day of createdAt.
     const claimDateFilter = day
-      ? { createdAt: { gte: day.start, lt: day.end } }
+      ? {
+          OR: [
+            { expenseDate: { gte: rangeFrom!, lte: rangeTo! } },
+            { expenseDate: null, createdAt: { gte: day.start, lt: day.end } },
+            { paidAt: { gte: day.start, lt: day.end } },
+            { payments: { some: { createdAt: { gte: day.start, lt: day.end } } } },
+          ],
+        }
       : {};
 
-    // Retrieve all claims
+    // Retrieve all claims (with instalments for the cleared register)
     const claims = await prisma.jobExpenseClaim.findMany({
       where: {
         ...claimDateFilter,
@@ -371,9 +627,55 @@ export async function GET(req: NextRequest) {
             assignedTechnician: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } },
           },
         },
+        payments: {
+          orderBy: { createdAt: "asc" },
+          include: {
+            disbursingAccount: { select: { code: true, name: true } },
+          },
+        },
       },
       orderBy: { createdAt: "desc" },
     });
+    // Voucher/journal state per instalment (cleared register §6):
+    // voucher number + auditor confirmation state.
+    const paymentJournalIds = [
+      ...new Set(
+        claims.flatMap((c) => c.payments.map((pay) => pay.journalEntryId).filter(Boolean))
+      ),
+    ] as string[];
+    const paymentJournals = paymentJournalIds.length
+      ? await prisma.journalEntry.findMany({
+          where: { id: { in: paymentJournalIds } },
+          select: {
+            id: true,
+            voucherNumber: true,
+            requiresApproval: true,
+            approvedBy: true,
+            approvedAt: true,
+            status: true,
+            postedBy: true,
+          },
+        })
+      : [];
+    const journalById = new Map(paymentJournals.map((j) => [j.id, j]));
+    // Meter-picture existence for auto-petrol claims (metadata only —
+    // photo bodies ship on demand via ?receiptFor=, module 12 §5).
+    const meterCountByClaim = new Map<string, number>();
+    const autoPetrolClaims = claims.filter(
+      (c) => c.source === "auto_petrol" && !c.receiptUrl && !(c.receiptUrls?.length > 0)
+    );
+    const meterCountByKey = new Map<string, number>();
+    await Promise.all(
+      [...new Set(autoPetrolClaims.map((c) => c.sourceKey || c.id))].map(async (key) => {
+        const sample = autoPetrolClaims.find((c) => (c.sourceKey || c.id) === key)!;
+        const pics = await meterPicturesForClaim(sample, false);
+        meterCountByKey.set(key, pics.length);
+      })
+    );
+    for (const c of autoPetrolClaims) {
+      const n = meterCountByKey.get(c.sourceKey || c.id) || 0;
+      if (n > 0) meterCountByClaim.set(c.id, n);
+    }
 
     // Client rule 2026-12-02: leftover-stock clearance state per job,
     // attached to each claim so the grouped clearance UI renders blocked
@@ -407,6 +709,7 @@ export async function GET(req: NextRequest) {
         })
       : [];
     const technicians = [...technicianRows, ...otherHolders];
+    const cashPendingByTech = await cashPendingForTechnicians(technicians.map((t) => t.id));
 
     // Find jobs handled by each technician on this date (or currently active)
     const technicianData = await Promise.all(
@@ -430,7 +733,7 @@ export async function GET(req: NextRequest) {
                 { finalizedAt: { gte: day.start, lt: day.end } },
                 { statusHistory: { some: { changedAt: { gte: day.start, lt: day.end } } } },
                 { status: { in: ["InProgress", "Assigned", "Accepted", "Paused", "CompletedPendingVerification"] } },
-                { expenseClaims: { some: { technicianId: tech.id, createdAt: { gte: day.start, lt: day.end } } } },
+                { expenseClaims: { some: { technicianId: tech.id, OR: [{ expenseDate: { gte: rangeFrom!, lte: rangeTo! } }, { expenseDate: null, createdAt: { gte: day.start, lt: day.end } }] } } },
               ],
             },
           ];
@@ -443,12 +746,20 @@ export async function GET(req: NextRequest) {
             expenseClaims: {
               where: {
                 technicianId: tech.id,
-                ...(day ? { createdAt: { gte: day.start, lt: day.end } } : {}),
+                ...(day
+                  ? {
+                      OR: [
+                        { expenseDate: { gte: rangeFrom!, lte: rangeTo! } },
+                        { expenseDate: null, createdAt: { gte: day.start, lt: day.end } },
+                      ],
+                    }
+                  : {}),
               },
               orderBy: { createdAt: "desc" },
             },
           },
           orderBy: { createdAt: "desc" },
+          take: 100,
         });
 
         // Instalment-aware totals (OBS-1, 2026-12-02): pending = Σ
@@ -480,24 +791,54 @@ export async function GET(req: NextRequest) {
         // pending claims — stock first, then late — so
         // clearable + stockBlocked + lateUnapproved = totalPending.
         const eligiblePending = pendingClaims.filter(isClearanceEligibleClaim);
+        // Module 12 §8: cash pending blocks ALL of this technician's
+        // payout, so it is the first bucket; stock/late then split the
+        // rest. clearable + cashBlocked + stock + late = totalPending.
+        const cashPending = cashPendingByTech.get(tech.id);
+        const cashPendingAmount = cashPending?.amount || 0;
+        const isCashBlocked = cashPendingAmount > 0.005;
         const isStockBlockedClaim = (c: (typeof techClaims)[number]) =>
           Boolean(c.jobId && clearanceByJob.get(c.jobId)?.blocked);
         const isLateUnapprovedClaim = (c: (typeof techClaims)[number]) =>
           Boolean(c.lateAdjustment && !c.approvedAt);
-        const totalStockBlocked = eligiblePending
-          .filter(isStockBlockedClaim)
-          .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
-        const totalLateUnapproved = eligiblePending
-          .filter((c) => !isStockBlockedClaim(c) && isLateUnapprovedClaim(c))
-          .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        const totalCashBlockedPending = isCashBlocked ? totalPending : 0;
+        const totalStockBlocked = isCashBlocked
+          ? 0
+          : eligiblePending
+              .filter(isStockBlockedClaim)
+              .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
+        const totalLateUnapproved = isCashBlocked
+          ? 0
+          : eligiblePending
+              .filter((c) => !isStockBlockedClaim(c) && isLateUnapprovedClaim(c))
+              .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
         const totalClearable = Math.max(
           0,
-          Math.round((totalPending - totalStockBlocked - totalLateUnapproved) * 100) / 100
+          Math.round(
+            (totalPending - totalCashBlockedPending - totalStockBlocked - totalLateUnapproved) * 100
+          ) / 100
         );
         const totalPendingJobIncomplete = pendingClaims
           .filter((c) => !isClearanceEligibleClaim(c))
           .reduce((s, c) => s + JobsService.claimRemaining(c), 0);
-        const totalPaid = techClaims.reduce((s, c) => s + effectivePaid(c), 0);
+        const totalPaidAllTime = techClaims.reduce((s, c) => s + effectivePaid(c), 0);
+        // Paid IN SCOPE (module 12 §6): instalments whose payment day
+        // is in scope; legacy paid claims without instalment rows use
+        // paidAt. All-dates scope = all time.
+        const totalPaid = !day
+          ? totalPaidAllTime
+          : round2(
+              techClaims.reduce((sum, c) => {
+                if (c.payments.length > 0)
+                  return (
+                    sum +
+                    c.payments
+                      .filter((pay) => inScopeDay(pktDayStringOf(pay.createdAt)))
+                      .reduce((a, pay) => a + pay.amount, 0)
+                  );
+                return sum + (c.paidAt && inScopeDay(pktDayStringOf(c.paidAt)) ? effectivePaid(c) : 0);
+              }, 0)
+            );
 
         const hasPartial = techClaims.some(
           (c) =>
@@ -536,6 +877,11 @@ export async function GET(req: NextRequest) {
           totalLateUnapproved,
           totalPendingJobIncomplete,
           totalPaid,
+          totalPaidAllTime,
+          cashPendingAmount,
+          cashPendingCount: cashPending?.count || 0,
+          cashPendingOldestAt: cashPending?.oldestAt || null,
+          totalCashBlockedPending,
           hasPending: totalPending > 0,
           hasPendingJobIncomplete: totalPendingJobIncomplete > 0,
           hasPartial,
@@ -546,7 +892,14 @@ export async function GET(req: NextRequest) {
           commissionTotalClaimed,
           commissionTotalPending,
           commissionTotalPaid,
-          claims: techClaims.map((c) => ({
+          claims: [...techClaims]
+            .sort((a, b) => {
+              const da = claimExpenseDay(a);
+              const db = claimExpenseDay(b);
+              if (da !== db) return da < db ? 1 : -1;
+              return b.createdAt.getTime() - a.createdAt.getTime();
+            })
+            .map((c) => ({
             id: c.id,
             jobId: c.jobId,
             jobNumber: c.job?.jobNumber || "—",
@@ -556,11 +909,61 @@ export async function GET(req: NextRequest) {
             remainingAmount: JobsService.claimRemaining(c),
             note: c.note,
             category: c.category || "General",
-            receiptUrl: c.receiptUrl,
-            receiptUrls: c.receiptUrls && c.receiptUrls.length > 0 ? c.receiptUrls : (c.receiptUrl ? [c.receiptUrl] : []),
+            // Picture proof (module 12 §5): bodies ship on demand via
+            // ?receiptFor= (auto-petrol resolves to meter pictures);
+            // the list carries only existence + count + kind.
+            receiptUrl: null,
+            receiptUrls: [] as string[],
+            hasReceipt:
+              Boolean(c.receiptUrl) ||
+              (c.receiptUrls?.length || 0) > 0 ||
+              (meterCountByClaim.get(c.id) || 0) > 0,
+            receiptCount:
+              c.receiptUrls && c.receiptUrls.length > 0
+                ? c.receiptUrls.length
+                : c.receiptUrl
+                  ? 1
+                  : meterCountByClaim.get(c.id) || 0,
+            receiptKind:
+              c.receiptUrl || (c.receiptUrls?.length || 0) > 0
+                ? "receipt"
+                : (meterCountByClaim.get(c.id) || 0) > 0
+                  ? "meter"
+                  : null,
+            cashPendingBlocked: isCashBlocked,
+            cashPendingAmount,
             status: c.status,
             paidAt: c.paidAt,
             createdAt: c.createdAt,
+            expenseDate: claimExpenseDay(c),
+            // Cleared register (module 12 §6): every instalment with
+            // voucher, pay-from account, paid-by and auditor state.
+            payments: c.payments.map((pay) => {
+              const journal = pay.journalEntryId ? journalById.get(pay.journalEntryId) : undefined;
+              return {
+                id: pay.id,
+                amount: pay.amount,
+                paidAt: pay.createdAt,
+                paidBy: pay.paidBy,
+                notes: pay.notes,
+                disbursingAccountCode:
+                  pay.disbursingAccountCode || pay.disbursingAccount?.code || null,
+                disbursingAccountName: pay.disbursingAccount?.name || null,
+                journalEntryId: pay.journalEntryId,
+                voucherNumber: journal?.voucherNumber || null,
+                auditorState: !journal
+                  ? "legacy"
+                  : journal.status !== "posted"
+                    ? journal.status
+                    : journal.approvedBy
+                      ? "confirmed"
+                      : journal.requiresApproval
+                        ? "awaiting_auditor"
+                        : "not_required",
+                auditorConfirmedBy: journal?.approvedBy || null,
+                auditorConfirmedAt: journal?.approvedAt || null,
+              };
+            }),
             allocationGroupId: c.allocationGroupId,
             source: (c as any).source || null,
             isPartial:
@@ -589,7 +992,7 @@ export async function GET(req: NextRequest) {
             approvedAt: (c as any).approvedAt ?? null,
             voidReason: (c as any).voidReason ?? null,
             voidedBy: (c as any).voidedBy ?? null,
-          })),
+            })),
           jobs: handledJobs.map((j) => ({
             id: j.id,
             jobNumber: j.jobNumber,
@@ -630,10 +1033,13 @@ export async function GET(req: NextRequest) {
       })
     );
 
-    // Filter to technicians that have claims or active jobs on this date (unless filtered explicitly)
-    const activeTechnicians = technicianFilter
-      ? technicianData
-      : technicianData.filter((t) => t.claimsCount > 0 || t.jobs.length > 0);
+    // Module 12 §3: every active technician is returned so Find
+    // technician / Add Expense / Ledger work even for a technician
+    // with no activity in this date scope. KPI totals still cover
+    // only technicians with claims/jobs in scope.
+    const activeTechnicians = technicianData.filter(
+      (t) => t.claimsCount > 0 || t.jobs.length > 0
+    );
 
     const grandClaimed = activeTechnicians.reduce((s, t) => s + t.totalClaimed, 0);
     const grandPending = activeTechnicians.reduce((s, t) => s + t.totalPending, 0);
@@ -669,6 +1075,18 @@ export async function GET(req: NextRequest) {
         totalLateUnapproved: grandLateUnapproved,
         totalPendingJobIncomplete: grandPendingJobIncomplete,
         totalPaid: grandPaid,
+        totalCashPending: round2(
+          technicianData.reduce((s, t) => s + (t.cashPendingAmount || 0), 0)
+        ),
+        totalCashBlockedPending: round2(
+          activeTechnicians.reduce((s, t) => s + (t.totalCashBlockedPending || 0), 0)
+        ),
+        cashPendingTechniciansCount: technicianData.filter(
+          (t) => (t.cashPendingAmount || 0) > 0.005
+        ).length,
+        techniciansCount: technicianData.length,
+        scopeFrom: rangeFrom,
+        scopeTo: rangeTo,
         commissionTotalClaimed: activeTechnicians.reduce((s, t) => s + (t.commissionTotalClaimed || 0), 0),
         commissionTotalPending: activeTechnicians.reduce((s, t) => s + (t.commissionTotalPending || 0), 0),
         commissionTotalPaid: activeTechnicians.reduce((s, t) => s + (t.commissionTotalPaid || 0), 0),
@@ -679,7 +1097,7 @@ export async function GET(req: NextRequest) {
         // above (incl. non-technician holders), so the KPI ties out.
         totalClaimsCount: activeTechnicians.reduce((s, t) => s + t.claimsCount, 0),
       },
-      technicians: activeTechnicians,
+      technicians: technicianData,
     });
   } catch (err: any) {
     return apiErrorResponse(err, "GET /api/jobs/expenses");
@@ -696,7 +1114,10 @@ export async function POST(req: NextRequest) {
   // found by live verification of the 2026-12-08 batch). Each action
   // family still enforces its own permission inside the handler below.
   const gate = await requireJobsPermission(req, ["jobs.collect_payment", "accounts.approve_vouchers"]);
-  if (gate.error) return gate.error;
+  // Module 12 §11: an auditor whose approve_vouchers default is still
+  // false must still reach the voucher actions (canConfirmVouchers
+  // re-checks inside); every other gated-out actor stops here.
+  if (gate.error && !canConfirmVouchers(gate.actor)) return gate.error;
 
   try {
     const body = await req.json();
@@ -724,6 +1145,14 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "clear_claim" && claimId) {
+      const claimRow = await prisma.jobExpenseClaim.findUnique({
+        where: { id: claimId },
+        select: { technicianId: true },
+      });
+      if (claimRow) {
+        const blocked = await cashPendingGate([claimRow.technicianId]);
+        if (blocked) return blocked;
+      }
       // jobId comes from the caller for job-linked claims; an
       // unallocated claim (jobId NULL) is cleared with jobId null —
       // JobsService validates the claim's own job link either way.
@@ -749,6 +1178,12 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "clear_job" && jobId) {
+      const jobClaims = await prisma.jobExpenseClaim.findMany({
+        where: { jobId, status: { in: ["pending", "partially_paid"] } },
+        select: { technicianId: true },
+      });
+      const blocked = await cashPendingGate(jobClaims.map((c) => c.technicianId));
+      if (blocked) return blocked;
       const result = await JobsService.clearJobExpenses(
         jobId,
         actorName,
@@ -771,13 +1206,23 @@ export async function POST(req: NextRequest) {
     }
 
     if (action === "clear_technician" && technicianId) {
-      // Find all pending claims for this technician (filtered optionally by date)
+      const blocked = await cashPendingGate([technicianId]);
+      if (blocked) return blocked;
+      // Find all pending claims for this technician (filtered
+      // optionally by expense date — module 12 §7)
       const day = body.date && body.date !== "all" ? pakistanDayRange(body.date) : null;
       const pendingClaims = await prisma.jobExpenseClaim.findMany({
         where: {
           technicianId,
           status: { in: ["pending", "partially_paid"] },
-          ...(day ? { createdAt: { gte: day.start, lt: day.end } } : {}),
+          ...(day
+            ? {
+                OR: [
+                  { expenseDate: day.value },
+                  { expenseDate: null, createdAt: { gte: day.start, lt: day.end } },
+                ],
+              }
+            : {}),
         },
         include: { job: true },
         orderBy: { createdAt: "asc" },
@@ -968,7 +1413,7 @@ export async function POST(req: NextRequest) {
 
       const claims = await prisma.jobExpenseClaim.findMany({
         where: { id: { in: claimIds } },
-        select: { id: true, jobId: true, amount: true, paidAmount: true, status: true, createdAt: true },
+        select: { id: true, jobId: true, technicianId: true, amount: true, paidAmount: true, status: true, createdAt: true },
         orderBy: { createdAt: "asc" }, // oldest first, same fairness as the queue
       });
       const foundIds = new Set(claims.map((c) => c.id));
@@ -997,12 +1442,14 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      const bulkCashPending = await cashPendingForTechnicians(claims.map((c) => c.technicianId));
       const results: Array<{
         claimId: string;
         success: boolean;
         paidNow?: number;
         isPartial?: boolean;
         error?: string;
+        code?: string;
       }> = [];
 
       for (const claimId of claimIds) {
@@ -1014,6 +1461,18 @@ export async function POST(req: NextRequest) {
       for (const claim of claims) {
         if (claim.status !== "pending" && claim.status !== "partially_paid") {
           results.push({ claimId: claim.id, success: false, error: "Claim is already cleared/paid" });
+          continue;
+        }
+        const cashHeld = bulkCashPending.get(claim.technicianId)?.amount || 0;
+        if (cashHeld > 0.005) {
+          results.push({
+            claimId: claim.id,
+            success: false,
+            code: "CASH_PENDING",
+            error:
+              `Blocked: this technician is holding PKR ${cashHeld.toLocaleString()} of collected ` +
+              `customer cash not yet handed over. Record the handover first.`,
+          });
           continue;
         }
         const claimRemaining = JobsService.claimRemaining(claim);
@@ -1082,7 +1541,7 @@ export async function POST(req: NextRequest) {
       if (!journalEntryId) {
         return NextResponse.json({ error: "journalEntryId is required" }, { status: 400 });
       }
-      if (!actorHasPermission(gate.actor, "accounts.approve_vouchers")) {
+      if (!canConfirmVouchers(gate.actor)) {
         return NextResponse.json(
           {
             error: "Only an auditor (or admin) can confirm expense vouchers. The accountant who pays a voucher cannot confirm their own payment.",

@@ -47,6 +47,7 @@ import {
 import { useRole } from "@/contexts/RoleContext";
 
 type TabKey =
+  | "approvals"
   | "overview"
   | "workshops"
   | "technicians"
@@ -59,14 +60,17 @@ type TabKey =
 function DashboardsContent() {
   const searchParams = useSearchParams();
   const router = useRouter();
-  const { activeRole } = useRole();
-  const isAdmin = activeRole === "admin" || activeRole === "manager"; // QA 2026-12-14: manager dashboard access
+  const { activeRole, hasPermission } = useRole();
+  const isAdmin = activeRole === "admin";
+  const canViewStats = isAdmin || activeRole === "manager" || hasPermission("dashboards.view");
   const tabParam = searchParams.get("tab") as TabKey | null;
 
-  const [activeTab, setActiveTab] = useState<TabKey>("overview");
+  const [activeTab, setActiveTab] = useState<TabKey>("approvals");
+  const [approvals, setApprovals] = useState<any>(null);
   const [timeRange, setTimeRange] = useState("this_month");
   const [loading, setLoading] = useState(true);
   const [stats, setStats] = useState<any>(null);
+  const [statsError, setStatsError] = useState("");
 
   // Workshop Sub-Tab & Filters
   const [workshopTypeFilter, setWorkshopTypeFilter] = useState<"all" | "bike" | "hvac">("all");
@@ -76,21 +80,14 @@ function DashboardsContent() {
   const [selectedWorkshopJob, setSelectedWorkshopJob] = useState<any | null>(null);
 
   useEffect(() => {
-    if (!isAdmin) {
-      if (activeRole === "hr") {
-        router.replace("/hrm");
-      } else if (activeRole === "storekeeper") {
-        router.replace("/inventory");
-      } else {
-        router.replace("/jobs");
-      }
-    }
-  }, [isAdmin, activeRole, router]);
+    if (activeRole === "technician") router.replace("/jobs");
+  }, [activeRole, router]);
 
   useEffect(() => {
     if (
       tabParam &&
       [
+        "approvals",
         "overview",
         "workshops",
         "technicians",
@@ -111,70 +108,40 @@ function DashboardsContent() {
   };
 
   async function loadStats(range: string) {
-    if (!isAdmin) return;
     try {
       setLoading(true);
-      const res = await fetch(`/api/dashboards/stats?range=${range}`);
+      const [res, approvalsRes] = await Promise.all([
+        fetch(`/api/dashboards/stats?range=${range}`),
+        fetch("/api/approvals/counts"),
+      ]);
+      if (approvalsRes.ok) setApprovals(await approvalsRes.json());
       if (!res.ok) {
-        if (res.status === 403) {
-          router.replace(activeRole === "hr" ? "/hrm" : activeRole === "storekeeper" ? "/inventory" : "/jobs");
-          return;
-        }
+        // Stats sections are permission-scoped server-side; a 403 just
+        // means this role gets My Approvals only, not a dead end.
+        if (res.status === 403) { setStats({ sections: [] }); setStatsError(""); return; }
         throw new Error(`Failed to load stats: ${res.status}`);
       }
       const data = await res.json();
       setStats(data);
-    } catch (e) {
+      setStatsError("");
+    } catch (e: any) {
       console.error("Failed loading dashboard metrics", e);
+      setStatsError(e?.message || "Failed to load dashboard metrics.");
     } finally {
       setLoading(false);
     }
   }
 
   useEffect(() => {
-    if (isAdmin) {
-      loadStats(timeRange);
-    }
-  }, [timeRange, isAdmin]);
+    loadStats(timeRange);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeRange]);
 
-  if (!isAdmin) {
-    return (
-      <div className="p-8 max-w-xl mx-auto text-center space-y-4 mt-16 animate-in fade-in">
-        <div className="w-14 h-14 rounded-2xl bg-rose-500/10 text-rose-500 flex items-center justify-center mx-auto border border-rose-500/20">
-          <ShieldAlert className="w-7 h-7" />
-        </div>
-        <div className="space-y-1.5">
-          <h3 className="text-lg font-bold text-white">
-            Dashboards Hub Access Restricted
-          </h3>
-          <p className="text-xs text-zinc-400 max-w-md mx-auto">
-            The Dashboards Command Center is restricted strictly to Administrative personnel. Non-admin roles do not have permission to view executive analytics.
-          </p>
-        </div>
-        <div>
-          <button
-            type="button"
-            onClick={() =>
-              router.push(
-                activeRole === "hr"
-                  ? "/hrm"
-                  : activeRole === "storekeeper"
-                  ? "/inventory"
-                  : "/jobs"
-              )
-            }
-            className="px-5 py-2.5 bg-[#0D7A5F] hover:bg-emerald-600 text-white rounded-xl text-xs font-bold transition shadow-sm"
-          >
-            {activeRole === "hr"
-              ? "Return to HRM & Workforce"
-              : activeRole === "storekeeper"
-              ? "Return to Warehouse & Stock"
-              : "Return to Work Orders"}
-          </button>
-        </div>
-      </div>
-    );
-  }
+  // Default landing tab: admin/manager overview, everyone else approvals.
+  useEffect(() => {
+    if (!tabParam) setActiveTab(canViewStats ? "overview" : "approvals");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canViewStats]);
 
   const overview = stats?.overview || {};
   const workshops = stats?.workshops || {};
@@ -185,35 +152,62 @@ function DashboardsContent() {
   const feedback = stats?.feedback || {};
   const projects = stats?.projects || {};
 
-  const tabs: { id: TabKey; label: string; icon: any; count?: number | string; badgeColor?: string }[] = [
+  const servedSections: string[] = stats?.sections || (canViewStats ? ["overview","workshops","technicians","finance","inventory","hrm","feedback","projects"] : []);
+  const allTabs: { id: TabKey; label: string; icon: any; count?: number | string; badgeColor?: string }[] = [
+    { id: "approvals", label: "My Approvals", icon: CheckCircle2, count: approvals ? `${approvals.totalPending || 0} pending` : undefined },
     { id: "overview", label: "Executive Overview", icon: TrendingUp },
     { id: "workshops", label: "Workshop Ops & Activity", icon: Wrench, count: `${workshops.active || 0} active` },
     { id: "technicians", label: "Technicians & Ops", icon: Users, count: technicians.total || 0 },
     { id: "finance", label: "Finance & Accounts", icon: CreditCard, count: formatCurrency(finance.totalInvoiced || 0) },
     { id: "inventory", label: "Purchasing & Stock", icon: Package, count: `${inventory.lowStockCount || 0} alerts` },
     { id: "hrm", label: "HRM & Workforce", icon: UserCheck, count: `${hrm.presentToday || 0}/${hrm.totalStaff || 0}` },
-    { id: "feedback", label: "Customer Care", icon: Headphones, count: `${feedback.csatScore || 4.8}★` },
+    { id: "feedback", label: "Customer Care", icon: Headphones, count: feedback.csatScore != null ? `${feedback.csatScore}★` : "no calls" },
     { id: "projects", label: "Commercial BOQ", icon: FolderKanban, count: `${projects.activeProjects || 0} active` },
   ];
+  const tabs = allTabs.filter((tb) => tb.id === "approvals" || servedSections.includes(tb.id));
+  useEffect(() => {
+    if (stats && activeTab !== "approvals" && !servedSections.includes(activeTab)) setActiveTab("approvals");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stats, activeTab]);
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-16 animate-in fade-in">
       {/* Executive Command Header */}
       <PageHeader
         breadcrumbs={[{ label: "Analytics & Dashboards" }]}
-        title="Operations & Financial Command Center"
+        title={canViewStats ? "Operations & Financial Command Center" : "My Work & Approvals"}
         subtitle="Holistic performance metrics across field operations, GAAP accounting, warehouse stock, and workforce."
         badge={
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            Live ERP Synchronization
-          </span>
+          statsError ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-200">
+              <span className="w-2 h-2 rounded-full bg-rose-500" />
+              Metrics failed to load
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+              Live ERP Synchronization
+            </span>
+          )
         }
         primaryAction={{
           label: "Live Dispatch Map",
           href: "/dispatch",
         }}
       />
+
+      {statsError && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-900 rounded-xl text-xs font-semibold flex flex-wrap items-center justify-between gap-2" role="alert">
+          <span>Dashboard metrics could not load ({statsError}). Figures below may be empty or stale — do not rely on them.</span>
+          <button
+            type="button"
+            onClick={() => loadStats(timeRange)}
+            className="px-3 py-1.5 rounded-lg bg-rose-700 text-white text-xs font-bold"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Top Filter Controls: Domain Switcher & Time Range Picker */}
       <div className="flex flex-col items-start justify-between gap-3 bg-white p-3.5 rounded-2xl border border-[#EDEDED] shadow-2xs">
@@ -269,12 +263,116 @@ function DashboardsContent() {
             onClick={() => loadStats(timeRange)}
             className="p-2 rounded-xl border border-[#EDEDED] hover:bg-[#F4F4F5] text-zinc-600 transition"
             title="Refresh Metrics"
+            aria-label="Refresh Metrics"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-[#0D7A5F]" : ""}`} />
           </button>
         </div>
       </div>
 
+      {/* ========================================================================= */}
+      {/* TAB 0: MY APPROVALS (role home — manager / accountant / PM / auditor…)   */}
+      {/* ========================================================================= */}
+      {activeTab === "approvals" && (
+        <div className="space-y-6">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-bold text-zinc-900">Pending on you</h3>
+              <p className="text-[11px] text-zinc-500">
+                Every queue your role can act on, oldest first. Counts are current
+                backlog — they do not shrink with the date-range filter.
+              </p>
+            </div>
+            <span className="text-xs font-bold text-zinc-700 bg-zinc-100 px-2.5 py-1 rounded-full">
+              {approvals?.totalPending ?? 0} pending
+            </span>
+          </div>
+
+          {!approvals ? (
+            <p className="text-xs text-zinc-500">Loading your queues…</p>
+          ) : (approvals.queues || []).length === 0 ? (
+            <div className="bg-white rounded-2xl p-8 border border-[#EDEDED] text-center text-xs text-zinc-500">
+              No approval queues are assigned to your role.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {(approvals.queues || []).map((q: any) => (
+                <Link
+                  key={q.key}
+                  href={q.href}
+                  className={`bg-white rounded-2xl p-5 border shadow-2xs space-y-2 transition hover:shadow-sm ${
+                    q.count > 0 ? "border-amber-300" : "border-[#EDEDED] opacity-70"
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <p className="text-xs font-bold text-zinc-900">{q.label}</p>
+                    {q.mineOnly && (
+                      <span className="text-[9px] font-bold uppercase bg-emerald-50 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded-full shrink-0">
+                        My projects
+                      </span>
+                    )}
+                  </div>
+                  <p className={`text-2xl font-black font-mono ${q.count > 0 ? "text-amber-700" : "text-zinc-400"}`}>
+                    {q.count}
+                  </p>
+                  <p className="text-[11px] text-zinc-500">
+                    {q.count === 0
+                      ? "Queue clear"
+                      : q.oldestAgeHours != null
+                        ? q.oldestAgeHours >= 24
+                          ? `Oldest waiting ${Math.floor(q.oldestAgeHours / 24)} day(s)`
+                          : `Oldest waiting ${Math.max(1, Math.round(q.oldestAgeHours))} hour(s)`
+                        : "Awaiting action"}
+                    {q.amountPkr ? ` • ${formatCurrency(q.amountPkr)}` : ""}
+                  </p>
+                  <p className="text-[11px] font-bold text-[#0D7A5F] flex items-center gap-1">
+                    Open queue <ArrowRight className="w-3 h-3" />
+                  </p>
+                </Link>
+              ))}
+            </div>
+          )}
+
+          {(approvals?.myProjects || []).length > 0 && (
+            <div className="bg-white rounded-2xl border border-[#EDEDED] shadow-2xs overflow-hidden">
+              <div className="p-5 border-b border-[#EDEDED] flex items-center justify-between">
+                <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
+                  My Projects (Project Manager / Supervisor)
+                </h3>
+                <Link href="/projects" className="text-xs font-bold text-[#0D7A5F] hover:underline">
+                  All projects →
+                </Link>
+              </div>
+              <div className="divide-y divide-[#EDEDED] text-xs">
+                {approvals.myProjects.map((pr: any) => (
+                  <Link key={pr.id} href="/projects" className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#F9FAFB] transition">
+                    <div className="space-y-0.5">
+                      <p className="font-bold text-zinc-900 text-sm">{pr.name}</p>
+                      <p className="text-[11px] text-zinc-500 font-mono">
+                        {pr.projectNumber} • BOQ {pr.boqStatus} • Completion {pr.completionStatus}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-4 text-[11px] font-semibold">
+                      <span className={pr.pendingDocuments > 0 ? "text-amber-700" : "text-zinc-500"}>
+                        {pr.pendingDocuments} docs to approve
+                      </span>
+                      <span className={pr.pendingOverruns > 0 ? "text-amber-700" : "text-zinc-500"}>
+                        {pr.pendingOverruns} overruns
+                      </span>
+                      <span className={pr.overdueTasks > 0 ? "text-rose-700" : "text-zinc-500"}>
+                        {pr.overdueTasks}/{pr.openTasks} tasks overdue
+                      </span>
+                      <StatusBadge status={pr.status} />
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================================= */}
       {/* ========================================================================= */}
       {/* TAB 1: EXECUTIVE BUSINESS OVERVIEW                                         */}
       {/* ========================================================================= */}
@@ -351,7 +449,7 @@ function DashboardsContent() {
               </div>
               <div className="flex items-baseline gap-1.5">
                 <p className="text-2xl font-black font-mono text-zinc-900">
-                  {overview.csatScore || 4.8}
+                  {overview.csatScore ?? "—"}
                 </p>
                 <span className="text-xs text-amber-600 font-bold">/ 5.0 ★</span>
               </div>
@@ -377,7 +475,7 @@ function DashboardsContent() {
                   </p>
                 </div>
                 <span className="text-xs font-bold text-[#0D7A5F] bg-emerald-50 px-3 py-1 rounded-lg border border-emerald-200">
-                  Trend: Upward (+22%)
+                  {typeof overview.revenueMomPct === "number" ? `MoM ${overview.revenueMomPct >= 0 ? "+" : ""}${overview.revenueMomPct}%` : "MoM —"}
                 </span>
               </div>
 
@@ -1184,37 +1282,24 @@ function DashboardsContent() {
                         <Gauge className="w-3.5 h-3.5 text-[#0D7A5F]" />
                         <span>SOP Step 8: Testing Station Verification</span>
                       </h4>
-                      {selectedWorkshopJob.workshopType === "bike" ? (
-                        <div className="space-y-1.5 text-[11px]">
-                          <div className="flex justify-between py-1 border-b border-zinc-200">
-                            <span className="text-zinc-500">Engine Tuning Check:</span>
-                            <span className="font-bold text-zinc-800">{selectedWorkshopJob.engineTuned ? "Verified" : "Pending"}</span>
-                          </div>
-                          <div className="flex justify-between py-1 border-b border-zinc-200">
-                            <span className="text-zinc-500">Brakes & Transmission:</span>
-                            <span className="font-bold text-zinc-800">{selectedWorkshopJob.brakesChecked ? "Verified" : "Pending"}</span>
-                          </div>
-                          <div>
-                            <span className="text-zinc-500 block">Road Test Observations:</span>
-                            <p className="text-zinc-800 italic mt-0.5">&quot;{selectedWorkshopJob.roadTestRemarks || "No road test recorded"}&quot;</p>
-                          </div>
+                      <div className="space-y-1.5 text-[11px]">
+                        <div className="flex justify-between py-1 border-b border-zinc-200">
+                          <span className="text-zinc-500">Pressure Test:</span>
+                          <span className="font-mono font-bold text-zinc-900">{selectedWorkshopJob.testingPressurePsi ? `${selectedWorkshopJob.testingPressurePsi} PSI` : "—"}</span>
                         </div>
-                      ) : (
-                        <div className="space-y-1.5 text-[11px]">
-                          <div className="flex justify-between py-1 border-b border-zinc-200">
-                            <span className="text-zinc-500">Nitrogen Hold Pressure:</span>
-                            <span className="font-mono font-bold text-zinc-900">{selectedWorkshopJob.pressurePsi ? `${selectedWorkshopJob.pressurePsi} PSI` : "—"}</span>
-                          </div>
-                          <div className="flex justify-between py-1 border-b border-zinc-200">
-                            <span className="text-zinc-500">Deep Vacuum Level:</span>
-                            <span className="font-mono font-bold text-zinc-900">{selectedWorkshopJob.vacuumMicrons ? `${selectedWorkshopJob.vacuumMicrons} Microns` : "—"}</span>
-                          </div>
-                          <div className="flex justify-between py-1 border-b border-zinc-200">
-                            <span className="text-zinc-500">Running Current (220V):</span>
-                            <span className="font-mono font-bold text-zinc-900">{selectedWorkshopJob.runningAmps ? `${selectedWorkshopJob.runningAmps} Amps` : "—"}</span>
-                          </div>
+                        <div className="flex justify-between py-1 border-b border-zinc-200">
+                          <span className="text-zinc-500">Leak Test:</span>
+                          <span className="font-bold text-zinc-800">{selectedWorkshopJob.testingLeakTest || "—"}</span>
                         </div>
-                      )}
+                        <div className="flex justify-between py-1 border-b border-zinc-200">
+                          <span className="text-zinc-500">Run Test Current:</span>
+                          <span className="font-mono font-bold text-zinc-900">{selectedWorkshopJob.testingRunTestAmps ? `${selectedWorkshopJob.testingRunTestAmps} Amps` : "—"}</span>
+                        </div>
+                        <div>
+                          <span className="text-zinc-500 block">Testing Notes:</span>
+                          <p className="text-zinc-800 italic mt-0.5">{selectedWorkshopJob.testingNotes || "No testing notes recorded"}</p>
+                        </div>
+                      </div>
                     </div>
 
                     <div className="p-4 rounded-2xl bg-zinc-50 border border-zinc-200 space-y-2">
@@ -1618,7 +1703,7 @@ function DashboardsContent() {
             <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
               <span className="text-xs text-zinc-500 font-semibold block mb-1">Active Salary Advances</span>
               <span className="text-2xl font-black font-mono text-zinc-900">
-                {formatCurrency(hrm.totalAdvancesAmount || 0)}
+                {hrm.totalAdvancesAmount == null ? "—" : formatCurrency(hrm.totalAdvancesAmount)}
               </span>
               <span className="text-[11px] text-zinc-500 block mt-1">Disbursed employee loans</span>
             </div>
@@ -1649,12 +1734,12 @@ function DashboardsContent() {
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
               <span className="text-xs text-zinc-500 font-semibold block mb-1">Customer CSAT Rating</span>
-              <span className="text-2xl font-black font-mono text-emerald-600">{feedback.csatScore || 4.8} ★</span>
+              <span className="text-2xl font-black font-mono text-emerald-600">{feedback.csatScore ?? "—"} ★</span>
               <span className="text-[11px] text-emerald-700 block mt-1">Based on outbound audit calls</span>
             </div>
             <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
               <span className="text-xs text-zinc-500 font-semibold block mb-1">Clean Completion Rate</span>
-              <span className="text-2xl font-black font-mono text-zinc-900">{feedback.resolutionPct || 98}%</span>
+              <span className="text-2xl font-black font-mono text-zinc-900">{feedback.resolutionPct ?? "—"}%</span>
               <span className="text-[11px] text-zinc-500 block mt-1">Delivered without disputes</span>
             </div>
             <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
@@ -1688,7 +1773,7 @@ function DashboardsContent() {
                   </div>
                   <span
                     className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded border ${
-                      c.status === "satisfied"
+                      c.status === "approved"
                         ? "bg-emerald-50 text-emerald-800 border-emerald-200"
                         : "bg-rose-50 text-rose-800 border-rose-200"
                     }`}
@@ -1711,7 +1796,7 @@ function DashboardsContent() {
             <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
               <span className="text-xs text-zinc-500 font-semibold block mb-1">Total Contract Portfolio</span>
               <span className="text-2xl font-black font-mono text-[#0D7A5F]">
-                {formatCurrency(projects.totalContractValue || 0)}
+                {projects.totalContractValue == null ? "—" : formatCurrency(projects.totalContractValue)}
               </span>
               <span className="text-[11px] text-zinc-500 block mt-1">Multi-unit commercial HVAC projects</span>
             </div>
@@ -1747,17 +1832,17 @@ function DashboardsContent() {
                   <div className="flex items-center gap-6">
                     <div>
                       <span className="text-[10px] text-zinc-400 block uppercase">Contract</span>
-                      <span className="font-mono font-bold text-zinc-900">{formatCurrency(p.contractValue)}</span>
+                      <span className="font-mono font-bold text-zinc-900">{p.contractValue == null ? "—" : formatCurrency(p.contractValue)}</span>
                     </div>
 
                     <div className="w-28 space-y-1">
                       <div className="flex items-center justify-between text-[10px] font-bold text-zinc-600">
                         <span>Progress</span>
-                        <span>{p.completionPct}%</span>
+                        <span>{p.completionPct != null ? `${p.completionPct}%` : "—"}</span>
                       </div>
                       <div className="w-full h-1.5 bg-zinc-200 rounded-full overflow-hidden">
                         <div
-                          style={{ width: `${p.completionPct}%` }}
+                          style={{ width: `${p.completionPct != null ? `${p.completionPct}%` : "—"}` }}
                           className="h-full bg-[#0D7A5F] rounded-full"
                         />
                       </div>

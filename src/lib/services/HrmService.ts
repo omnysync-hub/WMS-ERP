@@ -9,6 +9,9 @@ export const EMPLOYEE_ROLES = [
   "technician", "dispatcher", "storekeeper", "accountant", "call_center",
   "hr", "admin", "manager", "auditor", "purchasing", "cashier", "salesman",
   "feedback", "warehouse_head", "head_accounts", "creator", "supervisor",
+  // Pass4-12 P3: project roles exist as logins but HR could not create
+  // their employee records.
+  "project_manager", "assistant_manager", "engineer", "draftsman", "sales_estimator",
 ] as const;
 export const EMPLOYEE_STATUSES = ["Active", "Inactive", "On Leave", "Terminated", "Resigning"] as const;
 export const EMPLOYMENT_TYPES = ["Full-time", "Part-time", "Contract", "Probation", "Intern"] as const;
@@ -44,7 +47,7 @@ function digitsOf(v: unknown): string {
 function validateEmployeeFields(d: Record<string, any>, partial: boolean) {
   const has = (k: string) => d[k] !== undefined;
   if (!partial || has("name")) {
-    if (!cleanStr(d.name)) throw new Error("Employee name is required.");
+    if (typeof d.name !== "string" || !cleanStr(d.name)) throw new Error("Employee name is required.");
     if (cleanStr(d.name).length > 120) throw new Error("Employee name is too long.");
   }
   if (!partial || has("phone")) {
@@ -69,6 +72,11 @@ function validateEmployeeFields(d: Record<string, any>, partial: boolean) {
     if (digs.length < 10 || digs.length > 15) throw new Error("Emergency contact phone must be 10-15 digits.");
   }
   for (const k of ["salary", "monthlyIncomeTax", "eobiEmployeeShare", "eobiEmployerShare"]) {
+    // Pass4-12 P2: PATCH salary:null silently zeroed salary. Null/bool/
+    // text money is a client bug, never a silent 0.
+    if (has(k) && (d[k] === null || typeof d[k] === "boolean" || (typeof d[k] === "string" && d[k].trim() !== "" && !Number.isFinite(Number(d[k]))))) {
+      throw new Error(`${k} must be a number. Send 0 explicitly to clear it.`);
+    }
     if (has(k) && d[k] !== null && d[k] !== "") {
       const n = Number(d[k]);
       if (!Number.isFinite(n) || n < 0) throw new Error(`${k} cannot be negative.`);
@@ -154,14 +162,35 @@ export class HrmService {
     }
 
     if (filter?.search) {
-      const q = filter.search.trim().toLowerCase();
+      // Pass4-12 P2: query was lowercased but Prisma contains is
+      // case-sensitive on Postgres, so name search returned 0 rows.
+      const q = filter.search.trim();
+      const insensitive = { contains: q, mode: "insensitive" as const };
       where.OR = [
-        { name: { contains: q } },
+        { name: insensitive },
         { phone: { contains: q } },
-        { email: { contains: q } },
-        { designation: { contains: q } },
-        { department: { contains: q } },
+        { email: insensitive },
+        { designation: insensitive },
+        { department: insensitive },
+        { cnic: { contains: q } },
       ];
+      // Pass5-04 P3: CNICs are stored formatted (99999-8888888-8) but the
+      // old search stripped the query's dashes and contains-matched the
+      // 13 digits against the dashed value — a full CNIC (the natural HR
+      // input) found nobody. Match digit-normalised in code over the
+      // small employee table (same pattern as the duplicate-CNIC check),
+      // so full, dashed, and cross-dash fragments all find the person.
+      const digits = q.replace(/\D/g, "");
+      if (digits.length >= 4) {
+        const cnicRows = await prisma.employee.findMany({
+          where: { cnic: { not: null } },
+          select: { id: true, cnic: true },
+        });
+        const ids = cnicRows
+          .filter((r) => digitsOf(r.cnic).includes(digits))
+          .map((r) => r.id);
+        if (ids.length) where.OR.push({ id: { in: ids } });
+      }
     }
 
     // Select whitelist: the full Employee row carries faceEmbedding (a
@@ -231,11 +260,11 @@ export class HrmService {
       },
       orderBy: { name: "asc" },
     });
-    // H2: directory trim by need. Salary/CNIC/bank stay for payroll-adjacent
-    // directory holders, but address/emergency/device/session/location and
-    // face-template fields only go to HR managers.
+    // Pass4-12 P1: the list shipped salary/CNIC/bank/IBAN/tax to
+    // manager/accountant/auditor while detail masked them. Same rule
+    // as detail now: HR managers (fullPii) only.
     return rows.map((r: any) => {
-      const copy = stripEmployeePayload(r, true);
+      const copy = stripEmployeePayload(r, Boolean(filter?.fullPii));
       if (!filter?.fullPii) {
         for (const k of ["address", "emergencyContactName", "emergencyContactPhone",
           "mobileSessionApp", "mobileSessionStartedAt", "lastMobileSessionAt",
@@ -337,6 +366,7 @@ export class HrmService {
     }
     const joinDate = data.joinDate ? new Date(data.joinDate) : null;
     if (joinDate && isNaN(joinDate.getTime())) throw new Error("Join date is invalid.");
+    if (joinDate && joinDate.getTime() > Date.now() + 86400000) throw new Error("Join date cannot be in the future.");
     const employee = await prisma.employee.create({
       data: {
         name: cleanStr(data.name),
@@ -424,6 +454,7 @@ export class HrmService {
     if (data.joinDate !== undefined) {
       const jd = data.joinDate ? new Date(data.joinDate) : null;
       if (jd && isNaN(jd.getTime())) throw new Error("Join date is invalid.");
+      if (jd && jd.getTime() > Date.now() + 86400000) throw new Error("Join date cannot be in the future.");
       if (jd) updatePayload.joinDate = jd;
     }
     // Payroll statutory deductions (WHT Sec 149, EOBI / PESSI) used by every payroll run.
@@ -445,10 +476,12 @@ export class HrmService {
     if (bankAccountNumber !== undefined) updatePayload.bankAccountNumber = bankAccountNumber;
     if (bankIban !== undefined) updatePayload.bankIban = bankIban;
     if (data.active !== undefined) updatePayload.active = Boolean(data.active);
-    if (status !== undefined && updatePayload.active === undefined) {
+    if (status !== undefined) {
+      // Pass4-12 P2: status Terminated + active:true was stored as-is,
+      // keeping a terminated employee in payroll/attendance. Status wins.
       const s = String(status).toLowerCase();
       if (s === "inactive" || s === "terminated") updatePayload.active = false;
-      else if (s === "active") updatePayload.active = true;
+      else if (s === "active" && updatePayload.active === undefined) updatePayload.active = true;
     }
     if (updatePayload.reportingManagerId) {
       if (updatePayload.reportingManagerId === id) throw new Error("An employee cannot report to themselves.");
@@ -539,7 +572,7 @@ export class HrmService {
       where.employee = { reportingManagerId: filter.reportingManagerId };
     }
 
-    return await prisma.leaveRequest.findMany({
+    const requests = await prisma.leaveRequest.findMany({
       where,
       include: {
         employee: {
@@ -558,6 +591,38 @@ export class HrmService {
         leaveType: true,
       },
       orderBy: { createdAt: "desc" },
+    });
+    // Pass5 fix-C: flag over-entitlement (unpaid) days on listed approved
+    // leave too, not only in the hr_add response. Attribution is
+    // chronological per employee+type against accrued entitlement, so
+    // only the request(s) that pushed taken past accrued carry the flag.
+    const approved = requests.filter((r: any) => r.status === "Approved");
+    if (!approved.length) return requests.map((r: any) => ({ ...r, unpaidDays: 0, overEntitlementDays: 0 }));
+    const employeeIds = [...new Set(approved.map((r: any) => r.employeeId))];
+    const [balances, history] = await Promise.all([
+      prisma.leaveBalance.findMany({ where: { employeeId: { in: employeeIds } }, select: { employeeId: true, leaveTypeId: true, accrued: true } }),
+      prisma.leaveRequest.findMany({
+        where: { employeeId: { in: employeeIds }, status: "Approved" },
+        select: { id: true, employeeId: true, leaveTypeId: true, daysCount: true },
+        orderBy: { createdAt: "asc" },
+      }),
+    ]);
+    const accruedByPair = new Map(balances.map((b: any) => [`${b.employeeId}:${b.leaveTypeId}`, b.accrued]));
+    const takenByPair = new Map<string, number>();
+    const unpaidById = new Map<string, number>();
+    for (const h of history as any[]) {
+      const pair = `${h.employeeId}:${h.leaveTypeId}`;
+      const accrued = accruedByPair.get(pair);
+      const before = takenByPair.get(pair) || 0;
+      const after = before + (h.daysCount || 0);
+      takenByPair.set(pair, after);
+      if (accrued !== undefined) {
+        unpaidById.set(h.id, Math.max(0, after - accrued) - Math.max(0, before - accrued));
+      }
+    }
+    return requests.map((r: any) => {
+      const unpaidDays = unpaidById.get(r.id) || 0;
+      return { ...r, unpaidDays, overEntitlementDays: unpaidDays };
     });
   }
 
@@ -579,6 +644,12 @@ export class HrmService {
     }
 
     if (!cleanStr(data.reason)) throw new Error("A reason is required.");
+    // Self-service requests are for upcoming leave; HR records past
+    // leave via hr_add. Compare PKT calendar days.
+    const startParts = pktParts(start); const todayParts = pktParts();
+    if (Date.UTC(startParts.year, startParts.month, startParts.day) < Date.UTC(todayParts.year, todayParts.month, todayParts.day)) {
+      throw new Error("Leave start date cannot be in the past. Ask HR to record leave already taken.");
+    }
     const daysCount = leaveDaysCount(start, end);
     await this.initEmployeeLeaveBalances(data.employeeId);
 
@@ -738,6 +809,12 @@ export class HrmService {
         include: { leaveType: true, employee: { select: { id: true, name: true, phone: true, designation: true, department: true, role: true, status: true, active: true, reportingManagerId: true } } },
       });
 
+      // Over-entitlement flag (pass5-04 P3): HR entry stays unblocked
+      // (recording leave already taken, incl. unpaid, is the point), but
+      // the days beyond entitlement are now named in the response
+      // instead of silently driving the balance negative.
+      let unpaidDays = 0;
+      let balanceAfter: number | null = null;
       if (data.approved) {
         let balance = await tx.leaveBalance.findFirst({
           where: { employeeId: data.employeeId, leaveTypeId: data.leaveTypeId },
@@ -750,9 +827,11 @@ export class HrmService {
         }
         if (balance) {
           const newTaken = balance.taken + daysCount;
+          balanceAfter = balance.accrued - newTaken;
+          unpaidDays = Math.max(0, newTaken - balance.accrued) - Math.max(0, balance.taken - balance.accrued);
           await tx.leaveBalance.update({
             where: { id: balance.id },
-            data: { taken: newTaken, balance: balance.accrued - newTaken },
+            data: { taken: newTaken, balance: balanceAfter },
           });
         }
         const now = new Date();
@@ -764,7 +843,7 @@ export class HrmService {
         }
       }
 
-      return created;
+      return { ...created, unpaidDays, overEntitlementDays: unpaidDays, balanceAfter };
     });
   }
 
@@ -902,10 +981,23 @@ export class HrmService {
       });
       if (!employee) throw new Error("Employee not found");
       if (!employee.active) throw new Error("Cannot assign an asset to an inactive employee.");
-      await tx.assetAssignment.updateMany({
+      // Custody chain (module 08 / G7): never silently auto-return the
+      // previous holder's open assignment — tool-crib checkout and project
+      // custody both block instead, and HR assign was the odd path out,
+      // erasing who last held the asset without a confirmed return. The
+      // asset must be returned first, then assigned. (A register row left
+      // "Assigned" with NO open assignment — e.g. a project lost verdict —
+      // may be re-assigned here, which repairs the register.)
+      const openAssignment = await tx.assetAssignment.findFirst({
         where: { assetId: data.assetId, returnedAt: null },
-        data: { returnedAt: new Date() },
+        include: { employee: { select: { name: true } } },
       });
+      if (openAssignment) {
+        throw new Error(
+          `Asset ${asset.tag} is still assigned to ${openAssignment.employee?.name || "another employee"}. ` +
+            `Record its return first, then assign it — assignments are never auto-closed.`
+        );
+      }
       await tx.assetAssignment.create({
         data: {
           assetId: data.assetId,
@@ -936,7 +1028,28 @@ export class HrmService {
       const open = await tx.assetAssignment.findFirst({
         where: { assetId: data.assetId, returnedAt: null },
       });
-      if (!open) throw new Error("This asset is not currently assigned.");
+      if (!open) {
+        // Register inconsistency escape (module 08 / G7): a project
+        // custody "lost" verdict (or legacy data) can leave the register
+        // "Assigned" to a holder with no open assignment — returnAsset
+        // used to refuse, leaving no way to clear the register. Allow an
+        // explicit, note-mandatory reset to In Storage for that row only.
+        const asset = await tx.asset.findUnique({ where: { id: data.assetId } });
+        if (!asset) throw new Error("Asset not found");
+        if (asset.status === "Assigned" || asset.currentEmployeeId) {
+          if (!String(data.conditionNotes || "").trim()) {
+            throw new Error(
+              `Asset ${asset.tag} shows Assigned with no open assignment (lost/inconsistent register). ` +
+                `Add a condition note explaining the reset to return it to storage.`
+            );
+          }
+          return tx.asset.update({
+            where: { id: data.assetId },
+            data: { status: "In Storage", currentEmployeeId: null },
+          });
+        }
+        throw new Error("This asset is not currently assigned.");
+      }
       await tx.assetAssignment.update({
         where: { id: open.id },
         data: {

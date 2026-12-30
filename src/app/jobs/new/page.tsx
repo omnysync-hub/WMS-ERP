@@ -26,6 +26,7 @@ import SearchableCombobox from "@/components/ui/SearchableCombobox";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import PakistanAddressAutofill from "@/components/maps/PakistanAddressAutofill";
 import { pushSharedSetting } from "@/lib/sharedSettings";
+import { useRole } from "@/contexts/RoleContext";
 
 // Standard Dropdown Fallback Data
 const DEFAULT_JOB_TYPES = [
@@ -99,6 +100,12 @@ interface WorkRow {
 
 export default function FastJobIntakePage() {
   const router = useRouter();
+  const { hasPermission } = useRole();
+  const canCreateJob = hasPermission("jobs.create_job");
+  // Quick-add shared-list writes mirror lib/sharedSettings.ts permissions.
+  const canQuickAddType = hasPermission("jobs.manage") || hasPermission("settings.accounting");
+  const canQuickAddBrand = hasPermission("jobs.manage") || hasPermission("inventory.restock");
+  const [quickAddError, setQuickAddError] = useState("");
 
   // Master Data
   const [customers, setCustomers] = useState<any[]>([]);
@@ -178,70 +185,77 @@ export default function FastJobIntakePage() {
     window.setTimeout(() => inner?.focus({ preventScroll: true }), 250);
   };
 
-  // Fetch Master Data on Mount
+  // Fetch Master Data on Mount. Each source is independent and
+  // permission-gated (pass3-07 P3-2): one optional source failing
+  // (inventory/care-of/technicians 403 or a network abort) must not
+  // kill the whole intake load or spam console.error — the form
+  // renders with whatever loaded, defaults for the rest.
   useEffect(() => {
     let cancelled = false;
     async function loadData() {
-      try {
-        setLoading(true);
-        // Load custom lists from localStorage
-        setJobTypes(getSavedList("custom_job_types", DEFAULT_JOB_TYPES));
-        setEquipmentTypes(getSavedList("custom_equipment_types", DEFAULT_EQUIPMENT_TYPES));
-        setBrands(getSavedList("custom_hvac_brands", DEFAULT_BRANDS));
-
-        const [custRes, techRes, careOfRes, invRes] = await Promise.all([
-          fetch("/api/customers"),
-          fetch("/api/technicians"),
-          fetch("/api/care-of-parties"),
-          fetch("/api/inventory"),
-        ]);
-
-        if (!cancelled) {
-          const custData = await custRes.json();
-          if (Array.isArray(custData)) setCustomers(custData);
-          else if (Array.isArray(custData?.customers)) setCustomers(custData.customers);
-
-          const techData = await techRes.json();
-          if (Array.isArray(techData?.technicians)) setTechnicians(techData.technicians);
-          if (techData?.machineSync) setMachineSync(techData.machineSync);
-
-          const careOfData = await careOfRes.json();
-          if (Array.isArray(careOfData?.careOfParties)) setCareOfParties(careOfData.careOfParties);
-
-          const invData = await invRes.json().catch(() => null);
-          if (Array.isArray(invData)) {
-            const services = invData.filter((p: any) => p && p.isService && p.name);
-            if (services.length > 0) {
-              setServiceRateByName(
-                new Map(
-                  services.map((p: any) => [
-                    String(p.name).trim().toLowerCase(),
-                    Number(p.unitPrice) || 0,
-                  ])
-                )
-              );
-              setJobTypes((current) => {
-                const merged = [...current];
-                for (const p of services) {
-                  const name = String(p.name).trim();
-                  if (name && !merged.includes(name)) merged.push(name);
-                }
-                return merged;
-              });
-            }
-          }
-        }
-      } catch (err) {
-        console.error("Error loading job intake data", err);
-      } finally {
-        if (!cancelled) setLoading(false);
+      setLoading(true);
+      setJobTypes(getSavedList("custom_job_types", DEFAULT_JOB_TYPES));
+      setEquipmentTypes(getSavedList("custom_equipment_types", DEFAULT_EQUIPMENT_TYPES));
+      setBrands(getSavedList("custom_hvac_brands", DEFAULT_BRANDS));
+      if (!canCreateJob) {
+        setLoading(false);
+        return;
       }
+      const getJson = async (url: string) => {
+        try {
+          const res = await fetch(url);
+          if (!res.ok) return null;
+          return await res.json().catch(() => null);
+        } catch {
+          return null; // abort/network: silent, defaults apply
+        }
+      };
+      const canRoster =
+        canCreateJob || hasPermission("jobs.manage") || hasPermission("jobs.reassign_tech") ||
+        hasPermission("jobs.verify") || hasPermission("jobs.dispatch");
+      const [custData, techData, careOfData, invData] = await Promise.all([
+        getJson("/api/customers"),
+        canRoster ? getJson("/api/technicians") : Promise.resolve(null),
+        getJson("/api/care-of-parties"),
+        hasPermission("inventory.view_stock") || hasPermission("jobs.manage")
+          ? getJson("/api/inventory")
+          : Promise.resolve(null),
+      ]);
+      if (cancelled) return;
+      if (Array.isArray(custData)) setCustomers(custData);
+      else if (Array.isArray(custData?.customers)) setCustomers(custData.customers);
+      if (Array.isArray(techData?.technicians)) setTechnicians(techData.technicians);
+      if (techData?.machineSync) setMachineSync(techData.machineSync);
+      if (Array.isArray(careOfData?.careOfParties)) setCareOfParties(careOfData.careOfParties);
+      if (Array.isArray(invData)) {
+        const services = invData.filter((p: any) => p && p.isService && p.name);
+        if (services.length > 0) {
+          setServiceRateByName(
+            new Map(
+              services.map((p: any) => [
+                String(p.name).trim().toLowerCase(),
+                Number(p.unitPrice) || 0,
+              ])
+            )
+          );
+          setJobTypes((current) => {
+            const merged = [...current];
+            for (const p of services) {
+              const name = String(p.name).trim();
+              if (name && !merged.includes(name)) merged.push(name);
+            }
+            return merged;
+          });
+        }
+      }
+      setLoading(false);
     }
     loadData();
     return () => {
       cancelled = true;
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canCreateJob]);
 
   // Customer Select Options
   const customerOptions: SelectOption[] = useMemo(() => {
@@ -381,22 +395,26 @@ export default function FastJobIntakePage() {
   }, [rows]);
 
   // Handle Quick Add (+) Submissions
-  function handleSaveNewType() {
+  async function handleSaveNewType() {
     if (!newTypeName.trim()) return;
     const trimmed = newTypeName.trim();
+    setQuickAddError("");
     if (!jobTypes.includes(trimmed)) {
       const updated = [...jobTypes, trimmed];
+      // The server validates jobType against the configured list, so the
+      // shared-setting push must succeed before this looks saved
+      // (button sweep J-11: failure was swallowed and job creation then
+      // rejected the type). Keep the modal open on failure.
+      try {
+        await pushSharedSetting("custom_job_types", updated);
+      } catch (e: any) {
+        setQuickAddError(e?.message || "Could not save the new type. It needs jobs.manage or settings.accounting — ask an administrator, or pick a configured type.");
+        return;
+      }
       setJobTypes(updated);
       try {
         localStorage.setItem("custom_job_types", JSON.stringify(updated));
       } catch (e) {}
-      // The server validates jobType against the configured list
-      // (deep audit 2026-12-16, J-10), so a quick-added type must be
-      // pushed to the shared setting, not only kept in this browser.
-      pushSharedSetting("custom_job_types", updated).catch(() => {
-        // No jobs.manage permission: job creation will ask for a
-        // configured type, and Settings → Job Types is the route.
-      });
     }
     if (activeRowIdForAddType) {
       handleUpdateRow(activeRowIdForAddType, "typeOfWork", trimmed);
@@ -405,11 +423,20 @@ export default function FastJobIntakePage() {
     setShowAddTypeModal(false);
   }
 
-  function handleSaveNewBrand() {
+  async function handleSaveNewBrand() {
     if (!newBrandName.trim()) return;
     const trimmed = newBrandName.trim();
+    setQuickAddError("");
     if (!brands.includes(trimmed)) {
       const updated = [...brands, trimmed];
+      // Push to the shared setting like Type does (button sweep J-12:
+      // brands were localStorage-only, invisible to everyone else).
+      try {
+        await pushSharedSetting("custom_hvac_brands", updated);
+      } catch (e: any) {
+        setQuickAddError(e?.message || "Could not save the new brand. It needs jobs.manage or inventory.restock — ask an administrator, or type the brand in the field.");
+        return;
+      }
       setBrands(updated);
       try {
         localStorage.setItem("custom_hvac_brands", JSON.stringify(updated));
@@ -700,6 +727,23 @@ export default function FastJobIntakePage() {
       return cDigits.includes(mobileDigits) || cSecDigits.includes(mobileDigits);
     });
   }, [mobileDigits, customers]);
+
+  if (!canCreateJob) {
+    return (
+      <div className="p-8 max-w-xl mx-auto text-center space-y-3">
+        <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
+          <AlertCircle className="w-6 h-6" />
+        </div>
+        <h3 className="text-base font-bold text-[#18181B]">New Job Access Restricted</h3>
+        <p className="text-xs text-[#71717A]">
+          Creating a job requires the <code className="font-mono text-rose-700 bg-rose-50 px-1 py-0.5 rounded">jobs.create_job</code> permission. Please contact your administrator.
+        </p>
+        <Link href="/jobs" className="inline-block px-4 py-2 bg-[#0D7A5F] text-white rounded-lg text-xs font-bold hover:bg-emerald-700 transition">
+          Return to Work Orders
+        </Link>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-[#F8FAFC] p-4 lg:p-6 flex flex-col justify-start">
@@ -1047,9 +1091,11 @@ export default function FastJobIntakePage() {
                             inputClassName="h-10 text-xs font-semibold"
                           />
                         </div>
+                        {canQuickAddType && (
                         <button
                           type="button"
                           onClick={() => {
+                            setQuickAddError("");
                             setActiveRowIdForAddType(row.id);
                             setShowAddTypeModal(true);
                           }}
@@ -1058,6 +1104,7 @@ export default function FastJobIntakePage() {
                         >
                           <Plus className="w-4 h-4 stroke-[2.5]" />
                         </button>
+                        )}
                       </div>
                     </div>
 
@@ -1092,9 +1139,11 @@ export default function FastJobIntakePage() {
                             inputClassName="h-10 text-xs font-semibold"
                           />
                         </div>
+                        {canQuickAddBrand && (
                         <button
                           type="button"
                           onClick={() => {
+                            setQuickAddError("");
                             setActiveRowIdForAddBrand(row.id);
                             setShowAddBrandModal(true);
                           }}
@@ -1103,6 +1152,7 @@ export default function FastJobIntakePage() {
                         >
                           <Plus className="w-4 h-4 stroke-[2.5]" />
                         </button>
+                        )}
                       </div>
                     </div>
 
@@ -1540,6 +1590,9 @@ export default function FastJobIntakePage() {
                 className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </div>
+            {quickAddError && (
+              <div className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{quickAddError}</div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -1581,6 +1634,9 @@ export default function FastJobIntakePage() {
                 className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
               />
             </div>
+            {quickAddError && (
+              <div className="text-xs font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{quickAddError}</div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"

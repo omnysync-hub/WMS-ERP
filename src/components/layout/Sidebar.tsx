@@ -54,11 +54,19 @@ import {
   GitBranch,
   ListTodo,
   CheckCircle2,
+  Calculator,
+  Truck,
+  Landmark,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import { PROJECT_SECTIONS, canSeeProjectSection } from "@/components/projects/projectSections";
+import { ESTIMATE_SECTIONS, canSeeEstimateSection } from "@/components/estimates/estimateSections";
 import { POS_SECTIONS } from "@/components/pos/posSections";
+import { usePosEnabled } from "@/lib/pos/usePosEnabled";
+
+// POS visibility follows AppSetting pos_enabled (absent = hidden,
+// client decision 2026-12-24); toggle on Estimates & Billing overview.
 
 interface SidebarProps {
   isCollapsed?: boolean;
@@ -70,18 +78,24 @@ export default function Sidebar({
   onToggleCollapse,
 }: SidebarProps) {
   const pathname = usePathname();
+  const POS_NAV_VISIBLE = usePosEnabled();
   const { activeRole, isModulePrimary, hasPermission } = useRole();
   const isStorekeeper = activeRole === "storekeeper";
-  const isAdmin = activeRole === "admin";
+  const canViewDashboards = activeRole !== "technician";
+  const canViewDashboardStats =
+    activeRole === "admin" || activeRole === "manager" || hasPermission("dashboards.view");
   const isHr = activeRole === "hr";
   const [internalCollapsed, setInternalCollapsed] = useState(false);
 
   const isDashboardsActive = pathname === "/" || pathname.startsWith("/dashboards");
-  const isJobsActive = pathname.startsWith("/jobs") || pathname.startsWith("/dispatch");
-  const isAccountsActive = pathname.startsWith("/accounts");
+  const isJobsActive =
+    pathname.startsWith("/jobs") || pathname.startsWith("/dispatch") || pathname.startsWith("/feedback");
+  const isAccountsActive =
+    pathname.startsWith("/accounts") || pathname === "/audit" || pathname.startsWith("/audit/");
   const isProcurementActive = pathname.startsWith("/procurement");
   const isHrmActive = pathname.startsWith("/hrm");
-  const isSettingsActive = pathname.startsWith("/settings");
+  const isSettingsActive = pathname.startsWith("/settings") || pathname === "/setup";
+  const isEstimatesActive = pathname === "/estimates" || pathname.startsWith("/estimates/");
   const isProjectsActive = pathname === "/projects" || pathname.startsWith("/projects/");
   const isPosActive = pathname === "/pos" || pathname.startsWith("/pos/");
 
@@ -92,9 +106,10 @@ export default function Sidebar({
     if (isAccountsActive) return "accounts";
     if (isProcurementActive) return "procurement";
     if (isJobsActive) return "jobs";
+    if (isEstimatesActive) return "estimates";
     if (isProjectsActive) return "projects";
-    if (isPosActive) return "pos";
-    if (isDashboardsActive && activeRole === "admin") return "dashboards";
+    if (POS_NAV_VISIBLE && isPosActive) return "pos";
+    if (isDashboardsActive && canViewDashboards) return "dashboards";
     return null;
   });
 
@@ -110,23 +125,21 @@ export default function Sidebar({
       setVerificationPendingCount(0);
       return;
     }
-    (async () => {
+    const load = async () => {
       try {
-        const res = await fetch("/api/jobs/verification?countOnly=true", {
-          headers: {
-            "x-actor-role": activeRole || "anonymous",
-            "x-actor-name": "Sidebar",
-          },
-        });
+        const res = await fetch("/api/jobs/verification?countOnly=true");
         if (!res.ok) return;
         const data = await res.json();
         if (!cancelled) setVerificationPendingCount(Number(data.pendingCount) || 0);
       } catch {
         /* ignore badge errors */
       }
-    })();
+    };
+    load();
+    const timer = setInterval(load, 60000);
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
   }, [activeRole, hasPermission, pathname]);
 
@@ -140,14 +153,9 @@ export default function Sidebar({
       setProcurementCounts({});
       return;
     }
-    (async () => {
+    const load = async () => {
       try {
-        const res = await fetch("/api/procurement?view=counts", {
-          headers: {
-            "x-actor-role": activeRole || "anonymous",
-            "x-actor-name": "Sidebar",
-          },
-        });
+        const res = await fetch("/api/procurement?view=counts");
         if (!res.ok) return;
         const data = await res.json();
         if (!cancelled && data && typeof data === "object") {
@@ -156,9 +164,12 @@ export default function Sidebar({
       } catch {
         /* ignore badge errors */
       }
-    })();
+    };
+    load();
+    const timer = setInterval(load, 60000);
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
   }, [activeRole, hasPermission, pathname]);
 
@@ -187,16 +198,18 @@ export default function Sidebar({
       setOpenMenu("procurement");
     } else if (isHrmActive) {
       setOpenMenu("hrm");
+    } else if (isEstimatesActive) {
+      setOpenMenu("estimates");
     } else if (isProjectsActive) {
       setOpenMenu("projects");
-    } else if (isPosActive) {
+    } else if (POS_NAV_VISIBLE && isPosActive) {
       setOpenMenu("pos");
     } else if (isJobsActive) {
       setOpenMenu("jobs");
-    } else if (isDashboardsActive && isAdmin) {
+    } else if (isDashboardsActive && canViewDashboards) {
       setOpenMenu("dashboards");
     }
-  }, [pathname, isJobsActive, isDashboardsActive, isProcurementActive, isHrmActive, isAccountsActive, isSettingsActive, isProjectsActive, isPosActive, isAdmin, isHr]);
+  }, [pathname, isJobsActive, isDashboardsActive, isProcurementActive, isHrmActive, isAccountsActive, isSettingsActive, isEstimatesActive, isProjectsActive, isPosActive, canViewDashboards, isHr]);
 
   const toggleMenu = (menuId: string) => {
     setOpenMenu((prev) => (prev === menuId ? null : menuId));
@@ -208,6 +221,7 @@ export default function Sidebar({
   const isProcurementOpen = openMenu === "procurement";
   const isHrmOpen = openMenu === "hrm";
   const isSettingsOpen = openMenu === "settings";
+  const isEstimatesOpen = openMenu === "estimates";
   const isProjectsOpen = openMenu === "projects";
   const isPosOpen = openMenu === "pos";
 
@@ -238,14 +252,34 @@ export default function Sidebar({
     }
   };
 
+  // Pass4-14 P3: sidebar showed all 8 dashboard tabs to every role
+  // while the API only returned their sections. Mirror the API section
+  // rules here (admin/manager/dashboards.view = all).
+  const dashFull = activeRole === "admin" || activeRole === "manager" || hasPermission("dashboards.view");
+  const dashFinance =
+    dashFull || hasPermission("accounts.financial_reports") || hasPermission("accounts.general_ledger") || hasPermission("jobs.view_financials");
   const dashboardSubItems = [
-    { label: "Executive Overview", tab: "overview", icon: TrendingUp },
-    { label: "Workshop Ops & Activity", tab: "workshops", icon: Wrench },
-    { label: "Technicians & Ops", tab: "technicians", icon: Users },
-    { label: "Accountants & Finance", tab: "finance", icon: CreditCard },
-    { label: "Purchasing & Stock", tab: "inventory", icon: Package },
-    { label: "HRM & Workforce", tab: "hrm", icon: UserCheck },
-    { label: "Customer Care & QA", tab: "feedback", icon: Headphones },
+    { label: "My Approvals", tab: "approvals", icon: CheckCircle2 },
+    ...(dashFinance ? [{ label: "Executive Overview", tab: "overview", icon: TrendingUp }] : []),
+    ...(dashFull || hasPermission("jobs.reports") || hasPermission("jobs.view_directory")
+      ? [
+          { label: "Workshop Ops & Activity", tab: "workshops", icon: Wrench },
+          { label: "Technicians & Ops", tab: "technicians", icon: Users },
+        ]
+      : []),
+    ...(dashFinance ? [{ label: "Accountants & Finance", tab: "finance", icon: CreditCard }] : []),
+    ...(dashFull || hasPermission("inventory.view_stock")
+      ? [{ label: "Purchasing & Stock", tab: "inventory", icon: Package }]
+      : []),
+    ...(dashFull || hasPermission("hrm.manage_employees") || activeRole === "hr"
+      ? [{ label: "HRM & Workforce", tab: "hrm", icon: UserCheck }]
+      : []),
+    ...(dashFull || hasPermission("jobs.feedback")
+      ? [{ label: "Customer Care & QA", tab: "feedback", icon: Headphones }]
+      : []),
+    ...(dashFull || hasPermission("projects.view")
+      ? [{ label: "Projects & Commercial BOQ", tab: "projects", icon: FolderKanban }]
+      : []),
   ];
 
   // Dedicated Jobs Accordion Sub-Items
@@ -287,6 +321,13 @@ export default function Sidebar({
       perm: "dispatch.view_map",
     },
     {
+      label: "Feedback Queue",
+      href: "/feedback",
+      icon: Headphones,
+      roles: ["admin", "call_center", "auditor"],
+      perm: "jobs.feedback|jobs.reports|jobs.verify",
+    },
+    {
       label: "Care-Of Parties",
       href: "/jobs/care-of",
       icon: Building,
@@ -296,6 +337,7 @@ export default function Sidebar({
   ];
 
   const jobSubItems = allJobSubItems.filter((item) => {
+    if (isHr && item.href === "/feedback") return false;
     // Strictly block daily audit & reports, field expenses, customer records, and care-of parties for storekeeper
     if (
       isStorekeeper &&
@@ -311,6 +353,10 @@ export default function Sidebar({
     if (item.perm) return item.perm.split("|").some((p: string) => hasPermission(p));
     return item.roles.includes(activeRole);
   });
+
+  const jobsHomeHref = jobSubItems.some((item) => item.href === "/jobs")
+    ? "/jobs"
+    : jobSubItems[0]?.href || "/jobs";
 
   // Dedicated HRM Accordion Sub-Items
   // Visibility mirrors the HRM APIs: when an item carries `perms`, the permissions
@@ -331,9 +377,10 @@ export default function Sidebar({
     { label: "Assets Register", tab: "assets", icon: Package, perms: ["hrm.view_employees", "hrm.manage_employees"] },
     { label: "Recruitment (ATS)", tab: "recruitment", icon: UserPlus, perms: ["hrm.view_employees", "hrm.manage_employees"] },
     { label: "Attendance & Face", tab: "attendance", icon: Camera, perms: ["hrm.attendance"] },
-    { label: "Device Punches", tab: "device-punches", icon: Fingerprint, roles: ["admin", "hr", "management", "superadmin"] },
+    { label: "Device Punches", tab: "device-punches", icon: Fingerprint, perms: ["hrm.attendance"] },
     { label: "Payroll Runs", tab: "payroll", icon: CreditCard, perms: ["hrm.payroll", "hrm.payroll_disburse"] },
     { label: "Advances", tab: "advances", icon: TrendingDown, perms: ["hrm.advances"] },
+    { label: "Fines", tab: "fines", icon: Receipt, perms: ["hrm.advances", "hrm.payroll"] },
   ];
 
   const hrmSubItems = allHrmSubItems.filter((sub) => {
@@ -419,22 +466,25 @@ export default function Sidebar({
     procurementSubItems.length > 0 ||
     ["admin", "accountant", "storekeeper", "auditor", "purchasing", "manager"].includes(activeRole);
 
+  // Flat/accordion operations entries. Tax Report and Audit & Rollbacks now
+  // live inside Accounts & Ledgers and Feedback Queue inside Jobs (client
+  // nav reorder 2026-12-24), so they are no longer listed here. POS stays
+  // listed but is filtered out while POS_NAV_VISIBLE is false.
   const allOperationsItems = [
-    { label: "Customer 360°", href: "/customers", icon: Users, roles: ["admin", "accountant", "dispatcher", "call_center", "cashier", "auditor", "manager", "purchasing"] },
     { label: "Projects & BOQ", href: "/projects", icon: FolderKanban, roles: ["admin", "accountant", "dispatcher", "storekeeper", "cashier", "manager", "auditor", "purchasing"], perm: "projects.view" },
+    { label: "Estimates & Quotations", href: "/estimates", icon: Calculator, roles: ["admin", "manager", "accountant", "salesman", "head_accounts"], perm: "estimates.view" },
+    { label: "Customer 360°", href: "/customers", icon: Users, roles: ["admin", "accountant", "dispatcher", "call_center", "cashier", "auditor", "manager", "purchasing", "salesman", "engineer", "head_accounts", "feedback"] },
+    { label: "Petty Cash", href: "/petty-cash", icon: Wallet, roles: ["admin", "accountant", "manager", "head_accounts"], perm: "petty.request|petty.approve|petty.release|petty.clear|projects.petty_cash|accounts.post_entries" },
     { label: "Point of Sale (POS)", href: "/pos", icon: ShoppingBag, roles: ["admin", "cashier", "accountant", "call_center", "auditor", "manager", "salesman", "warehouse_head", "head_accounts", "feedback", "storekeeper", "dispatcher"], perm: "accounts.pos" },
-    { label: "Tax Report", href: "/accounts/tax-report", icon: CreditCard, roles: ["admin", "accountant", "manager", "auditor"], perm: "accounts.financial_reports|settings.taxes" },
     { label: "Warehouse & Stock", href: "/inventory", icon: Package, roles: ["admin", "storekeeper", "accountant", "auditor"], perm: "inventory.view_stock" },
-    { label: "Workshops", href: "/workshops", icon: Wrench, roles: ["admin", "accountant", "auditor"], perm: "jobs.reports" },
-    { label: "Feedback Queue", href: "/feedback", icon: Headphones, roles: ["admin", "call_center", "auditor"] },
-    { label: "Audit & Rollbacks", href: "/audit", icon: RotateCcw, roles: ["admin", "auditor"], perm: "audit.view_logs" },
+    { label: "Workshops", href: "/workshops", icon: Wrench, roles: ["admin", "manager", "storekeeper", "accountant", "auditor"], perm: "jobs.reports|jobs.view_directory" },
   ];
 
   const operationsItems = isHr
     ? []
     : allOperationsItems.filter((item) => {
+        if (!POS_NAV_VISIBLE && item.href === "/pos") return false;
         if (isStorekeeper && item.href === "/customers") return false;
-        if (activeRole === "dispatcher" && item.href === "/inventory") return false;
         // Check role inclusion or granular permission
         if (item.perm) return item.perm.split("|").some((p: string) => hasPermission(p));
         return item.roles.includes(activeRole);
@@ -446,7 +496,7 @@ export default function Sidebar({
     overview: FolderKanban, flow: GitBranch, boq: Layers,
     "boq-revisions": FileText, variations: ArrowLeftRight, timeline: Calendar,
     tasks: ListTodo, "daily-progress": TrendingUp, "material-requests": ShoppingCart,
-    "petty-cash": Wallet, expenses: Receipt, billing: CreditCard,
+    "petty-cash": Wallet, expenses: Receipt, billing: CreditCard, dashboard: BarChart3,
     team: Users, documents: FileText, "track-control": ShieldAlert,
     "cost-analysis": BarChart3, "completion-audit": CheckCircle2,
   };
@@ -454,6 +504,21 @@ export default function Sidebar({
     ...sec,
     href: sec.slug === "overview" ? "/projects" : `/projects/${sec.slug}`,
     icon: projectSectionIcons[sec.slug] || FolderKanban,
+  }));
+
+  // Estimates & Quotations accordion sub-items — one page per section,
+  // grouped. Same permission gate as before (estimates.view via
+  // operationsItems); billing sections additionally need their own
+  // challans.view / invoices.view / receipts.view keys.
+  const estimateSectionIcons: Record<string, any> = {
+    overview: Calculator, estimates: Layers, "sale-orders": ShoppingCart,
+    "delivery-challans": Truck, invoices: Receipt, "payments-receipts": Wallet,
+    "recurring-invoices": RotateCcw, "delivery-note-returns": ArrowLeftRight, "sales-docs": ShieldCheck,
+  };
+  const estimateSubItems = ESTIMATE_SECTIONS.filter((sec) => canSeeEstimateSection(sec, hasPermission)).map((sec) => ({
+    ...sec,
+    href: sec.slug === "overview" ? "/estimates" : `/estimates/${sec.slug}`,
+    icon: estimateSectionIcons[sec.slug] || Calculator,
   }));
 
   // Point of Sale (POS) accordion sub-items — counter terminal + one page
@@ -468,7 +533,9 @@ export default function Sidebar({
   };
   const posSubItems = [
     { slug: "counter", label: "Counter Terminal", group: "Counter", href: "/pos", icon: ShoppingBag },
-    ...POS_SECTIONS.map((sec) => ({
+    ...POS_SECTIONS.filter(
+      (sec: any) => !sec.perm || String(sec.perm).split("|").some((k: string) => hasPermission(k))
+    ).map((sec) => ({
       slug: sec.slug,
       label: sec.label,
       group: sec.group,
@@ -477,8 +544,11 @@ export default function Sidebar({
     })),
   ];
 
-  const preAccountsOperations = operationsItems.filter((item) =>
-    ["/customers", "/projects", "/pos", "/accounts/tax-report"].includes(item.href)
+  // Commercial group rendered directly under Jobs: Customer 360, Estimates
+  // & Billing (the sales pipeline) and Projects & BOQ. "/pos" stays in the
+  // list so flipping POS_NAV_VISIBLE restores POS in this group.
+  const commercialOperations = operationsItems.filter((item) =>
+    ["/projects", "/estimates", "/customers", "/petty-cash", "/pos"].includes(item.href)
   );
 
   const inventoryOperations = operationsItems.filter((item) =>
@@ -488,17 +558,18 @@ export default function Sidebar({
   // Dedicated Accounts & Ledgers Accordion Sub-Items
   const accountingSubItems = [
     { label: "Party Ledgers (AR & AP)", tab: "ledgers", icon: Users, perm: "accounts.financial_reports" },
-    { label: "Expenses & Outflows", tab: "expenses", icon: TrendingDown },
-    { label: "POS Sales Register", tab: "pos", icon: ShoppingBag },
-    { label: "Cash & Bank Book", tab: "cashbook", icon: Wallet },
-    { label: "Chart of Accounts (COA)", tab: "chart", icon: BookOpen },
-    { label: "General Vouchers", tab: "journal", icon: Scale },
+    { label: "Expenses & Outflows", tab: "expenses", icon: TrendingDown, perm: "accounts.financial_reports|accounts.post_entries" },
+    { label: "POS Sales Register", tab: "pos", icon: ShoppingBag, perm: "accounts.pos" },
+    { label: "Cash & Bank Book", tab: "cashbook", icon: Wallet, perm: "accounts.financial_reports" },
+    { label: "Chart of Accounts (COA)", tab: "chart", icon: BookOpen, perm: "accounts.chart_of_accounts|accounts.financial_reports" },
+    { label: "General Vouchers", tab: "journal", icon: Scale, perm: "accounts.financial_reports" },
     { label: "Financial Statements", tab: "reports", perm: "accounts.financial_reports", icon: FileText },
+    { label: "Statement of Accounts", tab: "statements", perm: "accounts.financial_reports", icon: FileText },
     { label: "Bank Reconciliation", tab: "bankrec", perm: "accounts.financial_reports", icon: Building },
-    { label: "Fixed Assets & Depr", tab: "fixedassets", icon: Layers },
+    { label: "Fixed Assets & Depr", tab: "fixedassets", icon: Layers, perm: "accounts.financial_reports|accounts.chart_of_accounts" },
     { label: "Sub-Ledger Drift & Aging", tab: "subledgers", perm: "accounts.financial_reports", icon: ArrowLeftRight },
-    { label: "FOC Company Payments", tab: "foc", icon: Building },
-    { label: "Returns (Credit / Debit Notes)", tab: "returns", icon: ArrowLeftRight },
+    { label: "FOC Company Payments", tab: "foc", icon: Building, perm: "accounts.post_entries|jobs.approve_foc" },
+    { label: "Returns (Credit / Debit Notes)", tab: "returns", icon: ArrowLeftRight, perm: "accounts.post_entries" },
   ];
 
   // Owner rule: the accountant's Accounts view excludes these four tabs entirely.
@@ -508,6 +579,7 @@ export default function Sidebar({
   // src/app/accounts/page.tsx so a stale ?tab= URL cannot surface them either.
   const ACCOUNTANT_HIDDEN_ACCOUNT_TABS = ["pos", "bankrec", "fixedassets"];
   const visibleAccountingSubItems = accountingSubItems.filter((sub: any) => {
+    if (!POS_NAV_VISIBLE && sub.tab === "pos") return false;
     if (activeRole === "accountant" && ACCOUNTANT_HIDDEN_ACCOUNT_TABS.includes(sub.tab)) return false;
     // Hide tabs the API would 403 (cashier: financial reports / party
     // ledgers / bank rec / sub-ledger) instead of dead-end empty screens.
@@ -515,9 +587,26 @@ export default function Sidebar({
     return true;
   });
 
-  const hasAccountsAccess =
-    ["admin", "accountant", "cashier", "auditor"].includes(activeRole) ||
-    hasPermission("accounts.general_ledger");
+  // Tax Report and Audit & Rollbacks are nested inside Accounts & Ledgers
+  // (2026-12-24 reorder) but keep their own, wider gates. The accordion must
+  // therefore also render for a tax-only or audit-only user who has no
+  // ledger access — without exposing the ledger tabs to them (those render
+  // only under hasAccountsLedgerAccess). HR never saw either flat link
+  // (operations list is empty for HR), so both stay hidden for HR.
+  const canViewTaxReport =
+    !isHr && (hasPermission("accounts.financial_reports") || hasPermission("settings.taxes"));
+  const canViewAudit = !isHr && hasPermission("audit.view_logs");
+  const hasAccountsLedgerAccess =
+    visibleAccountingSubItems.length > 0 &&
+    (["admin", "accountant", "cashier", "auditor"].includes(activeRole) ||
+      hasPermission("accounts.general_ledger"));
+  const hasAccountsAccess = hasAccountsLedgerAccess || canViewTaxReport || canViewAudit;
+  // Collapsed-rail Accounts click lands somewhere the user can actually open.
+  const accountsHomeHref = hasAccountsLedgerAccess
+    ? "/accounts"
+    : canViewTaxReport
+      ? "/accounts/tax-report"
+      : "/audit";
 
   // Dedicated Settings Accordion Sub-Items
   const allSettingsSubItems = [
@@ -526,12 +615,14 @@ export default function Sidebar({
       href: "/settings/product-dropdowns",
       icon: Cpu,
       roles: ["admin", "dispatcher", "call_center", "accountant", "storekeeper", "auditor", "manager"],
+      perm: "jobs.manage|inventory.restock",
     },
     {
       label: "Job Types Settings",
       href: "/settings/job-types",
       icon: Briefcase,
       roles: ["admin", "dispatcher", "call_center", "accountant", "storekeeper", "auditor", "manager"],
+      perm: "jobs.manage|settings.accounting",
     },
     {
       label: "Accounting Settings",
@@ -576,6 +667,20 @@ export default function Sidebar({
       perm: "settings.accounting|hrm.payroll",
     },
     {
+      label: "Posting & Payments",
+      href: "/settings/posting",
+      icon: Landmark,
+      roles: ["admin", "manager", "accountant"],
+      perm: "settings.accounting|jobs.manage",
+    },
+    {
+      label: "Accounting Setup & Go-Live",
+      href: "/setup",
+      icon: ShieldCheck,
+      roles: ["admin", "manager", "accountant", "head_accounts"],
+      perm: "settings.accounting",
+    },
+    {
       label: "Users & Role Settings",
       href: "/settings/users-roles",
       icon: ShieldCheck,
@@ -594,28 +699,57 @@ export default function Sidebar({
 
   const hasSettingsAccess = settingsSubItems.length > 0;
 
-  const postHrmOperations = operationsItems.filter((item) =>
-    ["/feedback", "/audit"].includes(item.href)
-  );
+  // Sidebar group heading (hidden on the collapsed rail, like the old
+  // single "Operations & Systems" heading).
+  const renderGroupHeading = (label: string) =>
+    !isCollapsed ? (
+      <div className="px-3 pt-3 pb-1">
+        <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 font-bold">
+          {label}
+        </span>
+      </div>
+    ) : null;
 
   return (
     <aside
       aria-label="Primary Navigation"
       className={cn(
         "bg-[#18181B] text-[#E4E4E7] h-full flex flex-col justify-between select-none shrink-0 transition-all duration-300",
-        isCollapsed ? "w-18" : "w-64"
+        isCollapsed ? "w-[72px]" : "w-64"
       )}
     >
       {/* Brand Header & Active Role Indicator */}
       <div className="flex-1 flex flex-col min-h-0">
         <div className="border-b border-[#27272A]/40 shrink-0">
           <Link
-            href={isAdmin ? "/dashboards" : isHr ? "/hrm" : isStorekeeper ? "/inventory" : "/jobs"}
+            href={
+              canViewDashboards
+                ? "/dashboards"
+                : isHr
+                  ? "/hrm"
+                  : isStorekeeper || activeRole === "warehouse_head"
+                    ? "/inventory"
+                    : activeRole === "accountant" || activeRole === "head_accounts"
+                      ? "/accounts"
+                      : activeRole === "cashier"
+                        ? POS_NAV_VISIBLE
+                          ? "/pos"
+                          : "/customers"
+                        : activeRole === "feedback"
+                          ? "/feedback"
+                          : activeRole === "purchasing"
+                            ? "/procurement"
+                            : activeRole === "dispatcher"
+                              ? "/dispatch"
+                              : activeRole === "salesman"
+                                ? "/estimates"
+                                : "/jobs"
+            }
             className={cn(
               "group focus-visible:ring-2 focus-visible:ring-[#0D7A5F] rounded-xl transition flex",
               isCollapsed
                 ? "p-3 justify-center items-center"
-                : "flex-col items-center text-center px-4 py-4 hover:bg-white/[0.02]"
+                : "flex-row items-center gap-3 px-3 py-2.5 hover:bg-white/[0.02]"
             )}
             title="Workman Services ERP v2.0.0"
           >
@@ -623,7 +757,7 @@ export default function Sidebar({
             <div
               className={cn(
                 "rounded-2xl bg-white flex items-center justify-center shadow-lg border border-white/20 overflow-hidden transition-all shrink-0",
-                isCollapsed ? "w-10 h-10 p-1" : "w-20 h-20 p-2.5 ring-4 ring-white/10"
+                isCollapsed ? "w-10 h-10 p-1" : "w-10 h-10 p-1 ring-2 ring-white/10"
               )}
             >
               <img
@@ -634,19 +768,13 @@ export default function Sidebar({
             </div>
 
             {!isCollapsed && (
-              <div className="mt-3 w-full flex flex-col items-center">
-                <span className="font-extrabold text-sm sm:text-base tracking-tight text-white block leading-tight uppercase">
+              <div className="min-w-0 flex flex-col items-start">
+                <span className="font-extrabold text-sm tracking-tight text-white block leading-tight uppercase truncate">
                   WORKMAN SERVICES
                 </span>
-                <span className="text-[10px] text-[#A1A1AA] font-medium tracking-tight mt-0.5 text-center leading-snug">
-                  Enterprise Resource Planning Software
+                <span className="text-[10px] text-[#A1A1AA] font-medium tracking-tight leading-snug truncate">
+                  ERP v2.0.0
                 </span>
-                <div className="mt-1.5 flex items-center justify-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                    v2.0.0
-                  </span>
-                </div>
               </div>
             )}
           </Link>
@@ -657,7 +785,7 @@ export default function Sidebar({
           {/* ================================================================= */}
           {/* 1. DEDICATED DASHBOARDS SECTION                                    */}
           {/* ================================================================= */}
-          {(isAdmin || activeRole === "manager") && (
+          {canViewDashboards && (
             <div>
               <div
                 onClick={() => {
@@ -728,15 +856,12 @@ export default function Sidebar({
           )}
 
           {/* ================================================================= */}
-          {/* 2. OPERATIONS & CORE MODULES SECTION                              */}
+          {/* 2. JOBS, PROJECTS & SALES GROUP                                   */}
           {/* ================================================================= */}
-          {!isCollapsed && (
-            <div className="px-3 pt-3 pb-1">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-zinc-500 font-bold">
-                {isHr ? "Workforce & HRM" : "Operations & Systems"}
-              </span>
-            </div>
-          )}
+          {(jobSubItems.length > 0 ||
+            commercialOperations.length > 0 ||
+            (isHr && hasHrmAccess)) &&
+            renderGroupHeading(isHr ? "Workforce & HRM" : "Jobs, Projects & Sales")}
 
           {/* Dedicated Expandable Jobs Hub */}
           {jobSubItems.length > 0 && (
@@ -744,7 +869,7 @@ export default function Sidebar({
               <div
                 onClick={() => {
                   if (isCollapsed) {
-                    window.location.href = "/jobs";
+                    window.location.href = jobsHomeHref;
                   } else {
                     toggleMenu("jobs");
                   }
@@ -830,7 +955,95 @@ export default function Sidebar({
             </div>
           )}
 
-          {preAccountsOperations.map((item) => {
+          {commercialOperations.map((item) => {
+            if (item.href === "/estimates") {
+              const isPrimary = isModulePrimary(item.label);
+              let lastGroup = "";
+              return (
+                <div key={item.href}>
+                  <button
+                    type="button"
+                    aria-expanded={isEstimatesOpen}
+                    onClick={() => {
+                      if (isCollapsed) {
+                        window.location.href = "/estimates";
+                      } else {
+                        toggleMenu("estimates");
+                      }
+                    }}
+                    title={isCollapsed ? "Estimates & Quotations" : undefined}
+                    className={cn(
+                      "flex w-full text-left items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer group select-none",
+                      isEstimatesActive
+                        ? "bg-[#27272A] text-white"
+                        : "text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-[#27272A]/40"
+                    )}
+                  >
+                    <div className="flex items-center gap-3">
+                      <Calculator
+                        className={cn(
+                          "w-4 h-4 shrink-0 transition",
+                          isEstimatesActive ? "text-[#0D7A5F]" : "text-[#A1A1AA] group-hover:text-white"
+                        )}
+                      />
+                      {!isCollapsed && (
+                        <div className="flex items-center gap-2">
+                          <span>Estimates &amp; Quotations</span>
+                          {isPrimary && activeRole !== "admin" && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
+                          )}
+                        </div>
+                      )}
+                    </div>
+                    {!isCollapsed && (
+                      <ChevronDown
+                        className={cn(
+                          "w-3.5 h-3.5 text-zinc-400 transition-transform duration-200",
+                          isEstimatesOpen ? "rotate-0" : "-rotate-90"
+                        )}
+                      />
+                    )}
+                  </button>
+                  {isEstimatesOpen && !isCollapsed && (
+                    <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
+                      {estimateSubItems.map((sub) => {
+                        const SubIcon = sub.icon;
+                        const isSubActive =
+                          sub.slug === "overview" ? pathname === "/estimates" : pathname === sub.href;
+                        const showGroup = sub.group !== lastGroup && sub.slug !== "overview";
+                        lastGroup = sub.group;
+                        return (
+                          <React.Fragment key={sub.slug}>
+                            {showGroup && (
+                              <div className="px-2.5 pt-2 pb-0.5 text-[9px] font-bold uppercase tracking-widest text-zinc-500">
+                                {sub.group}
+                              </div>
+                            )}
+                            <Link
+                              href={sub.href}
+                              className={cn(
+                                "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group w-full",
+                                isSubActive
+                                  ? "bg-[#27272A] text-emerald-400 font-bold"
+                                  : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+                              )}
+                            >
+                              <SubIcon
+                                className={cn(
+                                  "w-3.5 h-3.5 shrink-0 transition",
+                                  isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
+                                )}
+                              />
+                              <span className="truncate flex-1" title={sub.label}>{sub.label}</span>
+                            </Link>
+                          </React.Fragment>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            }
             if (item.href === "/projects") {
               const isPrimary = isModulePrimary(item.label);
               let lastGroup = "";
@@ -1042,96 +1255,12 @@ export default function Sidebar({
             );
           })}
 
-          {/* Dedicated Expandable Accounts & Ledgers Accordion */}
-          {hasAccountsAccess && (
-            <div>
-              <div
-                onClick={() => {
-                  if (isCollapsed) {
-                    window.location.href = "/accounts";
-                  } else {
-                    toggleMenu("accounts");
-                  }
-                }}
-                title={isCollapsed ? "Accounts & Ledgers" : undefined}
-                className={cn(
-                  "flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer group select-none",
-                  isAccountsActive
-                    ? "bg-[#27272A] text-white"
-                    : "text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-[#27272A]/40"
-                )}
-              >
-                <div className="flex items-center gap-3">
-                  <CreditCard
-                    className={cn(
-                      "w-4 h-4 shrink-0 transition",
-                      isAccountsActive ? "text-[#0D7A5F]" : "text-[#A1A1AA] group-hover:text-white"
-                    )}
-                  />
-                  {!isCollapsed && (
-                    <div className="flex items-center gap-2">
-                      <span>Accounts & Ledgers</span>
-                      {isModulePrimary("Accounts & Ledgers") && activeRole !== "admin" && (
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
-                      )}
-                    </div>
-                  )}
-                </div>
-                {!isCollapsed && (
-                  <ChevronDown
-                    className={cn(
-                      "w-3.5 h-3.5 text-zinc-400 transition-transform duration-200",
-                      isAccountsOpen ? "rotate-0" : "-rotate-90"
-                    )}
-                  />
-                )}
-              </div>
-
-              {/* Accounts Sub-Items List */}
-              {isAccountsOpen && !isCollapsed && (
-                <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
-                  {visibleAccountingSubItems.map((sub) => {
-                    const SubIcon = sub.icon;
-                    const isSubActive =
-                      pathname === "/accounts" &&
-                      (searchQuery.includes(`tab=${sub.tab}`) || (!searchQuery.includes("tab=") && sub.tab === "ledgers"));
-
-                    return (
-                      <Link
-                        key={sub.tab}
-                        href={`/accounts?tab=${sub.tab}`}
-                        onClick={() => {
-                          setSearchQuery(`?tab=${sub.tab}`);
-                          if (typeof window !== "undefined") {
-                            if (pathname === "/accounts") {
-                              const url = new URL(window.location.href);
-                              url.searchParams.set("tab", sub.tab);
-                              window.history.pushState(null, "", url.toString());
-                              window.dispatchEvent(new Event("popstate"));
-                            }
-                          }
-                        }}
-                        className={cn(
-                          "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group",
-                          isSubActive
-                            ? "bg-[#27272A] text-emerald-400 font-bold"
-                            : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
-                        )}
-                      >
-                        <SubIcon
-                          className={cn(
-                            "w-3.5 h-3.5 shrink-0 transition",
-                            isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
-                          )}
-                        />
-                        <span className="truncate" title={sub.label}>{sub.label}</span>
-                      </Link>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
+          {/* ================================================================= */}
+          {/* 3. PROCUREMENT & WAREHOUSE                              */}
+          {/* ================================================================= */}
+          {!isHr &&
+            (hasProcurementAccess || inventoryOperations.length > 0) &&
+            renderGroupHeading("Procurement & Operations")}
 
           {/* Dedicated Expandable Procurement & Sourcing Accordion */}
           {hasProcurementAccess && (
@@ -1284,6 +1413,151 @@ export default function Sidebar({
             );
           })}
 
+          {/* ================================================================= */}
+          {/* 4. ACCOUNTS, THEN HRM NEAR THE END                     */}
+          {/* ================================================================= */}
+          {!isHr && (hasHrmAccess || hasAccountsAccess) && renderGroupHeading("Accounts & People")}
+
+          {/* Dedicated Expandable Accounts & Ledgers Accordion */}
+          {hasAccountsAccess && (
+            <div>
+              <div
+                onClick={() => {
+                  if (isCollapsed) {
+                    window.location.href = accountsHomeHref;
+                  } else {
+                    toggleMenu("accounts");
+                  }
+                }}
+                title={isCollapsed ? "Accounts & Ledgers" : undefined}
+                className={cn(
+                  "flex items-center justify-between px-3 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer group select-none",
+                  isAccountsActive
+                    ? "bg-[#27272A] text-white"
+                    : "text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-[#27272A]/40"
+                )}
+              >
+                <div className="flex items-center gap-3">
+                  <CreditCard
+                    className={cn(
+                      "w-4 h-4 shrink-0 transition",
+                      isAccountsActive ? "text-[#0D7A5F]" : "text-[#A1A1AA] group-hover:text-white"
+                    )}
+                  />
+                  {!isCollapsed && (
+                    <div className="flex items-center gap-2">
+                      <span>Accounts & Ledgers</span>
+                      {isModulePrimary("Accounts & Ledgers") && activeRole !== "admin" && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
+                      )}
+                    </div>
+                  )}
+                </div>
+                {!isCollapsed && (
+                  <ChevronDown
+                    className={cn(
+                      "w-3.5 h-3.5 text-zinc-400 transition-transform duration-200",
+                      isAccountsOpen ? "rotate-0" : "-rotate-90"
+                    )}
+                  />
+                )}
+              </div>
+
+              {/* Accounts Sub-Items List */}
+              {isAccountsOpen && !isCollapsed && (
+                <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
+                  {hasAccountsLedgerAccess &&
+                    visibleAccountingSubItems.map((sub) => {
+                    const SubIcon = sub.icon;
+                    const isSubActive =
+                      pathname === "/accounts" &&
+                      (searchQuery.includes(`tab=${sub.tab}`) || (!searchQuery.includes("tab=") && sub.tab === "ledgers"));
+
+                    return (
+                      <Link
+                        key={sub.tab}
+                        href={`/accounts?tab=${sub.tab}`}
+                        onClick={() => {
+                          setSearchQuery(`?tab=${sub.tab}`);
+                          if (typeof window !== "undefined") {
+                            if (pathname === "/accounts") {
+                              const url = new URL(window.location.href);
+                              url.searchParams.set("tab", sub.tab);
+                              window.history.pushState(null, "", url.toString());
+                              window.dispatchEvent(new Event("popstate"));
+                            }
+                          }
+                        }}
+                        className={cn(
+                          "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group",
+                          isSubActive
+                            ? "bg-[#27272A] text-emerald-400 font-bold"
+                            : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+                        )}
+                      >
+                        <SubIcon
+                          className={cn(
+                            "w-3.5 h-3.5 shrink-0 transition",
+                            isSubActive ? "text-emerald-400" : "text-zinc-500 group-hover:text-emerald-400"
+                          )}
+                        />
+                        <span className="truncate" title={sub.label}>{sub.label}</span>
+                      </Link>
+                    );
+                    })}
+                  {(canViewTaxReport || canViewAudit) && (
+                    <div className="px-2.5 pt-2 pb-0.5 text-[9px] font-bold uppercase tracking-widest text-zinc-500">
+                      Reports &amp; Audit
+                    </div>
+                  )}
+                  {canViewTaxReport && (
+                    <Link
+                      href="/accounts/tax-report"
+                      className={cn(
+                        "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group",
+                        pathname === "/accounts/tax-report"
+                          ? "bg-[#27272A] text-emerald-400 font-bold"
+                          : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+                      )}
+                    >
+                      <CreditCard
+                        className={cn(
+                          "w-3.5 h-3.5 shrink-0 transition",
+                          pathname === "/accounts/tax-report"
+                            ? "text-emerald-400"
+                            : "text-zinc-500 group-hover:text-emerald-400"
+                        )}
+                      />
+                      <span className="truncate" title="Tax Report">Tax Report</span>
+                    </Link>
+                  )}
+                  {canViewAudit && (
+                    <Link
+                      href="/audit"
+                      className={cn(
+                        "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group",
+                        pathname === "/audit" || pathname.startsWith("/audit/")
+                          ? "bg-[#27272A] text-emerald-400 font-bold"
+                          : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+                      )}
+                    >
+                      <RotateCcw
+                        className={cn(
+                          "w-3.5 h-3.5 shrink-0 transition",
+                          pathname === "/audit" || pathname.startsWith("/audit/")
+                            ? "text-emerald-400"
+                            : "text-zinc-500 group-hover:text-emerald-400"
+                        )}
+                      />
+                      <span className="truncate" title="Audit & Rollbacks">Audit &amp; Rollbacks</span>
+                    </Link>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+        </div>
           {/* Dedicated Expandable HRM & Workforce Accordion */}
           {hasHrmAccess && (
             <div>
@@ -1358,41 +1632,9 @@ export default function Sidebar({
             </div>
           )}
 
-          {postHrmOperations.map((item) => {
-            const Icon = item.icon;
-            const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
-            const isPrimary = isModulePrimary(item.label);
-
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                title={isCollapsed ? `${item.label}${isPrimary && activeRole !== "admin" ? " (Role Primary)" : ""}` : undefined}
-                className={cn(
-                  "flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold transition-all group focus-visible:ring-2 focus-visible:ring-[#0D7A5F] relative",
-                  isActive
-                    ? "bg-[#27272A] text-white"
-                    : "text-[#A1A1AA] hover:text-[#F4F4F5] hover:bg-[#27272A]/40"
-                )}
-              >
-                <Icon
-                  className={cn(
-                    "w-4 h-4 shrink-0 transition",
-                    isActive ? "text-[#0D7A5F]" : "text-[#A1A1AA] group-hover:text-white"
-                  )}
-                />
-                {!isCollapsed && (
-                  <div className="flex items-center justify-between flex-1 overflow-hidden">
-                    <span className="truncate" title={item.label}>{item.label}</span>
-                    {isPrimary && activeRole !== "admin" && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
-                    )}
-                  </div>
-                )}
-              </Link>
-            );
-          })}
-
+          {/* ================================================================= */}
+          {/* 5. SETTINGS (last, client order #143/#149)                */}
+          {/* ================================================================= */}
           {/* Dedicated Expandable Settings Accordion */}
           {hasSettingsAccess && (
             <div>
@@ -1434,6 +1676,18 @@ export default function Sidebar({
               {/* Settings Sub-Items List */}
               {isSettingsOpen && !isCollapsed && (
                 <div className="pl-4 pr-1 pt-1 pb-1 space-y-0.5 border-l border-zinc-700/60 ml-5 mt-1 animate-in fade-in duration-150">
+                  <Link
+                    href="/settings"
+                    className={cn(
+                      "flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11px] font-semibold transition group",
+                      pathname === "/settings"
+                        ? "bg-[#27272A] text-emerald-400 font-bold"
+                        : "text-zinc-400 hover:text-white hover:bg-zinc-800/60"
+                    )}
+                  >
+                    <Settings className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">Settings Hub</span>
+                  </Link>
                   {settingsSubItems.map((sub) => {
                     const SubIcon = sub.icon;
                     const isSubActive =
@@ -1464,7 +1718,6 @@ export default function Sidebar({
               )}
             </div>
           )}
-        </div>
       </div>
 
       {/* Bottom Section: Collapse Toggle & Brand Footprint */}

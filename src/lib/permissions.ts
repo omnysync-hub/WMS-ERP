@@ -224,6 +224,7 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         description: "Allow submitting field expense claims against a job",
         module: "jobs",
       },
+      { key: "jobs.expense_claim_on_behalf", label: "Add Field Expense For Technician (Head Accounts)", description: "Allow adding a field expense on behalf of a technician (Head of Accounts only)", module: "jobs" },
       {
         key: "jobs.manage",
         label: "Manage Job Master Data (Care-Of Parties)",
@@ -333,6 +334,12 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
     description: "Project contracts, BOQ, teams, documents, expenses, hisaab and completion billing",
     permissions: [
       {
+        key: "projects.view_all",
+        label: "View All Projects",
+        description: "Allow viewing every project, not only own/assigned/created ones (billing and audit oversight)",
+        module: "projects",
+      },
+      {
         key: "projects.view",
         label: "View Projects",
         description: "Allow viewing projects, their BOQ, budget dashboard, documents and progress",
@@ -405,6 +412,12 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         module: "projects",
       },
       {
+        key: "projects.asset_custody",
+        label: "Issue / Take Back Project Assets (Store / Admin)",
+        description: "Allow issuing tools/assets to the site supervisor on custody and confirming their return (PDF stages 7 and 11)",
+        module: "projects",
+      },
+      {
         key: "projects.audit_completion",
         label: "Audit Project Completion (Auditor)",
         description: "Allow the Auditor to approve or reject a submitted project completion",
@@ -416,6 +429,131 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         description: "Allow generating progress invoices and the final bill after auditor-approved completion",
         module: "projects",
       },
+      {
+        key: "projects.inquiry",
+        label: "Log Project Inquiry (Sales)",
+        description: "Allow Sales/Estimator to create a project inquiry, update inquiry details and book the survey",
+        module: "projects",
+      },
+      {
+        key: "projects.boq_create",
+        label: "Create BOQ Revisions (Sales/Estimator)",
+        description: "Allow creating and submitting BOQ revisions R0/R1/R2 (approval stays with Manager)",
+        module: "projects",
+      },
+      {
+        key: "projects.drawings",
+        label: "Project Drawings (Engineer)",
+        description: "Allow the Project Engineer to upload drawing revisions and record client drawing approval",
+        module: "projects",
+      },
+      {
+        key: "projects.feedback_record",
+        label: "Record Project Client Feedback",
+        description: "Allow the Feedback role to record client feedback/rating at project completion",
+        module: "projects",
+      },
+      {
+        key: "projects.final_bill_approve",
+        label: "Approve Project Final Bill (Head of Accounts)",
+        description: "Allow approving an accountant-created final bill before it posts (maker cannot approve own)",
+        module: "projects",
+      },
+      {
+        key: "projects.pnl_view",
+        label: "View Project P&L / Track & Control",
+        description: "Allow viewing project profit & loss, Track & Control and cost analysis (Head of Accounts / Auditor)",
+        module: "projects",
+      },
+      { key: "petty.clear", label: "Clear Petty Cash", description: "Allow Accounts to clear petty cash statements", module: "projects" },
+      { key: "petty.release", label: "Release Petty Cash", description: "Allow Accounts to release/topup petty cash float", module: "projects" },
+      { key: "petty.approve", label: "Approve Petty Cash", description: "Allow AM/PM approval of petty cash requests and statements", module: "projects" },
+      { key: "petty.request", label: "Request Petty Cash", description: "Allow requesting a petty cash float (AM/PM approves, Accounts releases)", module: "projects" },
+      { key: "assets.return", label: "Receive Asset Returns (Admin Custody)", description: "Receive and verify returned assets/tools before project closure", module: "projects" },
+      { key: "assets.issue", label: "Issue Assets / Tools (Admin Custody)", description: "Issue company assets/tools to a project or person with custody record", module: "projects" },
+      { key: "projects.final_bill_create", label: "Create Final Bill Draft (Accountant)", description: "Accountant creates the final bill after auditor clearance; no approval of own bill", module: "projects" },
+      { key: "projects.completion_report", label: "Report Project Completion (Supervisor)", description: "Supervisor reports completion to PM; PM confirms before auditor audit", module: "projects" },
+      { key: "projects.progress_post", label: "Post Daily Progress (Supervisor)", description: "Assigned supervisor posts daily progress and completion percentage", module: "projects" },
+      { key: "projects.material_issue", label: "Issue Project Material / DC (Store)", description: "Storekeeper issues material against an approved request with delivery challan", module: "projects" },
+      { key: "projects.material_decide", label: "Decide Material Requests (PM/AM)", description: "PM/AM approves or rejects supervisor material requests", module: "projects" },
+      { key: "projects.material_request", label: "Request Project Material (Supervisor)", description: "Assigned supervisor requests material for the site", module: "projects" },
+      { key: "projects.petty_clear", label: "Issue & Clear Petty Cash (Accounts)", description: "Accounts issues petty cash and clears approved statements; cashier/AM/PM cannot clear", module: "projects" },
+      { key: "projects.petty_approve", label: "Approve Petty Cash Statement", description: "PM/AM approves the supervisor petty statement; issuing and clearing stay with Accounts", module: "projects" },
+      { key: "projects.budget_approve", label: "Approve Project Budget", description: "Manager approves PM-allocated budget; approver must not be the project PM", module: "projects" },
+      { key: "projects.drawings_approve", label: "Approve Drawings", description: "Approve/reject drawing revisions (PM / Manager); creator of a revision cannot approve it", module: "projects" },
+      { key: "projects.drawings_upload", label: "Upload / Revise Drawings (Draftsman)", description: "Project Engineer / Draughtsman uploads drawing revisions on assigned projects; no approval, no financials", module: "projects" },
+    ],
+  },
+  {
+    id: "estimates",
+    name: "Estimates & Billing",
+    iconName: "Calculator",
+    description: "Estimates, BOQs and quotations, delivery challans, the single invoice series and payment receipts",
+    permissions: [
+      {
+        key: "estimates.view",
+        label: "View Estimates, BOQs & Quotations",
+        description: "Allow viewing estimates, BOQs, quotations and the Estimates & Billing overview",
+        module: "estimates",
+      },
+      {
+        key: "estimates.create",
+        label: "Create Estimates, BOQs & Quotations",
+        description: "Allow creating estimates, BOQs and quotations with line items, and sending / reopening them",
+        module: "estimates",
+      },
+      {
+        key: "estimates.approve",
+        label: "Approve / Reject Estimates",
+        description: "Allow approving or rejecting a submitted estimate, BOQ or quotation (Manager step)",
+        module: "estimates",
+      },
+      {
+        key: "estimates.convert",
+        label: "Convert Estimates (Project / Job / Invoice / Challan)",
+        description: "Allow converting an estimate, BOQ or quotation into a project, job, invoice or delivery challan",
+        module: "estimates",
+      },
+      {
+        key: "invoices.view",
+        label: "View Invoices (One Series)",
+        description: "Allow viewing every invoice in the single series — direct, project, job, estimate and challan sources",
+        module: "estimates",
+      },
+      {
+        key: "invoices.create",
+        label: "Create Invoices",
+        description: "Allow creating direct invoices and invoices from estimates / delivery challans",
+        module: "estimates",
+      },
+      {
+        key: "receipts.view",
+        label: "View Payments & Receipts",
+        description: "Allow viewing payment receipts recorded against invoices",
+        module: "estimates",
+      },
+      {
+        key: "receipts.create",
+        label: "Record Payments & Receipts",
+        description: "Allow recording customer payments against invoices and issuing receipts",
+        module: "estimates",
+      },
+      {
+        key: "challans.view",
+        label: "View Delivery Challans",
+        description: "Allow viewing delivery challans raised from estimates, BOQs and quotations",
+        module: "estimates",
+      },
+      {
+        key: "challans.create",
+        label: "Create Delivery Challans",
+        description: "Allow creating delivery challans from estimates, BOQs and quotations",
+        module: "estimates",
+      },
+      { key: "recurring.view", label: "View Recurring Invoices", description: "Allow viewing recurring invoice templates", module: "estimates" },
+      { key: "recurring.create", label: "Manage Recurring Invoices", description: "Allow creating/pausing recurring templates and generating due invoices", module: "estimates" },
+      { key: "delivery_returns.view", label: "View Delivery Note Returns", description: "Allow viewing delivery note return documents", module: "estimates" },
+      { key: "delivery_returns.create", label: "Create Delivery Note Returns", description: "Allow creating/receiving delivery note returns", module: "estimates" },
     ],
   },
     {
@@ -717,6 +855,12 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         module: "settings",
       },
       {
+        key: "dashboards.view",
+        label: "View Executive Dashboards",
+        description: "Allow opening the Dashboards command center (executive overview, finance, HRM and customer-care analytics)",
+        module: "settings",
+      },
+      {
         key: "audit.clear",
         label: "Clear Audit Trail",
         description: "Allow permanently deleting the entire activity log (admin only by default)",
@@ -736,11 +880,53 @@ export const ALL_PERMISSION_KEYS = PERMISSION_GROUPS.flatMap((g) =>
   g.permissions.map((p) => p.key)
 );
 
+/**
+ * Auditor is read-only by construction (QA 2026-12-25 P1-1): the old
+ * auditor defaults spread ALL keys true and then listed falses, so every
+ * new write key added before the spread (final_bill_create, material_*,
+ * petty_*, drawings_*, assets.*, recurring.create, ...) silently became
+ * granted. The auditor map below now spreads all keys FALSE and grants
+ * only this read/audit allowlist, so a future key defaults to denied.
+ * The three non-read exceptions are the role's own checker function:
+ * jobs.verify, projects.audit_completion, accounts.approve_vouchers.
+ * actorHasPermission also hard-denies auditor keys outside this set, so
+ * a stored role edit / per-user override cannot re-open a write door.
+ */
+export const AUDITOR_READ_ONLY_KEYS: ReadonlySet<string> = new Set([
+  "jobs.view_directory", "jobs.view_financials", "jobs.reports", "jobs.verify",
+  "dispatch.view_map", "dispatch.surveillance",
+  "inventory.view_stock", "inventory.view_costs",
+  "projects.view", "projects.view_all", "projects.pnl_view", "projects.audit_completion",
+  "estimates.view", "estimates.view_all", "invoices.view", "receipts.view",
+  "challans.view", "recurring.view", "delivery_returns.view",
+  // Pass5 fix-C: auditor is PR-blind (view=prs/all must not carry
+  // requisitions); procurement reports/costs oversight stays.
+  "procurement.costs.view", "procurement.reports.view",
+  "accounts.general_ledger", "accounts.financial_reports", "accounts.approve_vouchers",
+  "pos.reports",
+  "hrm.view_employees",
+  "audit.view_logs", "dashboards.view",
+]);
+
 // Built-in Default Permission Maps for Core Personas
 export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> = {
   admin: ALL_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {}),
 
   accountant: {
+    "projects.final_bill_create": true,
+    "projects.final_bill_approve": false,
+    "projects.audit_completion": false,
+    "projects.boq_approve": false,
+    "projects.petty_clear": true,
+    "projects.petty_approve": false,
+    "estimates.approve": false,
+    "petty.release": true,
+    "petty.clear": true,
+    "petty.request": true,
+    "recurring.view": true,
+    "recurring.create": true,
+    "delivery_returns.view": true,
+    "delivery_returns.create": true,
     "pos.quotation": true,
     "pos.sale": true,
     "pos.returns": true,
@@ -751,11 +937,24 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "pos.warranty": true,
     "projects.hisaab": true,
     "projects.view": true,
+    "projects.petty_cash": true, // Accounts issue petty cash (PDF stage 8)
+    "projects.create_bill": true, // Accountants make the final bill (Head approves)
+    "projects.expenses": true,
+    "projects.pnl_view": true,
+    "projects.view_all": true, // final-bill oversight: sees all projects to bill
+    "estimates.view": true,
+    "estimates.convert": true,
+    "invoices.view": true,
+    "invoices.create": true,
+    "receipts.view": true,
+    "receipts.create": true,
+    "challans.view": true,
+    "challans.create": true,
     "hrm.payroll_disburse": true,
     // Jobs
     "jobs.view_directory": true,
     "jobs.view_financials": true,
-    "jobs.create_job": true,
+    "jobs.create_job": false, // QA P1 2026-12-24: accountant must not create jobs (checklist A-04)
     "jobs.create_customer": true,
     "jobs.edit_job": true,
     "jobs.reassign_tech": false,
@@ -805,9 +1004,9 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
 
     
     // Procurement
-    // PR visibility restored (QA 2026-12-14): the 2026-11-24 spec addendum
-    // records accountant/auditor/manager holding view_pr directly; only
-    // purchasing is PR-blind. View only — create/submit/approve stay off.
+    // PR visibility restored (QA 2026-12-14): accountant/manager hold
+    // view_pr directly; purchasing and (pass5 fix-C) auditor are PR-blind.
+    // View only — create/submit/approve stay off.
     "procurement.view_pr": true,
     "procurement.create_pr": false,
     "procurement.approve_po": false,
@@ -856,6 +1055,15 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   storekeeper: {
+    "projects.material_issue": true,
+    "assets.issue": true,
+    "assets.return": true,
+    "projects.final_bill_create": false,
+    "projects.final_bill_approve": false,
+    "projects.audit_completion": false,
+    "projects.view": true, // view projects to issue material / make DC
+    "projects.delivery_order": true, // storekeeper makes the DC (PDF stage 9)
+    "projects.asset_custody": true, // storekeeper issues tools on custody (PDF stage 7)
     "pos.delivery": true,
     "pos.warranty": true,
     "pos.reports": true,
@@ -939,6 +1147,10 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   call_center: {
+    // Call center receives complaints: project warranty jobs + feedback
+    // recording (slice18 A3). No money permissions.
+    "projects.view": true,
+    "projects.feedback_record": true,
     "pos.quotation": true,
     "pos.warranty": true,
     "pos.reports": true,
@@ -1042,7 +1254,7 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.issue_stock": false,
     "jobs.stock_return": false,
     "jobs.misplaced_item": false,
-    "jobs.generate_invoice": true,
+    "jobs.generate_invoice": false, // pass4 D-10: cashier collects, accounts issue
     "jobs.collect_payment": true,
     "jobs.cancel_job": false,
     "jobs.reports": true,
@@ -1224,6 +1436,15 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   manager: {
+    "projects.final_bill_create": false,
+    "projects.budget_approve": true,
+    "projects.drawings_approve": true,
+    "projects.petty_approve": true,
+    "projects.material_decide": true,
+    "petty.approve": true,
+    "petty.request": true,
+    "recurring.view": true,
+    "delivery_returns.view": true,
     "accounts.pos": true,
     "accounts.cashier_register": true,
     "pos.quotation": true,
@@ -1236,9 +1457,26 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "pos.reports": true,
     "pos.settings": true,
     "pos.warranty": true,
-    "projects.create_bill": true,
-    "projects.audit_completion": true,
+    "projects.create_bill": false,
+    "estimates.view": true,
+    "estimates.create": true,
+    "estimates.approve": true,
+    "estimates.convert": true,
+    "invoices.view": true,
+    "invoices.create": true,
+    "receipts.view": true,
+    "receipts.create": true,
+    "challans.view": true,
+    "challans.create": true,
+    "projects.audit_completion": false, // auditor-only: manager cannot clear own audit (2026-12-24)
+    "projects.inquiry": true,
+    "projects.boq_create": true,
+    "projects.drawings": true,
+    "projects.feedback_record": true,
+    "projects.final_bill_approve": false,
+    "projects.pnl_view": true,
     "projects.delivery_order": true,
+    "projects.asset_custody": true,
     "projects.approve_overrun": true,
     "projects.hisaab": true,
     "projects.petty_cash": true,
@@ -1269,8 +1507,21 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "jobs.view_directory": true,
     "jobs.view_financials": true,
     "jobs.reports": true,
-    // Manager: full jobs control incl. reassign / finalize / verify
+    // Manager: full jobs control incl. reassign / finalize / verify,
+    // EXCEPT the segregated doors (pass4 D-10): adding a field expense
+    // on behalf is Head Accounts only, and field execution
+    // (accept/start/pause/complete, discount/rate requests, own expense
+    // claim) belongs to the assigned technician — a manager accepting
+    // on a technician's behalf collapsed maker/checker.
     ...JOBS_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {} as Record<string, boolean>),
+    "jobs.expense_claim_on_behalf": false,
+    "jobs.accept": false,
+    "jobs.start": false,
+    "jobs.pause": false,
+    "jobs.complete": false,
+    "jobs.request_discount": false,
+    "jobs.request_rate_change": false,
+    "jobs.expense_claim": false,
     "inventory.view_stock": true,
     "inventory.view_costs": true,
     // Procurement — approvals + reports; limited create
@@ -1307,123 +1558,17 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
     "accounts.post_entries": true,
     "accounts.financial_reports": true,
     "audit.view_logs": true,
+    "dashboards.view": true,
     "pos.refund": true,
   },
 
   auditor: {
-    // Full Audit visibility across everything
-    ...ALL_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: true }), {}),
-    // Can view all, but cannot create financial changes / procurement mutates
-    "jobs.create_job": false,
-    "jobs.create_customer": false,
-    "jobs.cancel_job": false,
-    "jobs.verify": true,
-    "jobs.accept": false,
-    "jobs.start": false,
-    "jobs.pause": false,
-    "jobs.complete": false,
-    "jobs.request_discount": false,
-    "jobs.discount": false,
-    "jobs.finalize": false,
-    "jobs.feedback": false,
-    "jobs.stock_return_request": false,
-    "jobs.inventory_request": false,
-    "jobs.expense_claim": false,
-    "jobs.manage": false,
-    "procurement.create_pr": false,
-    "procurement.approve_po": false,
-    "procurement.grn": false,
-    "procurement.bills": false,
-    "procurement.payments": false,
-    "procurement.pr.create": false,
-    "procurement.pr.submit": false,
-    "procurement.pr.approve": false,
-    "procurement.rfq.manage": false,
-    "procurement.rfq.award": false,
-    "procurement.po.create": false,
-    "procurement.po.approve": false,
-    "procurement.po.send": false,
-    "procurement.grn.create": false,
-    "procurement.grn.quality": false,
-    "procurement.invoice.create": false,
-    "procurement.invoice.match": false,
-    "procurement.invoice.approve": false,
-    "procurement.payment.record": false,
-    "procurement.vendor.manage": false,
-    "procurement.costs.view": true,
-    "procurement.reports.view": true,
-    "procurement.view_pr": true,
-    "settings.manage_users": false,
-    "settings.manage_roles": false,
-    // Destructive audit actions stay admin-only even though the auditor spreads all keys.
-    "audit.rollback": false,
-    "audit.clear": false,
-    // Auditor is read-only: no ledger/stock/HR/config mutations.
-    "jobs.edit_job": false,
-    "jobs.reassign_tech": false,
-    "jobs.add_service": false,
-    "jobs.remove_service": false,
-    "jobs.issue_stock": false,
-    "jobs.stock_return": false,
-    "jobs.misplaced_item": false,
-    "jobs.generate_invoice": false,
-    "jobs.collect_payment": false,
-    "jobs.approve_discount": false,
-    "jobs.approve_foc": false,
-    "dispatch.assign_job": false,
-    "inventory.restock": false,
-    "inventory.storekeeper_queue": false,
-    "inventory.branch_transfers": false,
-    "inventory.adjustments": false,
-    "inventory.workshop_consumption": false,
-    "inventory.tool_crib": false,
-    "inventory.stock_units": false,
-    "inventory.opening_stock": false,
-    "projects.approve_change_order": false,
-    "accounts.post_entries": false,
-    "accounts.chart_of_accounts": false,
-    "accounts.pos": false,
-    "accounts.cashier_register": false,
-    "hrm.manage_employees": false,
-    "hrm.payroll": false,
-    "hrm.advances": false,
-    "settings.accounting": false,
-    "settings.taxes": false,
-    // Role-spec: auditor audits completion and creates the final bill — nothing else mutates.
-    "hrm.payroll_disburse": false,
-    "projects.tasks": false,
-    "projects.delivery_order": false,
-    "projects.approve_overrun": false,
-    "projects.hisaab": false,
-    "projects.petty_cash": false,
-    "projects.expenses": false,
-    "projects.documents_approve": false,
-    "projects.assign_team": false,
-    "projects.boq_approve": false,
-    "projects.manage": false,
-    // H3 (deep audit 2026-12-16): auditor is truly read-only — the
-    // spread-all above previously left POS write/approve, voucher
-    // approval, rate/late-claim approval, expense voiding and project
-    // billing granted. jobs.verify / projects.audit_completion stay:
-    // auditing completion is the role's function.
-    "pos.refund": false,
-    "pos.sale": false,
-    "pos.delivery": false,
-    "pos.approve": false,
-    "pos.settings": false,
-    "pos.price_list": false,
-    "pos.quotation": false,
-    "pos.returns": false,
-    "pos.recoveries": false,
-    "pos.warranty": false,
-    "accounts.approve_vouchers": false,
-    "jobs.approve_rate_change": false,
-    "jobs.approve_late_claim": false,
-    "jobs.void_expense_claim": false,
-    "jobs.feedback_override": false,
-    "projects.create_bill": false,
+    // Read-only by construction: every key false, then the allowlist.
+    // (Previously spread-all-true overwrote the read-only falses listed
+    // before it — QA 2026-12-25 P1-1.)
+    ...ALL_PERMISSION_KEYS.reduce((acc, key) => ({ ...acc, [key]: false }), {} as Record<string, boolean>),
+    ...[...AUDITOR_READ_ONLY_KEYS].reduce((acc, key) => ({ ...acc, [key]: true }), {} as Record<string, boolean>),
   },
-
   hr: {
     "hrm.view_employees": true,
     "hrm.manage_employees": true,
@@ -1472,32 +1617,127 @@ export const DEFAULT_ROLE_PERMISSIONS: Record<string, Record<string, boolean>> =
   },
 
   salesman: {
+    "estimates.approve": false,
+    "challans.create": false,
+    "recurring.view": true,
     "accounts.pos": true, "pos.quotation": true, "pos.sale": true, "pos.returns": true,
     "pos.recoveries": true, "pos.reports": true, "pos.warranty": true,
     "jobs.view_directory": true, "jobs.create_customer": true, "inventory.view_stock": true,
+    "estimates.view": true, "estimates.create": true,
+    "invoices.view": true, "receipts.view": true, "challans.view": true,
+    "projects.view": true, "projects.inquiry": true, "projects.boq_create": true,
   },
   warehouse_head: {
+    "projects.view": true, "projects.delivery_order": true, "projects.asset_custody": true,
     "accounts.pos": true, "pos.delivery": true, "pos.returns": true, "pos.reports": true, "pos.warranty": true,
     "inventory.view_stock": true, "inventory.restock": true, "inventory.branch_transfers": true,
-    "inventory.adjustments": true, "inventory.storekeeper_queue": true, "procurement.grn": true, "procurement.grn.create": true,
+    "inventory.adjustments": true, "inventory.storekeeper_queue": true, "inventory.stock_units": true, "procurement.grn": true, "procurement.grn.create": true,
     "jobs.view_directory": true,
   },
   head_accounts: {
+    "projects.final_bill_create": false,
+    "projects.audit_completion": false,
+    "projects.boq_approve": false,
+    "accounts.approve_vouchers": false,
+    "estimates.create": false,
+    "estimates.approve": true,
+    "estimates.convert": true,
+    "jobs.expense_claim_on_behalf": true,
+    "petty.release": true,
+    "petty.clear": true,
+    "recurring.view": true,
+    "recurring.create": true,
+    "delivery_returns.view": true,
     "accounts.pos": true, "accounts.cashier_register": true, "accounts.general_ledger": true,
     "accounts.post_entries": true, "accounts.chart_of_accounts": true, "accounts.financial_reports": true,
     "pos.quotation": true, "pos.sale": true, "pos.approve": true, "pos.returns": true, "pos.recoveries": true,
     "pos.price_list": true, "pos.reports": true, "pos.settings": true, "pos.warranty": true, "pos.refund": true,
     "settings.accounting": true, "settings.taxes": true, "audit.view_logs": true, "jobs.view_directory": true, "jobs.view_financials": true,
+    "estimates.view": true,
+    "invoices.view": true, "invoices.create": true, "receipts.view": true, "receipts.create": true,
+    "challans.view": true, "challans.create": true,
+    "projects.view": true, "projects.hisaab": true, "projects.pnl_view": true, "projects.view_all": true,
+    "projects.final_bill_approve": true, "projects.create_bill": false,
   },
   feedback: {
     "accounts.pos": true, "pos.warranty": true, "pos.reports": true,
     "jobs.view_directory": true, "jobs.create_customer": true, "jobs.feedback": true, "jobs.reports": true,
+    "projects.view": true, "projects.feedback_record": true,
+  },
+  engineer: {
+    "jobs.view_directory": true, "jobs.view_financials": false,
+    "projects.view": true, "projects.drawings": true, "projects.tasks": true,
+    "inventory.view_stock": true, "inventory.view_costs": false,
   },
   creator: {
     // Spec role 'Creator': job creation only.
     "jobs.view_directory": true,
     "jobs.create_job": true,
     "jobs.create_customer": true,
+  },
+  project_manager: {
+    "projects.view": true, "projects.tasks": true, "projects.assign_team": true,
+    "projects.documents_approve": true, "projects.drawings_approve": true,
+    "projects.approve_overrun": true, "projects.petty_approve": true,
+    "projects.material_decide": true, "projects.expenses": true,
+    "projects.boq_approve": false, "projects.budget_approve": false,
+    "projects.audit_completion": false, "projects.create_bill": false,
+    "projects.final_bill_create": false, "projects.final_bill_approve": false,
+    "projects.petty_clear": false, "projects.drawings_upload": false,
+    "estimates.view": true, "jobs.view_directory": true, "jobs.view_financials": false,
+    "inventory.view_stock": true, "inventory.view_costs": false,
+    "petty.approve": true, "petty.request": true,
+  },
+  assistant_manager: {
+    "projects.view": true, "projects.tasks": true, "projects.assign_team": true,
+    "projects.petty_approve": true, "projects.material_decide": true,
+    "projects.expenses": true,
+    "projects.boq_approve": false, "projects.budget_approve": false,
+    "projects.documents_approve": false, "projects.drawings_approve": false,
+    "projects.audit_completion": false, "projects.create_bill": false,
+    "projects.final_bill_create": false, "projects.final_bill_approve": false,
+    "projects.petty_clear": false, "projects.petty_cash": false,
+    "assets.issue": false, "assets.return": false,
+    "estimates.view": true, "jobs.view_directory": true, "jobs.view_financials": false,
+    "inventory.view_stock": true, "inventory.view_costs": false,
+    "petty.approve": true, "petty.request": true,
+  },
+  supervisor: {
+    "projects.view": true, "projects.tasks": true,
+    "projects.material_request": true, "projects.progress_post": true,
+    "projects.completion_report": true, "projects.petty_cash": true,
+    "projects.material_decide": false, "projects.petty_approve": false,
+    "projects.petty_clear": false, "projects.boq_approve": false,
+    "projects.audit_completion": false, "projects.create_bill": false,
+    "projects.final_bill_create": false, "projects.final_bill_approve": false,
+    "jobs.view_directory": true, "jobs.view_financials": false,
+    "jobs.expense_claim": true, "inventory.view_stock": true, "inventory.view_costs": false,
+    "procurement.pr.create": false, "procurement.pr.submit": false,
+    "petty.request": true,
+  },
+  draftsman: {
+    // Project Engineer / Draughtsman: drawings only, assigned projects
+    // (identity-scoped in flow API). No financials, BOQ, or approvals.
+    "projects.view": true, "projects.drawings_upload": true,
+    "projects.drawings_approve": false, "projects.documents_approve": false,
+    "projects.manage": false, "projects.boq_create": false, "projects.boq_approve": false,
+    "projects.audit_completion": false, "projects.create_bill": false,
+    "projects.final_bill_create": false, "projects.final_bill_approve": false,
+    "jobs.view_directory": false, "jobs.view_financials": false,
+    "inventory.view_stock": false, "inventory.view_costs": false,
+    "estimates.view": false, "estimates.create": false, "estimates.approve": false,
+  },
+  sales_estimator: {
+    "estimates.view": true, "estimates.create": true, "estimates.approve": false,
+    "estimates.convert": false, "challans.view": true, "challans.create": false,
+    "invoices.view": true, "receipts.view": true,
+    "projects.view": true, "projects.boq_create": true, "projects.boq_approve": false,
+    "projects.audit_completion": false, "projects.final_bill_create": false,
+    "projects.final_bill_approve": false,
+    "jobs.view_directory": true, "jobs.create_customer": true, "jobs.view_financials": false,
+    "inventory.view_stock": true, "inventory.view_costs": false,
+    "pos.quotation": true,
+    "recurring.view": true, "delivery_returns.view": true,
   },
 };
 
@@ -1545,3 +1785,39 @@ export function roleMapHasPermission(
   return false;
 }
 
+/**
+ * Module 14 segregation-of-duties helpers. Pure functions so every route
+ * (projects flow, estimates, accounts, jobs) applies the same rule:
+ * the creator/maker of a document can never be its approver/checker.
+ * Admin is NOT exempted here — callers decide; default policy in the
+ * client flow is that even admin self-approval is blocked/logged.
+ */
+export function isSelfApproval(
+  actor: { id?: string | null; name?: string | null },
+  creator: { id?: string | null; name?: string | null }
+): boolean {
+  if (actor.id && creator.id) return actor.id === creator.id;
+  if (actor.name && creator.name) return actor.name.trim().toLowerCase() === creator.name.trim().toLowerCase();
+  return false;
+}
+
+/** Toxic permission combinations that break SoD if granted to one role/user. */
+export const TOXIC_PERMISSION_COMBINATIONS: { keys: [string, string]; reason: string }[] = [
+  { keys: ["projects.boq_create", "projects.boq_approve"], reason: "BOQ creator must not approve own BOQ" },
+  { keys: ["estimates.create", "estimates.approve"], reason: "Estimate creator must not approve own estimate" },
+  { keys: ["projects.audit_completion", "projects.final_bill_create"], reason: "Auditor must not create the final bill they cleared" },
+  { keys: ["projects.audit_completion", "projects.final_bill_approve"], reason: "Auditor must not approve the final bill" },
+  { keys: ["projects.final_bill_create", "projects.final_bill_approve"], reason: "Final bill maker must not approve own bill" },
+  { keys: ["accounts.post_entries", "accounts.approve_vouchers"], reason: "Voucher maker/payer must not confirm own vouchers" },
+  { keys: ["procurement.pr.create", "procurement.pr.approve"], reason: "PR raiser must not approve own PR" },
+  { keys: ["pos.sale", "pos.approve"], reason: "POS seller must not approve own discount/credit override" },
+  { keys: ["jobs.finalize", "jobs.verify"], reason: "Job finalizer must not verify own finalized job" },
+];
+
+/** Warnings for a permission map (Settings role editor / per-user overrides). */
+export function toxicPermissionWarnings(map: Record<string, boolean> | undefined): string[] {
+  if (!map) return [];
+  return TOXIC_PERMISSION_COMBINATIONS.filter(
+    (c) => map[c.keys[0]] === true && map[c.keys[1]] === true
+  ).map((c) => `${c.keys[0]} + ${c.keys[1]}: ${c.reason}`);
+}

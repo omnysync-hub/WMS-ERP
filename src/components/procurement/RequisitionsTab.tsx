@@ -836,7 +836,7 @@ export default function RequisitionsTab({
       {/* PR Table without Pricing */}
       <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-sm">
+          <table className="w-full min-w-[980px] text-left border-collapse text-sm">
             <thead>
               <tr className="border-b border-[#EDEDED] bg-[#F8FAFC] text-[#71717A] font-mono text-[11px] uppercase tracking-wider">
                 <th className="py-3 px-3 w-8 text-center">
@@ -864,7 +864,7 @@ export default function RequisitionsTab({
                 <th className="py-3 px-3">Required By</th>
                 <th className="py-3 px-3">Requested Items</th>
                 <th className="py-3 px-3 text-center">Status</th>
-                <th className="py-3 px-4 text-right">Action</th>
+                <th className="py-3 px-4 text-right sticky right-0 bg-[#F8FAFC]">Action</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#EDEDED] text-[#18181B]">
@@ -2018,7 +2018,7 @@ export default function RequisitionsTab({
                 onClick={() => setPrintablePr(selectedPr)}
                 className="h-8 px-3 rounded-lg border border-[#EDEDED] text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1.5"
               >
-                <Download className="w-3.5 h-3.5" /> Download
+                <Download className="w-3.5 h-3.5" /> Preview / Download PDF
               </button>
               <button
                 type="button"
@@ -2071,7 +2071,7 @@ export default function RequisitionsTab({
                         setPrintablePr(selectedPr);
                       }}
                     >
-                      <Download className="w-3.5 h-3.5" /> Download
+                      <Download className="w-3.5 h-3.5" /> Preview / Download PDF
                     </button>
                     <button
                       type="button"

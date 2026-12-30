@@ -82,7 +82,12 @@ export default function UsersAndRolesSettingsPage() {
   const canManageRoles = activeRole === "admin" || hasPermission("settings.manage_roles");
   const canManageUsers = activeRole === "admin" || hasPermission("settings.manage_users");
   // Technicians sign in via the mobile app; only web roles can be assigned to ERP users.
-  const assignableRoles = availablePersonas.filter((p) => p.role !== "technician");
+  const isAdminActor = activeRole === "admin";
+  // Non-admins cannot create/grant administrator accounts (API 403) — don't offer it.
+  const assignableRoles = availablePersonas.filter(
+    (p) => p.role !== "technician" && (isAdminActor || p.role !== "admin")
+  );
+  const activeAdminCount = users.filter((u) => u.role === "admin" && u.status === "active").length;
   const [overrideUser, setOverrideUser] = useState<SystemUser | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [overrideDraft, setOverrideDraft] = useState<Record<string, boolean>>({});
@@ -405,6 +410,22 @@ export default function UsersAndRolesSettingsPage() {
     }
   };
 
+  // A2: without either split permission never render the seed directory /
+  // built-in matrix as if it were real server state.
+  if (!canManageUsers && !canManageRoles) {
+    return (
+      <div className="space-y-6 max-w-7xl mx-auto">
+        <PageHeader
+          breadcrumbs={[{ label: "Settings", href: "/settings" }, { label: "Users & Granular Role Permissions" }]}
+          title="Software Settings: User Accounts & Granular Role Access"
+        />
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+          You do not have permission to manage users or roles (needs settings.manage_users or settings.manage_roles).
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       <ConfirmDialog
@@ -425,6 +446,7 @@ export default function UsersAndRolesSettingsPage() {
         subtitle="Manage user accounts, create custom ERP roles, toggle account statuses on/off, and toggle every single sub-action permission across all modules."
         actions={
           <div className="flex items-center gap-2">
+            {canManageRoles && (
             <button
               onClick={() => setShowCreateRoleModal(true)}
               className="h-8 px-3 rounded-lg border border-[#D4D4D8] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
@@ -432,6 +454,8 @@ export default function UsersAndRolesSettingsPage() {
               <Plus className="w-3.5 h-3.5 text-[#71717A]" />
               New User Role
             </button>
+            )}
+            {canManageUsers && (
             <button
               onClick={handleOpenAddUser}
               className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
@@ -439,6 +463,7 @@ export default function UsersAndRolesSettingsPage() {
               <Plus className="w-3.5 h-3.5" />
               Create New User
             </button>
+            )}
           </div>
         }
       />
@@ -477,7 +502,7 @@ export default function UsersAndRolesSettingsPage() {
               )}
             </div>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              Testing permissions live in real-time. Changes to toggles take immediate effect across all menus and buttons.
+              Permission changes save to the server and take effect for the affected users' menus and buttons. Actions you do not hold permission for are hidden or disabled.
             </p>
           </div>
         </div>
@@ -539,10 +564,10 @@ export default function UsersAndRolesSettingsPage() {
                   placeholder="All Roles"
                   searchPlaceholder="Filter role..."
                   options={[
-                    { value: "all", label: `All Roles (${availablePersonas.length})` },
+                    { value: "all", label: `All Roles (${users.length} users)` },
                     ...availablePersonas.map((p) => ({
                       value: p.role,
-                      label: roleDisplayName(p.role, p.name),
+                      label: `${roleDisplayName(p.role, p.name)} (${users.filter((u) => u.role === p.role).length})`,
                       subLabel: p.role,
                     })),
                   ]}
@@ -572,6 +597,23 @@ export default function UsersAndRolesSettingsPage() {
               <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
                 {filteredUsers.map((u) => {
                   const isActive = u.status === "active";
+                  const isSelf = u.id === activeUser.id;
+                  const isAdminTarget = u.role === "admin";
+                  const isLastActiveAdmin = isAdminTarget && isActive && activeAdminCount <= 1;
+                  const canToggleAccess =
+                    canManageUsers && !isSelf && (!isAdminTarget || isAdminActor) && !(isActive && isLastActiveAdmin);
+                  const toggleTitle = !canManageUsers
+                    ? "Needs settings.manage_users"
+                    : isSelf
+                      ? "You cannot suspend your own account"
+                      : isAdminTarget && !isAdminActor
+                        ? "Only an administrator can change an administrator account"
+                        : isActive && isLastActiveAdmin
+                          ? "The last active administrator cannot be suspended"
+                          : isActive
+                            ? "Click to suspend account access"
+                            : "Click to restore account access";
+                  const canEditTarget = canManageUsers && (!isAdminTarget || isAdminActor);
                   return (
                     <tr
                       key={u.id}
@@ -629,13 +671,14 @@ export default function UsersAndRolesSettingsPage() {
                       <td className="py-3 px-4 text-center">
                         <button
                           type="button"
+                          disabled={!canToggleAccess}
                           onClick={() => toggleUserStatus(u.id).catch((error) => notifyToast.error(error.message))}
                           className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold transition shadow-2xs border ${
                             isActive
                               ? "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
                               : "bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100"
                           }`}
-                          title={isActive ? "Click to suspend account access" : "Click to restore account access"}
+                          title={toggleTitle}
                         >
                           {isActive ? (
                             <>
@@ -665,6 +708,7 @@ export default function UsersAndRolesSettingsPage() {
 
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
+                          {canEditTarget && (
                           <button
                             type="button"
                             onClick={() => handleOpenResetPassword(u)}
@@ -674,7 +718,8 @@ export default function UsersAndRolesSettingsPage() {
                             <KeyRound className="w-3 h-3 text-amber-600" />
                             <span>Reset Password</span>
                           </button>
-                          {canManageUsers && (
+                          )}
+                          {canManageUsers && !(isSelf && !isAdminActor) && (
                             <button
                               type="button"
                               onClick={() => openOverrides(u)}
@@ -685,6 +730,7 @@ export default function UsersAndRolesSettingsPage() {
                               <span>Permissions{u.permissionOverrides && Object.keys(u.permissionOverrides).length ? ` (${Object.keys(u.permissionOverrides).length})` : ""}</span>
                             </button>
                           )}
+                          {canEditTarget && (
                           <button
                             type="button"
                             onClick={() => handleOpenEditUser(u)}
@@ -693,7 +739,8 @@ export default function UsersAndRolesSettingsPage() {
                           >
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
-                          {u.role !== "admin" && (
+                          )}
+                          {canManageUsers && u.role !== "admin" && !isSelf && (
                             <button
                               type="button"
                               onClick={() =>
@@ -737,12 +784,14 @@ export default function UsersAndRolesSettingsPage() {
                 </p>
               </div>
 
-              <button
-                onClick={() => setShowCreateRoleModal(true)}
-                className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold rounded-lg transition inline-flex items-center gap-1.5 shadow-2xs"
-              >
-                <Plus className="w-3.5 h-3.5" /> Create Custom Role
-              </button>
+              {canManageRoles && (
+                <button
+                  onClick={() => setShowCreateRoleModal(true)}
+                  className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold rounded-lg transition inline-flex items-center gap-1.5 shadow-2xs"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Create Custom Role
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-2 overflow-x-auto pb-1">
@@ -852,6 +901,8 @@ export default function UsersAndRolesSettingsPage() {
                     <button
                       type="button"
                       onClick={() => handleEnableAllForGroup(selectedRoleKey, ALL_PERMISSION_KEYS)}
+                      disabled={!canManageRoles || selectedRoleKey === "admin"}
+                      title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
                       className="text-[11px] font-bold px-2.5 py-1 rounded border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 transition"
                     >
                       Enable All
@@ -859,6 +910,8 @@ export default function UsersAndRolesSettingsPage() {
                     <button
                       type="button"
                       onClick={() => handleDisableAllForGroup(selectedRoleKey, ALL_PERMISSION_KEYS)}
+                      disabled={!canManageRoles || selectedRoleKey === "admin"}
+                      title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
                       className="text-[11px] font-bold px-2.5 py-1 rounded border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 transition"
                     >
                       Disable All
@@ -902,6 +955,8 @@ export default function UsersAndRolesSettingsPage() {
                       <button
                         type="button"
                         onClick={() => handleEnableAllForGroup(selectedRoleKey, groupKeys)}
+                      disabled={!canManageRoles || selectedRoleKey === "admin"}
+                      title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
                         className="text-[10px] font-semibold text-emerald-700 hover:underline px-2 py-0.5 rounded hover:bg-emerald-50"
                       >
                         All ON
@@ -910,6 +965,8 @@ export default function UsersAndRolesSettingsPage() {
                       <button
                         type="button"
                         onClick={() => handleDisableAllForGroup(selectedRoleKey, groupKeys)}
+                      disabled={!canManageRoles || selectedRoleKey === "admin"}
+                      title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
                         className="text-[10px] font-semibold text-rose-600 hover:underline px-2 py-0.5 rounded hover:bg-rose-50"
                       >
                         All OFF
@@ -947,6 +1004,7 @@ export default function UsersAndRolesSettingsPage() {
                             <button
                               type="button"
                               disabled={selectedRoleKey === "admin" || !canManageRoles}
+                              title={selectedRoleKey === "admin" ? "Administrator always has every permission and cannot be edited" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
                               onClick={() =>
                                 void runRoleChange(
                                   () => toggleRolePermission(selectedRoleKey, perm.key),
@@ -1122,6 +1180,7 @@ export default function UsersAndRolesSettingsPage() {
               <label className="block text-[11px] font-mono text-[#71717A] mb-1">Assigned Role *</label>
               <SearchableSelect
                 value={formRole}
+                disabled={Boolean(editingUser && editingUser.id === activeUser.id)}
                 onChange={(val) => setFormRole(val as any)}
                 placeholder="Select Role"
                 searchPlaceholder="Search role..."
@@ -1164,6 +1223,8 @@ export default function UsersAndRolesSettingsPage() {
               <button
                 type="button"
                 onClick={() => setFormStatus("active")}
+                disabled={Boolean(editingUser && editingUser.id === activeUser.id)}
+                title={editingUser && editingUser.id === activeUser.id ? "You cannot change your own account status" : undefined}
                 className={`p-2.5 rounded-lg border text-left flex items-center gap-2 transition ${
                   formStatus === "active"
                     ? "bg-emerald-50 border-emerald-500 text-emerald-800"
@@ -1180,6 +1241,8 @@ export default function UsersAndRolesSettingsPage() {
               <button
                 type="button"
                 onClick={() => setFormStatus("suspended")}
+                disabled={Boolean(editingUser && editingUser.id === activeUser.id)}
+                title={editingUser && editingUser.id === activeUser.id ? "You cannot change your own account status" : undefined}
                 className={`p-2.5 rounded-lg border text-left flex items-center gap-2 transition ${
                   formStatus === "suspended"
                     ? "bg-rose-50 border-rose-500 text-rose-800"

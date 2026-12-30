@@ -55,11 +55,11 @@ export default function GoodsReceiptTab({
   onClearQueueFilter,
 }: GoodsReceiptTabProps) {
   const { currentRole, activeRole, hasPermission, currentPersona, activeUser } = useRole();
-  const canCreateGrn =
-    hasPermission("procurement.grn.create") ||
-    activeRole === "admin" ||
-    currentRole === "storekeeper" ||
-    activeRole === "storekeeper";
+  // Permission only (P-1): the old storekeeper-role bypass offered GRN
+  // creation to a storekeeper whose grn.create was revoked, which the
+  // API then rejected. Admin passes hasPermission.
+  const canCreateGrn = hasPermission("procurement.grn.create");
+  const canQuality = hasPermission("procurement.grn.quality");
   const isStorekeeper = currentRole === "storekeeper" || activeRole === "storekeeper";
   const [search, setSearch] = useState("");
 
@@ -83,6 +83,7 @@ export default function GoodsReceiptTab({
   });
   useEffect(() => {
     let cancelled = false;
+    if (!hasPermission("accounts.financial_reports")) return;
     (async () => {
       try {
         const res = await fetch("/api/accounts?view=account_mappings");
@@ -105,7 +106,7 @@ export default function GoodsReceiptTab({
   }, []);
 
   // Create GRN Modal State
-  const [showCreateModal, setShowCreateModal] = useState(Boolean(presetPoForGrn));
+  const [showCreateModal, setShowCreateModal] = useState(Boolean(presetPoForGrn) && hasPermission("procurement.grn.create"));
   const [selectedPoId, setSelectedPoId] = useState<string>(presetPoForGrn?.id || "");
   const [receivedBy, setReceivedBy] = useState(() => `${activeUser?.name || currentPersona?.name || "Warehouse Storekeeper"} (Storekeeper)`);
   const [receivedDate, setReceivedDate] = useState(() => pktDateString());
@@ -128,6 +129,8 @@ export default function GoodsReceiptTab({
       serialNumber: string;
       expiryDate: string;
       unitCost: number;
+      isSerialized: boolean;
+      serialPairsText: string;
     }[]
   >([]);
 
@@ -222,6 +225,8 @@ export default function GoodsReceiptTab({
               serialNumber: "",
               expiryDate: "",
               unitCost: it.unitCost || 0,
+              isSerialized: Boolean(it.product?.isSerialized),
+              serialPairsText: "",
             };
           })
           .filter((it: any) => it.quantityReceived > 0 || it.orderedQty > it.alreadyReceivedQty)
@@ -232,7 +237,7 @@ export default function GoodsReceiptTab({
   };
 
   useEffect(() => {
-    if (presetPoForGrn?.id) {
+    if (presetPoForGrn?.id && canCreateGrn) {
       setShowCreateModal(true);
       handlePoSelect(presetPoForGrn.id);
     }
@@ -264,15 +269,56 @@ export default function GoodsReceiptTab({
     setFormError("");
 
     try {
+      // Serialized lines: one indoor,outdoor pair per accepted unit.
+      for (const it of receiptItems) {
+        const quality = canQuality ? it.qualityStatus : "Accepted";
+        const accepted = quality === "Accepted" ? Number(it.quantityReceived) || 0 : 0;
+        if (it.isSerialized && accepted > 0) {
+          const lines = it.serialPairsText.split("\n").map((s) => s.trim()).filter(Boolean);
+          if (lines.length !== accepted) {
+            setFormError(
+              `${it.description} is serialized: enter ${accepted} serial pair(s), one per line as indoor,outdoor (you entered ${lines.length}).`
+            );
+            setIsSubmitting(false);
+            return;
+          }
+        }
+      }
       const itemsPayload = receiptItems
         .filter((it) => (Number(it.quantityReceived) || 0) > 0)
-        .map((it) => ({
-          poItemId: it.poItemId,
-          quantityReceived: Number(it.quantityReceived),
-          quantityAccepted: Number(it.quantityReceived),
-          quantityRejected: 0,
-          qualityStatus: "Accepted",
-        }));
+        .map((it) => {
+          // Quality decision (grn.quality): without that permission lines
+          // are Accepted as before; with it, Rejected/Hold lines accept 0
+          // so no stock/GL posts for them (service enforces the same).
+          const quality = canQuality ? it.qualityStatus : "Accepted";
+          const qty = Number(it.quantityReceived);
+          return {
+            poItemId: it.poItemId,
+            quantityReceived: qty,
+            quantityAccepted: quality === "Accepted" ? qty : 0,
+            quantityRejected: quality === "Accepted" ? 0 : qty,
+            qualityStatus: quality,
+            rejectionReason: quality === "Accepted" ? undefined : (it.rejectionReason || undefined),
+            batchNumber: it.batchNumber || undefined,
+            serialNumber: it.serialNumber || undefined,
+            expiryDate: it.expiryDate || undefined,
+            serialPairs: it.isSerialized
+              ? it.serialPairsText
+                  .split("\n")
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+                  .map((line) => {
+                    const [indoor, outdoor] = line.split(/[,	 ]+/).map((x) => x.trim());
+                    return { indoor: indoor || "", outdoor: outdoor || "" };
+                  })
+              : undefined,
+          };
+        });
+      const headerQuality = itemsPayload.some((it) => it.qualityStatus === "Accepted")
+        ? "Accepted"
+        : itemsPayload.some((it) => it.qualityStatus === "Hold")
+          ? "Hold"
+          : "Rejected";
 
       const res = await fetch("/api/procurement", {
         method: "POST",
@@ -285,7 +331,7 @@ export default function GoodsReceiptTab({
           receivedDate,
           warehouseLocation,
           deliveryChallan,
-          qualityStatus: "Accepted",
+          qualityStatus: headerQuality,
           notes,
           items: itemsPayload,
         }),
@@ -405,6 +451,7 @@ export default function GoodsReceiptTab({
           </div>
         </div>
 
+        {canCreateGrn && (
         <button
           onClick={() => {
             const firstPo = pos.find(
@@ -422,6 +469,7 @@ export default function GoodsReceiptTab({
           <Plus className="w-3.5 h-3.5" />
           Receive Goods Note (GRN)
         </button>
+        )}
       </div>
 
       {subView === "awaiting" ? (
@@ -589,6 +637,7 @@ export default function GoodsReceiptTab({
                             >
                               <Eye className="w-3.5 h-3.5" />
                             </button>
+                            {canCreateGrn && (
                             <button
                               type="button"
                               onClick={(e) => {
@@ -601,6 +650,7 @@ export default function GoodsReceiptTab({
                               <PackageCheck className="w-3.5 h-3.5" />
                               Log GRN
                             </button>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -970,6 +1020,46 @@ export default function GoodsReceiptTab({
                           </button>
                         </div>
                       </div>
+                      {it.isSerialized && (
+                        <div className="pt-1 space-y-1">
+                          <label className="text-[11px] font-semibold text-zinc-600">
+                            Serial pairs (serialized item) — one per accepted unit, indoor,outdoor per line
+                          </label>
+                          <textarea
+                            value={it.serialPairsText}
+                            onChange={(e) => handleItemChange(idx, "serialPairsText", e.target.value)}
+                            rows={Math.min(6, Math.max(2, Number(it.quantityReceived) || 2))}
+                            placeholder={"IN-001,OUT-001\nIN-002,OUT-002"}
+                            className="w-full border border-zinc-300 rounded-lg px-2 py-1.5 text-[11px] font-mono bg-white"
+                          />
+                        </div>
+                      )}
+                      {canQuality && (
+                        <div className="flex items-center gap-2 flex-wrap pt-1">
+                          <label className="text-[11px] font-semibold text-zinc-600">Quality inspection:</label>
+                          <select
+                            value={it.qualityStatus}
+                            onChange={(e) => handleItemChange(idx, "qualityStatus", e.target.value)}
+                            className="border border-zinc-300 rounded-lg px-2 py-1 text-[11px] bg-white font-semibold"
+                          >
+                            <option value="Accepted">Accepted</option>
+                            <option value="Rejected">Rejected</option>
+                            <option value="Hold">Hold</option>
+                          </select>
+                          {it.qualityStatus !== "Accepted" && (
+                            <input
+                              type="text"
+                              value={it.rejectionReason}
+                              onChange={(e) => handleItemChange(idx, "rejectionReason", e.target.value)}
+                              placeholder="Rejection / hold reason"
+                              className="flex-1 min-w-[180px] border border-zinc-300 rounded-lg px-2 py-1 text-[11px] bg-white"
+                            />
+                          )}
+                          {it.qualityStatus !== "Accepted" && (
+                            <span className="text-[10px] text-amber-700 font-medium">No stock or GL will post for this line.</span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -1136,6 +1226,7 @@ export default function GoodsReceiptTab({
               >
                 Close
               </button>
+              {canCreateGrn && (
               <button
                 type="button"
                 onClick={() => handleStartGrnForPo(viewingPoDrawer)}
@@ -1144,6 +1235,7 @@ export default function GoodsReceiptTab({
                 <PackageCheck className="w-4 h-4" />
                 <span>Log Goods Receipt (GRN) for this PO</span>
               </button>
+              )}
             </div>
           )
         }

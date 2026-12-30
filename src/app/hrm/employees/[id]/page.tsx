@@ -52,7 +52,8 @@ export default function EmployeeProfilePage() {
   const router = useRouter();
   const employeeId = params.id as string;
 
-  const { activeRole, currentPersona, activeUser } = useRole();
+  const { activeRole, currentPersona, activeUser, hasPermission } = useRole();
+  const canManageEmployees = hasPermission("hrm.manage_employees");
   const { profile } = useCompanyProfile();
 
   const getAdminHeaders = () => ({
@@ -459,27 +460,6 @@ export default function EmployeeProfilePage() {
     }
   };
 
-  // Toggle Onboarding Item
-  const handleToggleOnboarding = async (itemId: string, currentStatus: boolean) => {
-    try {
-      const res = await fetch("/api/hrm/onboarding", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "toggle",
-          itemId,
-          isDone: !currentStatus,
-        }),
-      });
-      if (res.ok) {
-        setNotification("Onboarding item updated.");
-        loadEmployee();
-      }
-    } catch (e) {
-      console.error(e);
-    }
-  };
-
   // Toggle Offboarding Item
   const handleToggleOffboarding = async (itemId: string, currentStatus: boolean) => {
     try {
@@ -637,6 +617,7 @@ export default function EmployeeProfilePage() {
         subtitle={`${employee.designation || employee.role} • ${employee.department} Department`}
         actions={
           <div className="flex items-center gap-2">
+            {canManageEmployees && (
             <button
               onClick={() => setShowEditDrawer(true)}
               className="h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-2xs"
@@ -644,6 +625,8 @@ export default function EmployeeProfilePage() {
               <User className="w-3.5 h-3.5" />
               Edit Employee
             </button>
+            )}
+            {canManageEmployees && (
             <button
               onClick={() => setShowStatusModal(true)}
               className="h-8 px-3 rounded-lg border border-[#E4E4E7] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition"
@@ -651,6 +634,7 @@ export default function EmployeeProfilePage() {
               <User className="w-3.5 h-3.5 text-[#71717A]" />
               Manage Status ({employee.status})
             </button>
+            )}
             <Link
               href="/hrm"
               className="h-8 px-3 rounded-lg bg-[#F4F4F5] hover:bg-[#E4E4E7] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition"
@@ -904,12 +888,14 @@ export default function EmployeeProfilePage() {
                     <User className="w-4 h-4 text-[#0D7A5F]" />
                     Personal, Identity & Contact Profile
                   </h2>
+                  {canManageEmployees && (
                   <button
                     onClick={() => setShowEditDrawer(true)}
                     className="text-xs font-semibold text-[#0D7A5F] hover:underline inline-flex items-center gap-1"
                   >
                     Edit Profile
                   </button>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
@@ -986,12 +972,14 @@ export default function EmployeeProfilePage() {
                     <CreditCard className="w-4 h-4 text-[#0D7A5F]" />
                     Bank Account & Payroll Disbursement
                   </h2>
+                  {canManageEmployees && (
                   <button
                     onClick={() => setShowEditDrawer(true)}
                     className="text-xs font-semibold text-[#0D7A5F] hover:underline inline-flex items-center gap-1"
                   >
                     Edit Bank Info
                   </button>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
@@ -1220,7 +1208,7 @@ export default function EmployeeProfilePage() {
                       <span className="text-[10px] text-[#94A3B8]">{row.desc}</span>
                       <button
                         type="button"
-                        disabled={mobileActionLoading || !employee.mobileLoginActive}
+                        disabled={mobileActionLoading || !employee.mobileLoginActive || !canManageEmployees}
                         onClick={() => handleToggleAppAccess(row.app, !row.on)}
                         title={
                           employee.mobileLoginActive
@@ -1242,6 +1230,7 @@ export default function EmployeeProfilePage() {
 
               {/* Action Buttons */}
               <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-[#F1F5F9]">
+                {canManageEmployees && (<>
                 {!employee.mobileLoginActive && !employee.mobilePasswordSetAt ? (
                   <button
                     type="button"
@@ -1341,6 +1330,7 @@ export default function EmployeeProfilePage() {
                   </>
                 )}
 
+                </>)}
                 {mobileActionError && (
                   <span className="text-xs text-rose-600 font-semibold flex items-center gap-1">
                     <AlertCircle className="w-3.5 h-3.5" />
@@ -1611,7 +1601,7 @@ export default function EmployeeProfilePage() {
                     employee.offboardingChecklists.map((item: any) => (
                       <div
                         key={item.id}
-                        onClick={() => handleToggleOffboarding(item.id, item.isDone)}
+                        onClick={() => { if (canManageEmployees) void handleToggleOffboarding(item.id, item.isDone); }}
                         className={`p-3.5 rounded-xl border cursor-pointer transition flex items-center justify-between text-xs ${
                           item.isDone
                             ? "bg-emerald-50/60 border-emerald-200 text-emerald-950"
@@ -1652,6 +1642,7 @@ export default function EmployeeProfilePage() {
                   ) : (
                     <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between">
                       <span>Checklist not initialized yet. Change status to Resigning or Terminated to activate.</span>
+                      {canManageEmployees && (
                       <button
                         type="button"
                         onClick={async () => {
@@ -1666,6 +1657,7 @@ export default function EmployeeProfilePage() {
                       >
                         Seed Checklist Now
                       </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1695,6 +1687,8 @@ export default function EmployeeProfilePage() {
                       {employee.exitInterview.rehireEligible ? "Yes" : "No"}
                     </p>
                   </div>
+                ) : !canManageEmployees ? (
+                  <p className="text-xs text-[#71717A]">Read-only: recording an exit interview requires the manage-employees permission.</p>
                 ) : (
                   <form onSubmit={handleSubmitExitInterview} className="space-y-3 text-xs">
                     <div>
@@ -1776,6 +1770,8 @@ export default function EmployeeProfilePage() {
                       </div>
                     </div>
                   </div>
+                ) : !canManageEmployees ? (
+                  <p className="text-xs text-[#71717A]">Read-only: posting a final settlement requires the manage-employees permission.</p>
                 ) : (
                   <form onSubmit={handlePostFinalSettlement} className="space-y-4 text-xs">
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
@@ -1891,7 +1887,7 @@ export default function EmployeeProfilePage() {
       </div>
 
       {/* Lifecycle Status Modal */}
-      {showStatusModal && (
+      {showStatusModal && canManageEmployees && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in">
           <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl border border-[#EDEDED] text-xs">
             <h3 className="text-sm font-bold text-[#18181B]">Update Employee Lifecycle Status</h3>
@@ -1935,7 +1931,7 @@ export default function EmployeeProfilePage() {
       )}
 
       {/* Direct Mobile App Credential Modal */}
-      {showCredentialModal && (
+      {showCredentialModal && canManageEmployees && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4 animate-in fade-in">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl border border-zinc-200 text-xs">
             <div className="flex items-center gap-3">
@@ -2039,7 +2035,7 @@ export default function EmployeeProfilePage() {
 
       {/* Edit Employee Drawer */}
       <EditEmployeeDrawer
-        isOpen={showEditDrawer}
+        isOpen={showEditDrawer && canManageEmployees}
         onClose={() => setShowEditDrawer(false)}
         employee={employee}
         managers={managers}

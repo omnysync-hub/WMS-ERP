@@ -35,12 +35,14 @@ import {
 import TechnicianReportDetail from "./TechnicianReportDetail";
 import { TechnicianReportItem } from "@/lib/services/JobReportService";
 import DateField from "@/components/ui/DateField";
+import { useRole } from "@/contexts/RoleContext";
 
 interface JobReportsViewProps {
   onBackToDirectory?: () => void;
 }
 
 export default function JobReportsView({ onBackToDirectory }: JobReportsViewProps) {
+  const { hasPermission } = useRole();
   // Drill-down to specific technician dossier
   const [selectedTechnician, setSelectedTechnician] = useState<TechnicianReportItem | null>(null);
 
@@ -82,31 +84,33 @@ export default function JobReportsView({ onBackToDirectory }: JobReportsViewProp
       const data = await res.json();
       if (res.ok) {
         setReportData(data);
-      } else {
-        console.error("Failed to load report", data);
+      } else if (res.status !== 403) {
+        console.warn("Failed to load report", data?.error || res.status);
       }
-    } catch (err) {
-      console.error("Error fetching job report", err);
+    } catch (err: any) {
+      if (err?.name !== "AbortError") console.warn("Error fetching job report", err?.message || err);
     } finally {
       setLoading(false);
     }
   }
 
-  // Fetch technicians once for filter dropdown
+  // Fetch technicians once for filter dropdown — gated to the API's
+  // roster keys, silent best-effort (pass2-07 P3-2 console spam).
+  const canLoadTechnicians = ["jobs.create_job", "jobs.reassign_tech", "jobs.manage", "jobs.verify", "dispatch.view_map", "dispatch.assign_job", "dispatch.surveillance", "hrm.view_employees", "inventory.storekeeper_queue", "projects.assign_team", "projects.tasks"].some((k) => hasPermission(k));
   useEffect(() => {
-    async function fetchTechs() {
+    if (!canLoadTechnicians) return;
+    let cancelled = false;
+    (async () => {
       try {
         const res = await fetch("/api/technicians");
-        const data = await res.json();
-        if (data?.technicians) {
-          setTechniciansList(data.technicians);
-        }
-      } catch (e) {
-        console.error("Failed loading technicians", e);
+        const data = await res.json().catch(() => null);
+        if (!cancelled && data?.technicians) setTechniciansList(data.technicians);
+      } catch {
+        /* best-effort filter roster */
       }
-    }
-    fetchTechs();
-  }, []);
+    })();
+    return () => { cancelled = true; };
+  }, [canLoadTechnicians]);
 
   useEffect(() => {
     fetchReport();
