@@ -73,6 +73,10 @@ export interface PayrollSettings {
   eobiWageCap: number | null;
   /** Advance recovery cap, % of gross per cycle (was hard-coded 40). */
   advanceCapPercent: number;
+  /** Pass4-12: max total outstanding advance as months of salary at
+   *  grant time (default 1; 0 = no grant cap). Recovery cap above only
+   *  limited how fast an advance came back, not how big it could be. */
+  advanceGrantCapMonths: number;
   /** Fine deduction cap, % of gross per cycle; null = no cap (net ≥ 0 still applies). */
   fineCapPercent: number | null;
 }
@@ -110,6 +114,7 @@ export const DEFAULT_PAYROLL_SETTINGS: PayrollSettings = {
   eobiPercentEmployer: 0,
   eobiWageCap: null,
   advanceCapPercent: 40,
+  advanceGrantCapMonths: 1,
   fineCapPercent: null,
 };
 
@@ -205,6 +210,7 @@ export function normalizePayrollSettings(raw: unknown): PayrollSettings {
         ? null
         : num(r.eobiWageCap, NaN) || null,
     advanceCapPercent: num(r.advanceCapPercent, d.advanceCapPercent, 0, 100),
+    advanceGrantCapMonths: num(r.advanceGrantCapMonths, d.advanceGrantCapMonths, 0, 24),
     fineCapPercent:
       r.fineCapPercent === null || r.fineCapPercent === undefined
         ? null

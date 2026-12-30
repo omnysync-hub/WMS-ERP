@@ -35,7 +35,7 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     console.error(`${logLabel}:`, err);
     return NextResponse.json(
       { error: "The request could not be completed. Check the entries and try again." },
-      { status: 500 }
+      { status: 400 }
     );
   }
 
@@ -59,12 +59,15 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     REQUEST_PRODUCT_MISMATCH: 400,
     LATE_CLAIM_UNAPPROVED: 400,
     STOCK_NOT_RETURNED: 400,
+    CASH_PENDING: 400,
     JOB_NOT_COMPLETED_FOR_CLEARANCE: 400,
     MISPLACED_SERVICE_ITEM: 400,
     MISPLACED_JOB_FINALIZED: 400,
     DEPOSIT_ACCOUNT_UNMAPPED: 400,
     INSUFFICIENT_FUNDS: 400,
     SERVICE_REMOVAL_OVER_COLLECTED: 400,
+    BILLING_LOCKED_AFTER_TECH_COLLECTION: 400,
+    FOC_AFTER_COLLECTION: 400,
   };
   if (err?.code && BUSINESS_ERROR_CODES[err.code]) {
     return NextResponse.json(
@@ -99,7 +102,7 @@ export function apiErrorResponse(err: any, logLabel: string): NextResponse {
     // Entity-belongs-to-another-job mismatches.
     /does not belong|belongs to a different|do not belong/i.test(message) ||
     // Restriction / nothing-to-do / advisory business phrasings.
-    /can only be |^Only |no pending|nothing to (request|discount)|needs no approval|before finalizing|same as the current rate|inactive\/disabled|group account|not saved:|^Please |^Insufficient |instead\.$|\bFOC job\b|Free-of-Charge job/i.test(
+    /can only be |^Only |second person must|was sent by you|no pending|nothing to (request|discount)|needs no approval|before finalizing|same as the current rate|inactive\/disabled|group account|not saved:|^Please |^Insufficient |instead\.$|\bFOC job\b|Free-of-Charge job/i.test(
       message
     ) ||
     // Service validation style: "Invalid payment date.", "Invalid

@@ -54,8 +54,14 @@ export async function GET(req: NextRequest) {
     }
 
     if (!targetEmployeeId) {
+      // Pass4-14 P3: admin/no-linked-employee profile page fired a 404
+      // + toast on every open. Unlinked self is an empty state, not an
+      // error. (Explicit other-employee lookups still 403/404 above.)
+      if (!queryEmpId) {
+        return NextResponse.json({ employee: null, linked: false });
+      }
       return NextResponse.json(
-        { error: "Employee profile not found for the authenticated user." },
+        { error: "Employee profile not found." },
         { status: 404 }
       );
     }

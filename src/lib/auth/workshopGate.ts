@@ -48,6 +48,8 @@ export function workshopRoleFor(role: string | undefined, designation?: string |
 
 export interface WorkshopIdentity {
   workshopRole: WorkshopRole;
+  /** Employee record id when resolvable — mechanic own-scope uses it. */
+  employeeId: string | null;
   /**
    * True when the actor is genuinely workshop staff: a field ERP role
    * (technician / storekeeper / manager / admin) or a workshop designation.
@@ -76,15 +78,17 @@ export async function resolveWorkshopIdentity(actor: ErpActor): Promise<Workshop
   // Signal 1: the signed ERP role on its own.
   let best = workshopRoleFor(actorRole, null);
   let isStaff = FIELD_ERP_ROLES.has(actorRole);
+  let employeeId: string | null = null;
 
   // Signal 2: the linked Employee record (authoritative role + designation).
   if (actor?.id && actor.id !== "anonymous") {
     try {
-      const select = { role: true, designation: true } as const;
+      const select = { id: true, role: true, designation: true } as const;
       const emp =
         (await prisma.employee.findUnique({ where: { id: actor.id }, select })) ||
         (await prisma.employee.findUnique({ where: { erpUserId: actor.id }, select }));
       if (emp) {
+        employeeId = emp.id;
         const fromEmployee = workshopRoleFor(emp.role, emp.designation);
         if (ROLE_RANK[fromEmployee] > ROLE_RANK[best]) best = fromEmployee;
         if (FIELD_ERP_ROLES.has((emp.role || "").toLowerCase()) || hasWorkshopDesignation(emp.designation)) {
@@ -98,7 +102,7 @@ export async function resolveWorkshopIdentity(actor: ErpActor): Promise<Workshop
     }
   }
 
-  return { workshopRole: best, isWorkshopStaff: isStaff };
+  return { workshopRole: best, employeeId, isWorkshopStaff: isStaff };
 }
 
 function denied(actor: ErpActor, requirement: string): NextResponse {

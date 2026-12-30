@@ -4,6 +4,8 @@ import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { pktDayFromString, pktStartOfDay } from "@/lib/pktTime";
 import { AuditService } from "@/lib/services/AuditService";
+import { isActorEmployee } from "@/lib/hr/actorEmployee";
+import { pktDateString } from "@/lib/pktTime";
 
 /**
  * Staff fines (client ask 2026-12-10: "How to add fines").
@@ -57,7 +59,10 @@ export async function POST(req: NextRequest) {
     if (gate.error) return gate.error;
     const body = await req.json();
     const employeeId = String(body.employeeId || "");
-    const amount = Math.round(Number(body.amount) * 100) / 100;
+    if (typeof body.amount !== "number" || !Number.isFinite(body.amount)) {
+      return NextResponse.json({ error: "Fine amount must be a number." }, { status: 400 });
+    }
+    const amount = Math.round(body.amount * 100) / 100;
     const reason = String(body.reason || "").trim();
     const day = pktDayFromString(String(body.fineDate || ""));
 
@@ -76,10 +81,31 @@ export async function POST(req: NextRequest) {
 
     const employee = await prisma.employee.findUnique({
       where: { id: employeeId },
-      select: { id: true },
+      select: { id: true, active: true, salary: true },
     });
     if (!employee) {
       return NextResponse.json({ error: "Employee not found." }, { status: 404 });
+    }
+    // Pass4-12 P2: self-fine, inactive employee and future-dated fines
+    // were all accepted.
+    if (await isActorEmployee(gate.actor.id, employee.id)) {
+      return NextResponse.json(
+        { error: "You cannot fine yourself. Another authorized person must record it." },
+        { status: 403 }
+      );
+    }
+    if (!employee.active) {
+      return NextResponse.json({ error: "Cannot fine an inactive employee." }, { status: 400 });
+    }
+    const fineDay = `${day.year}-${String(day.month + 1).padStart(2, "0")}-${String(day.day).padStart(2, "0")}`;
+    if (fineDay > pktDateString()) {
+      return NextResponse.json({ error: "Fine date cannot be in the future." }, { status: 400 });
+    }
+    if (employee.salary > 0 && amount > employee.salary) {
+      return NextResponse.json(
+        { error: `Fine of PKR ${amount.toLocaleString()} exceeds one month of salary (PKR ${employee.salary.toLocaleString()}). Split it or correct the amount.` },
+        { status: 400 }
+      );
     }
 
     const fine = await prisma.employeeFine.create({

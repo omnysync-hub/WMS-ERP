@@ -1,7 +1,8 @@
 export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
-import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
+import { prisma } from "@/lib/prisma";
 import {
   JOB_PHOTO_MAX_BYTES,
   saveJobPhoto,
@@ -21,8 +22,40 @@ import { contentLengthTooLarge, MAX_PHOTO_UPLOAD_BYTES } from "@/lib/requestBody
  * never trusted: the stored type is sniffed from the file's magic bytes.
  */
 export async function POST(req: NextRequest) {
-  const gate = await requireJobsPermission(req, "jobs.complete");
-  if (gate.error) return gate.error;
+  let gate: any = await requireJobsPermission(req, "jobs.complete");
+  if (gate.error) {
+    // Project photo contract (slice23 P2-16): a site supervisor/team
+    // member whose login role lacks jobs.complete still has to upload
+    // receipt / signed DC / MIR / progress photos. Project membership
+    // (identity columns or team row on any project) is the gate then;
+    // the photo only becomes visible through project scoping.
+    const resolved = await resolveJobsActor(req);
+    const actor = resolved.error ? null : resolved.actor;
+    let allowed = false;
+    if (actor?.id && actor.role !== "anonymous") {
+      const byId = await prisma.employee.findUnique({ where: { id: actor.id }, select: { id: true } });
+      const employeeId = byId?.id ||
+        (await prisma.employee.findUnique({ where: { erpUserId: actor.id }, select: { id: true } }))?.id;
+      if (employeeId) {
+        const db = prisma as any;
+        const [project, membership] = await Promise.all([
+          db.project.findFirst({
+            where: {
+              OR: [
+                { managerId: employeeId }, { assistantManagerId: employeeId },
+                { supervisorId: employeeId }, { engineerId: employeeId },
+              ],
+            },
+            select: { id: true },
+          }),
+          prisma.projectTeamMember.findFirst({ where: { employeeId }, select: { id: true } }),
+        ]);
+        allowed = !!(project || membership);
+      }
+    }
+    if (!allowed) return gate.error;
+    gate = { actor };
+  }
 
   // Clean JSON 413 on every host (Jobs QA 2026-12-14): reject an oversized
   // upload from its declared length before multipart parsing, instead of

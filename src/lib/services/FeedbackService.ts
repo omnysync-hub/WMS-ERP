@@ -1,6 +1,17 @@
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "./AuditService";
 
+/** Business rejection with HTTP status (pass5-02 P5-7: feedback on an
+ *  InProgress job surfaced as 500). Route maps .status directly. */
+export class FeedbackError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+const bad = (m: string) => new FeedbackError(400, m);
+
 export interface FeedbackCallParams {
   jobId: string;
   calledBy: string;
@@ -26,13 +37,16 @@ export class FeedbackService {
         OR: [
           { status: "AwaitingFeedback" },
           {
+            // Pass5-02 P5-2: no feedbackCalls:none filter here — a
+            // no_answer/rescheduled call made the job vanish from the
+            // queue while the finalize gate stayed shut. The post-filter
+            // below keeps non-decisive latest outcomes and drops only
+            // approved/disapproved.
             status: "CompletedPendingVerification",
-            feedbackCalls: { none: {} },
             finalizedAt: null,
           },
           {
             status: "Verified",
-            feedbackCalls: { none: {} },
           },
           {
             // finalizeJob does not require feedback, so a job can reach
@@ -40,7 +54,6 @@ export class FeedbackService {
             // Finalized jobs — without this branch they would vanish from
             // the queue forever once finalized.
             status: "Finalized",
-            feedbackCalls: { none: {} },
           },
         ],
       },
@@ -90,7 +103,9 @@ export class FeedbackService {
     return jobs.filter((job) => {
       if (job.feedbackCalls.length === 0) return true;
       const latest = job.feedbackCalls[0];
-      return latest.outcome === "no_answer" || latest.outcome === "rescheduled";
+      // Anything not decisive still needs a call — including legacy
+      // invalid outcomes that used to vanish from the queue (pass4 D-7).
+      return latest.outcome !== "approved" && latest.outcome !== "disapproved";
     });
   }
 
@@ -102,22 +117,43 @@ export class FeedbackService {
   static async recordFeedback(params: FeedbackCallParams) {
     const { jobId, calledBy, outcome, remarks, technicianRemarks, followUpDate, rating } = params;
 
+    // Outcome enum (pass4 D-7): "banana" was stored, the job vanished
+    // from the queue and the finalize gate stayed unsatisfied forever.
+    const OUTCOMES = ["approved", "disapproved", "no_answer", "rescheduled"];
+    if (!OUTCOMES.includes(outcome as string)) {
+      throw bad(`Feedback outcome must be one of: ${OUTCOMES.join(", ")}.`);
+    }
+    if (typeof remarks !== "string" || remarks.length > 2000) {
+      throw bad("Customer call remarks must be text of at most 2,000 characters.");
+    }
+    if (typeof technicianRemarks !== "string" || technicianRemarks.length > 2000) {
+      throw bad("Technician call remarks must be text of at most 2,000 characters.");
+    }
+    let cleanFollowUp: Date | null = null;
+    if (followUpDate) {
+      cleanFollowUp = new Date(followUpDate as any);
+      if (Number.isNaN(cleanFollowUp.getTime())) throw bad("Follow-up date is not a valid date.");
+      if (cleanFollowUp.getTime() > Date.now() + 366 * 24 * 3600 * 1000) {
+        throw bad("Follow-up date cannot be more than a year ahead.");
+      }
+    }
+
     // A rating only makes sense when the customer was actually reached,
     // and it must be a whole number of stars from 1 to 5.
     let cleanRating: number | null = null;
     if (rating !== undefined && rating !== null && rating !== ("" as any)) {
       const r = Number(rating);
       if (!Number.isInteger(r) || r < 1 || r > 5) {
-        throw new Error("Customer rating must be a whole number of stars from 1 to 5.");
+        throw bad("Customer rating must be a whole number of stars from 1 to 5.");
       }
       if (outcome === "no_answer" || outcome === "rescheduled") {
-        throw new Error("A customer rating can only be recorded when the customer was reached (approved / disapproved).");
+        throw bad("A customer rating can only be recorded when the customer was reached (approved / disapproved).");
       }
       cleanRating = r;
     }
 
     const job = await prisma.job.findUnique({ where: { id: jobId } });
-    if (!job) throw new Error("Job not found");
+    if (!job) throw new FeedbackError(404, "Job not found");
 
     if (
       job.status !== "AwaitingFeedback" &&
@@ -125,20 +161,20 @@ export class FeedbackService {
       job.status !== "Finalized" &&
       job.status !== "Verified"
     ) {
-      throw new Error(
+      throw bad(
         `Feedback is recorded after job complete (AwaitingFeedback, CompletedPendingVerification, Finalized, or Verified). Current status: ${job.status}.`
       );
     }
 
     if (!remarks || String(remarks).trim().length === 0) {
-      throw new Error("Customer call remarks are required.");
+      throw bad("Customer call remarks are required.");
     }
     if (!technicianRemarks || String(technicianRemarks).trim().length === 0) {
-      throw new Error("Technician call remarks are required (call the assigned technician and note their account).");
+      throw bad("Technician call remarks are required (call the assigned technician and note their account).");
     }
 
-    if ((outcome === "no_answer" || outcome === "rescheduled") && !followUpDate) {
-      throw new Error("A follow-up date is required when call outcome is 'no_answer' or 'rescheduled'.");
+    if ((outcome === "no_answer" || outcome === "rescheduled") && !cleanFollowUp) {
+      throw bad("A follow-up date is required when call outcome is 'no_answer' or 'rescheduled'.");
     }
 
     const combinedRemarks = [
@@ -148,30 +184,63 @@ export class FeedbackService {
       .filter(Boolean)
       .join(" | ");
 
-    const call = await prisma.feedbackCall.create({
-      data: {
-        jobId,
-        calledBy,
-        outcome,
-        remarks: combinedRemarks,
-        rating: cleanRating,
-        followUpDate: followUpDate ? new Date(followUpDate) : null,
-      },
+    const call = await prisma.$transaction(async (tx) => {
+      // Serialize per job so duplicate decisive calls cannot race in
+      // (pass5-02 P5-12: second "approved" recorded 201).
+      await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `feedback:${jobId}`);
+      if (outcome === "approved" || outcome === "disapproved") {
+        const latest = await tx.feedbackCall.findFirst({
+          where: { jobId },
+          orderBy: { calledAt: "desc" },
+          select: { outcome: true },
+        });
+        if (latest?.outcome === outcome) {
+          throw bad(
+            `Feedback "${outcome}" is already recorded for Job ${job.jobNumber}. Record the opposite outcome only if the customer changed their answer.`
+          );
+        }
+      }
+      const created = await tx.feedbackCall.create({
+        data: {
+          jobId,
+          calledBy,
+          outcome,
+          remarks: combinedRemarks,
+          rating: cleanRating,
+          followUpDate: cleanFollowUp,
+        },
+      });
+      if (outcome === "approved" || outcome === "disapproved") {
+        // Disapproval after Finalized/Verified reopens the job to the
+        // auditor queue (pass4 D-7 related): previously it stayed
+        // Verified + Disputed with no reopen path. Revenue/invoice stay
+        // booked; re-finalize + re-verify, or auditor send-back, decide.
+        const nextStatus =
+          outcome === "disapproved" && (job.status === "Verified" || job.status === "Finalized")
+            ? "CompletedPendingVerification"
+            : job.status === "Verified" || job.status === "Finalized"
+              ? job.status
+              : "CompletedPendingVerification";
+        const claimed = await tx.job.updateMany({
+          where: { id: jobId, status: job.status },
+          data: {
+            status: nextStatus,
+            qualityFlag: outcome === "approved" ? "clean" : "disputed",
+            ...(nextStatus !== job.status && job.status === "Verified"
+              ? { verifiedAt: null, verifiedChecklist: null }
+              : {}),
+          },
+        });
+        if (claimed.count === 0) {
+          throw bad("Job changed while feedback was being recorded. Refresh and retry.");
+        }
+        (created as any).__nextStatus = nextStatus;
+      }
+      return created;
     });
 
     if (outcome === "approved" || outcome === "disapproved") {
-      const nextStatus =
-        job.status === "Verified" || job.status === "Finalized"
-          ? job.status
-          : "CompletedPendingVerification";
-
-      await prisma.job.update({
-        where: { id: jobId },
-        data: {
-          status: nextStatus,
-          qualityFlag: outcome === "approved" ? "clean" : "disputed",
-        },
-      });
+      const nextStatus = (call as any).__nextStatus || job.status;
       await prisma.jobStatusHistory.create({
         data: {
           jobId,
@@ -207,6 +276,7 @@ export class FeedbackService {
       });
     }
 
+    delete (call as any).__nextStatus;
     return call;
   }
 }

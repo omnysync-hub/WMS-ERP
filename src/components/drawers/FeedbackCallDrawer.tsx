@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { PhoneCall, Check, AlertTriangle, Clock } from "lucide-react";
 import JobDetailSection from "@/components/jobs/JobDetailSection";
@@ -29,6 +29,17 @@ export default function FeedbackCallDrawer({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
+  // Reset per job/open: a cancelled call must not pre-fill the next customer.
+  useEffect(() => {
+    if (!isOpen) return;
+    setOutcome("approved");
+    setRemarks("");
+    setTechnicianRemarks("");
+    setFollowUpDate("");
+    setRating(null);
+    setErrorMsg("");
+  }, [isOpen, job?.id]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!remarks.trim()) {
@@ -53,7 +64,6 @@ export default function FeedbackCallDrawer({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           jobId: job.id,
-          calledBy: "Sara Bilal (Call Center Agent)",
           outcome,
           remarks,
           technicianRemarks,

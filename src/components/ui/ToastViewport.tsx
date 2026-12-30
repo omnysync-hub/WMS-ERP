@@ -321,7 +321,7 @@ export default function ToastViewport() {
 
   return (
     <aside
-      className="fixed top-20 right-4 sm:right-5 z-[99999] flex w-[min(26rem,calc(100vw-2rem))] flex-col gap-2.5 pointer-events-none"
+      className="fixed bottom-4 right-4 sm:right-5 z-[99999] flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2.5 pointer-events-none"
       aria-label="Notifications and alerts"
       aria-live="polite"
     >
@@ -336,7 +336,7 @@ export default function ToastViewport() {
             onMouseEnter={() => handleMouseEnter(item.id)}
             onMouseLeave={() => handleMouseLeave(item.id)}
             className={cn(
-              "pointer-events-auto relative flex flex-col overflow-hidden rounded-2xl border p-3.5 backdrop-blur-md shadow-2xl transition-all duration-300 animate-toast-in",
+              "pointer-events-none relative flex flex-col overflow-hidden rounded-2xl border p-3.5 backdrop-blur-md shadow-2xl transition-all duration-300 animate-toast-in",
               style.container
             )}
           >
@@ -384,7 +384,7 @@ export default function ToastViewport() {
                       <Link
                         href={item.action.href}
                         onClick={() => dismiss(item.id)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white px-2.5 py-1 text-[11px] font-semibold transition border border-white/15"
+                        className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white px-2.5 py-1 text-[11px] font-semibold transition border border-white/15"
                       >
                         <span>{item.action.label}</span>
                         <ExternalLink className="h-3 w-3" />
@@ -396,7 +396,7 @@ export default function ToastViewport() {
                           item.action?.onClick?.();
                           dismiss(item.id);
                         }}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white px-2.5 py-1 text-[11px] font-semibold transition border border-white/15"
+                        className="pointer-events-auto inline-flex items-center gap-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white px-2.5 py-1 text-[11px] font-semibold transition border border-white/15"
                       >
                         {item.action.label}
                       </button>
@@ -409,7 +409,7 @@ export default function ToastViewport() {
               <button
                 type="button"
                 onClick={() => dismiss(item.id)}
-                className="rounded-lg p-1 text-zinc-400 hover:text-white hover:bg-white/10 transition shrink-0"
+                className="pointer-events-auto rounded-lg p-1 text-zinc-400 hover:text-white hover:bg-white/10 transition shrink-0"
                 aria-label="Dismiss toast"
               >
                 <X className="h-4 w-4" />

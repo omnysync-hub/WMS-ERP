@@ -4,6 +4,7 @@ import React, { useMemo, useState } from "react";
 import { formatCurrency } from "@/lib/utils";
 import { notify } from "@/lib/notify";
 import { Search, Save, Loader2, Info } from "lucide-react";
+import { useRole } from "@/contexts/RoleContext";
 
 interface PayrollSetupPanelProps {
   employees: any[];
@@ -24,6 +25,7 @@ type RowState = {
  * Zeros stay visible here so HR can see exactly who is unset.
  */
 export default function PayrollSetupPanel({ employees, onSaved }: PayrollSetupPanelProps) {
+  const { hasPermission } = useRole();
   const [search, setSearch] = useState("");
   const [edits, setEdits] = useState<Record<string, RowState>>({});
   const [saving, setSaving] = useState(false);
@@ -119,6 +121,8 @@ export default function PayrollSetupPanel({ employees, onSaved }: PayrollSetupPa
     />
   );
 
+  // Salary setup is hrm.payroll only — disburse-only roles never see it.
+  if (!hasPermission("hrm.payroll")) return null;
   return (
     <div className="space-y-4">
       <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex items-start gap-2 text-[11px] text-blue-900 leading-relaxed">

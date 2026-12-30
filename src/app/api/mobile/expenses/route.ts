@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { actorHasPermission, requireJobsPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { validateReceiptUrl, validateReceiptPhotos } from "@/lib/receiptUrl";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
@@ -42,11 +42,18 @@ function pakistanDayRange(dateText?: unknown) {
 // sends a stable Idempotency-Key per expense row and re-sends the stored
 // key when its offline queue drains — a replay returns the original
 // result instead of filing the claim twice.
+function canAddExpenseOnBehalf(actor: { role: string; overrides?: Record<string, boolean> }): boolean {
+  if (actor.overrides?.["jobs.expense_claim_on_behalf"] === false) return false;
+  if (actorHasPermission(actor as any, "jobs.expense_claim_on_behalf")) return true;
+  const role = (actor.role || "").toLowerCase();
+  return role === "head_accounts" || role === "admin";
+}
+
 export async function POST(req: NextRequest) {
   // Authenticate before any idempotent replay and bind the key to
   // this actor (deep audit 2026-12-16, jobs J-05).
   const gate = await requireJobsPermission(req, "jobs.expense_claim");
-  if (gate.error) return gate.error;
+  if (gate.error && !canAddExpenseOnBehalf(gate.actor)) return gate.error;
   return withClientIdempotency(req, "POST /api/mobile/expenses", gate.actor.id || null, () =>
     postMobileExpense(req)
   );
@@ -54,7 +61,7 @@ export async function POST(req: NextRequest) {
 
 async function postMobileExpense(req: NextRequest) {
   const gate = await requireJobsPermission(req, "jobs.expense_claim");
-  if (gate.error) return gate.error;
+  if (gate.error && !canAddExpenseOnBehalf(gate.actor)) return gate.error;
 
   try {
     const body = await req.json();
@@ -64,6 +71,23 @@ async function postMobileExpense(req: NextRequest) {
     const technicianId = isMobileTechnician ? gate.actor.id : body.technicianId;
     if (!technicianId) {
       return NextResponse.json({ error: "technicianId required" }, { status: 400 });
+    }
+    // Head-only on-behalf (pass4 D-3): this mobile door bypassed the
+    // desk route's Head Accounts rule — an ERP cookie + body
+    // technicianId let accountant/manager file payable claims in a
+    // technician's name. Self-filing (technicianId = own employee id)
+    // and Head Accounts on-behalf are the only doors.
+    const isSelf = String(technicianId) === String(gate.actor.id);
+    if (!isMobileTechnician && !isSelf && !canAddExpenseOnBehalf(gate.actor)) {
+      return NextResponse.json(
+        {
+          error:
+            "Only Head Accounts can add a field expense for a technician. " +
+            "Ask Head Accounts to file it, or have the technician file it from the app.",
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
     }
     const rawPhotos = body.photos ?? body.receiptUrls ?? (body.receiptUrl ? [body.receiptUrl] : []);
     const photosCheck = validateReceiptPhotos(rawPhotos);
@@ -124,7 +148,9 @@ async function postMobileExpense(req: NextRequest) {
         const label = category === "Food" ? "Food" : "Petrol";
         return NextResponse.json(
           {
-            error: `${label} for ${day.value} was already paid as an auto expense (Rs ${block.amount}). Ask the accountant to adjust it.`,
+            error: block.manual
+              ? `${label} for ${day.value} was already claimed manually (Rs ${block.amount}). One ${label} claim per day — ask the accountant to adjust the existing claim instead of filing another.`
+              : `${label} for ${day.value} was already paid as an auto expense (Rs ${block.amount}). Ask the accountant to adjust it.`,
           },
           { status: 409 }
         );
@@ -182,8 +208,33 @@ async function postMobileExpense(req: NextRequest) {
     const extraCents = amountInCents % jobs.length;
     const cleanNote = note || `${category} expense`;
     const primaryReceiptUrl = photosCheck.values[0] || null;
-    const claims = await prisma.$transaction(
-      jobs.map((job, index) => {
+    const claims = await prisma.$transaction(async (tx) => {
+      if (category === "Food" || category === "Fuel") {
+        // Serialise same-day Food/Fuel filings so two concurrent manual
+        // claims cannot both pass the duplicate check.
+        await tx.$executeRawUnsafe(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          `manual_expense:${technicianId}:${day.value}:${category}`
+        );
+        const dup = await tx.jobExpenseClaim.findFirst({
+          where: {
+            technicianId,
+            source: null,
+            category: { in: [category, category.toUpperCase()] },
+            expenseDate: day.value,
+            status: { in: ["pending", "partially_paid", "paid"] },
+          },
+          select: { id: true },
+        });
+        if (dup) {
+          throw new Error(
+            `${category === "Food" ? "Food" : "Petrol"} for ${day.value} was already claimed manually. One claim per day — ask the accountant to adjust the existing claim.`
+          );
+        }
+      }
+      const created = [];
+      for (let index = 0; index < jobs.length; index++) {
+        const job = jobs[index];
         // Late-adjustment path (FIX-ALL #4a): an allocation landing on an
         // already-FINALIZED/Verified job is a late adjustment — labelled,
         // and unpayable until a manager approves it.
@@ -193,7 +244,7 @@ async function postMobileExpense(req: NextRequest) {
             job.status === "Verified" ||
             job.status === "Closed"
         );
-        return prisma.jobExpenseClaim.create({
+        created.push(await tx.jobExpenseClaim.create({
           data: {
             jobId: job.id,
             technicianId,
@@ -207,9 +258,10 @@ async function postMobileExpense(req: NextRequest) {
             lateAdjustment: isLateAdjustment,
             expenseDate: day.value,
           },
-        });
-      })
-    );
+        }));
+      }
+      return created;
+    });
 
     // The manual claim replaces the day's auto Food/Fuel amount for this
     // technician: remove its pending auto rows now, in the same request,

@@ -16,7 +16,7 @@ const ALLOWED_HEADERS =
   "Content-Type, Authorization, Idempotency-Key, x-app-version, x-app-build";
 const ALLOWED_METHODS = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 
-function allowedOrigins(): string[] {
+export function allowedOrigins(): string[] {
   return (process.env.CORS_ALLOWED_ORIGINS || "")
     .split(",")
     .map((o) => o.trim())
@@ -45,6 +45,38 @@ export function corsHeadersFor(request: {
     "Access-Control-Max-Age": "86400",
     Vary: "Origin",
   };
+}
+
+/**
+ * CSRF defence-in-depth (pass5-08 L-6): a cookie-authenticated mutation
+ * carrying a foreign Origin is refused. Browsers always send Origin on
+ * cross-site POST/PUT/PATCH/DELETE (and SameSite=Lax already withholds
+ * the cookie there); this closes the same-site-subdomain / future
+ * cookie-policy gap. Requests with NO Origin (native apps, curl,
+ * server-to-server) and Bearer-token calls are not cookie CSRF and pass.
+ * Same-origin is judged by the Host header so the check works behind
+ * the nginx proxy (nextUrl.origin is the internal upstream there).
+ * Returns true when the request must be refused.
+ */
+export function isForeignOriginMutation(request: {
+  method: string;
+  headers: { get(name: string): string | null };
+}): boolean {
+  if (!["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) return false;
+  const origin = request.headers.get("origin");
+  if (!origin) {
+    // No Origin but the browser says cross-site: refuse (fetch metadata).
+    return request.headers.get("sec-fetch-site") === "cross-site";
+  }
+  if (allowedOrigins().includes(origin)) return false;
+  let originHost = "";
+  try {
+    originHost = new URL(origin).host.toLowerCase();
+  } catch {
+    return true; // unparseable Origin on a mutation
+  }
+  const host = (request.headers.get("host") || "").toLowerCase();
+  return !host || originHost !== host;
 }
 
 export function applyCors<T extends { headers: Headers }>(

@@ -19,7 +19,6 @@ import {
   RefreshCw,
 } from "lucide-react";
 import { cn, formatCurrency } from "@/lib/utils";
-import toastNotify from "@/lib/toast";
 
 export interface ProjectsOverrunListProps {
   /** Called with the project id when a row is clicked (select + open Track & Control). */
@@ -95,13 +94,20 @@ function normalize(entry: AnyRecord): OverrunRow | null {
     name: str(project?.name ?? entry?.projectName ?? entry?.name) || "Unnamed project",
     stage: str(project?.stage ?? entry?.stage),
     status: str(totals?.status ?? entry?.status).toLowerCase(),
+    // Server counts win even when 0; flagged-row counts are only a fallback
+    // when the server sent no count at all (bases were being mixed).
     exceedingCount:
-      num(totals?.exceedingCount ?? totals?.overrunCount ?? entry?.exceedingCount) ||
-      flagged.filter((i) => str(i?.status).toLowerCase() === "exceeding").length,
+      (totals?.exceedingCount ?? totals?.overrunCount ?? entry?.exceedingCount) != null
+        ? num(totals?.exceedingCount ?? totals?.overrunCount ?? entry?.exceedingCount)
+        : flagged.filter((i) => str(i?.status).toLowerCase() === "exceeding").length,
     approachingCount:
-      num(totals?.approachingCount ?? entry?.approachingCount) ||
-      flagged.filter((i) => str(i?.status).toLowerCase() === "approaching").length,
-    openIssueCount: num(entry?.openIssueCount ?? entry?.openIssuesCount) || openIssues.length,
+      (totals?.approachingCount ?? entry?.approachingCount) != null
+        ? num(totals?.approachingCount ?? entry?.approachingCount)
+        : flagged.filter((i) => str(i?.status).toLowerCase() === "approaching").length,
+    openIssueCount:
+      (entry?.openIssueCount ?? entry?.openIssuesCount) != null
+        ? num(entry?.openIssueCount ?? entry?.openIssuesCount)
+        : openIssues.length,
     variance: num(totals?.variance ?? entry?.variance),
     variancePercent: num(totals?.variancePercent ?? entry?.variancePercent),
     actual: num(totals?.actual ?? entry?.actual),
@@ -164,14 +170,12 @@ export default function ProjectsOverrunList({
         );
       setRows(normalized);
     } catch (e: any) {
-      const msg = e?.message || "Failed to load project overruns.";
-      setError(msg);
-      if (showToast) showToast(msg, "error");
-      else toastNotify.error(msg);
+      // Inline error only — a toast on every Overview visit is noise.
+      setError(e?.message || "Failed to load project overruns.");
     } finally {
       setLoading(false);
     }
-  }, [allowed, showToast]);
+  }, [allowed]);
 
   useEffect(() => {
     load();
@@ -221,6 +225,13 @@ export default function ProjectsOverrunList({
         </div>
       </div>
 
+      {error && rows !== null && rows.length > 0 && (
+        <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center gap-2">
+          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+          <p className="text-[11px] text-amber-900 flex-1 min-w-0 break-words">Could not refresh — showing last loaded data. {error}</p>
+          <button type="button" onClick={load} className={btnGhost}><RefreshCw className="w-3.5 h-3.5" /> Retry</button>
+        </div>
+      )}
       {error && rows === null ? (
         <div className="p-6 text-center space-y-2">
           <AlertTriangle className="w-6 h-6 text-red-500 mx-auto" />
@@ -287,7 +298,7 @@ export default function ProjectsOverrunList({
                     <span className="block text-[10px] uppercase font-bold text-[#71717A]">Variance</span>
                     <strong className={row.variance < 0 ? "text-red-700" : "text-emerald-700"}>
                       {signedCurrency(row.variance)}
-                      <span className="font-semibold text-[10px]"> ({row.variancePercent.toFixed(1)}%)</span>
+                      <span className="font-semibold text-[10px]"> ({row.variancePercent > 0 ? "+" : row.variancePercent < 0 ? "−" : ""}{Math.abs(row.variancePercent).toFixed(1)}%)</span>
                     </strong>
                   </span>
                   <span className="text-right hidden sm:block">

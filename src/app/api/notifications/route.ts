@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { resolveJobsActor, actorHasPermission, type ErpActor } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
-import { InventoryService } from "@/lib/services/InventoryService";
+import { visibleQueueCounts } from "@/lib/approvalQueues";
 
 /**
  * Web notification bell feed ("Field Activity & Alerts").
@@ -13,23 +13,14 @@ import { InventoryService } from "@/lib/services/InventoryService";
  * overrides via actorHasPermission; admin passes everything). The UI never
  * decides who may see what.
  *
- * Type → permission map:
- *   notice-leaves    Pending leave requests   → hrm.manage_employees
- *                    (the people who review/approve leave)
- *   notice-stock     Low inventory warning    → inventory.view_stock
- *                    (store / inventory roles watching stock levels)
- *   notice-jobs      Unassigned field jobs    → dispatch.assign_job OR
- *                    jobs.reassign_tech (the dispatchers who assign work)
- *   notice-discounts Pending discount requests→ jobs.approve_discount
- *                    (only users who can actually approve a discount; the
- *                    RealtimeRequestWatcher's count fallback relies on this
- *                    exact scoping and on the message's leading count)
- *   device-login-*   Blocked second-device    → audit.view_logs
- *                    login alerts               (the same permission that
- *                    guards the Audit & Rollbacks hub these events live in,
- *                    and the /audit page they link to)
- *
- * Technicians receive none of these office notices.
+ * Notices are derived from the shared approval-queue definitions in
+ * src/lib/approvalQueues.ts (module 22) — every queue the caller may act
+ * on with a non-zero backlog becomes one aggregate notice, so the bell
+ * can no longer miss PR/PO/BOQ/expense/hisaab/payroll/project queues.
+ * Legacy notice ids (notice-leaves/-stock/-jobs/-discounts) are kept so
+ * existing NotificationRead rows keep their meaning; new queues use
+ * notice-<queueKey>. Blocked second-device logins (audit.view_logs)
+ * remain discrete events. Technicians receive no office notices.
  *
  * Read state is per user (NotificationRead table). Items carry a content
  * `signature`: aggregate notices use "count:<n>" — a notice marked read at
@@ -53,99 +44,61 @@ interface FeedItem {
 const DEVICE_LOGIN_ACTION = "MOBILE_LOGIN_BLOCKED_DIFFERENT_DEVICE";
 const DEVICE_ALERT_LIMIT = 20;
 
-async function buildVisibleNotifications(actor: ErpActor): Promise<FeedItem[]> {
-  // Office notices only go to people whose role/permissions cover them (never to technicians).
-  const isTech = (actor.role || "").toLowerCase() === "technician";
-  const can = (key: string) => !isTech && actorHasPermission(actor, key);
-  const seeLeaves = can("hrm.manage_employees");
-  const seeStock = can("inventory.view_stock");
-  const seeDispatch = can("dispatch.assign_job") || can("jobs.reassign_tech");
-  const seeDiscounts = can("jobs.approve_discount");
-  const seeDeviceAlerts = can("audit.view_logs");
+/** Legacy bell ids kept for read-state continuity; others are notice-<key>. */
+const LEGACY_NOTICE_IDS: Record<string, string> = {
+  leave: "notice-leaves",
+  "low-stock": "notice-stock",
+  "unassigned-jobs": "notice-jobs",
+  discounts: "notice-discounts",
+};
 
-  const [pendingLeaves, lowStockProducts, unassignedJobs, pendingDiscountRequests, deviceAlerts] =
-    await Promise.all([
-      seeLeaves ? prisma.leaveRequest.count({ where: { status: "Pending" } }) : Promise.resolve(0),
-      // Low stock = LEDGER-derived stock at or below each item's own
-      // reorder level (FIX-ALL #1: the StockLedger is the source of truth,
-      // not the Product counter this raw SQL used to read).
-      seeStock
-        ? (async () => {
-            const [products, balances] = await Promise.all([
-              prisma.product.findMany({
-                where: { reorderLevel: { gt: 0 } },
-                select: { id: true, reorderLevel: true },
-              }),
-              InventoryService.ledgerBalances(prisma),
-            ]);
-            return products.filter((p) => (balances.get(p.id) ?? 0) <= p.reorderLevel).length;
-          })()
-        : Promise.resolve(0),
-      seeDispatch
-        ? prisma.job.count({ where: { status: "Pending", assignedTechnicianId: null } })
-        : Promise.resolve(0),
-      // Discount requests awaiting a jobs.approve_discount holder's decision.
-      seeDiscounts
-        ? prisma.jobDiscountRequest.count({ where: { status: "pending", job: { finalizedAt: null } } })
-        : Promise.resolve(0),
-      seeDeviceAlerts
-        ? prisma.activityLog.findMany({
-            where: { action: DEVICE_LOGIN_ACTION },
-            orderBy: { timestamp: "desc" },
-            take: DEVICE_ALERT_LIMIT,
-            select: { id: true, actorName: true, timestamp: true, metadata: true },
-          })
-        : Promise.resolve([]),
-    ]);
+const NOTICE_TITLES: Record<string, string> = {
+  leave: "Pending Leave Requests",
+  "low-stock": "Low Inventory Warning",
+  "unassigned-jobs": "Unassigned Field Jobs",
+  discounts: "Pending Discount Requests",
+};
+
+async function buildVisibleNotifications(actor: ErpActor): Promise<FeedItem[]> {
+  const isTech = (actor.role || "").toLowerCase() === "technician";
+  const [queues, deviceAlerts] = await Promise.all([
+    isTech ? Promise.resolve([]) : visibleQueueCounts(actor),
+    !isTech && actorHasPermission(actor, "audit.view_logs")
+      ? prisma.activityLog.findMany({
+          where: { action: DEVICE_LOGIN_ACTION },
+          orderBy: { timestamp: "desc" },
+          take: DEVICE_ALERT_LIMIT,
+          select: { id: true, actorName: true, timestamp: true, metadata: true },
+        })
+      : Promise.resolve([]),
+  ]);
 
   const notifications: FeedItem[] = [];
   const now = new Date().toISOString();
 
-  if (pendingLeaves > 0) {
+  for (const q of queues) {
+    if (q.count <= 0) continue;
+    // Message MUST lead with the count: RealtimeRequestWatcher's discount
+    // fallback parses the leading number of notice-discounts.
+    const age =
+      q.oldestAgeHours !== null && q.oldestAgeHours >= 24
+        ? ` Oldest waiting ${Math.floor(q.oldestAgeHours / 24)} day(s).`
+        : "";
+    const amount =
+      q.amountPkr !== undefined && q.amountPkr > 0
+        ? ` Total PKR ${q.amountPkr.toLocaleString("en-PK")}.`
+        : "";
     notifications.push({
-      id: "notice-leaves",
-      title: "Pending Leave Requests",
-      message: `${pendingLeaves} employee leave request(s) awaiting HR review.`,
-      type: "info",
+      id: LEGACY_NOTICE_IDS[q.key] || `notice-${q.key}`,
+      title: NOTICE_TITLES[q.key] || q.label,
+      message:
+        q.key === "discounts"
+          ? `${q.count} job discount request(s) awaiting your approval.${amount}${age}`
+          : `${q.count} ${q.label.toLowerCase()} awaiting action.${amount}${age}`,
+      type: q.key === "unassigned-jobs" ? "alert" : "warning",
       createdAt: now,
-      link: "/hrm",
-      signature: `count:${pendingLeaves}`,
-    });
-  }
-
-  if (lowStockProducts > 0) {
-    notifications.push({
-      id: "notice-stock",
-      title: "Low Inventory Warning",
-      message: `${lowStockProducts} item(s) are below reorder threshold.`,
-      type: "warning",
-      createdAt: now,
-      link: "/inventory",
-      signature: `count:${lowStockProducts}`,
-    });
-  }
-
-  if (unassignedJobs > 0) {
-    notifications.push({
-      id: "notice-jobs",
-      title: "Unassigned Field Jobs",
-      message: `${unassignedJobs} customer job(s) ready for technician dispatch.`,
-      type: "alert",
-      createdAt: now,
-      link: "/dispatch",
-      signature: `count:${unassignedJobs}`,
-    });
-  }
-
-  if (pendingDiscountRequests > 0) {
-    notifications.push({
-      id: "notice-discounts",
-      title: "Pending Discount Requests",
-      message: `${pendingDiscountRequests} job discount request(s) awaiting your approval.`,
-      type: "warning",
-      createdAt: now,
-      link: "/accounts?tab=discounts",
-      signature: `count:${pendingDiscountRequests}`,
+      link: q.href,
+      signature: `count:${q.count}`,
     });
   }
 

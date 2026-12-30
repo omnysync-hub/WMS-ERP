@@ -24,28 +24,28 @@ export const SHARED_SETTING_KEYS = Object.keys(SHARED_SETTING_PERMISSIONS);
  * bootstrap hands `storekeeper_phone` to the technician app as appConfig).
  */
 export const SCALAR_SETTING_PERMISSIONS: Record<string, string[]> = {
-  storekeeper_phone: ["settings.accounting", "jobs.manage"],
+  storekeeper_phone: ["settings.accounting"],
   // Auto-expense rates (2026-11-30 client batch). Stored as numeric text;
   // empty / "0" = the feature is off. Read server-side by AutoExpenseService.
-  food_expense_per_day: ["settings.accounting", "jobs.manage"],
-  petrol_rate_per_km: ["settings.accounting", "jobs.manage"],
+  food_expense_per_day: ["settings.accounting"],
+  petrol_rate_per_km: ["settings.accounting"],
   // Auto-expense sanity caps (deep audit 2026-12-16, expenses M8): a
   // fat-fingered meter reading (100,000 km in a day) created a
   // PKR 890,000 petrol claim. Empty = the built-in defaults in
   // AutoExpenseService apply; a set value replaces the default cap.
-  petrol_max_km_per_day: ["settings.accounting", "jobs.manage"],
-  petrol_max_amount_per_day: ["settings.accounting", "jobs.manage"],
-  food_max_per_day: ["settings.accounting", "jobs.manage"],
+  petrol_max_km_per_day: ["settings.accounting"],
+  petrol_max_amount_per_day: ["settings.accounting"],
+  food_max_per_day: ["settings.accounting"],
   // Technician commission rates (2026-11-30 client batch, item 4). One JSON
   // object holding the 13 Tech Commission List rates + thresholds; read
   // server-side by AutoExpenseService/CommissionCalculator. Seeded with the
   // Excel values by the deploy SQL; empty = the seeded defaults apply.
-  tech_commission_rates: ["settings.accounting", "jobs.manage"],
+  tech_commission_rates: ["settings.accounting"],
   // Posting & Payments behaviour (decisions 2026-12-02). Each defaults to
   // the pre-setting behaviour; see src/lib/behaviourSettings.ts.
-  deposit_into_posting: ["settings.accounting", "jobs.manage"],
-  misplaced_on_finalized: ["settings.accounting", "jobs.manage"],
-  misplaced_recovery_account: ["settings.accounting", "jobs.manage"],
+  deposit_into_posting: ["settings.accounting"],
+  misplaced_on_finalized: ["settings.accounting"],
+  misplaced_recovery_account: ["settings.accounting"],
   // Payroll policy (2026-12-10): one JSON object — absent-day deduction,
   // weekly off, tax mode + editable slabs, EOBI mode, advance/fine caps.
   // Read server-side by PayrollService; edited in Settings → Payroll.
@@ -54,10 +54,10 @@ export const SCALAR_SETTING_PERMISSIONS: Record<string, string[]> = {
   // Mobile app version gate (app audit 2026-12-16): min/latest version,
   // latest build, update URL. Read server-side by src/lib/mobileVersion.ts;
   // empty = no gate.
-  mobile_min_version: ["settings.accounting", "jobs.manage"],
-  mobile_latest_version: ["settings.accounting", "jobs.manage"],
-  mobile_latest_build: ["settings.accounting", "jobs.manage"],
-  mobile_update_url: ["settings.accounting", "jobs.manage"],
+  mobile_min_version: ["settings.accounting"],
+  mobile_latest_version: ["settings.accounting"],
+  mobile_latest_build: ["settings.accounting"],
+  mobile_update_url: ["settings.accounting"],
 };
 
 export const SCALAR_SETTING_KEYS = Object.keys(SCALAR_SETTING_PERMISSIONS);
@@ -104,6 +104,18 @@ export async function syncSharedSettingsFromServer(canWrite: (key: string) => bo
       }
     }
   }
+}
+
+/** Save several settings atomically (one PUT, server validates all + writes in a transaction).
+ * Throws with the server's message; nothing is saved when it throws. */
+export async function pushSharedSettings(settings: Record<string, unknown>) {
+  const response = await fetch("/api/app-settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ settings }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || "Could not save these settings on the server.");
 }
 
 /** Save a list to the server. Throws with the server's message when not allowed / invalid. */

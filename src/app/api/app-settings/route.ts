@@ -206,11 +206,86 @@ export async function PUT(req: NextRequest) {
   const resolved = await resolveJobsActor(req);
   if (resolved.error) return resolved.error;
   const actor = resolved.actor;
-  const body = await req.json().catch(() => ({}));
+  const rawBody = await req.json().catch(() => ({}));
+  // Pass4-14 P3: body null / __proto__ key 500'd. Object check +
+  // hasOwnProperty (prototype keys are not settings).
+  if (!rawBody || typeof rawBody !== "object" || Array.isArray(rawBody)) {
+    return NextResponse.json({ error: "Send a settings object." }, { status: 400 });
+  }
+  const body = rawBody as Record<string, any>;
+  // Atomic multi-key save (button sweep B4): validate permission + value for
+  // EVERY key first, then write all in one transaction — a late failure can
+  // no longer leave earlier keys changed behind a generic error toast.
+  if (body.settings && typeof body.settings === "object" && !Array.isArray(body.settings)) {
+    const entries = Object.entries(body.settings as Record<string, unknown>);
+    if (!entries.length || entries.length > 20) {
+      return NextResponse.json({ error: "Send between 1 and 20 settings." }, { status: 400 });
+    }
+    const prepared: { key: string; value: Prisma.InputJsonValue }[] = [];
+    for (const [k, v] of entries) {
+      const scalar = Object.prototype.hasOwnProperty.call(SCALAR_SETTING_PERMISSIONS, k);
+      // hasOwnProperty on BOTH maps (pass5-04 P3): "__proto__"/"constructor"
+      // resolved through Object.prototype and crashed .some() with a 500.
+      const perms = scalar
+        ? SCALAR_SETTING_PERMISSIONS[k]
+        : Object.prototype.hasOwnProperty.call(SHARED_SETTING_PERMISSIONS, k)
+          ? SHARED_SETTING_PERMISSIONS[k]
+          : undefined;
+      if (!perms) return NextResponse.json({ error: `Unknown setting '${k}'.` }, { status: 400 });
+      // Pass5 fix-C: storekeeper_phone is an operations contact, not an
+      // accounting setting — accountant (settings.accounting holder) is
+      // excluded, mirroring the accountant Accounts exclusions.
+      if (k === "storekeeper_phone" && actor.role === "accountant") {
+        return NextResponse.json(
+          { error: "The accountant role cannot change the storekeeper contact number. Nothing was saved.", code: "PERMISSION_DENIED" },
+          { status: 403 }
+        );
+      }
+      if (resolved.viaMobileToken || !perms.some((perm) => actorHasPermission(actor, perm))) {
+        return NextResponse.json(
+          { error: `You need '${perms.join("' or '")}' to change '${k}'. Nothing was saved.`, code: "PERMISSION_DENIED" },
+          { status: 403 }
+        );
+      }
+      if (scalar) {
+        const problem = validateScalar(k, v);
+        if (problem) return NextResponse.json({ error: `${k}: ${problem} Nothing was saved.` }, { status: 400 });
+        let value = String(v).trim();
+        if (k === "payroll_settings" && value) value = JSON.stringify(normalizePayrollSettings(JSON.parse(value)));
+        prepared.push({ key: k, value });
+      } else {
+        const problem = validate(k, v);
+        if (problem) return NextResponse.json({ error: `${k}: ${problem} Nothing was saved.` }, { status: 400 });
+        prepared.push({ key: k, value: v as Prisma.InputJsonValue });
+      }
+    }
+    await prisma.$transaction(
+      prepared.map(({ key: k, value }) =>
+        prisma.appSetting.upsert({
+          where: { key: k },
+          create: { key: k, value, updatedBy: actor.name },
+          update: { value, updatedBy: actor.name },
+        })
+      )
+    );
+    return NextResponse.json({ ok: true, saved: prepared.map((x) => x.key) });
+  }
   const key = String(body.key || "");
-  const isScalar = key in SCALAR_SETTING_PERMISSIONS;
-  const needed = isScalar ? SCALAR_SETTING_PERMISSIONS[key] : SHARED_SETTING_PERMISSIONS[key];
+  const isScalar = Object.prototype.hasOwnProperty.call(SCALAR_SETTING_PERMISSIONS, key);
+  // Single-key path had the same prototype hole the multi-key path fixed
+  // in pass4 (pass5-04 P3: PUT {key:"__proto__"} still 500'd).
+  const needed = isScalar
+    ? SCALAR_SETTING_PERMISSIONS[key]
+    : Object.prototype.hasOwnProperty.call(SHARED_SETTING_PERMISSIONS, key)
+      ? SHARED_SETTING_PERMISSIONS[key]
+      : undefined;
   if (!needed) return NextResponse.json({ error: "Unknown setting." }, { status: 400 });
+  if (key === "storekeeper_phone" && actor.role === "accountant") {
+    return NextResponse.json(
+      { error: "The accountant role cannot change the storekeeper contact number.", code: "PERMISSION_DENIED" },
+      { status: 403 }
+    );
+  }
   if (resolved.viaMobileToken || !needed.some((k) => actorHasPermission(actor, k))) {
     return NextResponse.json({ error: `You need '${needed.join("' or '")}' to change this setting.`, code: "PERMISSION_DENIED" }, { status: 403 });
   }

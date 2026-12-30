@@ -132,6 +132,12 @@ export async function GET(req: NextRequest) {
     "dispatch.surveillance",
     "hrm.view_employees",
     "inventory.storekeeper_queue",
+    // QA P2 2026-12-24: PM/AM/supervisor assign project teams/tasks, so
+    // the Projects assignment selects need this roster (location/phone
+    // still stripped below for non-dispatch roles). Without it the
+    // Projects page opened with a "Technicians failed to load" toast.
+    "projects.assign_team",
+    "projects.tasks",
   ]);
   if (gate.error) return gate.error;
   // Supervisor/manager-designation staff (ERP role "technician" is already

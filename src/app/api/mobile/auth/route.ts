@@ -48,7 +48,18 @@ export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { phone, email, employeeId, username, password, pin, deviceId, deviceName } = body;
-    const appId = normalizeAppId((body as any)?.appId ?? (body as any)?.app);
+    const rawAppId = (body as any)?.appId ?? (body as any)?.app;
+    const appId = normalizeAppId(rawAppId);
+    // Pass5-05 P3: an unrecognised appId ("banana-app") silently fell
+    // through to a main-app token. A present-but-unknown identifier is a
+    // client bug / probe: refuse 400. Absent appId stays allowed for
+    // legacy builds that never identified themselves.
+    if (rawAppId !== undefined && rawAppId !== null && String(rawAppId).trim() !== "" && !appId) {
+      return NextResponse.json(
+        { error: "Unknown app. Update the mobile app and try again.", code: "UNKNOWN_APP" },
+        { status: 400 }
+      );
+    }
     const credentialInput = password || pin;
 
     if (

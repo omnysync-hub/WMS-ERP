@@ -59,12 +59,12 @@ export default function ChangePasswordPage() {
     <main className="min-h-screen bg-[#0b1714] px-5 py-12 flex items-center justify-center">
       <div className="w-full max-w-md rounded-3xl bg-white p-7 text-[#18181b] shadow-2xl sm:p-9">
         <div className="h-12 w-12 rounded-2xl bg-emerald-100 text-[#0D7A5F] flex items-center justify-center"><KeyRound className="h-6 w-6" /></div>
-        <h1 className="mt-5 text-2xl font-black tracking-tight">Create your private password</h1>
-        <p className="mt-2 text-sm leading-6 text-slate-500">Your temporary password worked. Replace it before opening the ERP.</p>
+        <h1 className="mt-5 text-2xl font-black tracking-tight">Change your password</h1>
+        <p className="mt-2 text-sm leading-6 text-slate-500">Enter your current password (temporary or existing), then choose a new private password.</p>
         <form onSubmit={submit} noValidate className="mt-6 space-y-4">
           <div data-field-invalid={submitAttempted && !currentPassword ? "true" : undefined}>
             <label htmlFor="current-password" className={LABEL_CLS}>
-              Current temporary password <span className="text-rose-500">*</span>
+              Current password <span className="text-rose-500">*</span>
             </label>
             <input
               id="current-password"
@@ -75,7 +75,7 @@ export default function ChangePasswordPage() {
               className={cn(INPUT_CLS, submitAttempted && !currentPassword && "border-rose-400 focus:border-rose-500 focus:ring-rose-100")}
             />
             {submitAttempted && !currentPassword && (
-              <FieldErrorText>Enter your current temporary password.</FieldErrorText>
+              <FieldErrorText>Enter your current password.</FieldErrorText>
             )}
           </div>
 
@@ -122,7 +122,7 @@ export default function ChangePasswordPage() {
           </div>
 
           {error && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{error}</div>}
-          <button disabled={saving || !canSave} className="h-11 w-full rounded-xl bg-[#0D7A5F] text-sm font-bold text-white flex items-center justify-center gap-2 hover:bg-[#0A624C] disabled:opacity-60">
+          <button disabled={saving} title={saving ? "Saving…" : !canSave ? "Fill in your current password and a matching new password that meets the policy" : undefined} className="h-11 w-full rounded-xl bg-[#0D7A5F] text-sm font-bold text-white flex items-center justify-center gap-2 hover:bg-[#0A624C] disabled:opacity-60">
             {saving ? "Saving…" : <>Save password and continue <ArrowRight className="h-4 w-4" /></>}
           </button>
         </form>

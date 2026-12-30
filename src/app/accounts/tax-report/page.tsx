@@ -7,6 +7,7 @@ import { FileBarChart, RefreshCw, Settings2 } from "lucide-react";
 import { formatCurrency } from "@/lib/utils";
 import { pktDateString, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import DateField from "@/components/ui/DateField";
+import { useRole } from "@/contexts/RoleContext";
 
 // PKT calendar day ("YYYY-MM-DD") — toISOString() is UTC, which renders the
 // previous day for a Pakistan viewer in the small hours and shifts the
@@ -14,6 +15,9 @@ import DateField from "@/components/ui/DateField";
 const iso = (d: Date) => pktDateString(d);
 
 export default function TaxReportPage() {
+  const { hasPermission } = useRole();
+  const canOpenTaxSettings =
+    hasPermission("settings.taxes") || hasPermission("settings.accounting");
   const now = new Date();
   const pktNow = pktParts(now);
   const [from, setFrom] = useState(iso(pktStartOfDay(pktNow.year, pktNow.month, 1)));
@@ -57,7 +61,7 @@ export default function TaxReportPage() {
         <button type="button" onClick={load} disabled={loading} className="h-8 px-3 rounded-lg bg-[#0D7A5F] text-white text-xs font-bold inline-flex items-center gap-1.5">
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Run
         </button>
-        <Link href="/settings/taxes" className="h-8 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5"><Settings2 className="w-3.5 h-3.5" />Tax settings</Link>
+        {canOpenTaxSettings && (<Link href="/settings/taxes" className="h-8 px-3 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5"><Settings2 className="w-3.5 h-3.5" />Tax settings</Link>)}
       </div>
 
       {error && <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900">{error}</div>}

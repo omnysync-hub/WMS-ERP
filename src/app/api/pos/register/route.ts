@@ -1,11 +1,13 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { posWriteGuard } from "@/lib/pos/posFlag";
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "@/lib/services/AuditService";
-import { requirePermission } from "@/lib/auth/erpActor";
+import { requirePermission, actorHasPermission } from "@/lib/auth/erpActor";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
-import { ensurePosAccounts } from "@/lib/pos/posFlow";
+import { ensurePosAccounts, docNumber, r2 } from "@/lib/pos/posFlow";
+import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 
 export async function GET(req: NextRequest) {
   try {
@@ -18,12 +20,13 @@ export async function GET(req: NextRequest) {
 
     let currentSessionData = null;
     if (activeSession) {
-      const expectedCash =
+      const expectedCash = r2(
         activeSession.openingFloat +
         activeSession.cashSalesAmount +
         activeSession.cashInTotal -
         activeSession.cashOutTotal -
-        (activeSession.refundsTotal || 0);
+        (activeSession.refundsTotal || 0)
+      );
 
       currentSessionData = {
         ...activeSession,
@@ -47,8 +50,17 @@ export async function GET(req: NextRequest) {
   }
 }
 
+// Idempotency (audit C-5): register open/cash_drop/close honour
+// Idempotency-Key like every other POS money action.
 export async function POST(req: NextRequest) {
+  const action = await peekBodyAction(req);
+  return withClientIdempotency(req, `POST /api/pos/register:${action || "unknown"}`, null, () => postRegister(req));
+}
+
+async function postRegister(req: NextRequest) {
   try {
+    const posGuard = await posWriteGuard();
+    if (posGuard) return posGuard;
     const gate = requirePermission(req, "accounts.cashier_register");
     if (gate.error) return gate.error;
     const body = await req.json();
@@ -76,7 +88,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const sessionNumber = `REG-${Date.now().toString().slice(-6)}`;
+      const sessionNumber = docNumber("REG"); // collision-safe (H-18)
       const numFloat = Number(openingFloat);
       if (!Number.isFinite(numFloat) || numFloat < 0) {
         return NextResponse.json({ error: "Opening float must be a non-negative amount" }, { status: 400 });
@@ -89,6 +101,9 @@ export async function POST(req: NextRequest) {
       let session: any;
       try {
         session = await prisma.$transaction(async (tx) => {
+          await (tx as any).$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pos_open_register`);
+          const alreadyOpen = await (tx as any).posRegisterSession.findFirst({ where: { status: "open" }, select: { sessionNumber: true, cashierName: true } });
+          if (alreadyOpen) throw new Error(`Register session #${alreadyOpen.sessionNumber} is already open by ${alreadyOpen.cashierName}`);
           const created = await (tx as any).posRegisterSession.create({
             data: {
               sessionNumber,
@@ -149,6 +164,10 @@ export async function POST(req: NextRequest) {
       if (!String(reason || "").trim()) {
         return NextResponse.json({ error: "Drawer movement needs a reason" }, { status: 400 });
       }
+      // Shift-owner check (audit H-18), same as AC Hub flow.
+      if (activeSession.cashierName !== gate.actor.name && !actorHasPermission(gate.actor, "pos.approve")) {
+        return NextResponse.json({ error: `This shift belongs to ${activeSession.cashierName} — only they or a Manager can move drawer cash` }, { status: 403 });
+      }
       const isCashIn = dropType === "cash_in";
       const drawerNow = activeSession.openingFloat + activeSession.cashSalesAmount + activeSession.cashInTotal - activeSession.cashOutTotal - (activeSession.refundsTotal || 0);
       if (!isCashIn && numAmount > drawerNow + 0.01) {
@@ -158,6 +177,11 @@ export async function POST(req: NextRequest) {
       // previously posted no GL at all).
       await ensurePosAccounts(); // failure fails the money action (UI D-07)
       const updatedSession = await prisma.$transaction(async (tx) => {
+        await (tx as any).$queryRawUnsafe(`SELECT id FROM "PosRegisterSession" WHERE id = $1 FOR UPDATE`, activeSession.id);
+        const fresh = await (tx as any).posRegisterSession.findUnique({ where: { id: activeSession.id } });
+        if (!fresh || fresh.status !== "open") throw new Error("Register was closed during the drawer movement");
+        const drawerFresh = r2(fresh.openingFloat + fresh.cashSalesAmount + fresh.cashInTotal - fresh.cashOutTotal - (fresh.refundsTotal || 0));
+        if (!isCashIn && numAmount > drawerFresh + 0.01) throw new Error(`Cash-out PKR ${numAmount} exceeds drawer contents PKR ${drawerFresh}`);
         const counter = await AccountMappingService.resolveAccount({ transactionType: "pos_counter_cash", prismaClient: tx } as any);
         const main = await AccountMappingService.resolveAccount({ transactionType: "pos_sale_cash", prismaClient: tx } as any);
         await AccountsPostingService.post({
@@ -207,23 +231,27 @@ export async function POST(req: NextRequest) {
       if (!activeSession) {
         return NextResponse.json({ error: "No open register session found to close" }, { status: 400 });
       }
+      if (activeSession.cashierName !== gate.actor.name && !actorHasPermission(gate.actor, "pos.approve")) {
+        return NextResponse.json({ error: `This shift belongs to ${activeSession.cashierName} — only they or a Manager can close it` }, { status: 403 });
+      }
 
-      const expectedCash =
-        activeSession.openingFloat +
-        activeSession.cashSalesAmount +
-        activeSession.cashInTotal -
-        activeSession.cashOutTotal -
-        (activeSession.refundsTotal || 0);
-
-      const discrepancy = numClosingCash - expectedCash;
-
+      // Expected/discrepancy computed INSIDE the tx under the session
+      // lock from a fresh read, rounded to paisa (audit H-18): a sale
+      // landing during close can no longer create a phantom variance.
+      let expectedCash = 0;
+      let discrepancy = 0;
       const closedSession = await prisma.$transaction(async (tx) => {
+        await (tx as any).$queryRawUnsafe(`SELECT id FROM "PosRegisterSession" WHERE id = $1 FOR UPDATE`, activeSession.id);
+        const fresh = await (tx as any).posRegisterSession.findUnique({ where: { id: activeSession.id } });
+        if (!fresh || fresh.status !== "open") throw new Error("Register was already closed");
+        expectedCash = r2(fresh.openingFloat + fresh.cashSalesAmount + fresh.cashInTotal - fresh.cashOutTotal - (fresh.refundsTotal || 0));
+        discrepancy = r2(r2(numClosingCash) - expectedCash);
         const claim = await (tx as any).posRegisterSession.updateMany({
           where: { id: activeSession.id, status: "open" },
           data: {
             status: "closed",
             closedAt: new Date(),
-            closingCash: numClosingCash,
+            closingCash: r2(numClosingCash),
             expectedCash,
             discrepancy,
             varianceStatus: discrepancy === 0 ? "none" : "pending",

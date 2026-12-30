@@ -263,6 +263,8 @@ const inFlightSessionChecks = new Map<
   ReturnType<typeof loadErpSession>
 >();
 
+const SESSION_CHECK_TIMEOUT_MS = 8000;
+
 export async function authenticateErpRequest(request: NextRequest) {
   const token = request.cookies.get(ERP_SESSION_COOKIE)?.value;
   if (!token) return null;
@@ -272,7 +274,21 @@ export async function authenticateErpRequest(request: NextRequest) {
   const promise = loadErpSession(token, hash);
   inFlightSessionChecks.set(hash, promise);
   try {
-    return await promise;
+    // Bounded wait: without this, one hung DB read was SHARED by every
+    // concurrent request carrying the same session (the in-flight map
+    // only clears when the promise settles), so a single stuck query
+    // froze the whole workspace on the identity-verification splash
+    // (client meeting 2026-12-24, ~20:00). On timeout we evict the
+    // entry and throw, so middleware/route answer 503
+    // SESSION_CHECK_UNAVAILABLE and the client retries with a fresh
+    // check instead of re-joining the hung one. The underlying query
+    // may still finish in the background; its result is discarded.
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Session check timed out.")), SESSION_CHECK_TIMEOUT_MS)
+      ),
+    ]);
   } finally {
     if (inFlightSessionChecks.get(hash) === promise) {
       inFlightSessionChecks.delete(hash);

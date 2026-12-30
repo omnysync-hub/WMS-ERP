@@ -3,10 +3,11 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { AuditService } from "@/lib/services/AuditService";
-import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { requireJobsPermission } from "@/lib/auth/erpActor";
 
 /**
- * /api/integrations/zkbio/mappings — admin/HR only.
+ * /api/integrations/zkbio/mappings — hrm.attendance holders (manager, HR,
+ * admin, custom roles granted attendance).
  *
  * GET  — every emp_code ↔ employee mapping, plus the list of emp_codes
  *        seen on imported punches that HR has not mapped yet.
@@ -18,31 +19,10 @@ import { resolveCaller } from "@/lib/auth/mobileAuth";
  *        punches.
  */
 
-async function requireAdminHr(req: NextRequest) {
-  const caller = await resolveCaller(req, { allowWebActor: true });
-  if (!caller) {
-    return {
-      error: NextResponse.json(
-        { error: "Unauthorized: Missing or invalid authentication credentials." },
-        { status: 401 }
-      ),
-    };
-  }
-  if (!caller.isAdminOrHr) {
-    return {
-      error: NextResponse.json(
-        { error: "Forbidden: Only administrators and HR personnel can manage ZKBio mappings." },
-        { status: 403 }
-      ),
-    };
-  }
-  return { caller };
-}
-
 export async function GET(req: NextRequest) {
   try {
-    const auth = await requireAdminHr(req);
-    if (auth.error) return auth.error;
+    const gate = await requireJobsPermission(req, "hrm.attendance");
+    if (gate.error) return gate.error;
 
     const [mappings, unmappedRows] = await Promise.all([
       prisma.zkbioEmployeeMap.findMany({
@@ -72,9 +52,9 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const auth = await requireAdminHr(req);
-    if (auth.error) return auth.error;
-    const caller = auth.caller!;
+    const gate = await requireJobsPermission(req, "hrm.attendance");
+    if (gate.error) return gate.error;
+    const caller = gate.actor;
 
     const body = await req.json().catch(() => ({}));
     const empCode = String((body as any)?.empCode ?? "").trim();
@@ -172,9 +152,9 @@ export async function POST(req: NextRequest) {
 
 export async function DELETE(req: NextRequest) {
   try {
-    const auth = await requireAdminHr(req);
-    if (auth.error) return auth.error;
-    const caller = auth.caller!;
+    const gate = await requireJobsPermission(req, "hrm.attendance");
+    if (gate.error) return gate.error;
+    const caller = gate.actor;
     const empCode = String(new URL(req.url).searchParams.get("empCode") || "").trim();
     if (!empCode) {
       return NextResponse.json({ error: "empCode query parameter is required." }, { status: 400 });

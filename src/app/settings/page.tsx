@@ -34,7 +34,7 @@ export default function SettingsHubPage() {
       icon: Briefcase,
       badge: "Service Intake",
       badgeColor: "bg-amber-50 text-amber-800 border-amber-200",
-      enabled: true,
+      enabled: hasPermission("jobs.manage") || hasPermission("settings.accounting"),
       statText: "Configurable Job Natures",
     },
     {
@@ -65,7 +65,7 @@ export default function SettingsHubPage() {
       title: "Accounting & Chart of Accounts",
       subtitle: "Financial Defaults & Ledgers",
       description:
-        "Configure automated journal posting rules, default ledger codes (Cash 1000, Bank 1010, Revenue 4000, COGS 5000), tax percentages, and financial reporting periods.",
+        "Manage the chart of accounts and the automated journal posting mappings (which ledger each transaction type debits and credits).",
       href: "/settings/accounting",
       icon: CreditCard,
       badge: "Finance & Audit",
@@ -111,9 +111,9 @@ export default function SettingsHubPage() {
     },
     {
       title: "Stock Units & Measurement (UoM)",
-      subtitle: "Warehouse Conversion Matrix",
+      subtitle: "Measurement Units for Stock",
       description:
-        "Manage global measurement units (Pcs, Rft, Meters, Liters, Kg, Rolls, Boxes) and conversion ratios for physical inventory issuance and procurement.",
+        "Manage the measurement units (Pcs, Rft, Meters, Liters, Kg, Rolls, Boxes) offered on inventory and procurement forms, and set each unit active or inactive.",
       href: "/settings/stock-units",
       icon: Layers,
       badge: "Supply Chain",
@@ -130,8 +130,32 @@ export default function SettingsHubPage() {
       icon: Cpu,
       badge: "Equipment & Catalogs",
       badgeColor: "bg-teal-50 text-teal-800 border-teal-200",
-      enabled: true,
+      enabled: hasPermission("jobs.manage") || hasPermission("inventory.restock"),
       statText: "Searchable Textbox Engine",
+    },
+    {
+      title: "Storekeeper Contact",
+      subtitle: "Number Technicians Call From the App",
+      description:
+        "Set the phone number technicians tap in the mobile app to call the storekeeper.",
+      href: "/settings/storekeeper-contact",
+      icon: Wallet,
+      badge: "Field Operations",
+      badgeColor: "bg-teal-50 text-teal-800 border-teal-200",
+      enabled: hasPermission("settings.accounting") || hasPermission("jobs.manage"),
+      statText: "Storekeeper Phone",
+    },
+    {
+      title: "Accounting Setup & Go-Live",
+      subtitle: "Company, COA, Mappings & Opening Balances",
+      description:
+        "The onboarding wizard: company profile, chart of accounts, account mappings, policies, treasury, party and GL opening balances, then go-live sign-off.",
+      href: "/setup",
+      icon: Building,
+      badge: "Finance & Audit",
+      badgeColor: "bg-blue-50 text-blue-800 border-blue-200",
+      enabled: hasPermission("settings.accounting"),
+      statText: "Setup Wizard",
     },
   ];
 
@@ -163,25 +187,23 @@ export default function SettingsHubPage() {
           </div>
         </div>
 
-        <Link
-          href="/settings/users-roles"
-          className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-semibold shadow-xs transition"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5" />
-          <span>Manage Users & Roles</span>
-        </Link>
+        {(hasPermission("settings.manage_users") || hasPermission("settings.manage_roles")) && (
+          <Link
+            href="/settings/users-roles"
+            className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-semibold shadow-xs transition"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Manage Users & Roles</span>
+          </Link>
+        )}
       </div>
 
       {/* Configuration Cards Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {settingsCards.map((card) => {
           const Icon = card.icon;
-          return (
-            <Link
-              key={card.href}
-              href={card.href}
-              className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs hover:shadow-md hover:border-[#0D7A5F]/50 transition flex flex-col justify-between group"
-            >
+          const cardClass = `bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs transition flex flex-col justify-between group ${card.enabled ? "hover:shadow-md hover:border-[#0D7A5F]/50" : "opacity-60 cursor-not-allowed"}`;
+          const inner = (<>
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <div className="w-10 h-10 rounded-lg bg-[#F4F4F5] group-hover:bg-[#0D7A5F]/10 group-hover:text-[#0D7A5F] text-[#52525B] flex items-center justify-center transition border border-[#EDEDED]">
@@ -211,12 +233,22 @@ export default function SettingsHubPage() {
                 <span className="font-mono text-[11px] text-[#71717A] font-medium">
                   {card.statText}
                 </span>
-                <span className="font-bold text-[#0D7A5F] flex items-center gap-1 group-hover:translate-x-1 transition">
-                  Configure
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </span>
+                {card.enabled ? (
+                  <span className="font-bold text-[#0D7A5F] flex items-center gap-1 group-hover:translate-x-1 transition">
+                    Configure
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </span>
+                ) : (
+                  <span className="font-bold text-[#71717A] flex items-center gap-1" title="Your role does not have permission for this setting">
+                    <Lock className="w-3.5 h-3.5" /> No permission
+                  </span>
+                )}
               </div>
-            </Link>
+            </>);
+          return card.enabled ? (
+            <Link key={card.href} href={card.href} className={cardClass}>{inner}</Link>
+          ) : (
+            <div key={card.href} className={cardClass} aria-disabled="true" title="Your role does not have permission for this setting">{inner}</div>
           );
         })}
       </div>

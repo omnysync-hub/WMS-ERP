@@ -1,13 +1,20 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { HrmService } from "@/lib/services/HrmService";
-import { requirePermission } from "@/lib/auth/erpActor";
+import { actorHasPermission, requirePermission } from "@/lib/auth/erpActor";
 import { AuditService } from "@/lib/services/AuditService";
 
 export async function GET(req: NextRequest) {
   try {
     const gate = requirePermission(req, "hrm.view_employees");
-    if (gate.error) return gate.error;
+    if (
+      gate.error &&
+      !["projects.asset_custody", "projects.delivery_order", "projects.manage"].some((k) =>
+        actorHasPermission(gate.actor, k)
+      )
+    ) {
+      return gate.error;
+    }
     const { searchParams } = new URL(req.url);
     const status = (searchParams.get("status") as any) || undefined;
     const category = searchParams.get("category") || undefined;

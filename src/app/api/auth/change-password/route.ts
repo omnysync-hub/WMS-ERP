@@ -35,5 +35,5 @@ export async function POST(request: NextRequest) {
       data: { revokedAt: new Date() },
     }),
   ]);
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, user: { id: user.id, role: user.role } });
 }

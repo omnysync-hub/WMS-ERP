@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
 import { AuditService } from "@/lib/services/AuditService";
+import { isActorEmployee } from "@/lib/hr/actorEmployee";
 import {
   pktDateString,
   pktDayFromString,
@@ -114,6 +115,13 @@ export async function POST(req: NextRequest) {
     if (!employee.active) {
       return NextResponse.json({ error: "Cannot add manual attendance for an inactive employee." }, { status: 400 });
     }
+    // Pass4-12 P2: manager/HR recorded manual attendance for themself.
+    if (await isActorEmployee(gate.actor.id, employee.id)) {
+      return NextResponse.json(
+        { error: "You cannot add manual attendance for yourself. Another authorized person must record it." },
+        { status: 403 }
+      );
+    }
 
     // Duplicate guard: a second manual entry for the same employee + day
     // must be deliberate (split shift etc.), never an accident.
@@ -159,8 +167,25 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    let manualProjectId: string | null = null;
+    if (body.projectId) {
+      const project: any = await (prisma as any).project.findUnique({
+        where: { id: String(body.projectId) },
+        select: { id: true, supervisorId: true, managerId: true, assistantManagerId: true, engineerId: true },
+      });
+      if (!project) return NextResponse.json({ error: "Project not found." }, { status: 404 });
+      const onRoster =
+        [project.supervisorId, project.managerId, project.assistantManagerId, project.engineerId].includes(employeeId) ||
+        !!(await prisma.projectTeamMember.findUnique({
+          where: { projectId_employeeId: { projectId: project.id, employeeId } }, select: { id: true },
+        }));
+      if (!onRoster) return NextResponse.json({ error: "Employee is not on this project's team." }, { status: 400 });
+      manualProjectId = project.id;
+    }
     const base = {
       employeeId,
+      projectId: manualProjectId,
+      punchDay: pktDateString(dayStart),
       faceMatchScore: 0,
       lat: 0,
       lng: 0,
@@ -172,11 +197,11 @@ export async function POST(req: NextRequest) {
     };
     const created = await prisma.$transaction(async (tx) => {
       const inLog = await tx.attendanceLog.create({
-        data: { ...base, timestamp: checkIn, notes: `[MANUAL] ${reason}` },
+        data: { ...base, punchType: "CHECK_IN", timestamp: checkIn, notes: `[CHECK_IN] [MANUAL] ${reason}` } as any,
       });
       const outLog = checkOut
         ? await tx.attendanceLog.create({
-            data: { ...base, timestamp: checkOut, notes: `[CHECK_OUT] [MANUAL] ${reason}` },
+            data: { ...base, punchType: "CHECK_OUT", timestamp: checkOut, notes: `[CHECK_OUT] [MANUAL] ${reason}` } as any,
           })
         : null;
       return { inLog, outLog };

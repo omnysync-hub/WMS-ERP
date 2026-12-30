@@ -3,7 +3,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requirePermission } from "@/lib/auth/erpActor";
-import { ReturnsService } from "@/lib/services/ReturnsService";
+import { ReturnsService, ReturnsError } from "@/lib/services/ReturnsService";
 import { InventoryService } from "@/lib/services/InventoryService";
 
 export async function GET(req: NextRequest) {
@@ -113,6 +113,7 @@ export async function POST(req: NextRequest) {
         lines: lines || [],
         reason: reason || "Customer sales return",
         actorName,
+        idempotencyKey: req.headers.get("idempotency-key") || body.idempotencyKey || undefined,
       });
       return NextResponse.json({ success: true, ...result });
     }
@@ -128,6 +129,7 @@ export async function POST(req: NextRequest) {
         lines: lines || [],
         reason: reason || "Vendor purchase return",
         actorName,
+        idempotencyKey: req.headers.get("idempotency-key") || body.idempotencyKey || undefined,
       });
       return NextResponse.json({ success: true, ...result });
     }
@@ -137,6 +139,12 @@ export async function POST(req: NextRequest) {
       { status: 400 }
     );
   } catch (error: any) {
-    return NextResponse.json({ error: error.message || "Failed to process return" }, { status: 500 });
+    // Validation/cap refusals are 4xx (pass3-05 D8), never 500.
+    const status = error instanceof ReturnsError ? error.status
+      : Number.isInteger(error?.status) && error.status >= 400 && error.status < 500 ? error.status : 500;
+    return NextResponse.json(
+      { error: error.message || "Failed to process return", ...(error?.code ? { code: error.code } : {}) },
+      { status }
+    );
   }
 }

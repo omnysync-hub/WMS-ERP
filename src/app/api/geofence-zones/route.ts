@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { resolveCaller } from "@/lib/auth/mobileAuth";
-import { requirePermission } from "@/lib/auth/erpActor";
+import { actorHasPermission, requirePermission } from "@/lib/auth/erpActor";
 
 /**
  * Geofence / attendance sites API
@@ -29,7 +29,9 @@ export async function GET(req: NextRequest) {
       }
     } else {
       const gate = requirePermission(req, "hrm.attendance");
-      if (gate.error) return gate.error;
+      if (gate.error && !["projects.manage", "projects.assign_team"].some((k) => actorHasPermission(gate.actor, k))) {
+        return gate.error;
+      }
     }
 
     // Mobile / scoped: only zones assigned to this employee (if any assignments exist)

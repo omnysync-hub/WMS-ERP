@@ -1,4 +1,5 @@
 export const dynamic = "force-dynamic";
+import { apiErrorResponse } from "@/lib/apiError";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { actorHasPermission, requireJobsPermission, requireOfficePermission, requirePermission } from "@/lib/auth/erpActor";
@@ -27,8 +28,10 @@ export async function GET(
     if (gate.error) return gate.error;
 
     const { id } = await params;
-    if (!id) {
-      return NextResponse.json({ error: "Customer ID is required" }, { status: 400 });
+    // Pass4-14 P3: /api/customers/%00 reached Prisma and leaked the raw
+    // invocation error as a 500.
+    if (!id || /[\u0000-\u001f\u007f]/.test(id)) {
+      return NextResponse.json({ error: "Customer not found" }, { status: 404 });
     }
 
     const customer = await prisma.customer.findUnique({
@@ -182,7 +185,7 @@ export async function GET(
       equipmentHistory,
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "[api/customer detail]");
   }
 }
 
@@ -324,6 +327,6 @@ export async function POST(
 
     return NextResponse.json(entry, { status: 201 });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "[api/customer detail]");
   }
 }

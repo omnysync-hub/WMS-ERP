@@ -79,12 +79,22 @@ export default function LeaveRequestDrawer({
         ),
       });
 
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error);
+        throw new Error(data.error || "Could not save leave.");
       }
 
       onLeaveRequested?.();
+      // Over-entitlement flag (pass5-04 P3): leave saved, but days beyond
+      // entitlement are unpaid — say so instead of closing silently.
+      const unpaid = Number(data?.leaveRequest?.unpaidDays || 0);
+      if (hrMode && unpaid > 0) {
+        setErrorMsg(
+          `Leave saved. ${unpaid} day(s) are beyond this employee's entitlement and count as unpaid (balance now ${data.leaveRequest.balanceAfter}).`
+        );
+        setReason("");
+        return;
+      }
       setReason("");
       onClose();
     } catch (err: any) {

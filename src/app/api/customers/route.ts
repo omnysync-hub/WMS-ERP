@@ -1,4 +1,5 @@
 export const dynamic = "force-dynamic";
+import { apiErrorResponse } from "@/lib/apiError";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requireJobsPermission, requireOfficePermission } from "@/lib/auth/erpActor";
@@ -45,9 +46,9 @@ export async function GET(req: NextRequest) {
     if (search && search.trim()) {
       const q = search.trim();
       where.OR = [
-        { name: { contains: q } },
+        { name: { contains: q, mode: "insensitive" } },
         { phone: { contains: q } },
-        { addressText: { contains: q } },
+        { addressText: { contains: q, mode: "insensitive" } },
       ];
     }
 
@@ -87,7 +88,7 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "[api/customers]");
   }
 }
 
@@ -207,6 +208,6 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json(customer, { status: 201 });
   } catch (err: any) {
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return apiErrorResponse(err, "[api/customers]");
   }
 }

@@ -15,6 +15,9 @@ import { NextRequest, NextResponse } from "next/server";
  */
 export const MAX_JOB_JSON_BYTES = 12 * 1024 * 1024;
 export const MAX_PHOTO_UPLOAD_BYTES = 3 * 1024 * 1024;
+/** BOQ Excel import: one <=5 MB file plus multipart overhead
+ *  (pass5-01 D4: oversize died as framework 500 HTML). */
+export const MAX_EXCEL_UPLOAD_BYTES = 5 * 1024 * 1024 + 64 * 1024;
 
 export function payloadTooLargeResponse(maxBytes: number): NextResponse {
   return NextResponse.json(

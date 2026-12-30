@@ -14,6 +14,12 @@ export const ERP_ROLE_OPTIONS = [
   { key: "head_accounts", label: "Head of Accounts", description: "Price list, discount limits, credit limits, daily sales and cash review." },
   { key: "feedback", label: "Feedback", description: "Calls the customer after delivery or installation; warranty lookup." },
   { key: "creator", label: "Creator", description: "Job creation only (client role spec)." },
+  { key: "engineer", label: "Project Engineer", description: "Project drawings and revisions (layout/piping/ducting/drain/electrical), site technical documents." },
+  { key: "project_manager", label: "Project Manager", description: "Runs assigned projects: team, drawings/WCC/MIR approval, material and petty-statement decisions. Cannot approve own BOQ/budget, audit, or bill." },
+  { key: "assistant_manager", label: "Assistant Manager", description: "Supports PM on assigned projects: team allocation, material and petty-statement decisions. No BOQ/budget/audit/billing approval." },
+  { key: "supervisor", label: "Site Supervisor", description: "Site execution: daily progress, material requests, petty entries, completion report. No approvals or financials." },
+  { key: "draftsman", label: "Project Engineer / Draughtsman", description: "Uploads and revises drawings on assigned projects only. No financials, BOQ editing, or approvals." },
+  { key: "sales_estimator", label: "Sales / Estimator", description: "Creates estimates and BOQ revisions; cannot approve own estimate/BOQ or issue challans." },
 ] as const;
 
 export const ERP_ROLE_KEYS = ERP_ROLE_OPTIONS.map((role) => role.key);

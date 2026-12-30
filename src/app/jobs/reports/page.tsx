@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React from "react";
 import { useRouter } from "next/navigation";
 import JobReportsView from "@/components/jobs/JobReportsView";
 import { useRole } from "@/contexts/RoleContext";
@@ -8,17 +8,12 @@ import { Lock } from "lucide-react";
 
 export default function JobReportsPage() {
   const router = useRouter();
-  const { activeRole, hasPermission } = useRole();
-  const isStorekeeper = activeRole === "storekeeper";
-  const canViewReports = hasPermission("jobs.reports") && !isStorekeeper;
+  const { hasPermission } = useRole();
+  // Permission decides (button sweep J-13): no role hard-block, so a
+  // storekeeper granted jobs.reports can open this page.
+  const canViewReports = hasPermission("jobs.reports");
 
-  useEffect(() => {
-    if (isStorekeeper) {
-      router.replace("/jobs");
-    }
-  }, [isStorekeeper, router]);
-
-  if (isStorekeeper || !canViewReports) {
+  if (!canViewReports) {
     return (
       <div className="p-8 max-w-xl mx-auto text-center space-y-3">
         <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
@@ -28,7 +23,7 @@ export default function JobReportsPage() {
           Daily Audit & Reports Access Restricted
         </h3>
         <p className="text-xs text-[#71717A]">
-          Storekeeper accounts are restricted to material fulfillment queues and stock issuance. Daily audit and financial reports are strictly inaccessible.
+          Daily audit and financial reports require the jobs.reports permission. Please contact your administrator.
         </p>
         <button
           type="button"

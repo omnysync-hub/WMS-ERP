@@ -39,6 +39,25 @@ export async function POST(
       return NextResponse.json({ error: "Request not found" }, { status: 404 });
     }
 
+    if (!["accepted", "rejected", "acknowledged"].includes(actionStatus)) {
+      return NextResponse.json(
+        { error: "actionStatus must be 'accepted', 'rejected' or 'acknowledged'." },
+        { status: 400 }
+      );
+    }
+    // Client rule: technicians may NOT decline a dispatched job. The
+    // app must accept/acknowledge and raise any issue with the
+    // dispatcher instead of rejecting the dispatch.
+    if (request.type === "JOB_DISPATCH" && actionStatus === "rejected") {
+      return NextResponse.json(
+        {
+          error: "A dispatched job cannot be declined. Accept it and contact your dispatcher if there is an issue.",
+          code: "JOB_DECLINE_NOT_ALLOWED",
+        },
+        { status: 403 }
+      );
+    }
+
     if (request.recipientId !== caller.id && !caller.isAdminOrHr) {
       return NextResponse.json(
         { error: "Forbidden: Request does not belong to this employee." },

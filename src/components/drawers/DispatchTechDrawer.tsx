@@ -13,6 +13,8 @@ interface DispatchTechDrawerProps {
   technician: any;
   unassignedJobs: any[];
   onAssignJob: (jobId: string, technicianId: string) => void;
+  /** jobs.reassign_tech | dispatch.assign_job — without it the drawer is view-only. */
+  canAssign?: boolean;
 }
 
 export default function DispatchTechDrawer({
@@ -21,6 +23,7 @@ export default function DispatchTechDrawer({
   technician,
   unassignedJobs,
   onAssignJob,
+  canAssign = false,
 }: DispatchTechDrawerProps) {
   const [selectedJobId, setSelectedJobId] = useState("");
   const [isAssigning, setIsAssigning] = useState(false);
@@ -53,7 +56,7 @@ export default function DispatchTechDrawer({
           >
             Close
           </button>
-          {unassignedJobs.length > 0 && (
+          {canAssign && unassignedJobs.length > 0 && (
             <button
               type="button"
               onClick={handleAssign}
@@ -120,6 +123,7 @@ export default function DispatchTechDrawer({
         )}
 
         {/* Dispatch Open Job Section */}
+        {canAssign && (
         <div className="pt-2 border-t border-[#E4E4E7] space-y-2">
           <label className="font-semibold text-[#1A1D1F] block">
             Assign Open Job to this Technician
@@ -165,6 +169,7 @@ export default function DispatchTechDrawer({
             </p>
           )}
         </div>
+        )}
       </div>
 
     </SideDrawer>

@@ -16,7 +16,6 @@ import {
   ExternalLink,
   ChevronRight,
   Settings,
-  UserCheck,
 } from "lucide-react";
 import PageHeader from "@/components/layout/PageHeader";
 import { cn } from "@/lib/utils";
@@ -25,8 +24,30 @@ import CoaManagerTree from "@/components/accounts/CoaManagerTree";
 import AccountMappingTab from "@/components/accounts/AccountMappingTab";
 
 export default function AccountingSettingsPage() {
-  const { activeRole, currentPersona, setRole } = useRole();
+  const { activeRole, currentPersona, hasPermission } = useRole();
+  const canConfigureAccounting =
+    activeRole === "admin" || hasPermission("settings.accounting");
+  // Owner rule: account mapping stays closed to the accountant role
+  // (API-enforced); COA maintenance is open to settings.accounting holders.
+  const canUseMappings = activeRole !== "accountant";
   const [activeSection, setActiveSection] = useState<"coa" | "mappings">("coa");
+  const [posEnabled, setPosEnabled] = useState<boolean | null>(null);
+  const [expiredPolicy, setExpiredPolicy] = useState<string>("block");
+  useEffect(() => {
+    fetch("/api/estimates?view=pos-flag").then((r) => r.json()).then((d) => setPosEnabled(d?.posEnabled === true)).catch(() => setPosEnabled(false));
+    fetch("/api/estimates?view=expired-policy").then((r) => r.json()).then((d) => setExpiredPolicy(d?.expiredEstimatePolicy || "block")).catch(() => setExpiredPolicy("block"));
+  }, []);
+  const changeExpiredPolicy = async (next: string) => {
+    const res = await fetch("/api/estimates", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "set_expired_policy", policy: next }) });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) setExpiredPolicy(data?.expiredEstimatePolicy || next);
+  };
+  const togglePos = async () => {
+    const next = !(posEnabled === true);
+    const res = await fetch("/api/estimates", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "set_pos_flag", enabled: next }) });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) setPosEnabled(data?.posEnabled === true);
+  };
   const [targetMappingType, setTargetMappingType] = useState<string>("");
 
   // COA Hierarchy Data
@@ -43,11 +64,13 @@ export default function AccountingSettingsPage() {
     try {
       const [chartRes, mappingRes] = await Promise.all([
         fetch("/api/accounts?view=chart"),
-        fetch("/api/accounts?view=account_mappings"),
+        canUseMappings
+          ? fetch("/api/accounts?view=account_mappings")
+          : Promise.resolve(null),
       ]);
 
       const chartData = await chartRes.json();
-      const mappingData = await mappingRes.json();
+      const mappingData = mappingRes ? await mappingRes.json() : {};
 
       if (chartData.success) {
         setCoaTree(chartData.tree || []);
@@ -64,7 +87,7 @@ export default function AccountingSettingsPage() {
     } finally {
       setCoaLoading(false);
     }
-  }, []);
+  }, [canUseMappings]);
 
   useEffect(() => {
     loadCoaData();
@@ -79,9 +102,9 @@ export default function AccountingSettingsPage() {
   };
 
   // =========================================================================
-  // RBAC GATING: RESTRICTED TO ADMIN ROLE ONLY
+  // RBAC GATING: admin or settings.accounting permission holders
   // =========================================================================
-  if (activeRole !== "admin") {
+  if (!canConfigureAccounting) {
     return (
       <div className="p-6 max-w-4xl mx-auto space-y-6 animate-in fade-in">
         <PageHeader
@@ -96,25 +119,17 @@ export default function AccountingSettingsPage() {
 
           <div className="space-y-1.5 max-w-lg mx-auto">
             <h3 className="text-base font-bold text-zinc-900">
-              Administrator Clearance Required
+              Accounting Settings Permission Required
             </h3>
             <p className="text-xs text-zinc-600 leading-relaxed">
               You are currently browsing with the <strong>{currentPersona.name}</strong> persona (
               <span className="font-semibold">{currentPersona.designation}</span>). Modification of Chart of Accounts
-              structures, general ledger routing, and transactional posting rules is strictly restricted to Managing
-              Directors and Executive Administrators.
+              structures, general ledger routing, and transactional posting rules requires the
+              settings.accounting permission. Ask an administrator to grant it to your role.
             </p>
           </div>
 
           <div className="pt-3 flex flex-wrap items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={() => setRole("admin")}
-              className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-xl text-xs font-bold shadow-xs transition flex items-center gap-1.5"
-            >
-              <UserCheck className="w-4 h-4" />
-              Switch to Administrator (Admin)
-            </button>
             <Link
               href="/jobs"
               className="px-4 py-2 bg-zinc-100 hover:bg-zinc-200 text-zinc-800 rounded-xl text-xs font-semibold transition"
@@ -174,6 +189,28 @@ export default function AccountingSettingsPage() {
         </div>
       </div>
 
+      {/* POS visibility (moved from Estimates overview, client #26/#150) */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-xs text-zinc-600">
+        <span className="font-bold text-zinc-900">Point of Sale (POS): {posEnabled === null ? "…" : posEnabled ? "visible" : "hidden"}</span>
+        <span>{posEnabled ? "Counter sales run in POS." : "Counter sales run through Estimates & Quotations / Sales. POS data is kept."}</span>
+        <button type="button" onClick={togglePos} className="ml-auto px-3 py-1.5 rounded-lg border border-zinc-300 bg-white text-xs font-bold hover:bg-zinc-50">
+          {posEnabled ? "Hide POS" : "Show POS"}
+        </button>
+      </div>
+
+      {/* Expired-estimate policy (pass3-04 P3-1): default block with
+          manager override reason; warn proceeds with a warning. */}
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-xs text-zinc-600">
+        <span className="font-bold text-zinc-900">Expired estimates:</span>
+        <span>Approve/convert after the validity date is {expiredPolicy === "block" ? "blocked unless a manager records an override reason" : expiredPolicy === "warn" ? "allowed with a warning" : "allowed silently"}.</span>
+        <select value={expiredPolicy} onChange={(e) => changeExpiredPolicy(e.target.value)}
+          className="ml-auto px-3 py-1.5 rounded-lg border border-zinc-300 bg-white text-xs font-bold" aria-label="Expired estimate policy">
+          <option value="block">Block (manager override)</option>
+          <option value="warn">Warn only</option>
+          <option value="allow">Allow</option>
+        </select>
+      </div>
+
       {/* Navigation Sub-Tabs */}
       <div className="flex flex-wrap items-center gap-2 p-1.5 bg-zinc-100/80 rounded-2xl border border-zinc-200/80">
         {/* Tab 1: Chart of Accounts */}
@@ -197,6 +234,7 @@ export default function AccountingSettingsPage() {
         </button>
 
         {/* Tab 2: Account Mapping */}
+        {canUseMappings && (
         <button
           type="button"
           onClick={() => {
@@ -218,6 +256,7 @@ export default function AccountingSettingsPage() {
             </span>
           )}
         </button>
+        )}
       </div>
 
       {/* ========================================================================= */}
@@ -236,7 +275,7 @@ export default function AccountingSettingsPage() {
       {/* ========================================================================= */}
       {/* SECTION 2: ACCOUNT MAPPING MANAGER                                        */}
       {/* ========================================================================= */}
-      {activeSection === "mappings" && (
+      {activeSection === "mappings" && canUseMappings && (
         <div className="space-y-4">
           <AccountMappingTab
             initialSubTab="mappings"

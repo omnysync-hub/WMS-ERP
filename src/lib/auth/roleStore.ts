@@ -82,10 +82,12 @@ export function invalidateRoleCache() {
   cache.clear();
 }
 
-async function loadStoredRole(roleKey: string): Promise<StoredRole | null> {
+async function loadStoredRole(roleKey: string, fresh = false): Promise<StoredRole | null> {
   const key = roleKey.toLowerCase();
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.row;
+  if (!fresh) {
+    const hit = cache.get(key);
+    if (hit && Date.now() - hit.at < CACHE_MS) return hit.row;
+  }
   let row: StoredRole | null = null;
   try {
     row = (await prisma.erpRole.findUnique({ where: { key } })) as StoredRole | null;
@@ -93,7 +95,12 @@ async function loadStoredRole(roleKey: string): Promise<StoredRole | null> {
     // Table not migrated yet: behave exactly like the built-in defaults.
     row = null;
   }
-  cache.set(key, { at: Date.now(), row });
+  // Pass5-04 P3: never cache a MISS. A custom role created on another
+  // cluster worker was invisible here for up to 60s because an earlier
+  // lookup had cached null ("Select a valid role" on assign right after
+  // creation). Positive rows still cache; misses re-check the DB.
+  if (row) cache.set(key, { at: Date.now(), row });
+  else cache.delete(key);
   return row;
 }
 
@@ -131,10 +138,10 @@ function toDefinition(key: string, row: StoredRole | null): RoleDefinition {
   };
 }
 
-export async function getRoleDefinition(roleKey: string): Promise<RoleDefinition | null> {
+export async function getRoleDefinition(roleKey: string, fresh = false): Promise<RoleDefinition | null> {
   const key = String(roleKey || "").toLowerCase();
   if (!key) return null;
-  const row = await loadStoredRole(key);
+  const row = await loadStoredRole(key, fresh);
   if (!row && !isSystemRole(key)) return null;
   return toDefinition(key, row);
 }
@@ -151,7 +158,9 @@ export async function listRoleDefinitions(): Promise<RoleDefinition[]> {
 export async function isAssignableWebRole(roleKey: string): Promise<boolean> {
   const key = String(roleKey || "").toLowerCase();
   if (!key || NON_WEB_ROLE_KEYS.includes(key)) return false;
-  return Boolean(await getRoleDefinition(key));
+  // Fresh DB read: assign/login must see a just-created (or just-deleted)
+  // custom role immediately, not after this worker's cache expires.
+  return Boolean(await getRoleDefinition(key, true));
 }
 
 /**

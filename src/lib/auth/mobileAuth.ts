@@ -171,6 +171,13 @@ export function verifyMobileToken(
   if (!payload || !signature) {
     return null;
   }
+  // Strict shapes (pass4 13 P3): Buffer.from(sig, "hex") silently
+  // ignores non-hex junk, so "<sig>ZZZ" authenticated. The signature
+  // must be exactly 64 lowercase hex chars and the payload canonical
+  // base64url.
+  if (!/^[0-9a-f]{64}$/.test(signature)) return null;
+  if (!/^[A-Za-z0-9_-]+$/.test(payload)) return null;
+  if (Buffer.from(payload, "base64url").toString("base64url") !== payload) return null;
 
   const secret = getMobileAuthSecret();
 
@@ -189,8 +196,10 @@ export function verifyMobileToken(
     }
 
     const decoded = Buffer.from(payload, "base64url").toString("utf-8");
-    const [employeeId, timestampStr, sessionId] = decoded.split(":");
-    if (!employeeId || !timestampStr) {
+    const fields = decoded.split(":");
+    if (fields.length < 2 || fields.length > 3) return null;
+    const [employeeId, timestampStr, sessionId] = fields;
+    if (!employeeId || !timestampStr || !/^\d+$/.test(timestampStr)) {
       return null;
     }
 
@@ -199,8 +208,12 @@ export function verifyMobileToken(
       return null;
     }
 
-    // Reject expired tokens
+    // Reject expired tokens, and tokens dated in the future beyond a
+    // small clock-skew allowance.
     if (Date.now() - timestamp > maxAgeMs) {
+      return null;
+    }
+    if (timestamp - Date.now() > 5 * 60 * 1000) {
       return null;
     }
 

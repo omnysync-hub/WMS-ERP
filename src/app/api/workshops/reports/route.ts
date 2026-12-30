@@ -28,6 +28,13 @@ export async function GET(req: NextRequest) {
         { status: 400 }
       );
     }
+    const REPORT_TYPES = ["bike_history", "hvac_history", "mechanic_productivity", "job_costing", "material_flow", "pending_jobs", "tools_report", "scrap_report"];
+    if (!REPORT_TYPES.includes(reportType)) {
+      return NextResponse.json({ error: `Unknown reportType. Use one of: ${REPORT_TYPES.join(", ")}.` }, { status: 400 });
+    }
+    if (workshopType && !["bike", "hvac", "general"].includes(workshopType)) {
+      return NextResponse.json({ error: "workshopType must be 'bike', 'hvac' or 'general'." }, { status: 400 });
+    }
 
     const data = await WorkshopService.getReports(reportType, {
       workshopType,
@@ -37,6 +44,6 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ success: true, reportType, count: Array.isArray(data) ? data.length : 1, data });
   } catch (err: any) {
     console.error("GET /api/workshops/reports error:", err);
-    return NextResponse.json({ error: err.message || "Failed to generate workshop report" }, { status: 500 });
+    return NextResponse.json({ error: "Failed to generate workshop report" }, { status: 500 });
   }
 }

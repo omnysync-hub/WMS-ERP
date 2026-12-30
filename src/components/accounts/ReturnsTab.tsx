@@ -278,7 +278,7 @@ export default function ReturnsTab() {
               </div>
             </div>
           ))}
-          <button type="button" className="text-xs font-semibold text-[#0D7A5F]" onClick={() => setLines((ls) => [...ls, emptyLine()])}>
+          <button type="button" disabled={!canPost} title={canPost ? "" : "You need the 'post entries' permission to post returns"} className="text-xs font-semibold text-[#0D7A5F] disabled:opacity-50" onClick={() => setLines((ls) => [...ls, emptyLine()])}>
             + Add line
           </button>
         </div>

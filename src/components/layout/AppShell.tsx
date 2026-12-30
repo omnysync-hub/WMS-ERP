@@ -22,6 +22,21 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   const [isMobileNavigationOpen, setIsMobileNavigationOpen] = useState(false);
   const [isAddCustomerOpen, setIsAddCustomerOpen] = useState(false);
 
+  // Middleware page-gate redirects land here with ?access=denied;
+  // say why instead of a silent bounce (Pass4-10/14).
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("access") === "denied") {
+      toast.warning("That page is restricted for your role. You have been taken to your home page.", {
+        title: "Access restricted",
+      });
+      params.delete("access");
+      const qs = params.toString();
+      window.history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : ""));
+    }
+  }, [pathname]);
+
   // Real-Time Event Listener for Audio/TTS Notifications and Toasts
   useEffect(() => {
     const unsub = realtimeSync.subscribe((event: SyncEvent) => {
@@ -189,7 +204,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
             <main
               id="main-content"
               tabIndex={-1}
-              className="flex-1 bg-[#F7F7F8] lg:rounded-tl-2xl overflow-y-auto p-3.5 sm:p-5 shadow-[inset_0_2px_4px_rgba(0,0,0,0.06)] focus:outline-none flex flex-col"
+              className="flex-1 bg-[#F7F7F8] lg:rounded-tl-2xl overflow-y-auto p-3 sm:p-3 shadow-[inset_0_2px_4px_rgba(0,0,0,0.06)] focus:outline-none flex flex-col"
             >
               <div className="w-full max-w-[1920px] mx-auto flex-1">
                 {children}

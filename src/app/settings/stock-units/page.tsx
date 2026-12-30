@@ -7,6 +7,7 @@ import PageHeader from "@/components/layout/PageHeader";
 import SideDrawer from "@/components/ui/SideDrawer";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { notify } from "@/lib/notify";
+import { useRole } from "@/contexts/RoleContext";
 import {
   Layers,
   Plus,
@@ -43,6 +44,8 @@ const UNWANTED_PRESET_IDS = new Set([
 ]);
 
 export default function StockUnitsPage() {
+  const { hasPermission } = useRole();
+  const canWrite = hasPermission("inventory.stock_units");
   const [units, setUnits] = useState<StockUnit[]>([]);
   const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [search, setSearch] = useState("");
@@ -80,12 +83,23 @@ export default function StockUnitsPage() {
     }
   }, []);
 
-  const saveUnits = (newUnits: StockUnit[]) => {
-    setUnits(newUnits);
-    localStorage.setItem("workman_stock_units", JSON.stringify(newUnits));
-    pushSharedSetting("workman_stock_units", newUnits).catch((err) => notify.error(err.message));
-    window.dispatchEvent(new Event("storage"));
-    window.dispatchEvent(new CustomEvent("workman_stock_units_updated", { detail: newUnits }));
+  const saveUnits = async (newUnits: StockUnit[], successNotice?: string): Promise<boolean> => {
+    if (!canWrite) {
+      notify.error("You do not have permission to change stock units (needs inventory.stock_units). Nothing was saved.");
+      return false;
+    }
+    try {
+      await pushSharedSetting("workman_stock_units", newUnits);
+      setUnits(newUnits);
+      localStorage.setItem("workman_stock_units", JSON.stringify(newUnits));
+      window.dispatchEvent(new Event("storage"));
+      window.dispatchEvent(new CustomEvent("workman_stock_units_updated", { detail: newUnits }));
+      if (successNotice) setNotification(successNotice);
+      return true;
+    } catch (err: any) {
+      notify.error(err?.message || "Could not save stock units on the server. Nothing was changed.");
+      return false;
+    }
   };
 
   useEffect(() => {
@@ -117,12 +131,14 @@ export default function StockUnitsPage() {
   }, []);
 
   const handleOpenAdd = () => {
+    if (!canWrite) return;
     setEditingUnit(null);
     setUnitInput("");
     setShowModal(true);
   };
 
   const handleOpenEdit = (unit: StockUnit) => {
+    if (!canWrite) return;
     setEditingUnit(unit);
     setUnitInput(unit.name);
     setShowModal(true);
@@ -148,8 +164,10 @@ export default function StockUnitsPage() {
         }
         return u;
       });
-      saveUnits(updated);
-      setNotification(`Stock Unit '${formattedName}' updated successfully`);
+      void saveUnits(updated, `Stock Unit '${formattedName}' updated successfully`).then((ok) => {
+        if (ok) setShowModal(false);
+      });
+      return;
     } else {
       // Create
       if (units.some((u) => u.name.toLowerCase() === cleanUnit.toLowerCase())) {
@@ -160,11 +178,12 @@ export default function StockUnitsPage() {
         name: formattedName,
         status: "Active",
       };
-      saveUnits([...units, newUnit]);
-      setNotification(`Stock Unit '${formattedName}' added successfully`);
+      void saveUnits([...units, newUnit], `Stock Unit '${formattedName}' added successfully`).then((ok) => {
+        if (ok) setShowModal(false);
+      });
+      return;
     }
 
-    setShowModal(false);
   };
 
   const handleDeleteUnit = (unit: StockUnit) => {
@@ -174,8 +193,7 @@ export default function StockUnitsPage() {
       confirmLabel: "Remove unit",
       danger: true,
       action: () => {
-        saveUnits(units.filter((u) => u.id !== unit.id));
-        setNotification(`Stock Unit '${unit.name}' deleted successfully`);
+        void saveUnits(units.filter((u) => u.id !== unit.id), `Stock Unit '${unit.name}' deleted successfully`);
       },
     });
   };
@@ -190,7 +208,7 @@ export default function StockUnitsPage() {
       }
       return u;
     });
-    saveUnits(updated);
+    void saveUnits(updated);
   };
 
   const filteredUnits = units.filter((u) => {
@@ -227,6 +245,7 @@ export default function StockUnitsPage() {
             </Link>
             <button
               onClick={handleOpenAdd}
+              disabled={!canWrite} title={!canWrite ? "Needs inventory.stock_units" : undefined}
               className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -235,6 +254,12 @@ export default function StockUnitsPage() {
           </div>
         }
       />
+
+      {!canWrite && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-semibold">
+          Read-only: changing stock units needs the inventory.stock_units permission.
+        </div>
+      )}
 
       {notification && (
         <div className="p-3.5 bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-medium rounded-lg flex items-center justify-between">
@@ -316,13 +341,15 @@ export default function StockUnitsPage() {
                       <div className="flex items-center justify-end gap-1.5">
                         <button
                           onClick={() => handleOpenEdit(u)}
-                          title="Edit Unit Name"
+              disabled={!canWrite}
+                          title={!canWrite ? "Needs inventory.stock_units" : "Edit Unit Name"}
                           className="p-1.5 rounded-lg text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5] transition"
                         >
                           <Edit2 className="w-3.5 h-3.5" />
                         </button>
                         <button
                           onClick={() => handleToggleStatus(u.id)}
+              disabled={!canWrite}
                           title={u.status === "Active" ? "Deactivate Unit" : "Activate Unit"}
                           className={`text-[11px] px-2 py-1 rounded-md border font-medium transition ${
                             u.status === "Active"
@@ -334,6 +361,7 @@ export default function StockUnitsPage() {
                         </button>
                         <button
                           onClick={() => handleDeleteUnit(u)}
+              disabled={!canWrite}
                           title="Delete Unit"
                           className="p-1.5 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-50 transition"
                         >

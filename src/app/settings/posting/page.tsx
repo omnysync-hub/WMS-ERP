@@ -4,6 +4,8 @@ import React, { useState, useEffect } from "react";
 import PageHeader from "@/components/layout/PageHeader";
 import { Landmark, CheckCircle2, Loader2 } from "lucide-react";
 import { notify } from "@/lib/notify";
+import { useRole } from "@/contexts/RoleContext";
+import { pushSharedSettings } from "@/lib/sharedSettings";
 
 const DEPOSIT_KEY = "deposit_into_posting";
 const MISPLACED_FINALIZED_KEY = "misplaced_on_finalized";
@@ -27,6 +29,8 @@ type CoaAccount = { code: string; name: string; level?: number; isActive?: boole
  * existed, so nothing changes until an admin flips a switch here.
  */
 export default function PostingSettingsPage() {
+  const { hasPermission } = useRole();
+  const canWrite = hasPermission("settings.accounting") || hasPermission("jobs.manage");
   const [depositMode, setDepositMode] = useState<"cash_on_hand" | "selected_account">("cash_on_hand");
   const [misplacedFinalized, setMisplacedFinalized] = useState<"allow" | "block">("allow");
   const [misplacedAccount, setMisplacedAccount] = useState("");
@@ -66,28 +70,21 @@ export default function PostingSettingsPage() {
     })();
   }, []);
 
-  async function saveSetting(key: string, value: string) {
-    const res = await fetch("/api/app-settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, value }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "Could not save the setting.");
-  }
-
   async function handleSave() {
     if (loadError) return notify.error("Settings did not load — retry before saving.");
     setSaving(true);
     setSaved(false);
     try {
-      await saveSetting(DEPOSIT_KEY, depositMode);
-      await saveSetting(MISPLACED_FINALIZED_KEY, misplacedFinalized);
-      await saveSetting(MISPLACED_ACCOUNT_KEY, misplacedAccount);
+      // All three keys in one atomic batch (B4 partial-save trap).
+      await pushSharedSettings({
+        [DEPOSIT_KEY]: depositMode,
+        [MISPLACED_FINALIZED_KEY]: misplacedFinalized,
+        [MISPLACED_ACCOUNT_KEY]: misplacedAccount,
+      });
       setSaved(true);
       notify.success("Posting & payments settings saved — they apply to new postings right away.");
     } catch (err: any) {
-      notify.error(err.message || "Could not save the settings.");
+      notify.error(err.message || "Could not save the settings. Nothing was saved.");
     } finally {
       setSaving(false);
     }
@@ -99,6 +96,17 @@ export default function PostingSettingsPage() {
     }`;
   const selectCls =
     "w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-sm focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none disabled:opacity-50";
+
+  if (!canWrite) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Posting & Payments" />
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+          You do not have permission to change these settings (needs settings.accounting or jobs.manage).
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

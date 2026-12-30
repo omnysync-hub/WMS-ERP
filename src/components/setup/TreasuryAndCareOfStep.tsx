@@ -37,20 +37,45 @@ export default function TreasuryAndCareOfStep(props: Props) {
     setter((rows) => rows.map((row, rowIndex) => rowIndex === index ? { ...row, [field]: value } : row));
 
   const save = async () => {
+    // Validate BOTH halves before any write — no silent drops, and a care-of
+    // problem must not leave treasury saved behind a generic error.
+    const badCare = careOfParties
+      .map((item, i) => ({ item, i }))
+      .filter(({ item }) => !String(item.companyName || "").trim() || !item.ledgerAccountId);
+    if (badCare.length) {
+      props.onError(
+        `Care-of row(s) ${badCare.map(({ i }) => i + 1).join(", ")} are incomplete — enter the company and pick its AR control ledger, or remove the row. Nothing was saved.`
+      );
+      return;
+    }
+    const badFinancial = financialAccounts
+      .map((item, i) => ({ item, i }))
+      .filter(({ item }) => !String(item.name || "").trim() || !String(item.accountCode || "").trim());
+    if (badFinancial.length) {
+      props.onError(
+        `Cash/bank row(s) ${badFinancial.map(({ i }) => i + 1).join(", ")} need a display name and GL code, or remove the row. Nothing was saved.`
+      );
+      return;
+    }
+    let treasurySaved = false;
     try {
       props.setIsSubmitting(true);
       props.onError("");
       const treasuryRes = await fetch("/api/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "save_financial_accounts", accounts: financialAccounts }) });
       const treasuryData = await treasuryRes.json();
       if (!treasuryRes.ok) throw new Error(treasuryData.error || "Could not save cash and bank accounts.");
+      treasurySaved = true;
 
-      const careRows = careOfParties.filter((item) => item.companyName.trim());
-      const careRes = await fetch("/api/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "save_care_of_setup", parties: careRows }) });
+      const careRes = await fetch("/api/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "save_care_of_setup", parties: careOfParties }) });
       const careData = await careRes.json();
       if (!careRes.ok) throw new Error(careData.error || "Could not save care-of ledgers.");
       await props.onSaved(`${treasuryData.message} ${careData.message}`);
     } catch (error: any) {
-      props.onError(error.message);
+      props.onError(
+        treasurySaved
+          ? `Cash/bank accounts were saved, but care-of ledgers were not: ${error.message} Fix the care-of rows and save again.`
+          : error.message
+      );
     } finally {
       props.setIsSubmitting(false);
     }

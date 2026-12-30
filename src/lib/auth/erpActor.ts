@@ -11,6 +11,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { readSignedActor } from "@/lib/auth/actorHeaders";
 import {
+  AUDITOR_READ_ONLY_KEYS,
   DEFAULT_ROLE_PERMISSIONS,
   resolveProcurementPermissionKeys,
 } from "@/lib/permissions";
@@ -40,6 +41,9 @@ export function resolveErpActorFromRequest(req: NextRequest): ErpActor {
 export function roleHasPermission(role: string, permissionKey: string): boolean {
   const r = (role || "").toLowerCase();
   if (r === "admin") return true;
+  // Auditor read-only hard guard (QA 2026-12-25 P1-1): no stored role
+  // edit or per-user override may grant an auditor a write key.
+  if (r === "auditor" && !AUDITOR_READ_ONLY_KEYS.has(permissionKey)) return false;
 
   const roleMap = DEFAULT_ROLE_PERMISSIONS[r] || {};
   const keys = resolveProcurementPermissionKeys(permissionKey);
@@ -63,6 +67,7 @@ export function roleHasPermission(role: string, permissionKey: string): boolean 
 export function actorHasPermission(actor: Pick<ErpActor, "role" | "overrides">, permissionKey: string): boolean {
   const r = (actor.role || "").toLowerCase();
   if (r === "admin") return true;
+  if (r === "auditor" && !AUDITOR_READ_ONLY_KEYS.has(permissionKey)) return false;
   const overrides = actor.overrides || {};
   const keys = resolveProcurementPermissionKeys(permissionKey);
   if (keys.some((k) => overrides[k] === false)) return false;

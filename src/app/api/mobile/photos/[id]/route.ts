@@ -1,7 +1,7 @@
 export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
-import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import { canSeeJobProofPhotos } from "@/lib/auth/exposure";
 import { JOB_PHOTO_URL_PREFIX, readJobPhoto, readJobPhotoMeta } from "@/lib/jobPhotos";
 import { prisma } from "@/lib/prisma";
@@ -27,10 +27,71 @@ import { prisma } from "@/lib/prisma";
  * view_financials / finalize / feedback, see canSeeJobProofPhotos);
  * everyone else gets the same 404 as a missing photo.
  */
+const db = prisma as any;
+
+/**
+ * Project evidence scoping (slice23 P1-7): a photo filed on a project
+ * (petty/claim receipt, signed DC, signed MIR, daily-progress photo) is
+ * viewable by that project's PM/AM/supervisor/engineer/team — the
+ * supervisor's receipt/DC was write-only in the app because technician
+ * scoping only knew own uploads and own jobs. Membership is identity
+ * columns + team rows, same as the mobile projects API.
+ */
+async function projectMemberCanSee(req: NextRequest, id: string): Promise<boolean> {
+  const resolved = await resolveJobsActor(req);
+  if (resolved.error || !resolved.actor?.id || resolved.actor.role === "anonymous") return false;
+  const ref = `${JOB_PHOTO_URL_PREFIX}${id}`;
+  const [entry, material, progress] = await Promise.all([
+    db.projectPettyCashEntry.findFirst({ where: { receiptUrl: ref }, select: { projectId: true } }).catch(() => null),
+    db.projectMaterialRequest.findFirst({
+      where: { OR: [{ signedDcUrl: ref }, { mirSignedUrl: ref }] },
+      select: { projectId: true },
+    }).catch(() => null),
+    db.projectDailyProgress.findFirst({
+      where: { photos: { array_contains: ref } },
+      select: { projectId: true },
+    }).catch(() => null),
+  ]);
+  const projectId = entry?.projectId || material?.projectId || progress?.projectId;
+  if (!projectId) return false;
+  const byId = await prisma.employee.findUnique({ where: { id: resolved.actor.id }, select: { id: true } });
+  const employeeId = byId?.id ||
+    (await prisma.employee.findUnique({ where: { erpUserId: resolved.actor.id }, select: { id: true } }))?.id;
+  if (!employeeId) return false;
+  const project = await db.project.findUnique({
+    where: { id: projectId },
+    select: { managerId: true, assistantManagerId: true, supervisorId: true, engineerId: true },
+  });
+  if (!project) return false;
+  if ([project.managerId, project.assistantManagerId, project.supervisorId, project.engineerId].includes(employeeId)) {
+    return true;
+  }
+  const member = await prisma.projectTeamMember.findUnique({
+    where: { projectId_employeeId: { projectId, employeeId } },
+    select: { id: true },
+  });
+  return !!member;
+}
+
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const { id: photoId } = await context.params;
+  if (await projectMemberCanSee(req, photoId)) {
+    const photo = await readJobPhoto(photoId);
+    if (!photo) return NextResponse.json({ error: "Photo not found." }, { status: 404 });
+    return new NextResponse(new Uint8Array(photo.buf), {
+      status: 200,
+      headers: {
+        "Content-Type": photo.mime,
+        "Content-Length": String(photo.buf.length),
+        "Cache-Control": "private, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": "inline",
+      },
+    });
+  }
   const gate = await requireJobsPermission(req, [
     "jobs.view_directory",
     "jobs.complete",

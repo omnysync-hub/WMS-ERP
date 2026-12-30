@@ -12,11 +12,14 @@ import { requireOfficePermission } from "@/lib/auth/erpActor";
 export async function POST(req: NextRequest) {
   try {
     let caller: { id: string; role: string; name: string; isAdminOrHr?: boolean } | null = null;
+    // Destructive purge (button sweep D-3): dispatch.view_map alone must
+    // NOT delete telemetry history — a view_map-only dispatcher cannot
+    // even view surveillance. Mirrors canPurge in the surveillance page.
+    // (dispatch.manage / hrm.manage_staff were phantom keys, never in
+    // the permission catalogue, so they granted nobody anything.)
     const gate = await requireOfficePermission(req, [
-      "dispatch.view_map",
-      "dispatch.manage",
       "settings.manage_data",
-      "hrm.manage_staff",
+      "settings.accounting",
       "admin",
     ]);
 

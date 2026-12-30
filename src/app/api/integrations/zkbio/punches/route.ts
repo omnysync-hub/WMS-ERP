@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { resolveCaller } from "@/lib/auth/mobileAuth";
+import { requireJobsPermission } from "@/lib/auth/erpActor";
 import { checkSyncToken, mapPunchType } from "@/lib/integrations/zkbio";
 
 /**
@@ -16,7 +16,7 @@ import { checkSyncToken, mapPunchType } from "@/lib/integrations/zkbio";
  *        harmless. Punches whose emp_code has no HR mapping yet still
  *        import, with employeeId = null.
  *
- * GET  — HR/admin read access (normal ERP login, admin/HR roles) so
+ * GET  — hrm.attendance holders (manager, HR, admin, custom roles) so
  *        imported punches can be reviewed: ?from=&to=&employeeId=&
  *        empCode=&unmapped=1&limit=
  */
@@ -159,19 +159,8 @@ export async function POST(req: NextRequest) {
 
 export async function GET(req: NextRequest) {
   try {
-    const caller = await resolveCaller(req, { allowWebActor: true });
-    if (!caller) {
-      return NextResponse.json(
-        { error: "Unauthorized: Missing or invalid authentication credentials." },
-        { status: 401 }
-      );
-    }
-    if (!caller.isAdminOrHr) {
-      return NextResponse.json(
-        { error: "Forbidden: Only administrators and HR personnel can view device punches." },
-        { status: 403 }
-      );
-    }
+    const gate = await requireJobsPermission(req, "hrm.attendance");
+    if (gate.error) return gate.error;
 
     const q = req.nextUrl.searchParams;
     const where: any = {};

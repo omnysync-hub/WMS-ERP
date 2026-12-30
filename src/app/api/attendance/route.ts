@@ -281,6 +281,7 @@ export async function POST(req: NextRequest) {
     const runPunch = async (): Promise<NextResponse> => {
     const result = await AttendanceService.validateAndRecordAttendance({
       employeeId,
+      projectId: body.projectId ? String(body.projectId) : undefined,
       geofenceZoneId,
       lat: Number(lat),
       lng: Number(lng),
@@ -297,7 +298,10 @@ export async function POST(req: NextRequest) {
     });
 
     if (result.status === "rejected") {
-      return NextResponse.json(result, { status: 400 });
+      const status = result.code === "NOT_ON_PROJECT_TEAM" ? 403
+        : result.code === "PROJECT_NOT_IN_EXECUTION" ? 409
+        : result.code === "PROJECT_NOT_FOUND" ? 404 : 400;
+      return NextResponse.json(result, { status });
     }
 
     // A recorded punch establishes this technician's presence for the

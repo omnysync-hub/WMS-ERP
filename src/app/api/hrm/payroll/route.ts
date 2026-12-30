@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
-import { PAYROLL_DISBURSE_EMPLOYEE_SELECT, PAYROLL_EMPLOYEE_SELECT, PayrollService } from "@/lib/services/PayrollService";
+import { PAYROLL_DISBURSE_EMPLOYEE_SELECT, PAYROLL_EMPLOYEE_SELECT, PAYROLL_SLIP_EMPLOYEE_SELECT, PayrollService } from "@/lib/services/PayrollService";
 import { actorHasPermission } from "@/lib/auth/erpActor";
 import { AuditService } from "@/lib/services/AuditService";
 import { requirePermission } from "@/lib/auth/erpActor";
@@ -32,6 +32,28 @@ export async function GET(req: NextRequest) {
     // bank, salary, tax/EOBI, and no draft runs or employee directory.
     const payrollStaff = !gate.error;
     const actor = payrollStaff ? gate.actor : disburseGate.actor;
+    // Single printed payslip: the ONLY bulk-free path that returns
+    // CNIC/bank, payroll staff only, audited (Pass4-12 P2).
+    const payslipId = new URL(req.url).searchParams.get("payslipId");
+    if (payslipId) {
+      if (!payrollStaff) {
+        return NextResponse.json({ error: "Only payroll staff can open a full payslip." }, { status: 403 });
+      }
+      const slip = await prisma.payslip.findUnique({
+        where: { id: payslipId },
+        include: {
+          employee: { select: PAYROLL_SLIP_EMPLOYEE_SELECT },
+          payrollRun: { select: { id: true, period: true, status: true, periodStart: true, periodEnd: true, options: true } },
+        },
+      });
+      if (!slip) return NextResponse.json({ error: "Payslip not found." }, { status: 404 });
+      await AuditService.logActivity({
+        actorName: actor.name, actorRole: actor.role, actorId: actor.id,
+        category: "EXPORT", action: "PAYSLIP_VIEWED",
+        target: `Payslip: ${slip.id}`, metadata: { employeeId: slip.employeeId },
+      });
+      return NextResponse.json({ payslip: slip, payrollRun: slip.payrollRun });
+    }
     const employeeSelect = payrollStaff ? PAYROLL_EMPLOYEE_SELECT : PAYROLL_DISBURSE_EMPLOYEE_SELECT;
     const [runs, employees] = await Promise.all([
       prisma.payrollRun.findMany({
@@ -154,7 +176,8 @@ export async function POST(req: NextRequest) {
         const run = await PayrollService.createDraftRun(
           periodInput,
           Boolean(overwrite),
-          options
+          options,
+          { id: gate.actor.id, name: gate.actor.name }
         );
         await auditPayroll("PAYROLL_DRAFT_CREATED", `PayrollRun: ${run.id}`, {
           period: (run as any).period, overwrite: Boolean(overwrite),
@@ -198,7 +221,7 @@ export async function POST(req: NextRequest) {
       }
 
       case "approve": {
-        const run = await PayrollService.approveRun(runId, gate.actor.name);
+        const run = await PayrollService.approveRun(runId, gate.actor.name, gate.actor.id);
         await auditPayroll("PAYROLL_APPROVED", `PayrollRun: ${runId}`);
         return NextResponse.json(run);
       }
@@ -208,6 +231,7 @@ export async function POST(req: NextRequest) {
         const run = await PayrollService.disburseRun(runId, {
           paidFromAccountCode: typeof body.paidFromAccountCode === "string" && body.paidFromAccountCode.trim() ? body.paidFromAccountCode.trim() : null,
           paidBy: gate.actor.name,
+          paidById: gate.actor.id,
         });
         await auditPayroll("PAYROLL_DISBURSED", `PayrollRun: ${runId}`);
         return NextResponse.json(run);

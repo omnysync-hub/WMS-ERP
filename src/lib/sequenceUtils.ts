@@ -56,8 +56,8 @@ export function isUniqueViolation(err: any): boolean {
   return err?.code === "P2002";
 }
 
-export async function generateJobNumber(): Promise<string> {
-  return generateCode("JOB", "job", "jobNumber", 4);
+export async function generateJobNumber(db: Db = prisma): Promise<string> {
+  return generateCode("JOB", "job", "jobNumber", 4, db);
 }
 
 export async function generatePoNumber(db: Db = prisma): Promise<string> {

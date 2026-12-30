@@ -4,6 +4,7 @@ import React from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
 import { Gauge, ArrowRight, ClipboardList, Wrench, Recycle, Smartphone } from "lucide-react";
+import { useRole } from "@/contexts/RoleContext";
 
 /**
  * Workshops — section landing page.
@@ -12,17 +13,25 @@ import { Gauge, ArrowRight, ClipboardList, Wrench, Recycle, Smartphone } from "l
  * (currently: Bike Meter Readings). The day-to-day workshop work itself —
  * Bikes and HVAC job cards, material requisitions, tool issue/return and
  * scrap recording — runs in the Bikes and HVAC mobile apps against
- * /api/workshops/*, gated by the per-app HR mobile-access toggles; there is
- * no web job-card screen yet, so those are listed here for orientation only.
+ * /api/workshops/*, gated by the per-app HR mobile-access toggles. The
+ * manager/storekeeper steps (assign, approve/reject, issue/return, close)
+ * are also available on the web Job Cards screen below.
  */
 
 const WEB_SURFACES = [
+  {
+    href: "/workshops/jobs",
+    icon: <ClipboardList className="w-5 h-5" />,
+    title: "Workshop Job Cards",
+    description:
+      "Every Bikes and HVAC job card: assign staff, manager approve/reject of the diagnosis, request and issue/return store material, and close the job with delivery details. Pending approvals are flagged.",
+  },
   {
     href: "/workshops/meter-readings",
     icon: <Gauge className="w-5 h-5" />,
     title: "Bike Meter Readings",
     description:
-      "Manager review of the daily fleet-bike fuel-meter readings (morning start + afternoon return, with photos) submitted by riders from the Bikes app. Flags bikes with a missing reading and shows the day's distance per bike.",
+      "Review of the daily fleet-bike fuel-meter readings (evening reading with photo; morning start auto-carries from yesterday's evening). Accountant/manager can reverse a wrong reading so the technician re-enters it corrected.",
   },
 ];
 
@@ -37,7 +46,7 @@ const MOBILE_SURFACES: Array<{
     icon: <ClipboardList className="w-5 h-5" />,
     title: "Workshop Job Cards",
     description:
-      "Bikes and HVAC job cards (create, diagnose, manager approval, material issue, completion, close) run in the workshop mobile apps under the Job Card SOP.",
+      "Intake, diagnosis, testing and completion run in the workshop mobile apps under the Job Card SOP; assign, approve/reject, material issue/return and close work in both the apps and the web Job Cards screen.",
   },
   {
     icon: <Wrench className="w-5 h-5" />,
@@ -56,6 +65,20 @@ const MOBILE_SURFACES: Array<{
 ];
 
 export default function WorkshopsPage() {
+  const { activeRole, currentPersona, hasPermission } = useRole();
+  // Mirror workshopReportsGate (lib/auth/workshopGate.ts): admin/manager/
+  // auditor, or a workshop-participant role holding jobs.reports. The
+  // sidebar item is layout-owned (not changed here); this page must not
+  // offer the meter-readings card to roles the API rejects (W-1).
+  const role = (activeRole || "").toLowerCase();
+  const designation = (currentPersona?.designation || "").toLowerCase();
+  const isParticipant =
+    ["admin", "manager", "storekeeper", "technician", "dispatcher", "hr"].includes(role) ||
+    designation.includes("manager") || designation.includes("supervisor") || designation.includes("store");
+  const canOpenMeterReadings =
+    ["admin", "manager", "auditor", "accountant"].includes(role) ||
+    (isParticipant && hasPermission("jobs.reports"));
+  const canOpenInventory = hasPermission("inventory.view_stock");
   return (
     <div className="p-6 space-y-6 max-w-7xl mx-auto">
       <PageHeader
@@ -65,7 +88,7 @@ export default function WorkshopsPage() {
       />
 
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {WEB_SURFACES.map((s) => (
+        {canOpenMeterReadings && WEB_SURFACES.map((s) => (
           <Link
             key={s.href}
             href={s.href}
@@ -84,7 +107,7 @@ export default function WorkshopsPage() {
               </h3>
               <p className="text-xs text-[#71717A] mt-1 leading-relaxed">{s.description}</p>
               <span className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#0D7A5F]">
-                Open meter readings <ArrowRight className="w-3.5 h-3.5" />
+                Open <ArrowRight className="w-3.5 h-3.5" />
               </span>
             </div>
           </Link>
@@ -93,7 +116,8 @@ export default function WorkshopsPage() {
         {MOBILE_SURFACES.map((s) => (
           <div
             key={s.title}
-            className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-5 flex flex-col gap-3"
+            aria-disabled="true"
+            className="bg-zinc-50 rounded-xl border border-dashed border-[#E4E4E7] shadow-xs p-5 flex flex-col gap-3 cursor-default select-none"
           >
             <div className="w-10 h-10 rounded-lg bg-zinc-100 text-zinc-600 flex items-center justify-center">
               {s.icon}
@@ -106,7 +130,7 @@ export default function WorkshopsPage() {
                 </span>
               </h3>
               <p className="text-xs text-[#71717A] mt-1 leading-relaxed">{s.description}</p>
-              {s.href && (
+              {s.href && canOpenInventory && (
                 <Link
                   href={s.href}
                   className="mt-2 inline-flex items-center gap-1 text-xs font-bold text-[#0D7A5F] hover:underline"

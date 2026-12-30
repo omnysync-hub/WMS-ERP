@@ -121,7 +121,7 @@ export default function PageHeader({
         ) : null}
 
         <div className="flex items-center gap-3">
-          {viewVariants && viewVariants.length > 0 ? (
+          {viewVariants && viewVariants.some((v) => v.onClick) ? (
             <button
               onClick={() => setIsViewDropdownOpen(!isViewDropdownOpen)}
               className="flex items-center gap-1.5 text-lg font-bold text-[#18181B] hover:text-[#0D7A5F] transition focus-visible:ring-2 focus-visible:ring-[#0D7A5F] rounded-md px-1 -ml-1"
@@ -154,7 +154,7 @@ export default function PageHeader({
               <div className="px-3 py-1 text-[10px] font-bold text-[#71717A] uppercase tracking-wider">
                 Saved Views
               </div>
-              {viewVariants.map((variant, idx) => (
+              {viewVariants.filter((v) => v.onClick).map((variant, idx) => (
                 <button
                   key={idx}
                   onClick={() => {
@@ -180,7 +180,7 @@ export default function PageHeader({
       <div className="flex items-center gap-2 shrink-0">
         {actions}
 
-        {secondaryActions?.map((sec, idx) =>
+        {secondaryActions?.filter((sec) => sec.href || sec.onClick).map((sec, idx) =>
           sec.href ? (
             <Link
               key={idx}
@@ -230,7 +230,7 @@ export default function PageHeader({
         {extraActions}
 
         {/* Primary Action Button */}
-        {primaryAction && (
+        {primaryAction && (primaryAction.href || primaryAction.onClick) && (
           primaryAction.href ? (
             <Link
               href={primaryAction.href}
@@ -270,16 +270,18 @@ export default function PageHeader({
             {isKebabOpen && (
               <>
                 <div className="absolute right-0 top-full mt-1 z-40 bg-white border border-[#EDEDED] rounded-xl shadow-xl w-48 py-1.5 text-xs text-[#18181B] animate-in fade-in zoom-in-95">
+                  {onExport && (
                   <button
                     onClick={() => {
                       setIsKebabOpen(false);
-                      onExport?.();
+                      onExport();
                     }}
                     className="w-full text-left px-3 py-1.5 hover:bg-[#F4F4F5] flex items-center gap-2 text-[#71717A] hover:text-[#18181B]"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Download Report CSV</span>
                   </button>
+                  )}
                   <button
                     onClick={() => {
                       setIsKebabOpen(false);

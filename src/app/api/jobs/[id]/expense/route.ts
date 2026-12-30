@@ -1,12 +1,27 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
-import { requireJobsPermission } from "@/lib/auth/erpActor";
+import { requireJobsPermission, actorHasPermission } from "@/lib/auth/erpActor";
 import { prisma } from "@/lib/prisma";
 import { validateReceiptPhotos } from "@/lib/receiptUrl";
 import { pktDateString } from "@/lib/pktTime";
 import { AutoExpenseService } from "@/lib/services/AutoExpenseService";
 import { withClientIdempotency } from "@/lib/idempotency";
 import { readJsonBodyLimited } from "@/lib/requestBody";
+
+/**
+ * Module 12 §12 (client meeting 2026-12-24): adding a field expense
+ * ON BEHALF of a technician is Head Accounts only (admin excepted).
+ * The technician's own mobile filing keeps jobs.expense_claim. Until
+ * permissions.ts gains jobs.expense_claim_on_behalf (proposed in the
+ * build report), the head_accounts role itself passes; an explicit
+ * per-user override of false on that key still revokes.
+ */
+function canAddExpenseOnBehalf(actor: { role: string; overrides?: Record<string, boolean> }): boolean {
+  if (actor.overrides?.["jobs.expense_claim_on_behalf"] === false) return false;
+  if (actorHasPermission(actor as any, "jobs.expense_claim_on_behalf")) return true;
+  const role = (actor.role || "").toLowerCase();
+  return role === "head_accounts" || role === "admin";
+}
 
 export async function POST(
   req: NextRequest,
@@ -18,7 +33,7 @@ export async function POST(
   const { id } = await context.params;
   // Authenticate before any replay (see POST /api/jobs).
   const gate = await requireJobsPermission(req, "jobs.expense_claim");
-  if (gate.error) return gate.error;
+  if (gate.error && !canAddExpenseOnBehalf(gate.actor)) return gate.error;
   return withClientIdempotency(req, `POST /api/jobs/${id}/expense`, gate.actor.id || null, () =>
     postJobExpense(req, context)
   );
@@ -30,7 +45,7 @@ async function postJobExpense(
 ) {
   const params = await context.params;
   const gate = await requireJobsPermission(req, "jobs.expense_claim");
-  if (gate.error) return gate.error;
+  if (gate.error && !canAddExpenseOnBehalf(gate.actor)) return gate.error;
   try {
     const parsed = await readJsonBodyLimited(req);
     if (parsed.error) return parsed.error;
@@ -44,6 +59,20 @@ async function postJobExpense(
       isMobileTechnician ? gate.actor.id : technicianId;
     if (!techId) {
       return NextResponse.json({ error: "technicianId required" }, { status: 400 });
+    }
+    // On-behalf filing (anyone who is not the technician filing for
+    // himself from the app) is Head Accounts only — the accountant's
+    // jobs.expense_claim no longer opens this door.
+    if (!isMobileTechnician && !canAddExpenseOnBehalf(gate.actor)) {
+      return NextResponse.json(
+        {
+          error:
+            "Only Head Accounts can add a field expense for a technician. " +
+            "Ask Head Accounts to file it, or have the technician file it from the app.",
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
     }
     const numericAmount = Number(amount);
     const cleanNote = typeof note === "string" ? note.trim() : "";
@@ -123,7 +152,9 @@ async function postJobExpense(
         const label = autoCategory === "Food" ? "Food" : "Petrol";
         return NextResponse.json(
           {
-            error: `${label} for ${expenseDay} was already paid as an auto expense (Rs ${block.amount}). Ask the accountant to adjust it.`,
+            error: block.manual
+              ? `${label} for ${expenseDay} was already claimed manually (Rs ${block.amount}). One ${label} claim per day — adjust the existing claim instead of filing another.`
+              : `${label} for ${expenseDay} was already paid as an auto expense (Rs ${block.amount}). Ask the accountant to adjust it.`,
           },
           { status: 409 }
         );
@@ -160,7 +191,29 @@ async function postJobExpense(
         jobState.status === "Closed"
     );
 
-    const claim = await prisma.jobExpenseClaim.create({
+    const claim = await prisma.$transaction(async (tx) => {
+      if (autoCategory) {
+        await tx.$executeRawUnsafe(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          `manual_expense:${techId}:${expenseDay}:${autoCategory}`
+        );
+        const dup = await tx.jobExpenseClaim.findFirst({
+          where: {
+            technicianId: techId,
+            source: null,
+            category: { in: [autoCategory, autoCategory.toUpperCase()] },
+            expenseDate: expenseDay,
+            status: { in: ["pending", "partially_paid", "paid"] },
+          },
+          select: { id: true },
+        });
+        if (dup) {
+          throw new Error(
+            `${autoCategory === "Food" ? "Food" : "Petrol"} for ${expenseDay} was already claimed manually. One claim per day — adjust the existing claim.`
+          );
+        }
+      }
+      return tx.jobExpenseClaim.create({
       data: {
         jobId: params.id,
         technicianId: techId,
@@ -178,6 +231,7 @@ async function postJobExpense(
         // Food/Fuel replacements for that day's auto expenses.
         expenseDate: expenseDay,
       },
+      });
     });
 
     if (autoCategory) {

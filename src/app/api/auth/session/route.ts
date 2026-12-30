@@ -21,8 +21,12 @@ export async function GET(request: NextRequest) {
   // the client retries on.
   let overrides, role;
   try {
-    overrides = await signedOverridesFor(auth.user.role, auth.user.permissionOverrides);
-    role = await getRoleDefinition(auth.user.role);
+    // Independent reads: run together instead of stacking two DB waits
+    // on the login critical path (role row is 60s-cached in roleStore).
+    [overrides, role] = await Promise.all([
+      signedOverridesFor(auth.user.role, auth.user.permissionOverrides),
+      getRoleDefinition(auth.user.role),
+    ]);
   } catch {
     return NextResponse.json({ error: "Session check unavailable. Retry.", code: "SESSION_CHECK_UNAVAILABLE" }, { status: 503, headers: { "Cache-Control": "no-store", "Retry-After": "3" } });
   }

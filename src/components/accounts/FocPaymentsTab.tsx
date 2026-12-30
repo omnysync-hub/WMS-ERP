@@ -14,7 +14,7 @@ import DateField from "@/components/ui/DateField";
  */
 export default function FocPaymentsTab() {
   const { hasPermission } = useRole();
-  const canRecord = hasPermission("accounts.general_ledger") || hasPermission("jobs.approve_foc");
+  const canRecord = hasPermission("accounts.post_entries") || hasPermission("jobs.approve_foc");
   const [status, setStatus] = useState<"pending" | "received" | "all">("pending");
   const [companyId, setCompanyId] = useState("");
   const [data, setData] = useState<any>(null);

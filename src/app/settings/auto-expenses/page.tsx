@@ -4,6 +4,8 @@ import React, { useState, useEffect } from "react";
 import PageHeader from "@/components/layout/PageHeader";
 import { Wallet, CheckCircle2, Loader2 } from "lucide-react";
 import { notify } from "@/lib/notify";
+import { useRole } from "@/contexts/RoleContext";
+import { pushSharedSettings } from "@/lib/sharedSettings";
 import {
   DEFAULT_COMMISSION_RATES,
   COMMISSION_RATE_KEYS,
@@ -54,6 +56,8 @@ const COMMISSION_KEY = "tech_commission_rates";
  * the normal expense clearance queue — nothing is paid automatically.
  */
 export default function AutoExpensesSettingsPage() {
+  const { hasPermission } = useRole();
+  const canWrite = hasPermission("settings.accounting") || hasPermission("jobs.manage");
   const [food, setFood] = useState("");
   const [petrol, setPetrol] = useState("");
   const [petrolMaxKm, setPetrolMaxKm] = useState("");
@@ -114,41 +118,48 @@ export default function AutoExpensesSettingsPage() {
     })();
   }, []);
 
-  async function saveSetting(key: string, value: string) {
-    const res = await fetch("/api/app-settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, value: value.trim() }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || "Could not save the setting.");
-  }
-
   async function handleSave() {
     if (loadError) return notify.error("Settings did not load — retry before saving.");
+    // Validate EVERYTHING before any write (B4), then save all six keys in
+    // one atomic batch — no partial state behind a generic error.
+    const numeric: Array<[string, string, string]> = [
+      [FOOD_KEY, food, "Food amount"],
+      [PETROL_KEY, petrol, "Petrol rate"],
+      [PETROL_MAX_KM_KEY, petrolMaxKm, "Petrol max km/day"],
+      [PETROL_MAX_AMOUNT_KEY, petrolMaxAmount, "Petrol max amount/day"],
+      [FOOD_MAX_KEY, foodMax, "Food max/day"],
+    ];
+    for (const [, value, label] of numeric) {
+      const trimmed = value.trim();
+      if (trimmed && (!Number.isFinite(Number(trimmed)) || Number(trimmed) < 0)) {
+        return notify.error(`${label} must be a number of 0 or more. Nothing was saved.`);
+      }
+    }
+    const rates: Record<string, number> = {};
+    for (const k of COMMISSION_RATE_KEYS) {
+      const n = Number(commission[k]);
+      if (!Number.isFinite(n) || n < 0) {
+        return notify.error("Every commission rate must be a number of 0 or more. Nothing was saved.");
+      }
+      rates[k] = n;
+    }
     setSaving(true);
     setSaved(false);
     try {
-      await saveSetting(FOOD_KEY, food);
-      await saveSetting(PETROL_KEY, petrol);
-      await saveSetting(PETROL_MAX_KM_KEY, petrolMaxKm);
-      await saveSetting(PETROL_MAX_AMOUNT_KEY, petrolMaxAmount);
-      await saveSetting(FOOD_MAX_KEY, foodMax);
-      const rates: Record<string, number> = {};
-      for (const k of COMMISSION_RATE_KEYS) {
-        const n = Number(commission[k]);
-        if (!Number.isFinite(n) || n < 0) {
-          throw new Error("Every commission rate must be a number of 0 or more.");
-        }
-        rates[k] = n;
-      }
-      await saveSetting(COMMISSION_KEY, JSON.stringify(rates));
+      await pushSharedSettings({
+        [FOOD_KEY]: food.trim(),
+        [PETROL_KEY]: petrol.trim(),
+        [PETROL_MAX_KM_KEY]: petrolMaxKm.trim(),
+        [PETROL_MAX_AMOUNT_KEY]: petrolMaxAmount.trim(),
+        [FOOD_MAX_KEY]: foodMax.trim(),
+        [COMMISSION_KEY]: JSON.stringify(rates),
+      });
       setSaved(true);
       notify.success(
         "Auto expense rates saved — new attendance, meter readings and completed jobs will use them right away."
       );
     } catch (err: any) {
-      notify.error(err.message || "Could not save the rates.");
+      notify.error(err.message || "Could not save the rates. Nothing was saved.");
     } finally {
       setSaving(false);
     }
@@ -156,6 +167,17 @@ export default function AutoExpensesSettingsPage() {
 
   const inputCls =
     "w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-sm focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none disabled:opacity-50";
+
+  if (!canWrite) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Auto Expenses (Food, Petrol & Commission)" />
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+          You do not have permission to change these settings (needs settings.accounting or jobs.manage).
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

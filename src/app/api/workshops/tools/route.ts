@@ -49,7 +49,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ success: true, count: tools.length, data: tools });
   } catch (err: any) {
     console.error("GET /api/workshops/tools error:", err);
-    return NextResponse.json({ error: err.message || "Failed to fetch tools" }, { status: 500 });
+    return NextResponse.json({ error: "Failed to fetch tools" }, { status: 500 });
   }
 }
 
@@ -158,6 +158,7 @@ export async function POST(req: NextRequest) {
     }
   } catch (err: any) {
     console.error("POST /api/workshops/tools error:", err);
-    return NextResponse.json({ error: err.message || "Failed to process tool action" }, { status: 400 });
+    const msg = String(err?.message || "");
+    return NextResponse.json({ error: /prisma|invocation|P2\d{3}|unique constraint|foreign key/i.test(msg) ? "Failed to process tool action. Check the details and retry." : msg || "Failed to process tool action" }, { status: 400 });
   }
 }

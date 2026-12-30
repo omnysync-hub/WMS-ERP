@@ -1,9 +1,10 @@
 "use client";
 
-import { FormEvent, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Eye, EyeOff, LockKeyhole, ArrowRight } from "lucide-react";
 import { DEVELOPMENT_DEMO_PASSWORD, DEVELOPMENT_DEMO_USERS, ERP_ROLE_OPTIONS } from "@/lib/auth/erpRoles";
 import { useCompanyProfile } from "@/hooks/useCompanyProfile";
+import { roleHome } from "@/lib/roleHome";
 
 export default function LoginPage() {
   const { displayName } = useCompanyProfile();
@@ -12,6 +13,11 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [rememberLogin, setRememberLogin] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [slowSignIn, setSlowSignIn] = useState(false);
+  const slowTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current);
+  }, []);
   const [error, setError] = useState("");
   const demoEnabled = false;
   const roleLabels = useMemo(() => Object.fromEntries(ERP_ROLE_OPTIONS.map((role) => [role.key, role.label])), []);
@@ -19,10 +25,20 @@ export default function LoginPage() {
   async function performLogin(usernameToUse: string, passwordToUse: string) {
     setError("");
     setSubmitting(true);
+    setSlowSignIn(false);
+    // Bounded wait (client-meeting 2026-12-24 login hang): a hung
+    // sign-in request used to leave "Signing in…" up forever. After 8s
+    // say so; after 25s abort and let the user retry. The password is
+    // never re-sent automatically.
+    if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current);
+    slowTimerRef.current = window.setTimeout(() => setSlowSignIn(true), 8000);
+    const controller = new AbortController();
+    const abortTimer = window.setTimeout(() => controller.abort(), 25000);
     try {
       const response = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({ login: usernameToUse.trim(), password: passwordToUse, deviceLabel: navigator.userAgent }),
       });
       const data = await response.json().catch(() => ({}));
@@ -33,20 +49,26 @@ export default function LoginPage() {
       if (data.user?.mustChangePassword) {
         window.location.assign("/change-password");
       } else {
-        const userRole = (data.user?.role || "").toLowerCase();
-        const defaultLanding =
-          userRole === "admin"
-            ? "/dashboards"
-            : userRole === "hr"
-            ? "/hrm"
-            : userRole === "storekeeper"
-            ? "/inventory"
-            : "/jobs";
+        // Pass4-14 P2: login had its own 4-role map; draftsman (and
+        // purchasing/cashier/salesman/...) fell through to /jobs and a
+        // restricted dead-end. One shared map now.
+        const defaultLanding = roleHome(data.user?.role);
         window.location.assign(next && next.startsWith("/") && !next.startsWith("//") ? next : defaultLanding);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not sign in. Please try again.");
+      const aborted = err instanceof DOMException && err.name === "AbortError";
+      setError(
+        aborted
+          ? "Sign-in timed out. Check your connection and try again."
+          : err instanceof Error
+            ? err.message
+            : "Could not sign in. Please try again."
+      );
       setSubmitting(false);
+      setSlowSignIn(false);
+    } finally {
+      window.clearTimeout(abortTimer);
+      if (slowTimerRef.current) window.clearTimeout(slowTimerRef.current);
     }
   }
 
@@ -188,6 +210,11 @@ export default function LoginPage() {
               </label>
 
               {error && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs font-medium text-rose-700">{error}</div>}
+              {submitting && slowSignIn && !error && (
+                <div role="status" className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-3 text-xs font-medium text-amber-800">
+                  Still signing in — the server or connection is slow. Please wait a few more seconds.
+                </div>
+              )}
 
               <button disabled={submitting} className="flex h-11 w-full items-center justify-center gap-2 rounded-xl bg-[#0D7A5F] text-sm font-bold text-white shadow-lg shadow-emerald-900/10 transition hover:bg-[#0A624C] disabled:cursor-wait disabled:opacity-60">
                 {submitting ? "Signing in…" : <>Sign in securely <ArrowRight className="h-4 w-4" /></>}

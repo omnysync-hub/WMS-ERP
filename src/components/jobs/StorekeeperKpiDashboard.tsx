@@ -181,7 +181,7 @@ export default function StorekeeperKpiDashboard({
   return (
     <div
       className={cn(
-        "bg-white rounded-xl border border-[#EDEDED] p-3 sm:p-3.5 shadow-2xs space-y-2.5",
+        "bg-white rounded-xl border border-[#EDEDED] p-2 sm:p-2.5 shadow-2xs space-y-1.5",
         className
       )}
     >
@@ -222,7 +222,7 @@ export default function StorekeeperKpiDashboard({
       </div>
 
       {/* KPI Cards Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+      <div className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-1.5">
         {kpiCards.map((card) => {
           const Icon = card.icon;
           const isSelected = activeFilter === card.key;

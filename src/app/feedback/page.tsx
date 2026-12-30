@@ -5,6 +5,7 @@ import PageHeader from "@/components/layout/PageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
 import FeedbackCallDrawer from "@/components/drawers/FeedbackCallDrawer";
 import { formatDateTime } from "@/lib/utils";
+import { useRole } from "@/contexts/RoleContext";
 import {
   Headphones,
   PhoneCall,
@@ -19,6 +20,12 @@ import {
 } from "lucide-react";
 
 export default function FeedbackCallCenterPage() {
+  const { hasPermission } = useRole();
+  const canViewQueue =
+    hasPermission("jobs.feedback") || hasPermission("jobs.reports") || hasPermission("jobs.verify");
+  const canCall = hasPermission("jobs.feedback");
+  const [loadError, setLoadError] = useState("");
+  const [search, setSearch] = useState("");
   const [queue, setQueue] = useState<any[]>([]);
   const [allCalls, setAllCalls] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -32,11 +39,14 @@ export default function FeedbackCallCenterPage() {
     try {
       setLoading(true);
       const res = await fetch("/api/feedback");
-      const data = await res.json();
-      if (data.queue) setQueue(data.queue);
-      if (data.calls) setAllCalls(data.calls);
-    } catch (e) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to load feedback queue (${res.status})`);
+      setQueue(Array.isArray(data.queue) ? data.queue : []);
+      setAllCalls(Array.isArray(data.calls) ? data.calls : []);
+      setLoadError("");
+    } catch (e: any) {
       console.error("Failed loading feedback queue", e);
+      setLoadError(e?.message || "Failed to load feedback queue.");
     } finally {
       setLoading(false);
     }
@@ -50,6 +60,24 @@ export default function FeedbackCallCenterPage() {
     setSelectedJob(job);
     setIsDrawerOpen(true);
   };
+
+  const visibleQueue = queue.filter((job) => {
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return [job.customer?.name, job.customer?.phone, job.jobNumber, job.assignedTechnician?.name]
+      .some((v) => String(v || "").toLowerCase().includes(q));
+  });
+
+  if (!canViewQueue) {
+    return (
+      <div className="space-y-6 max-w-7xl mx-auto">
+        <PageHeader breadcrumbs={[{ label: "Call Center Feedback" }]} title="Call Center & Quality Feedback" />
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+          You do not have permission to view the feedback queue (needs jobs.feedback, jobs.reports or jobs.verify).
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
@@ -82,6 +110,38 @@ export default function FeedbackCallCenterPage() {
         </div>
       )}
 
+      {loadError && (
+        <div className="p-3.5 bg-rose-50 border border-rose-200 text-rose-900 text-xs font-medium rounded-lg flex items-center justify-between" role="alert">
+          <span>Feedback queue could not load: {loadError}</span>
+          <button onClick={() => loadFeedback()} className="px-3 py-1.5 rounded-lg bg-rose-700 text-white font-bold">Retry</button>
+        </div>
+      )}
+      {!canCall && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 text-xs font-semibold rounded-lg">
+          Read-only: logging feedback calls needs the jobs.feedback permission, so Start Call is disabled.
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[220px] max-w-md">
+          <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search customer, phone, work order or technician..."
+            className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#D4D4D8] text-xs bg-white focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => loadFeedback()}
+          disabled={loading}
+          className="h-8 px-3 rounded-lg border border-[#D4D4D8] bg-white text-xs font-semibold disabled:opacity-50"
+        >
+          {loading ? "Refreshing…" : "Refresh"}
+        </button>
+      </div>
+
       {/* TWO-COLUMN ENTERPRISE LAYOUT */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* LEFT: Outbound Call Center Queue */}
@@ -97,14 +157,18 @@ export default function FeedbackCallCenterPage() {
                 </p>
               </div>
               <span className="text-xs font-bold text-[#0D7A5F] bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200 font-mono">
-                {queue.length} Pending
+                {visibleQueue.length} Pending
               </span>
             </div>
 
-            {queue.length === 0 ? (
+            {loading ? (
+              <div className="p-12 text-center text-xs text-[#71717A]">Loading feedback queue…</div>
+            ) : loadError ? (
+              <div className="p-12 text-center text-xs text-rose-700">Queue failed to load — use Retry above.</div>
+            ) : visibleQueue.length === 0 ? (
               <div className="p-12 text-center text-xs text-[#71717A]">
                 <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-                No jobs waiting for feedback right now.
+                {search.trim() ? "No queued jobs match your search." : "No jobs waiting for feedback right now."}
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -119,7 +183,7 @@ export default function FeedbackCallCenterPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E4E4E7]">
-                    {queue.map((job) => (
+                    {visibleQueue.map((job) => (
                       <tr key={job.id} className="hover:bg-[#FAFAFA] transition">
                         <td className="py-3 px-4">
                           <p className="font-bold text-[#18181B]">{job.customer?.name}</p>
@@ -140,6 +204,8 @@ export default function FeedbackCallCenterPage() {
                         <td className="py-3 px-4 text-right">
                           <button
                             type="button"
+                            disabled={!canCall}
+                            title={!canCall ? "Needs jobs.feedback" : undefined}
                             onClick={() => handleOpenCallDrawer(job)}
                             className="h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                           >
@@ -216,7 +282,7 @@ export default function FeedbackCallCenterPage() {
         onClose={() => setIsDrawerOpen(false)}
         job={selectedJob}
         onFeedbackSaved={() => {
-          setNotification("Feedback saved. Job moved to accountant queue (Pending Verification / finalize).");
+          setNotification("Feedback saved. Job moved to the Auditor queue (Pending Verification / finalize).");
           loadFeedback();
         }}
       />

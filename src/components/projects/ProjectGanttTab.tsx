@@ -48,6 +48,8 @@ interface ProjectGanttTabProps {
   onRefresh: () => void;
   showToast: (msg: string, type: "success" | "error" | "info") => void;
   onOpenAddTask: () => void;
+  /** projects.tasks || projects.manage — hides Add Task + progress slider. */
+  canAddTask?: boolean;
 }
 
 export default function ProjectGanttTab({
@@ -57,6 +59,7 @@ export default function ProjectGanttTab({
   onRefresh,
   showToast,
   onOpenAddTask,
+  canAddTask = false,
 }: ProjectGanttTabProps) {
   const [editingTask, setEditingTask] = useState<ProjectTask | null>(null);
   const [progressVal, setProgressVal] = useState<number>(0);
@@ -64,6 +67,24 @@ export default function ProjectGanttTab({
 
   // Quick update task progress
   async function handleUpdateTaskGantt(task: ProjectTask, newProgress: number) {
+    if (savingProgress) return;
+    const current = task.progressPercent ?? (["Completed", "Verified"].includes(task.status) ? 100 : 0);
+    if (newProgress === current) { setEditingTask(null); return; }
+    if (task.status === "Verified" && newProgress < 100 &&
+        !window.confirm(`"${task.title}" is Verified. Lowering progress to ${newProgress}% removes its verified status. Continue?`)) {
+      setEditingTask(null);
+      return;
+    }
+    const nextStatus =
+      task.status === "Verified" && newProgress === 100
+        ? "Verified"
+        : newProgress === 100
+          ? "Completed"
+          : newProgress > 0
+            ? "InProgress"
+            : task.assignedTechnicianId
+              ? "Assigned"
+              : "Created";
     try {
       setSavingProgress(true);
       const res = await fetch("/api/projects", {
@@ -73,7 +94,7 @@ export default function ProjectGanttTab({
           action: "update_task_gantt",
           taskId: task.id,
           progressPercent: newProgress,
-          status: newProgress === 100 ? "Completed" : newProgress > 0 ? "InProgress" : task.status,
+          status: nextStatus,
         }),
       });
 
@@ -89,9 +110,22 @@ export default function ProjectGanttTab({
   }
 
   // Calculate project overall completion based on task progresses
+  const taskProgress = (t: ProjectTask) =>
+    ["Completed", "Verified"].includes(t.status) ? 100 : Math.min(100, Math.max(0, t.progressPercent || 0));
   const avgProgress = tasks.length > 0
-    ? Math.round(tasks.reduce((sum, t) => sum + (t.progressPercent || (t.status === "Completed" ? 100 : 0)), 0) / tasks.length)
+    ? Math.round(tasks.reduce((sum, t) => sum + taskProgress(t), 0) / tasks.length)
     : 0;
+  const todayPkt = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Karachi" });
+  const sortedTasks = [...tasks].sort((a, b) => {
+    const da = a.dueDate ? String(a.dueDate).slice(0, 10) : "9999-12-31";
+    const db = b.dueDate ? String(b.dueDate).slice(0, 10) : "9999-12-31";
+    if (da !== db) return da.localeCompare(db);
+    return String(a.startDate || "9999-12-31").localeCompare(String(b.startDate || "9999-12-31"));
+  });
+  const dated = sortedTasks.filter((t) => t.startDate || t.dueDate);
+  const rangeStart = dated.length ? Math.min(...dated.map((t) => Date.parse(String(t.startDate || t.dueDate)))) : 0;
+  const rangeEnd = dated.length ? Math.max(...dated.map((t) => Date.parse(String(t.dueDate || t.startDate)))) : 0;
+  const rangeSpan = Math.max(rangeEnd - rangeStart, 1);
 
   return (
     <div className="space-y-6">
@@ -101,22 +135,28 @@ export default function ProjectGanttTab({
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-bold text-[#18181B] min-w-0">Interactive Timeline & Gantt Schedule</h3>
             <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">
-              {avgProgress}% Project Completion
+              {avgProgress}% Average Task Progress
             </span>
           </div>
           <p className="text-xs text-[#71717A]">
-            Track task schedule durations, technician labor hours, dependencies, and completion percentages.
+            Average of task progress (Completed/Verified count as 100) — different from the header Task Rate and BOQ qty progress. Tasks sorted by due date.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onOpenAddTask}
-          className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs self-end md:self-auto"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Add Task to Timeline</span>
-        </button>
+        {canAddTask ? (
+          <button
+            type="button"
+            onClick={onOpenAddTask}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs self-end md:self-auto"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Task to Timeline</span>
+          </button>
+        ) : (
+          <span className="text-[11px] text-[#71717A] italic self-end md:self-auto">
+            View only — adding tasks needs the projects.tasks (or projects.manage) permission.
+          </span>
+        )}
       </div>
 
       {/* Task Gantt Matrix */}
@@ -131,13 +171,18 @@ export default function ProjectGanttTab({
             <Clock className="w-8 h-8 text-[#A1A1AA] mx-auto" />
             <div className="text-xs font-bold text-[#18181B]">No Schedule Tasks Added Yet</div>
             <p className="text-xs text-[#71717A]">
-              Add execution tasks linked to BOQ items to map your project gantt timeline.
+              {canAddTask
+                ? "Add execution tasks linked to BOQ items to map your project gantt timeline."
+                : "No tasks yet. Adding them needs the projects.tasks (or projects.manage) permission."}
             </p>
           </div>
         ) : (
           <div className="divide-y divide-[#E4E4E7]">
-            {tasks.map((task) => {
-              const currentProgress = task.progressPercent ?? (task.status === "Completed" ? 100 : 0);
+            {sortedTasks.map((task) => {
+              const currentProgress = taskProgress(task);
+              const overdue = Boolean(task.dueDate) && String(task.dueDate).slice(0, 10) < todayPkt && !["Completed", "Verified"].includes(task.status);
+              const barLeft = task.startDate || task.dueDate ? ((Date.parse(String(task.startDate || task.dueDate)) - rangeStart) / rangeSpan) * 100 : 0;
+              const barWidth = task.startDate || task.dueDate ? Math.max(3, ((Date.parse(String(task.dueDate || task.startDate)) - Date.parse(String(task.startDate || task.dueDate))) / rangeSpan) * 100) : 100;
               const priorityColor =
                 task.priority === "critical"
                   ? "bg-rose-100 text-rose-800 border-rose-200"
@@ -177,7 +222,9 @@ export default function ProjectGanttTab({
 
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
-                          task.status === "Completed"
+                          task.status === "Verified"
+                            ? "bg-purple-100 text-purple-800"
+                            : task.status === "Completed"
                             ? "bg-emerald-100 text-emerald-800"
                             : task.status === "InProgress"
                             ? "bg-blue-100 text-blue-800"
@@ -201,6 +248,7 @@ export default function ProjectGanttTab({
                         <Clock className="w-3.5 h-3.5 text-[#A1A1AA]" />
                         <span>Due: {task.dueDate ? formatDate(task.dueDate) : "Not set"}</span>
                       </span>
+                      {overdue && <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 text-rose-800">Overdue</span>}
                       {task.estimatedHours ? (
                         <span>• Est: {task.estimatedHours} hrs</span>
                       ) : null}
@@ -214,6 +262,8 @@ export default function ProjectGanttTab({
                       <div className="grow min-w-0 relative">
                         <input
                           type="range"
+                          disabled={!canAddTask || savingProgress}
+                          title={canAddTask ? undefined : "Updating progress needs the projects.tasks (or projects.manage) permission"}
                           min="0"
                           max="100"
                           step="5"
@@ -232,6 +282,17 @@ export default function ProjectGanttTab({
                               handleUpdateTaskGantt(task, progressVal);
                             }
                           }}
+                          onKeyUp={(e) => {
+                            if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(e.key) && editingTask?.id === task.id) {
+                              handleUpdateTaskGantt(task, progressVal);
+                            }
+                          }}
+                          onBlur={() => {
+                            if (editingTask?.id === task.id) {
+                              handleUpdateTaskGantt(task, progressVal);
+                            }
+                          }}
+                          aria-label={`Progress for ${task.title}`}
                           className="w-full accent-[#0D7A5F] cursor-pointer"
                         />
                       </div>
@@ -239,16 +300,20 @@ export default function ProjectGanttTab({
                   </div>
 
                   {/* Timeline Bar Visualizer */}
-                  <div className="w-full bg-[#E4E4E7] h-2 rounded-full overflow-hidden">
+                  <div className="relative w-full bg-[#E4E4E7] h-2 rounded-full overflow-hidden" title={task.startDate || task.dueDate ? "Bar positioned by start/due dates across the project range; fill is progress" : "No dates set — bar shows progress only"}>
                     <div
-                      className={`h-full rounded-full transition-all duration-300 ${
+                      className="absolute top-0 h-full bg-[#D4D4D8] rounded-full"
+                      style={{ left: `${barLeft}%`, width: `${Math.min(100 - barLeft, barWidth)}%` }}
+                    />
+                    <div
+                      className={`absolute top-0 h-full rounded-full transition-all duration-300 ${
                         currentProgress === 100
                           ? "bg-emerald-600"
                           : currentProgress > 50
                           ? "bg-[#0D7A5F]"
                           : "bg-blue-600"
                       }`}
-                      style={{ width: `${Math.min(100, currentProgress)}%` }}
+                      style={{ left: `${barLeft}%`, width: `${Math.min(100 - barLeft, barWidth) * (Math.min(100, currentProgress) / 100)}%` }}
                     />
                   </div>
                 </div>

@@ -39,7 +39,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
     console.error("GET /api/workshops/scrap error:", err);
-    return NextResponse.json({ error: err.message || "Failed to fetch scrap items" }, { status: 500 });
+    return NextResponse.json({ error: "Failed to fetch scrap items" }, { status: 500 });
   }
 }
 
@@ -118,6 +118,7 @@ export async function POST(req: NextRequest) {
     }
   } catch (err: any) {
     console.error("POST /api/workshops/scrap error:", err);
-    return NextResponse.json({ error: err.message || "Failed to process scrap action" }, { status: 400 });
+    const msg = String(err?.message || "");
+    return NextResponse.json({ error: /prisma|invocation|P2\d{3}|unique constraint|foreign key/i.test(msg) ? "Failed to process scrap action. Check the details and retry." : msg || "Failed to process scrap action" }, { status: 400 });
   }
 }

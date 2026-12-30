@@ -51,14 +51,14 @@ export default function BoqProgressModal({
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (boqItem) {
+    if (boqItem && isOpen) {
       setCompletedQty(boqItem.completedQty ?? 0);
       setActualQty(boqItem.actualQty ?? 0);
       setActualCost(boqItem.actualCost ?? 0);
       setStatus(boqItem.status || "in_progress");
       setCategory(boqItem.category || "material");
     }
-  }, [boqItem]);
+  }, [boqItem, isOpen]);
 
   if (!isOpen || !boqItem) return null;
 
@@ -67,12 +67,29 @@ export default function BoqProgressModal({
   const variance = plannedTotal - currentActualCost;
   const isOverrun = currentActualCost > plannedTotal;
   const percentComplete = boqItem.plannedQty > 0
-    ? Math.min(100, Math.round(((Number(completedQty) || 0) / boqItem.plannedQty) * 100))
+    ? Math.round(((Number(completedQty) || 0) / boqItem.plannedQty) * 100)
     : 0;
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    if (!boqItem) return;
+    if (!boqItem || saving) return;
+    for (const [label, v] of [["Completed qty", completedQty], ["Actual qty", actualQty], ["Actual cost", actualCost]] as const) {
+      if (v === "" || v === null || Number.isNaN(Number(v)) || Number(v) < 0) {
+        showToast(`${label} must be a number of 0 or more (blank would wipe the recorded actual).`, "error");
+        return;
+      }
+    }
+    const cQty = Number(completedQty);
+    if (status === "completed" && cQty <= 0) {
+      showToast("Status Completed needs a completed qty greater than 0.", "error");
+      return;
+    }
+    if (status === "completed" && boqItem.plannedQty > 0 && cQty < boqItem.plannedQty &&
+        !window.confirm(`Completed qty ${cQty} is below planned ${boqItem.plannedQty} ${boqItem.unit}. Mark Completed anyway?`)) return;
+    if (status === "pending" && cQty > 0 &&
+        !window.confirm("Completed qty is above 0 but status is Pending. Save anyway?")) return;
+    if (boqItem.plannedQty > 0 && cQty > boqItem.plannedQty &&
+        !window.confirm(`Over-completion: ${cQty} against planned ${boqItem.plannedQty} ${boqItem.unit} (${percentComplete}%). Save anyway?`)) return;
 
     try {
       setSaving(true);
@@ -82,9 +99,9 @@ export default function BoqProgressModal({
         body: JSON.stringify({
           action: "update_boq_progress",
           boqItemId: boqItem.id,
-          completedQty: Number(completedQty) || 0,
-          actualQty: Number(actualQty) || 0,
-          actualCost: Number(actualCost) || 0,
+          completedQty: Number(completedQty),
+          actualQty: Number(actualQty),
+          actualCost: Number(actualCost),
           status,
           category,
         }),
@@ -130,6 +147,7 @@ export default function BoqProgressModal({
             type="button"
             onClick={onClose}
             className="text-[#A1A1AA] hover:text-[#18181B] p-1 rounded-lg hover:bg-[#F4F4F5] shrink-0"
+            aria-label="Close"
           >
             <X className="w-4 h-4" />
           </button>
@@ -187,8 +205,8 @@ export default function BoqProgressModal({
                 onChange={(e) => setCompletedQty(e.target.value)}
                 className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-medium"
               />
-              <div className="text-[10px] text-teal-700 font-medium mt-1">
-                Progress: {percentComplete}% of planned
+              <div className={`text-[10px] font-medium mt-1 ${percentComplete > 100 ? "text-rose-700" : "text-teal-700"}`}>
+                BOQ qty progress: {percentComplete}% of planned{percentComplete > 100 ? " (over-completed)" : ""}
               </div>
             </div>
 
@@ -231,6 +249,9 @@ export default function BoqProgressModal({
                 onChange={(e) => setCategory(e.target.value)}
                 className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-medium"
               >
+                {!["material", "labor", "subcontract", "equipment"].includes(category) && (
+                  <option value={category}>{category} (current)</option>
+                )}
                 <option value="material">Material Supply</option>
                 <option value="labor">Installation / Labor</option>
                 <option value="subcontract">Subcontracted Work</option>

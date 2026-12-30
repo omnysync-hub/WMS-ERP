@@ -4,10 +4,14 @@ import React, { useState, useEffect } from "react";
 import PageHeader from "@/components/layout/PageHeader";
 import { Phone, CheckCircle2, Loader2 } from "lucide-react";
 import { notify } from "@/lib/notify";
+import { useRole } from "@/contexts/RoleContext";
 
 const SETTING_KEY = "storekeeper_phone";
 
 export default function StorekeeperContactPage() {
+  const { hasPermission, activeRole } = useRole();
+  // Pass5 fix-C: accountant excluded (API mirrors this).
+  const canWrite = activeRole !== "accountant" && (hasPermission("settings.accounting") || hasPermission("jobs.manage"));
   const [phone, setPhone] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -53,6 +57,17 @@ export default function StorekeeperContactPage() {
     } finally {
       setSaving(false);
     }
+  }
+
+  if (!canWrite) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Storekeeper Contact" />
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+          You do not have permission to change these settings (needs settings.accounting or jobs.manage).
+        </div>
+      </div>
+    );
   }
 
   return (

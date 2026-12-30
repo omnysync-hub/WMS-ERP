@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { formatCurrency } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
@@ -26,6 +26,8 @@ interface BOQItem {
   unit: string;
   plannedQty: number;
   unitRate: number;
+  costRate?: number;
+  completedQty?: number;
   actualQty?: number;
   actualCost?: number;
   category?: string;
@@ -62,17 +64,48 @@ export default function ProjectProcurementDrawer({
   const [notes, setNotes] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
+  // Fresh form per project/open — never carry another project's details.
+  useEffect(() => {
+    if (!isOpen) return;
+    setRequestedBy("HVAC Project Engineer");
+    setDepartment("Project Execution");
+    setPriority("Normal");
+    setDateRequired(pktDateString(new Date(Date.now() + 7 * 86400000)));
+    setNotes("");
+  }, [isOpen, projectId]);
+
+  const rateOf = (item: BOQItem) => (item.costRate && item.costRate > 0 ? item.costRate : item.unitRate);
+  const remainingOf = (item: BOQItem) =>
+    item.plannedQty - Math.max(item.completedQty || 0, item.actualQty || 0);
   const totalEstimatedCost = selectedItems.reduce(
-    (sum, item) => sum + item.plannedQty * item.unitRate,
+    (sum, item) => sum + item.plannedQty * rateOf(item),
     0
   );
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     if (!selectedItems.length) {
       showToast("No BOQ items selected for procurement.", "error");
       return;
     }
+    if (!requestedBy.trim() || !department.trim()) {
+      showToast("Requisitioner and department are required.", "error");
+      return;
+    }
+    if (!dateRequired || dateRequired < pktDateString()) {
+      showToast("Required date cannot be in the past.", "error");
+      return;
+    }
+    const done = selectedItems.filter((i) => remainingOf(i) <= 0);
+    if (done.length > 0) {
+      showToast(`Already fully completed, cannot requisition: ${done.map((i) => i.itemCode).join(", ")}. Deselect them first.`, "error");
+      return;
+    }
+    const partial = selectedItems.filter((i) => remainingOf(i) < i.plannedQty);
+    if (partial.length > 0 && !window.confirm(
+      `The requisition orders the FULL planned qty, not the remaining qty, for: ${partial.map((i) => `${i.itemCode} (planned ${i.plannedQty}, remaining ${remainingOf(i)})`).join("; ")}. Continue?`
+    )) return;
 
     try {
       setSubmitting(true);
@@ -83,8 +116,8 @@ export default function ProjectProcurementDrawer({
           action: "create_requisition_from_boq",
           projectId,
           boqItemIds: selectedItems.map((i) => i.id),
-          requestedBy,
-          department,
+          requestedBy: requestedBy.trim(),
+          department: department.trim(),
           priority,
           dateRequired,
           notes,
@@ -170,6 +203,7 @@ export default function ProjectProcurementDrawer({
           </div>
           <p className="text-xs text-emerald-800/80 leading-relaxed">
             This requisition will instantly sync to the **Procurement &gt; Requisitions** workflow, allowing the purchasing team to solicit vendor RFQ bids and convert directly to POs with budget tracking.
+            It orders the <strong>full planned qty</strong> of each selected line (remaining qty shown for reference).
           </p>
         </div>
 
@@ -187,8 +221,8 @@ export default function ProjectProcurementDrawer({
                 <tr className="bg-[#FAFAFA] border-b border-[#E4E4E7] text-[11px] font-bold text-[#71717A]">
                   <th className="py-2.5 px-3 whitespace-nowrap">Item Code</th>
                   <th className="py-2.5 px-3">Description</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Qty</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Est. Rate</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Planned / Remaining Qty</th>
+                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Rate (cost if set, else BOQ sale rate)</th>
                   <th className="py-2.5 px-3 text-right whitespace-nowrap">Est. Total</th>
                 </tr>
               </thead>
@@ -200,13 +234,15 @@ export default function ProjectProcurementDrawer({
                       {item.description}
                     </td>
                     <td className="py-2.5 px-3 text-right font-medium text-[#18181B] whitespace-nowrap">
-                      {item.plannedQty} <span className="text-[10px] text-[#71717A]">{item.unit}</span>
+                      {item.plannedQty} / {remainingOf(item)} <span className="text-[10px] text-[#71717A]">{item.unit}</span>
+                      {remainingOf(item) <= 0 && <span className="block text-[10px] font-bold text-rose-700">Completed</span>}
                     </td>
                     <td className="py-2.5 px-3 text-right text-[#71717A] whitespace-nowrap">
-                      {formatCurrency(item.unitRate)}
+                      {formatCurrency(rateOf(item))}
+                      {!(item.costRate && item.costRate > 0) && <span className="block text-[10px]">sale rate</span>}
                     </td>
                     <td className="py-2.5 px-3 text-right font-bold text-[#18181B] whitespace-nowrap">
-                      {formatCurrency(item.plannedQty * item.unitRate)}
+                      {formatCurrency(item.plannedQty * rateOf(item))}
                     </td>
                   </tr>
                 ))}
@@ -214,7 +250,7 @@ export default function ProjectProcurementDrawer({
               <tfoot>
                 <tr className="bg-[#F4F4F5] border-t border-[#E4E4E7] font-bold text-xs">
                   <td colSpan={4} className="py-2.5 px-3 text-right text-[#52525B]">
-                    Total Estimated Sourcing Budget:
+                    Total (full planned qty):
                   </td>
                   <td className="py-2.5 px-3 text-right text-emerald-800 whitespace-nowrap">
                     {formatCurrency(totalEstimatedCost)}

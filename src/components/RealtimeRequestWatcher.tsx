@@ -155,18 +155,7 @@ export default function RealtimeRequestWatcher() {
       if (lastDiscountCountRef.current === null) {
         lastDiscountCountRef.current = count;
         baselinedRef.current.discounts = true;
-        if (count > 0 && !sessionStorage.getItem("wms_baseline_toast_discounts")) {
-          sessionStorage.setItem("wms_baseline_toast_discounts", "1");
-          notify.notification(
-            "Discount Requests Waiting",
-            `${count} discount request(s) already awaiting your approval.`,
-            {
-              sound: false,
-              duration: 9000,
-              action: { label: "Review Discounts", href: DISCOUNT_QUEUE_LINK },
-            }
-          );
-        }
+        // No baseline popup (QA 07 D1) — queue badge carries it.
         return;
       }
 
@@ -233,18 +222,7 @@ export default function RealtimeRequestWatcher() {
         baselinedRef.current.discounts = true;
         lastDiscountCountRef.current = pending.length;
         remember(pending.map((p) => p.seenId));
-        if (pending.length > 0 && !sessionStorage.getItem("wms_baseline_toast_discounts")) {
-          sessionStorage.setItem("wms_baseline_toast_discounts", "1");
-          notify.notification(
-            "Discount Requests Waiting",
-            `${pending.length} discount request(s) already awaiting your approval.`,
-            {
-              sound: false,
-              duration: 9000,
-              action: { label: "Review Discounts", href: DISCOUNT_QUEUE_LINK },
-            }
-          );
-        }
+        // No baseline popup (QA 07 D1) — queue badge carries it.
         return;
       }
 
@@ -288,17 +266,7 @@ export default function RealtimeRequestWatcher() {
       if (!baselinedRef.current.stock) {
         baselinedRef.current.stock = true;
         remember(pending.map((p) => p.seenId));
-        if (pending.length > 0) {
-          notify.notification(
-            "Stock Requests Waiting",
-            `${pending.length} stock request(s) already in the store queue.`,
-            {
-              sound: false,
-              duration: 9000,
-              action: { label: "Open Store Queue", href: STOCK_QUEUE_LINK },
-            }
-          );
-        }
+        // No baseline popup (QA 07 D1) — sidebar/queue badge carries it.
         return;
       }
 

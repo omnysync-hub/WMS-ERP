@@ -93,7 +93,10 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Send an audit action object." }, { status: 400 });
+    }
     const { action, ...payload } = body;
 
     // Destructive audit actions carry their OWN permissions (admin-only by default).
