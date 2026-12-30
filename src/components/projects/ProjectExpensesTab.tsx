@@ -1,9 +1,10 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Wallet, Plus, Scale, CheckCircle2 } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
+import DateField from "@/components/ui/DateField";
 
 export interface ProjectExpense {
   id: string;
@@ -21,6 +22,7 @@ interface ProjectExpensesTabProps {
   pettyBalance?: number;
   expensesTotal?: number;
   hisaabStatus?: string | null;
+  isProjectManager?: boolean;
   onRefresh: () => void;
   showToast: (msg: string, type: "success" | "error" | "info") => void;
 }
@@ -64,11 +66,12 @@ export default function ProjectExpensesTab({
   pettyBalance,
   expensesTotal,
   hisaabStatus,
+  isProjectManager = false,
   onRefresh,
   showToast,
 }: ProjectExpensesTabProps) {
   const { hasPermission, activeRole } = useRole();
-  const canExpense = hasPermission("projects.expenses");
+  const canExpense = isProjectManager || hasPermission("projects.expenses") || hasPermission("projects.manage");
   const canHisaab = hasPermission("projects.hisaab") && activeRole !== "cashier";
 
   const [busy, setBusy] = useState(false);
@@ -78,8 +81,14 @@ export default function ProjectExpensesTab({
   // Expense form
   const [expTitle, setExpTitle] = useState("");
   const [expAmount, setExpAmount] = useState("");
-  const [expCategory, setExpCategory] = useState("");
+  const [expCategory, setExpCategory] = useState("Material");
   const [expNotes, setExpNotes] = useState("");
+  const [expDate, setExpDate] = useState(() =>
+    new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Karachi" })
+  );
+  const [hisaabError, setHisaabError] = useState(false);
+  const [pettyDaily, setPettyDaily] = useState<{ balance: number; openDays: number } | null>(null);
+  const [pettyError, setPettyError] = useState(false);
 
   // Petty cash form
 
@@ -102,10 +111,15 @@ export default function ProjectExpensesTab({
   );
 
   const displayExpensesTotal = expensesTotal !== undefined ? expensesTotal : computedExpensesTotal;
-  const displayPettyBalance = pettyBalance !== undefined ? pettyBalance : computedPettyBalance;
+  const legacyPettyBalance = pettyBalance !== undefined ? pettyBalance : computedPettyBalance;
+  // Live float lives in Petty Cash Daily; the legacy topup balance is only a
+  // fallback label when daily data cannot load.
+  const displayPettyBalance = pettyDaily ? pettyDaily.balance : legacyPettyBalance;
   const settled = (hisaabStatus || hisaab?.hisaabStatus || "open").toLowerCase() === "settled";
 
+  const loadSeq = useRef(0);
   const loadHisaab = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       setHisaabLoading(true);
       const res = await fetch("/api/projects", {
@@ -115,11 +129,37 @@ export default function ProjectExpensesTab({
       });
       if (!res.ok) throw new Error("hisaab unavailable");
       const data = await res.json();
-      setHisaab(data?.summary || data || null);
+      if (seq !== loadSeq.current) return;
+      const summary = data?.summary || data || null;
+      if (!summary || typeof summary !== "object") throw new Error("hisaab unavailable");
+      setHisaab(summary);
+      setHisaabError(false);
     } catch {
+      if (seq !== loadSeq.current) return;
       setHisaab(null);
+      setHisaabError(true);
     } finally {
-      setHisaabLoading(false);
+      if (seq === loadSeq.current) setHisaabLoading(false);
+    }
+    try {
+      const res = await fetch(`/api/projects/flow?projectId=${encodeURIComponent(projectId)}`, { cache: "no-store" });
+      if (!res.ok) throw new Error("petty unavailable");
+      const raw = await res.json().catch(() => null);
+      if (seq !== loadSeq.current) return;
+      const root = raw?.flow ?? raw?.data ?? raw ?? {};
+      const days: Record<string, any>[] = Array.isArray(root.pettyDays) ? root.pettyDays : [];
+      const petty = days.filter((d) => (d.mode || "petty") !== "own_pocket");
+      const remaining = (d: Record<string, any>) =>
+        Number(d.remaining) || Number(d.opening || 0) + Number(d.issued || 0) - Number(d.spent || 0);
+      const open = petty.find((d) => (d.status || "open") === "open");
+      const latest = [...petty].sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")))[0];
+      setPettyDaily({
+        balance: open ? remaining(open) : latest ? remaining(latest) : 0,
+        openDays: days.filter((d) => (d.status || "open") === "open").length,
+      });
+      setPettyError(false);
+    } catch {
+      if (seq === loadSeq.current) { setPettyDaily(null); setPettyError(true); }
     }
   }, [projectId]);
 
@@ -128,6 +168,7 @@ export default function ProjectExpensesTab({
   }, [loadHisaab, expenses.length]);
 
   async function postAction(action: string, extra: Record<string, any>, successMsg: string) {
+    if (busy) return false;
     try {
       setBusy(true);
       const res = await fetch("/api/projects", {
@@ -151,6 +192,14 @@ export default function ProjectExpensesTab({
   }
 
   const handleAddExpense = async () => {
+    if (settled) {
+      showToast("Hisaab is settled — expenses are locked for this project.", "error");
+      return;
+    }
+    if (expDate && expDate > new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Karachi" })) {
+      showToast("Expense date cannot be in the future.", "error");
+      return;
+    }
     if (!expTitle.trim() || !(Number(expAmount) > 0)) {
       showToast("Expense title and a positive amount are required.", "error");
       return;
@@ -161,6 +210,7 @@ export default function ProjectExpensesTab({
         title: expTitle.trim(),
         amount: Number(expAmount),
         category: expCategory.trim() || undefined,
+        expenseDate: expDate || undefined,
         notes: expNotes.trim() || undefined,
       },
       "Expense recorded."
@@ -168,12 +218,22 @@ export default function ProjectExpensesTab({
     if (ok) {
       setExpTitle("");
       setExpAmount("");
-      setExpCategory("");
+      setExpCategory("Material");
       setExpNotes("");
     }
   };
 
   const handleSettle = async () => {
+    if (!hisaab) {
+      showToast("Hisaab summary has not loaded — settle is disabled until the figures are visible.", "error");
+      return;
+    }
+    const totals =
+      `Contract ${formatCurrency(Number(hisaab.contractValue || 0))} · Invoiced ${formatCurrency(Number(hisaab.invoicedAmount || 0))} · ` +
+      `Received ${formatCurrency(Number(hisaab.paidAmount || 0))} · Expenses ${formatCurrency(Number(hisaab.expensesTotal || 0))} · ` +
+      `Petty (daily) ${pettyDaily ? formatCurrency(pettyDaily.balance) : "unavailable"}` +
+      (pettyDaily && pettyDaily.openDays > 0 ? ` · ${pettyDaily.openDays} petty day(s) still open` : "");
+    if (!window.confirm(`Settle this project hisaab?\n${totals}`)) return;
     const note = window.prompt("Settlement note (optional):", "");
     if (note === null) return;
     await postAction(
@@ -185,9 +245,23 @@ export default function ProjectExpensesTab({
 
   const hisaabEntries = useMemo(() => {
     if (!hisaab || typeof hisaab !== "object") return [];
-    return Object.entries(hisaab).filter(
-      ([k, v]) => typeof v === "number" && HISAAB_LABELS[k]
-    ) as Array<[string, number]>;
+    // Canonical ordered rows only — alias keys duplicated the same figure.
+    const order = [
+      "contractValue", "invoicedAmount", "paidAmount", "advanceAmount",
+      "advanceAdjustedAmount", "retentionAmount", "boqPlannedTotal",
+      "boqActualTotal", "expensesTotal", "deliveryOrderCount",
+    ];
+    const labels: Record<string, string> = {
+      ...HISAAB_LABELS,
+      advanceAmount: "Advance Received",
+      advanceAdjustedAmount: "Advance Adjusted",
+      boqPlannedTotal: "BOQ Planned",
+      boqActualTotal: "BOQ Actual",
+      deliveryOrderCount: "Delivery Orders",
+    };
+    return order
+      .filter((k) => typeof hisaab[k] === "number")
+      .map((k) => [k, hisaab[k], labels[k] || k] as [string, number, string]);
   }, [hisaab]);
 
   return (
@@ -204,7 +278,7 @@ export default function ProjectExpensesTab({
         </div>
         <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
           <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Petty Cash Balance
+            Petty Cash (Daily){pettyError ? " — unavailable, legacy shown" : ""}
           </span>
           <span
             className={cn(
@@ -241,6 +315,15 @@ export default function ProjectExpensesTab({
             Miscellaneous site expenses and the project petty-cash float are managed inside the
             project.
           </p>
+          {canExpense && !settled && (
+            <button
+              type="button"
+              className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-xs font-bold transition"
+              onClick={() => document.getElementById("project-expense-create")?.scrollIntoView({ behavior: "smooth", block: "center" })}
+            >
+              <Plus className="w-3.5 h-3.5" /> Add Expense
+            </button>
+          )}
         </div>
         <div className="p-4 space-y-4">
           {expenses.length === 0 ? (
@@ -283,17 +366,26 @@ export default function ProjectExpensesTab({
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-3 border-t border-dashed border-[#E4E4E7]">
             {/* Add expense */}
-            {canExpense ? (
-              <div>
+            {settled ? (
+              <p className="text-[11px] text-emerald-700 font-semibold">
+                Hisaab settled — expenses are locked. Reopen settlement in accounts before recording more.
+              </p>
+            ) : canExpense ? (
+              <div id="project-expense-create" className="scroll-mt-24">
                 <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
                   Record Expense
                 </h4>
                 <div className="space-y-2">
                   <input value={expTitle} onChange={(e) => setExpTitle(e.target.value)} placeholder="Expense title" className={inputCls} />
                   <div className="grid grid-cols-2 gap-2">
-                    <input type="number" min="0" value={expAmount} onChange={(e) => setExpAmount(e.target.value)} placeholder="Amount" className={inputCls} />
-                    <input value={expCategory} onChange={(e) => setExpCategory(e.target.value)} placeholder="Category (optional)" className={inputCls} />
+                    <input type="number" min="0.01" step="any" value={expAmount} onChange={(e) => setExpAmount(e.target.value)} placeholder="Amount" className={inputCls} />
+                    <select value={expCategory} onChange={(e) => setExpCategory(e.target.value)} className={inputCls} aria-label="Expense category">
+                      {["Material", "Labour", "Transport", "Petty Cash", "Equipment", "Other"].map((c) => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
                   </div>
+                  <DateField value={expDate} onChange={(e) => setExpDate(e.target.value)} className={inputCls} aria-label="Expense date" />
                   <input value={expNotes} onChange={(e) => setExpNotes(e.target.value)} placeholder="Notes (optional)" className={inputCls} />
                   <button type="button" onClick={handleAddExpense} disabled={busy} className={btnPrimary}>
                     <Plus className="w-3.5 h-3.5" /> Add Expense
@@ -326,7 +418,7 @@ export default function ProjectExpensesTab({
             Project Hisaab (Settlement Summary)
           </h3>
           {canHisaab && !settled && (
-            <button type="button" onClick={handleSettle} disabled={busy} className={btnPrimary}>
+            <button type="button" onClick={handleSettle} disabled={busy || !hisaab || hisaabLoading} title={!hisaab ? "Hisaab summary must load before settling" : undefined} className={btnPrimary}>
               <CheckCircle2 className="w-3.5 h-3.5" /> Settle Hisaab
             </button>
           )}
@@ -336,21 +428,21 @@ export default function ProjectExpensesTab({
             <p className="text-xs text-[#71717A]">Loading hisaab…</p>
           ) : hisaabEntries.length > 0 ? (
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-              {hisaabEntries.map(([key, value]) => (
+              {hisaabEntries.map(([key, value, label]) => (
                 <div key={key} className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7]">
                   <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                    {HISAAB_LABELS[key]}
+                    {label}
                   </span>
                   <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block [overflow-wrap:anywhere]">
-                    {key === "retentionPercent" ? `${value}%` : formatCurrency(value)}
+                    {key === "deliveryOrderCount" ? String(value) : formatCurrency(value)}
                   </span>
                 </div>
               ))}
             </div>
           ) : (
-            <p className="text-xs text-[#71717A] italic">
-              Hisaab summary is not available right now. Contract, invoiced and received figures are
-              shown in the Billing tab.
+            <p className="text-xs text-rose-700 font-semibold">
+              {hisaabError ? "Hisaab summary failed to load — settling is disabled until it loads." : "Hisaab summary is not available right now."}{" "}
+              <button type="button" onClick={loadHisaab} className="underline font-bold">Retry</button>
             </p>
           )}
           {settled && (

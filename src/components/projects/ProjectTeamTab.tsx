@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { Users, UserPlus, Trash2, Crown } from "lucide-react";
+import { Users, UserPlus, Trash2, Crown, ClipboardList, BadgeCheck, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 
@@ -21,6 +21,8 @@ interface StaffOption {
 interface ProjectTeamTabProps {
   projectId: string;
   managerId?: string | null;
+  supervisorId?: string | null;
+  assistantManagerId?: string | null;
   teamMembers: ProjectTeamMember[];
   /** Fallback staff list (technicians already loaded by the page) if the HRM employee list is unavailable. */
   fallbackEmployees: StaffOption[];
@@ -30,7 +32,9 @@ interface ProjectTeamTabProps {
 
 const PROJECT_ROLES = [
   { value: "pm", label: "Project Manager" },
+  { value: "assistant_manager", label: "Assistant Manager" },
   { value: "supervisor", label: "Supervisor" },
+  { value: "engineer", label: "Draftsman / Project Engineer" },
   { value: "foreman", label: "Foreman" },
   { value: "technician", label: "Technician" },
   { value: "member", label: "Member" },
@@ -38,6 +42,18 @@ const PROJECT_ROLES = [
 
 const roleLabel = (value: string) =>
   PROJECT_ROLES.find((r) => r.value === value)?.label || value;
+
+// Team allocation draft (module 04): AM proposes these roles, PM approves.
+// PM/AM seats are appointed by a manager and never travel in the draft.
+const ALLOCATION_ROLES = PROJECT_ROLES.filter((r) =>
+  ["supervisor", "engineer", "foreman", "technician", "member"].includes(r.value)
+);
+interface AllocationMember { employeeId: string; projectRole: string; name?: string }
+interface TeamAllocation {
+  id: string; status: string; submittedBy?: string | null; approvedBy?: string | null;
+  members: AllocationMember[];
+  decision?: { status: string; by?: string; at?: string; reason?: string | null } | null;
+}
 
 const selectCls =
   "h-8 px-2 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]";
@@ -47,19 +63,36 @@ const btnPrimary =
 export default function ProjectTeamTab({
   projectId,
   managerId,
+  supervisorId,
+  assistantManagerId,
   teamMembers,
   fallbackEmployees,
   onRefresh,
   showToast,
 }: ProjectTeamTabProps) {
-  const { hasPermission } = useRole();
-  const canAssign = hasPermission("projects.assign_team");
+  const { hasPermission, activeUser } = useRole();
+  const canAssign = hasPermission("projects.assign_team") || hasPermission("projects.manage");
+  const empId = activeUser?.linkedEmployee?.id;
+  const isPm = !!empId && empId === managerId;
+  const isAm = !!empId && empId === assistantManagerId;
+  const canEditTeam = canAssign || isPm || isAm;
+  // Direct roster edits: PM / manager only. AM allocates through the
+  // draft below and the PM approves it (server enforces the same rule).
+  const canDirectEdit = canAssign || isPm;
+  const roleOptions = canAssign ? PROJECT_ROLES : PROJECT_ROLES.filter((r) => !["pm", "assistant_manager"].includes(r.value));
 
   const [employees, setEmployees] = useState<StaffOption[]>([]);
   const [pmSelection, setPmSelection] = useState<string>(managerId || "");
   const [newMemberId, setNewMemberId] = useState("");
   const [newMemberRole, setNewMemberRole] = useState("member");
   const [busy, setBusy] = useState(false);
+  const [staffSearch, setStaffSearch] = useState("");
+  const [allocation, setAllocation] = useState<TeamAllocation | null>(null);
+  const [allocLoaded, setAllocLoaded] = useState(false);
+  const [draftMembers, setDraftMembers] = useState<AllocationMember[]>([]);
+  const [draftPickId, setDraftPickId] = useState("");
+  const [draftPickRole, setDraftPickRole] = useState("member");
+  const [allocWarnings, setAllocWarnings] = useState<string[]>([]);
 
   // Keep the PM select in sync when switching projects
   useEffect(() => {
@@ -70,6 +103,12 @@ export default function ProjectTeamTab({
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      // PM/AM usually lack hrm.view_employees; calling anyway logged a
+      // 403 on every Team tab open (QA D9). Fallback list covers them.
+      if (!hasPermission("hrm.view_employees")) {
+        if (!cancelled) setEmployees(fallbackEmployees);
+        return;
+      }
       try {
         const res = await fetch("/api/hrm/employees");
         if (!res.ok) throw new Error("hrm employees unavailable");
@@ -79,7 +118,7 @@ export default function ProjectTeamTab({
           if (!cancelled) {
             setEmployees(
               list
-                .filter((e: any) => e && e.id)
+                .filter((e: any) => e && e.id && e.active !== false && !["inactive", "left", "terminated", "resigned"].includes(String(e.status || "").toLowerCase()))
                 .map((e: any) => ({
                   id: e.id,
                   name: e.name || "Unnamed",
@@ -99,6 +138,32 @@ export default function ProjectTeamTab({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
+
+  const loadAllocation = React.useCallback(async () => {
+    try {
+      const res = await fetch("/api/projects", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "team_allocation_state", projectId }),
+      });
+      if (!res.ok) { setAllocLoaded(true); return; }
+      const data = await res.json().catch(() => ({}));
+      const alloc: TeamAllocation | null = data?.allocation || null;
+      setAllocation(alloc);
+      if (alloc && ["draft", "pending_approval", "rejected"].includes(alloc.status) && alloc.members?.length) {
+        setDraftMembers(alloc.members);
+      } else {
+        // Seed a fresh draft from the live roster (minus PM/AM seats).
+        setDraftMembers(
+          teamMembers
+            .filter((m) => !["pm", "assistant_manager"].includes(m.projectRole))
+            .map((m) => ({ employeeId: m.employeeId, projectRole: m.projectRole, name: m.employee?.name }))
+        );
+      }
+    } catch { /* panel stays hidden for viewers without rights */ }
+    setAllocLoaded(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId]);
+  useEffect(() => { loadAllocation(); }, [loadAllocation]);
 
   const staffOptions = useMemo(() => {
     // Merge in any team members / PM not present in the loaded list so names always resolve
@@ -132,7 +197,8 @@ export default function ProjectTeamTab({
     teamMembers.find((m) => m.employeeId === id)?.employee?.name ||
     id;
 
-  async function postAction(action: string, extra: Record<string, any>, successMsg: string) {
+  async function postAction(action: string, extra: Record<string, any>, successMsg: string): Promise<boolean> {
+    if (busy) return false;
     try {
       setBusy(true);
       const res = await fetch("/api/projects", {
@@ -146,6 +212,29 @@ export default function ProjectTeamTab({
       }
       showToast(successMsg, "success");
       onRefresh();
+      return true;
+    } catch (e: any) {
+      showToast(e.message || "Action failed", "error");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function allocAction(action: string, extra: Record<string, any>, successMsg: string) {
+    if (busy) return;
+    try {
+      setBusy(true);
+      const res = await fetch("/api/projects", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, projectId, ...extra }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Action failed");
+      setAllocWarnings(Array.isArray(data?.warnings) ? data.warnings : []);
+      showToast(successMsg, "success");
+      await loadAllocation();
+      onRefresh();
     } catch (e: any) {
       showToast(e.message || "Action failed", "error");
     } finally {
@@ -158,20 +247,28 @@ export default function ProjectTeamTab({
       showToast("Select a Project Manager first.", "error");
       return;
     }
+    if (managerId && managerId !== pmSelection &&
+        !window.confirm(`Replace current PM ${staffName(managerId)} with ${staffName(pmSelection)}? PM approvals move to the new PM.`)) return;
     postAction("assign_pm", { managerId: pmSelection }, "Project Manager assigned.");
   };
+  const visibleStaff = staffSearch.trim()
+    ? staffOptions.filter((s) => s.name.toLowerCase().includes(staffSearch.trim().toLowerCase()))
+    : staffOptions;
 
-  const handleAddMember = () => {
+  const handleAddMember = async () => {
     if (!newMemberId) {
       showToast("Select an employee to add to the team.", "error");
       return;
     }
-    postAction(
+    const holder = newMemberRole === "pm" ? managerId : newMemberRole === "supervisor" ? supervisorId : newMemberRole === "assistant_manager" ? assistantManagerId : null;
+    if (holder && holder !== newMemberId &&
+        !window.confirm(`${staffName(holder)} currently holds the ${roleLabel(newMemberRole)} role; assigning ${staffName(newMemberId)} replaces them (single holder, flow role updated). Continue?`)) return;
+    const ok = await postAction(
       "set_team_member",
       { employeeId: newMemberId, projectRole: newMemberRole },
       "Team member saved."
     );
-    setNewMemberId("");
+    if (ok) setNewMemberId("");
   };
 
   return (
@@ -182,12 +279,15 @@ export default function ProjectTeamTab({
           Project Team & Roles
         </h3>
         <p className="text-[11px] text-[#71717A] mt-0.5">
-          Assign the Project Manager and build the site team. In-project roles control who leads,
-          supervises and executes work on this project.
+          The Assistant Manager allocates the supervisor, draftsman and site team as a draft below;
+          the Project Manager approves it before it applies. PM / Assistant Manager seats are
+          appointed by a manager. Supervisor is a single holder and drives petty cash, material
+          requests and daily completion.
         </p>
       </div>
 
       <div className="p-4 space-y-5">
+        <input value={staffSearch} onChange={(e) => setStaffSearch(e.target.value)} placeholder="Search staff…" aria-label="Search staff" className="h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full sm:w-64 max-w-full" />
         {/* Project Manager */}
         <div className="flex flex-col sm:flex-row sm:items-end gap-3">
           <div className="flex-1 min-w-0">
@@ -201,7 +301,7 @@ export default function ProjectTeamTab({
               className={cn(selectCls, "w-full")}
             >
               <option value="">— Select Project Manager —</option>
-              {staffOptions.map((s) => (
+              {visibleStaff.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.name}
                   {s.designation ? ` (${s.designation})` : ""}
@@ -229,7 +329,9 @@ export default function ProjectTeamTab({
           </h4>
           {teamMembers.length === 0 ? (
             <p className="text-xs text-[#71717A] italic">
-              No team members assigned yet. Add members below.
+              {canEditTeam
+                ? "No team members assigned yet. Add members below."
+                : "No team members assigned yet. Adding members needs assign-team permission or PM/AM identity."}
             </p>
           ) : (
             <div className="divide-y divide-[#E4E4E7] border border-[#E4E4E7] rounded-lg overflow-hidden">
@@ -244,9 +346,13 @@ export default function ProjectTeamTab({
                         {member.employee?.name || staffName(member.employeeId)}
                       </span>
                       {member.employeeId === managerId && (
-                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 uppercase shrink-0">
-                          PM
-                        </span>
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 uppercase shrink-0">PM</span>
+                      )}
+                      {member.employeeId === supervisorId && (
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-teal-100 text-teal-800 uppercase shrink-0">Supervisor</span>
+                      )}
+                      {member.employeeId === assistantManagerId && (
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-blue-100 text-blue-800 uppercase shrink-0">Asst Mgr</span>
                       )}
                     </p>
                     <p className="text-[10px] text-[#71717A] break-words">
@@ -255,35 +361,51 @@ export default function ProjectTeamTab({
                   </div>
                   <select
                     value={member.projectRole}
-                    disabled={!canAssign || busy}
-                    onChange={(e) =>
+                    disabled={!canDirectEdit || busy || (!canAssign && [managerId, assistantManagerId].includes(member.employeeId))}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      const holder = next === "pm" ? managerId : next === "supervisor" ? supervisorId : next === "assistant_manager" ? assistantManagerId : null;
+                      if (holder && holder !== member.employeeId &&
+                          !window.confirm(`${staffName(holder)} currently holds ${roleLabel(next)}; this replaces them and updates the flow role. Continue?`)) return;
+                      if (next === "member" && [managerId, supervisorId, assistantManagerId].includes(member.employeeId) &&
+                          !window.confirm("Demoting this member clears their flow leadership role (PM/Supervisor/AM). Continue?")) return;
                       postAction(
                         "set_team_member",
-                        { employeeId: member.employeeId, projectRole: e.target.value },
-                        `Role updated to ${roleLabel(e.target.value)}.`
-                      )
-                    }
+                        { employeeId: member.employeeId, projectRole: next },
+                        `Role updated to ${roleLabel(next)}.`
+                      );
+                    }}
                     className={cn(selectCls, "w-full sm:w-auto max-w-full shrink-0")}
                   >
-                    {PROJECT_ROLES.map((r) => (
+                    {!PROJECT_ROLES.some((r) => r.value === member.projectRole) && (
+                      <option value={member.projectRole}>{member.projectRole} (legacy)</option>
+                    )}
+                    {roleOptions.map((r) => (
                       <option key={r.value} value={r.value}>
                         {r.label}
                       </option>
                     ))}
                   </select>
-                  {canAssign && (
+                  {canDirectEdit && (
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() =>
+                      onClick={() => {
+                        if (member.employeeId === managerId) {
+                          showToast("Assign a different Project Manager before removing the current PM.", "error");
+                          return;
+                        }
+                        const clears = member.employeeId === supervisorId ? " This also clears the flow Supervisor role." : member.employeeId === assistantManagerId ? " This also clears the Assistant Manager role." : "";
+                        if (!window.confirm(`Remove ${member.employee?.name || staffName(member.employeeId)} from the team?${clears}`)) return;
                         postAction(
                           "remove_team_member",
                           { employeeId: member.employeeId },
                           "Team member removed."
-                        )
-                      }
+                        );
+                      }}
                       className="p-1.5 hover:bg-rose-50 rounded text-[#71717A] hover:text-rose-600 transition disabled:opacity-50"
                       title="Remove from team"
+                      aria-label="Remove from team"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
@@ -294,9 +416,9 @@ export default function ProjectTeamTab({
           )}
         </div>
 
-        {/* Add member */}
-        {canAssign && (
-          <div className="flex flex-col sm:flex-row sm:items-end gap-3 pt-1 border-t border-dashed border-[#E4E4E7]">
+        {/* Add member (direct — PM/manager; AM uses the allocation draft) */}
+        {canDirectEdit && (
+          <div id="project-team-create" className="flex flex-col sm:flex-row sm:items-end gap-3 pt-1 border-t border-dashed border-[#E4E4E7] scroll-mt-24">
             <div className="flex-1 min-w-0">
               <label className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block mb-1">
                 Add Team Member
@@ -307,7 +429,7 @@ export default function ProjectTeamTab({
                 className={cn(selectCls, "w-full")}
               >
                 <option value="">— Select employee —</option>
-                {staffOptions.map((s) => (
+                {visibleStaff.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
                     {s.designation ? ` (${s.designation})` : ""}
@@ -324,7 +446,7 @@ export default function ProjectTeamTab({
                 onChange={(e) => setNewMemberRole(e.target.value)}
                 className={cn(selectCls, "w-full sm:w-auto max-w-full")}
               >
-                {PROJECT_ROLES.map((r) => (
+                {roleOptions.map((r) => (
                   <option key={r.value} value={r.value}>
                     {r.label}
                   </option>
@@ -337,10 +459,125 @@ export default function ProjectTeamTab({
             </button>
           </div>
         )}
-        {!canAssign && (
+        {/* Team allocation draft -> PM approval (module 04) */}
+        {canEditTeam && allocLoaded && (
+          <div className="pt-3 border-t border-dashed border-[#E4E4E7] space-y-3">
+            <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
+              <ClipboardList className="w-4 h-4 text-[#0D7A5F]" /> Team allocation — AM draft, PM approval
+              {allocation && (
+                <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full border capitalize",
+                  allocation.status === "approved" ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : allocation.status === "rejected" ? "bg-red-50 text-red-700 border-red-200"
+                  : "bg-amber-50 text-amber-700 border-amber-200")}>
+                  {allocation.status.replace(/_/g, " ")}
+                </span>
+              )}
+            </h4>
+            {allocation?.status === "pending_approval" && (
+              <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+                Submitted{allocation.submittedBy ? ` by ${allocation.submittedBy}` : ""} — waiting for the Project Manager to approve or reject with a reason. The live team above does not change until approval.
+              </p>
+            )}
+            {allocation?.status === "rejected" && (
+              <p className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-2">
+                Rejected{allocation.decision?.by ? ` by ${allocation.decision.by}` : ""}{allocation.decision?.reason ? `: ${allocation.decision.reason}` : ""} — fix the draft and submit again.
+              </p>
+            )}
+            {allocation?.status === "approved" && (
+              <p className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-2">
+                Last allocation approved{allocation.approvedBy ? ` by ${allocation.approvedBy}` : ""} and applied to the team above. Editing below starts a new draft for PM approval.
+              </p>
+            )}
+            {allocWarnings.length > 0 && (
+              <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 space-y-0.5">
+                {allocWarnings.map((w, i) => <p key={i}>Overlap: {w}</p>)}
+              </div>
+            )}
+            {draftMembers.length === 0 ? (
+              <p className="text-xs text-[#71717A] italic">Draft is empty — add the supervisor, draftsman and team members below.</p>
+            ) : (
+              <div className="divide-y divide-[#E4E4E7] border border-[#E4E4E7] rounded-lg overflow-hidden">
+                {draftMembers.map((m) => (
+                  <div key={m.employeeId} className="flex flex-col sm:flex-row sm:items-center gap-2 px-3 py-2 bg-white">
+                    <span className="flex-1 min-w-0 text-xs font-bold text-[#18181B] truncate">{m.name || staffName(m.employeeId)}</span>
+                    <select
+                      value={m.projectRole}
+                      disabled={busy}
+                      onChange={(e) => setDraftMembers(draftMembers.map((x) => x.employeeId === m.employeeId ? { ...x, projectRole: e.target.value } : x))}
+                      className={cn(selectCls, "w-full sm:w-auto max-w-full shrink-0")}
+                      aria-label={`Draft role for ${m.name || staffName(m.employeeId)}`}
+                    >
+                      {ALLOCATION_ROLES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+                    </select>
+                    <button type="button" disabled={busy} aria-label="Remove from draft" title="Remove from draft"
+                      onClick={() => setDraftMembers(draftMembers.filter((x) => x.employeeId !== m.employeeId))}
+                      className="p-1.5 hover:bg-rose-50 rounded text-[#71717A] hover:text-rose-600 transition disabled:opacity-50">
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="flex flex-col sm:flex-row sm:items-end gap-3">
+              <div className="flex-1 min-w-0">
+                <label className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block mb-1">Add to draft</label>
+                <select value={draftPickId} onChange={(e) => setDraftPickId(e.target.value)} className={cn(selectCls, "w-full")}>
+                  <option value="">— Select employee —</option>
+                  {visibleStaff.filter((s) => s.id !== managerId && s.id !== assistantManagerId && !draftMembers.some((m) => m.employeeId === s.id)).map((s) => (
+                    <option key={s.id} value={s.id}>{s.name}{s.designation ? ` (${s.designation})` : ""}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="w-full sm:w-auto">
+                <label className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block mb-1">Draft role</label>
+                <select value={draftPickRole} onChange={(e) => setDraftPickRole(e.target.value)} className={cn(selectCls, "w-full sm:w-auto max-w-full")}>
+                  {ALLOCATION_ROLES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+                </select>
+              </div>
+              <button type="button" disabled={busy || !draftPickId} className={cn(btnPrimary, "shrink-0")}
+                onClick={() => {
+                  setDraftMembers([...draftMembers, { employeeId: draftPickId, projectRole: draftPickRole, name: staffName(draftPickId) }]);
+                  setDraftPickId("");
+                }}>
+                <UserPlus className="w-3.5 h-3.5" /> Add to draft
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={busy || draftMembers.length === 0} className={btnPrimary}
+                onClick={() => allocAction("save_team_allocation", { members: draftMembers }, "Team allocation draft saved.")}>
+                Save draft
+              </button>
+              <button type="button" disabled={busy || draftMembers.length === 0} className={btnPrimary}
+                onClick={() => allocAction("save_team_allocation", { members: draftMembers, submit: true }, "Team allocation submitted for PM approval.")}>
+                Submit for PM approval
+              </button>
+              {(isPm || canAssign) && allocation?.status === "pending_approval" && (
+                <>
+                  <button type="button" disabled={busy} className={btnPrimary}
+                    onClick={() => allocAction("approve_team_allocation", {}, "Team allocation approved and applied.")}>
+                    <BadgeCheck className="w-3.5 h-3.5" /> Approve team ({isPm ? "PM" : "Manager"})
+                  </button>
+                  <button type="button" disabled={busy}
+                    className="h-8 px-3 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-xs font-bold inline-flex items-center gap-1.5 transition disabled:opacity-50"
+                    onClick={() => {
+                      const reason = window.prompt("Reason for rejecting this team allocation (required):", "");
+                      if (!reason?.trim()) return;
+                      allocAction("reject_team_allocation", { reason: reason.trim() }, "Team allocation rejected back to the AM.");
+                    }}>
+                    <X className="w-3.5 h-3.5" /> Reject team
+                  </button>
+                </>
+              )}
+            </div>
+            <p className="text-[11px] text-[#71717A]">
+              Submit needs one supervisor and at least one foreman/technician/member. Approval replaces the site roster (PM/AM seats stay) and can start execution when budget + award are ready.
+            </p>
+          </div>
+        )}
+        {!canEditTeam && (
           <p className="text-[11px] text-[#A1A1AA] italic flex items-center gap-1.5">
             <Users className="w-3.5 h-3.5" /> You can view the team but need the
-            &quot;Assign Project Team&quot; permission to change it.
+            &quot;Assign Project Team&quot; permission (or be PM/AM) to change it.
           </p>
         )}
       </div>

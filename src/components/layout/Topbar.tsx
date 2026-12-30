@@ -33,6 +33,7 @@ import { formatJobType } from "@/lib/utils";
 import { formatPktDateTime } from "@/lib/pktTime";
 import toast from "@/lib/toast";
 import { notify } from "@/lib/notify";
+import { usePosEnabled } from "@/lib/pos/usePosEnabled";
 import {
   isSoundEnabled,
   setSoundEnabled,
@@ -40,18 +41,16 @@ import {
   playSuccessCue,
 } from "@/lib/soundAlerts";
 
+// POS visibility follows AppSetting pos_enabled (absent = hidden).
+
 interface TopbarProps {
   onOpenNavigation?: () => void;
   onOpenCustomerDrawer?: () => void;
-  onOpenTechnicianDrawer?: () => void;
-  onOpenExpenseDrawer?: () => void;
 }
 
 export default function Topbar({
   onOpenNavigation,
   onOpenCustomerDrawer,
-  onOpenTechnicianDrawer,
-  onOpenExpenseDrawer,
 }: TopbarProps) {
   const router = useRouter();
 
@@ -66,7 +65,16 @@ export default function Topbar({
   const [isQuickCreateOpen, setIsQuickCreateOpen] = useState(false);
 
   // Active ERP Role Context
-  const { activeRole, currentPersona, activeUser } = useRole();
+  const { activeRole, currentPersona, activeUser, hasPermission } = useRole();
+  const POS_NAV_VISIBLE = usePosEnabled();
+  const quickCreate = {
+    job: hasPermission("jobs.create_job"),
+    pos: POS_NAV_VISIBLE && (hasPermission("accounts.pos") || hasPermission("pos.sale")),
+    customer: hasPermission("jobs.create_customer") && Boolean(onOpenCustomerDrawer),
+    pr: hasPermission("procurement.pr.create"),
+    attendance: hasPermission("hrm.attendance"),
+  };
+  const hasQuickCreate = Object.values(quickCreate).some(Boolean);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
 
   // Notifications Popover state
@@ -118,27 +126,33 @@ export default function Topbar({
     );
     if (id.startsWith("notice-") || id.startsWith("device-login-")) {
       try {
-        await fetch("/api/notifications", {
+        const res = await fetch("/api/notifications", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action: "mark_read", id }),
         });
+        if (!res.ok) throw new Error(`mark_read ${res.status}`);
       } catch {
-        // Best-effort — the next poll re-syncs the server's read state.
+        // Revert the optimistic flip so the bell does not lie.
+        setNotifications((prev) =>
+          prev.map((n) => (n.id === id ? { ...n, unread: true } : n))
+        );
       }
     }
   };
 
   const markAllNotificationsRead = async () => {
+    const previous = notifications;
     setNotifications((prev) => prev.map((n) => ({ ...n, unread: false })));
     try {
-      await fetch("/api/notifications", {
+      const res = await fetch("/api/notifications", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "mark_all_read" }),
       });
+      if (!res.ok) throw new Error(`mark_all_read ${res.status}`);
     } catch {
-      // Best-effort — the next poll re-syncs the server's read state.
+      setNotifications(previous);
     }
   };
 
@@ -190,16 +204,9 @@ export default function Topbar({
           bellBaselinedRef.current = true;
           unreadItems.forEach((n: any) => seen.add(keyOf(n)));
           persistBellSeen();
-          const unreadCount =
-            typeof data.unreadCount === "number" ? data.unreadCount : unreadItems.length;
-          if (unreadCount > 0 && !sessionStorage.getItem("wms_baseline_toast_bell")) {
-            sessionStorage.setItem("wms_baseline_toast_bell", "1");
-            notify.notification(
-              "Field Activity & Alerts",
-              `${unreadCount} unread update(s) waiting in the bell.`,
-              { sound: false, duration: 6000 }
-            );
-          }
+          // No baseline popup on load (fix D, QA 07 D1): stacked alert
+          // toasts covered header/drawer actions on every page load. The
+          // bell badge carries the unread count; only NEW items toast.
         } else {
           const fresh = unreadItems.filter((n: any) => !seen.has(keyOf(n)));
           unreadItems.forEach((n: any) => seen.add(keyOf(n)));
@@ -374,7 +381,7 @@ export default function Topbar({
   return (
     <>
       {/* Continuous Dark Top Bar matching Sidebar with no visible seam */}
-      <header className="h-14 bg-[#18181B] px-2.5 sm:px-5 flex items-center justify-between z-20 shrink-0 select-none">
+      <header className="h-12 bg-[#18181B] px-2.5 sm:px-5 flex items-center justify-between z-20 shrink-0 select-none">
         {/* Left: Universal Search ("Find or Ask") & Global "+" Quick-Create */}
         <div className="flex items-center gap-2.5 flex-1 max-w-xl">
           <button
@@ -392,7 +399,7 @@ export default function Topbar({
               type="text"
               readOnly
               onClick={() => setIsSearchOpen(true)}
-              placeholder="Find jobs, customers, techs..."
+              placeholder="Find jobs or technicians..."
               aria-label="Universal search"
               className="w-full bg-[#27272A] hover:bg-[#2E2E32] pl-9.5 pr-12 py-1.5 rounded-full text-xs text-[#E4E4E7] placeholder-[#A1A1AA] border border-[#3F3F46]/70 focus:border-[#0D7A5F] cursor-pointer transition focus:outline-none"
             />
@@ -402,6 +409,7 @@ export default function Topbar({
           </div>
 
           {/* Global "+" Quick-Create Dropdown */}
+          {hasQuickCreate && (
           <div className="relative">
             <button
               onClick={() => setIsQuickCreateOpen(!isQuickCreateOpen)}
@@ -422,6 +430,7 @@ export default function Topbar({
                   <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-[#71717A]">
                     Quick Actions
                   </div>
+                  {quickCreate.job && (
                   <Link
                     href="/jobs/new"
                     onClick={() => setIsQuickCreateOpen(false)}
@@ -430,6 +439,8 @@ export default function Topbar({
                     <Briefcase className="w-3.5 h-3.5 text-[#0D7A5F]" />
                     New HVAC Job
                   </Link>
+                  )}
+                  {quickCreate.pos && (
                   <Link
                     href="/pos"
                     onClick={() => setIsQuickCreateOpen(false)}
@@ -438,6 +449,8 @@ export default function Topbar({
                     <ShoppingBag className="w-3.5 h-3.5 text-emerald-600" />
                     New POS Counter Sale
                   </Link>
+                  )}
+                  {quickCreate.customer && (
                   <button
                     onClick={() => {
                       setIsQuickCreateOpen(false);
@@ -448,26 +461,32 @@ export default function Topbar({
                     <User className="w-3.5 h-3.5 text-blue-600" />
                     New Customer (Drawer)
                   </button>
+                  )}
+                  {quickCreate.pr && (
                   <Link
-                    href="/inventory"
+                    href="/procurement?tab=prs"
                     onClick={() => setIsQuickCreateOpen(false)}
                     className="flex items-center gap-2 px-3 py-2 hover:bg-[#F4F4F5] transition"
                   >
                     <Package className="w-3.5 h-3.5 text-amber-600" />
                     New Purchase Requisition
                   </Link>
+                  )}
+                  {quickCreate.attendance && (
                   <Link
-                    href="/hrm"
+                    href="/hrm?tab=attendance"
                     onClick={() => setIsQuickCreateOpen(false)}
                     className="flex items-center gap-2 px-3 py-2 hover:bg-[#F4F4F5] transition"
                   >
                     <UserCheck className="w-3.5 h-3.5 text-purple-600" />
-                    Record Attendance Scan
+                    Attendance & Face
                   </Link>
+                  )}
                 </div>
               </>
             )}
           </div>
+          )}
         </div>
 
         {/* Right: Notifications & Role Switcher */}
@@ -528,6 +547,9 @@ export default function Topbar({
                   </div>
 
                   <div className="max-h-72 overflow-y-auto divide-y divide-[#EDEDED]">
+                    {notifications.length === 0 && (
+                      <p className="p-6 text-center text-xs text-[#71717A]">No notifications yet.</p>
+                    )}
                     {notifications.map((n) => (
                       <div
                         key={n.id}
@@ -659,6 +681,8 @@ export default function Topbar({
                       </span>
                     </Link>
 
+                    {hasPermission("audit.view_logs") && (
+                    <>
                     <Link
                       href="/audit"
                       onClick={() => setIsUserMenuOpen(false)}
@@ -676,6 +700,16 @@ export default function Topbar({
                     <p className="text-[10px] text-[#71717A] px-2.5 py-1">
                       Full mutation rollbacks & transaction audit logs.
                     </p>
+                    </>
+                    )}
+                    <Link
+                      href="/change-password"
+                      onClick={() => setIsUserMenuOpen(false)}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-[#F4F4F5] text-[#18181B] font-semibold flex items-center gap-2 transition text-xs"
+                    >
+                      <User className="w-4 h-4 text-[#0D7A5F]" />
+                      <span>Change Password</span>
+                    </Link>
                     <button
                       type="button"
                       onClick={async () => {
@@ -703,8 +737,12 @@ export default function Topbar({
           role="dialog"
           aria-modal="true"
           aria-label="Universal search"
+          onClick={() => setIsSearchOpen(false)}
         >
-          <div className="bg-white rounded-2xl max-w-xl w-full shadow-2xl border border-[#EDEDED] overflow-hidden animate-in zoom-in-95 duration-150">
+          <div
+            className="bg-white rounded-2xl max-w-xl w-full shadow-2xl border border-[#EDEDED] overflow-hidden animate-in zoom-in-95 duration-150"
+            onClick={(e) => e.stopPropagation()}
+          >
             {/* Search Input Bar */}
             <div className="p-3.5 border-b border-[#EDEDED] flex items-center gap-2.5">
               <Search className="w-4 h-4 text-[#71717A]" />
@@ -713,7 +751,7 @@ export default function Topbar({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Find jobs, customers, technicians, invoices, SKUs..."
+                placeholder="Find jobs or technicians..."
                 className="flex-1 bg-transparent text-xs text-[#18181B] focus:outline-none placeholder-[#71717A]"
                 autoFocus
               />
@@ -775,7 +813,7 @@ export default function Topbar({
                 </div>
               ) : searchQuery ? (
                 <div className="p-8 text-center text-xs text-[#71717A]">
-                  No matching jobs, customers, or technicians found for "{searchQuery}".
+                  No matching jobs or technicians found for "{searchQuery}".
                 </div>
               ) : (
                 <div className="p-6 text-center text-xs text-[#71717A] space-y-2">

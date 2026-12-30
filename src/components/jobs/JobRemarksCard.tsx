@@ -24,6 +24,12 @@ interface JobRemarksCardProps {
   showFieldExecution?: boolean;
   showPhotosCard?: boolean;
   showPrimaryDiagnosis?: boolean;
+  /** Render the card (with an explicit empty state) even when no remarks
+   *  were recorded — the accountant must see that diagnosis/work notes are
+   *  missing, not wonder whether the section failed to load. */
+  showWhenEmpty?: boolean;
+  /** Technician / timestamp context shown under the header. */
+  meta?: Array<{ label: string; value?: string | null }>;
 }
 
 export interface ParsedEquipment {
@@ -54,7 +60,8 @@ export function parseJobRemarks(rawRemarks?: string | null): ParsedRemarks {
   // 1. Sanitize string, fix mojibake â€¢ -> •
   const clean = rawRemarks
     .replace(/\u00e2\u20ac\u00a2|â€¢/g, " • ")
-    .replace(/\s+/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 
   let remainder = clean;
@@ -94,40 +101,50 @@ export function parseJobRemarks(rawRemarks?: string | null): ParsedRemarks {
 
   const equipment = equipments[0];
 
-  // 3. Break remainder by standard delimiters: | or • or newlines
-  const rawSegments = remainder
-    .split(/\s*(?:\||•|\n)\s*/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
+  // 3. Split on the known completion labels. A value runs until the next
+  // known label, so "|" or "•" typed inside a diagnosis/work note is kept
+  // in full instead of truncating the note into stray fragments.
+  const labelRe =
+    /(Field Work Execution|Customer Payment|Unused Stock Reason|Proof photos)\s*:/gi;
+  const labelMatches = [...remainder.matchAll(labelRe)];
   let fieldExecution: string | undefined;
   let customerPayment: string | undefined;
   let unusedStockReason: string | undefined;
   let proofPhotos: string | undefined;
   const primaryParts: string[] = [];
   const otherLines: string[] = [];
+  const stripSep = (v: string) => v.replace(/^[\s|•]+|[\s|•]+$/g, "").trim();
 
-  for (const seg of rawSegments) {
-    const lower = seg.toLowerCase();
-    if (lower.startsWith("field work execution:")) {
-      fieldExecution = seg.replace(/^field work execution:\s*/i, "").trim();
-    } else if (lower.startsWith("customer payment:")) {
-      customerPayment = seg.replace(/^customer payment:\s*/i, "").trim();
-    } else if (lower.startsWith("unused stock reason:")) {
-      unusedStockReason = seg.replace(/^unused stock reason:\s*/i, "").trim();
-    } else if (lower.startsWith("proof photos:")) {
-      proofPhotos = seg.replace(/^proof photos:\s*/i, "").trim();
-    } else if (!fieldExecution && !customerPayment && !unusedStockReason && !proofPhotos) {
-      primaryParts.push(seg);
-    } else {
-      otherLines.push(seg);
-    }
+  if (labelMatches.length === 0) {
+    const text = stripSep(remainder);
+    if (text) primaryParts.push(text);
+  } else {
+    const head = stripSep(remainder.slice(0, labelMatches[0].index));
+    if (head) primaryParts.push(head);
+    labelMatches.forEach((m, i) => {
+      const valueStart = (m.index || 0) + m[0].length;
+      const valueEnd =
+        i + 1 < labelMatches.length ? labelMatches[i + 1].index : remainder.length;
+      const value = stripSep(remainder.slice(valueStart, valueEnd));
+      if (!value) return;
+      const label = m[1].toLowerCase();
+      if (label === "field work execution") {
+        fieldExecution = fieldExecution ? `${fieldExecution}\n${value}` : value;
+      } else if (label === "customer payment") {
+        customerPayment = customerPayment ? `${customerPayment}\n${value}` : value;
+      } else if (label === "unused stock reason") {
+        unusedStockReason = unusedStockReason ? `${unusedStockReason}\n${value}` : value;
+      } else if (label === "proof photos") {
+        proofPhotos = value;
+      }
+    });
   }
 
   const primaryDiagnosis = primaryParts.join(" · ").trim() || undefined;
 
   return {
     equipment,
+    equipments,
     primaryDiagnosis,
     fieldExecution,
     customerPayment,
@@ -145,37 +162,32 @@ export default function JobRemarksCard({
   showFieldExecution,
   showPhotosCard: propShowPhotosCard,
   showPrimaryDiagnosis,
+  showWhenEmpty,
+  meta,
 }: JobRemarksCardProps) {
   const { activeRole, currentRole, currentPersona, hasPermission } = useRole();
   const effectiveRole = (activeRole || currentRole || currentPersona?.role || "").toLowerCase();
   const isStorekeeper = effectiveRole === "storekeeper" || effectiveRole.includes("store");
-  const isAccountant = effectiveRole === "accountant" || effectiveRole.includes("account");
   const isRestrictedRole = ["dispatcher", "call_center"].includes(effectiveRole);
 
   const canSeePrimaryDiagnosis =
     showPrimaryDiagnosis !== undefined ? showPrimaryDiagnosis : !isStorekeeper;
 
   const canSeeFieldExecution =
-    showFieldExecution !== undefined
-      ? showFieldExecution
-      : !isStorekeeper && !isAccountant;
+    showFieldExecution !== undefined ? showFieldExecution : !isStorekeeper;
 
   const canSeePayment =
     showCustomerPayment !== undefined
       ? showCustomerPayment
-      : hasPermission("jobs.view_financials") && !isRestrictedRole && !isAccountant;
+      : hasPermission("jobs.view_financials") && !isRestrictedRole;
 
   const canSeeUnusedStock =
-    showUnusedStockReason !== undefined
-      ? showUnusedStockReason
-      : !isRestrictedRole && !isAccountant;
+    showUnusedStockReason !== undefined ? showUnusedStockReason : !isRestrictedRole;
 
   const canSeePhotosCard =
-    propShowPhotosCard !== undefined
-      ? propShowPhotosCard
-      : !isStorekeeper && !isAccountant;
+    propShowPhotosCard !== undefined ? propShowPhotosCard : !isStorekeeper;
 
-  if (!remarks || !remarks.trim()) {
+  if ((!remarks || !remarks.trim()) && !showWhenEmpty) {
     return null;
   }
 
@@ -195,10 +207,12 @@ export default function JobRemarksCard({
     showPhotosCard ||
     parsed.otherLines.length > 0;
 
-  // If remarks only consisted of hidden segments and nothing else is visible, return null
-  if (!hasStructuredData) {
+  // If remarks only consisted of hidden segments and nothing else is
+  // visible, return null — unless the caller asked for the empty state.
+  if (!hasStructuredData && !showWhenEmpty) {
     return null;
   }
+  const visibleMeta = (meta || []).filter((m) => m.value);
 
   return (
     <div
@@ -217,6 +231,20 @@ export default function JobRemarksCard({
       </div>
 
       <div className="p-4 sm:p-5 space-y-4">
+        {visibleMeta.length > 0 && (
+          <p className="text-[11px] text-[#71717A] flex flex-wrap gap-x-3 gap-y-1">
+            {visibleMeta.map((m) => (
+              <span key={m.label}>
+                {m.label}: <strong className="text-[#3F3F46]">{m.value}</strong>
+              </span>
+            ))}
+          </p>
+        )}
+        {!hasStructuredData && (
+          <p className="text-xs font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2.5">
+            No problem diagnosis or work notes were recorded for this job yet.
+          </p>
+        )}
         {/* Equipment Specifications Bar */}
         {parsed.equipments && parsed.equipments.length > 0 && (
           <div className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-xl p-3.5 space-y-3">
@@ -313,7 +341,7 @@ export default function JobRemarksCard({
               <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
               Primary Problem Diagnosis & Client Complaint
             </div>
-            <p className="text-sm sm:text-base font-semibold text-[#18181B] leading-relaxed">
+            <p className="text-sm sm:text-base font-semibold text-[#18181B] leading-relaxed whitespace-pre-wrap break-words">
               {parsed.primaryDiagnosis}
             </p>
           </div>
@@ -326,7 +354,7 @@ export default function JobRemarksCard({
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
               Field Work Execution & Technical Resolution
             </div>
-            <p className="text-sm font-medium text-[#18181B] leading-relaxed">
+            <p className="text-sm font-medium text-[#18181B] leading-relaxed whitespace-pre-wrap break-words">
               {parsed.fieldExecution}
             </p>
           </div>

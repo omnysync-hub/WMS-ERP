@@ -59,6 +59,18 @@ export default function PayslipModal({
   payrollRun,
 }: PayslipModalProps) {
   const [company, setCompany] = useState<any>(null);
+  // Bulk payroll payloads no longer carry CNIC/bank (Pass4-12); the
+  // printed slip fetches its own single record on open.
+  const [fullSlip, setFullSlip] = useState<any>(null);
+  useEffect(() => {
+    if (!isOpen || !payslip?.id || payslip?.employee?.cnic) { setFullSlip(null); return; }
+    let cancelled = false;
+    fetch(`/api/hrm/payroll?payslipId=${encodeURIComponent(payslip.id)}`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (!cancelled && d?.payslip) setFullSlip(d.payslip); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [isOpen, payslip?.id, payslip?.employee?.cnic]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -87,7 +99,7 @@ export default function PayslipModal({
 
   if (!isOpen || !payslip) return null;
 
-  const emp = payslip.employee || {};
+  const emp = (fullSlip?.employee || payslip.employee) || {};
   const gross = Number(payslip.grossSalary || 0);
   const absentDeduction = Number(payslip.absentDeduction || 0);
   const leaveDeduction = Number(payslip.leaveDeduction || 0);

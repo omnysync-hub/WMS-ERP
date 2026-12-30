@@ -15,8 +15,9 @@
  * - variance = basis - exposure. Positive = still under (favourable),
  *   negative = over. variancePercent = variance / basis * 100
  *   (basis 0: 0 when exposure is 0, -100 when anything is spent).
- * - Item basis = quoted cost (plannedQty * costRate). Head/total basis =
- *   budget when a budget exists (> 0), else quoted cost.
+ * - Item basis = quoted cost (plannedQty * costRate). Head basis =
+ *   approved budget when that head has one (> 0), else quoted cost;
+ *   totals basis = sum of the per-head bases.
  * - status: exposure > basis -> "exceeding"; exposure >= warnPercent% of
  *   basis (default 90) -> "approaching"; otherwise "within". Spending
  *   against a zero basis is always "exceeding".
@@ -291,6 +292,7 @@ const COMMITTED_EXCLUDED_STATUSES = new Set([
   "rejected",
   "cancelled",
   "canceled",
+  "void",
 ]);
 
 function materialAmount(req: TrackMaterialRequestInput): number {
@@ -373,10 +375,14 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
   }
 
   // Project expenses: petty_topup is funding (excluded); petty_spend is
-  // petty_cash; other expenses follow their category.
+  // petty_cash; other expenses follow their category. Legacy petty_spend
+  // rows are only a fallback: when petty entries exist they are the same
+  // spend, so counting both would double it (M5, same rule as hisaab).
+  const hasPettyEntries = (input.pettyEntries ?? []).some((e) => nonNeg(e.amount) > 0);
   for (const expense of input.expenses ?? []) {
     const kind = (expense.kind ?? "expense").trim().toLowerCase();
     if (kind === "petty_topup") continue;
+    if (kind === "petty_spend" && hasPettyEntries) continue;
     const amount = nonNeg(expense.amount);
     if (amount === 0) continue;
     const head =
@@ -506,7 +512,10 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
   const actual = perHead.reduce((sum, h) => sum + h.actual, 0);
   const committed = perHead.reduce((sum, h) => sum + h.committed, 0);
   const exposure = actual + committed;
-  const basis = budget > 0 ? budget : quotedCost;
+  // Totals basis is the sum of per-head bases (approved budget where a
+  // head has one, else that head's quoted cost) — one approved head must
+  // not become the whole project's basis (M5).
+  const basis = perHead.reduce((sum, h) => sum + (h.budget > 0 ? h.budget : h.quoted), 0);
   const { variance, variancePercent } = varianceOf(basis, exposure);
   // Item forecasts floor at quoted cost while work remains, so unlinked
   // actual that merely did part of the quoted work must not ride on top in

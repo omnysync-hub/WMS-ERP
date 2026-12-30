@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { AlertTriangle, Check, AlertCircle, Banknote } from "lucide-react";
 import { isServiceItem } from "@/lib/utils";
+import { isJobCompleted } from "@/lib/jobStatus";
 
 interface MisplacedLineItem {
   id: string;
@@ -76,6 +77,13 @@ export default function ReportMisplacedItemDrawer({
   // reports on finalized jobs; the API enforces it, this only mirrors the
   // state so the accountant sees why before submitting.
   const [finalizedBlocked, setFinalizedBlocked] = useState(false);
+  // Module 10 collect-later: unpaid misplaced reports (reported without
+  // cash) with a per-item collect form. Hisaab stays blocked until paid.
+  const [unpaidAmounts, setUnpaidAmounts] = useState<Record<string, string>>({});
+  const [collectingItem, setCollectingItem] = useState<string | null>(null);
+  const [collectSuccess, setCollectSuccess] = useState("");
+  const jobCompleted = job ? isJobCompleted(job) : false;
+  const unpaidReports: Array<{ item: string; qty: number }> = job?.misplacedReports?.unpaid || [];
 
   useEffect(() => {
     if (!isOpen || !job) return;
@@ -103,6 +111,8 @@ export default function ReportMisplacedItemDrawer({
     if (!isOpen || !job) return;
 
     setErrorMsg("");
+    setCollectSuccess("");
+    setUnpaidAmounts({});
     setCashCollectedAmount("");
     setCashReceiptNotes("");
     setCashReceivedAccountCode("11105");
@@ -267,7 +277,10 @@ export default function ReportMisplacedItemDrawer({
         });
       }
 
-      if (!cashCollectedAmount || Number(cashCollectedAmount) <= 0) {
+      // Payment is compulsory on a completed job; before completion cash
+      // collection is barred, so the report is recorded unpaid and hisaab
+      // stays blocked until the payment is collected after completion.
+      if (jobCompleted && (!cashCollectedAmount || Number(cashCollectedAmount) <= 0)) {
         setErrorMsg("Please enter the compulsory cash amount collected from technician.");
         return;
       }
@@ -281,10 +294,10 @@ export default function ReportMisplacedItemDrawer({
           items: itemsToReport,
           reason: commonReason.trim(),
           actor: actor,
-          collectCashNow: true,
-          cashAmount: Number(cashCollectedAmount),
+          collectCashNow: jobCompleted,
+          cashAmount: jobCompleted ? Number(cashCollectedAmount) : undefined,
           cashNotes: cashReceiptNotes.trim() || undefined,
-          cashAccountCode: cashReceivedAccountCode || undefined,
+          cashAccountCode: jobCompleted ? cashReceivedAccountCode || undefined : undefined,
         }),
       });
 
@@ -299,6 +312,41 @@ export default function ReportMisplacedItemDrawer({
       setErrorMsg(err.message || "Failed to log misplaced item(s).");
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleCollectUnpaid = async (item: string, qty: number) => {
+    const amount = Number(unpaidAmounts[item]);
+    if (!amount || amount <= 0) {
+      setErrorMsg(`Enter the cash amount collected for ${item}.`);
+      return;
+    }
+    try {
+      setCollectingItem(item);
+      setErrorMsg("");
+      const res = await fetch(`/api/jobs/${job.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "record_misplaced_payment",
+          technicianId: job?.assignedTechnicianId,
+          item,
+          quantity: qty,
+          cashAmount: amount,
+          cashNotes: cashReceiptNotes.trim() || undefined,
+          cashAccountCode: cashReceivedAccountCode || undefined,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || "Failed to collect misplaced payment");
+      }
+      setCollectSuccess(`Misplaced payment collected for ${qty}x ${item}. Hisaab unblocks once no stock is outstanding.`);
+      onSuccess?.();
+    } catch (err: any) {
+      setErrorMsg(err.message || "Failed to collect misplaced payment.");
+    } finally {
+      setCollectingItem(null);
     }
   };
 
@@ -360,6 +408,57 @@ export default function ReportMisplacedItemDrawer({
           </div>
         )}
 
+
+        {collectSuccess && (
+          <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-emerald-900 text-xs flex items-start gap-2">
+            <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <span>{collectSuccess}</span>
+          </div>
+        )}
+
+        {/* Unpaid misplaced reports — collect the payment to unblock hisaab */}
+        {unpaidReports.length > 0 && (
+          <div className="p-3.5 bg-rose-50/70 border border-rose-300 rounded-xl space-y-2.5">
+            <div className="flex items-center gap-1.5">
+              <Banknote className="w-4 h-4 text-rose-700" />
+              <span className="font-bold text-rose-950 text-xs">
+                Misplaced payment pending — hisaab is blocked
+              </span>
+            </div>
+            <p className="text-[11px] text-rose-900">
+              These items were reported misplaced without payment. Collect the cash from the
+              technician here; the amount is your judgement (item value / agreed recovery).
+            </p>
+            {unpaidReports.map((u) => (
+              <div key={u.item} className="flex items-center gap-2 flex-wrap bg-white border border-rose-200 rounded-lg p-2">
+                <span className="font-semibold text-[#18181B] flex-1 min-w-[140px]">
+                  {u.qty}x {u.item}
+                </span>
+                <input
+                  type="number"
+                  min="1"
+                  placeholder="PKR collected"
+                  value={unpaidAmounts[u.item] || ""}
+                  onChange={(e) => setUnpaidAmounts({ ...unpaidAmounts, [u.item]: e.target.value })}
+                  className="w-32 bg-white px-2 py-1.5 rounded-md border border-rose-300 font-mono font-bold text-xs text-right focus:ring-2 focus:ring-rose-600 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={collectingItem === u.item || !jobCompleted}
+                  onClick={() => handleCollectUnpaid(u.item, u.qty)}
+                  className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-xs font-bold transition"
+                >
+                  {collectingItem === u.item ? "Collecting..." : "Collect payment"}
+                </button>
+              </div>
+            ))}
+            {!jobCompleted && (
+              <p className="text-[11px] text-rose-800">
+                The job is not completed yet — the payment can be collected after completion.
+              </p>
+            )}
+          </div>
+        )}
 
         {/* Issued Items Checklist */}
         <div className="space-y-2">
@@ -459,6 +558,10 @@ export default function ReportMisplacedItemDrawer({
                   Cancel
                 </button>
               </div>
+              <p className="text-[11px] text-rose-900">
+                An unlisted item only unblocks hisaab if its name matches an issued inventory line
+                on this job. Otherwise the cash is recovered but the issued stock stays outstanding.
+              </p>
               <div className="grid grid-cols-[1fr_80px] gap-2">
                 <div>
                   <label className="text-[10px] font-semibold text-rose-900 block mb-0.5">Item Name *</label>
@@ -501,7 +604,17 @@ export default function ReportMisplacedItemDrawer({
           />
         </div>
 
-        {/* Compulsory On-the-spot Cash Collection */}
+        {/* Compulsory On-the-spot Cash Collection (completed jobs) */}
+        {!jobCompleted ? (
+          <div className="p-3.5 bg-amber-50 border border-amber-300 rounded-xl text-[11px] text-amber-950 space-y-1">
+            <p className="font-bold text-xs">Report now, collect after completion</p>
+            <p>
+              Cash cannot be collected before the job is completed. This report is recorded
+              without payment and the job&apos;s hisaab stays blocked until the misplaced payment
+              is collected from this same drawer after completion.
+            </p>
+          </div>
+        ) : (
         <div className="p-3.5 bg-emerald-50/70 border border-emerald-200 rounded-xl space-y-3">
           <div className="flex items-center gap-1.5">
             <Banknote className="w-4 h-4 text-emerald-700" />
@@ -509,6 +622,10 @@ export default function ReportMisplacedItemDrawer({
               Collect On-the-Spot Cash from Technician <span className="text-red-500">*</span>
             </span>
           </div>
+          <p className="text-[11px] text-emerald-900">
+            Payment is compulsory — without it hisaab stays blocked. The amount is your judgement
+            (item value / agreed recovery); it is not tied to the line rate.
+          </p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div>
@@ -565,6 +682,7 @@ export default function ReportMisplacedItemDrawer({
             </p>
           </div>
         </div>
+        )}
       </form>
     </SideDrawer>
   );

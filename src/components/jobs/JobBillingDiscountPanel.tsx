@@ -16,7 +16,9 @@ import DateField from "@/components/ui/DateField";
  *  - Technician discount requests: approve / reject (jobs.approve_discount)
  */
 export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; onChanged: () => void }) {
-  const { hasPermission } = useRole();
+  const { hasPermission, activeRole, currentPersona } = useRole();
+  const isAccountantExact =
+    activeRole === "accountant" || currentPersona?.role === "accountant";
   const canEdit = hasPermission("jobs.edit_job");
   const canApproveFoc = hasPermission("jobs.approve_foc");
   const canApproveDiscount = hasPermission("jobs.approve_discount");
@@ -78,6 +80,10 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
       toast.warning("Enter the amount received from the company.");
       return;
     }
+    if (!focPay.reference || focPay.reference.trim().length < 3) {
+      toast.warning("Enter the payment reference (bank/cheque ref) — it prevents recording the same company payment twice.");
+      return;
+    }
     const ok = await patch(
       {
         action: "record_foc_payment",
@@ -88,7 +94,7 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
         reference: focPay.reference || undefined,
         notes: focPay.notes || undefined,
       },
-      "FOC payment recorded (Dr Cash/Bank, Cr Revenue)"
+      "Company payment recorded — receivable cleared"
     );
     if (ok) setFocPay({ ...focPay, amount: "", reference: "", notes: "" });
   };
@@ -145,6 +151,16 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
   };
 
   const receivable = summary.receivable;
+  // Module 10: payment already collected (field or office) => FOC can never
+  // be marked; disable the checkbox with the reason instead of save-error.
+  const collectedPayment = job.collectedPayment || { total: 0, fieldCollected: 0, officeCollected: 0 };
+  const focBlockedByCollection = !job.isFoc && Number(collectedPayment.total) > 0;
+  // Notebook: once the technician has collected payment, the billing
+  // option cannot be changed at all (server enforces the same lock).
+  const billingLockedByTechCollection = Number(collectedPayment.fieldCollected) > 0;
+  const visibleRequests = isAccountantExact
+    ? requests.filter((r) => r.status === "pending")
+    : requests;
   const focLabel = job.isFoc
     ? `FOC — referred by ${job.careOfParty?.companyName || "company (not linked!)"}`
     : "Chargeable";
@@ -155,7 +171,7 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
       : "Technician collects on site";
 
   return (
-    <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+    <div id="discount" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
       <div className="px-5 py-2.5 bg-zinc-50 border-b border-[#E4E4E7] flex items-center gap-2">
         <Landmark className="w-4 h-4 text-[#0D7A5F]" />
         <h3 className="text-sm font-bold text-[#18181B]">Billing, Collection & Discount Requests</h3>
@@ -197,12 +213,18 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
                 : "awaiting company payment"}
             </strong>
             {" · "}Reason: {job.focReason || "—"}
-            {job.focApprovedBy ? ` · approved by ${job.focApprovedBy}` : ""}
+            {job.focApprovedBy ? ` · approved by ${job.focApprovedBy}` : " · PENDING FOC APPROVAL (finalize is blocked until a jobs.approve_foc holder approves in Billing options)"}
             {job.focApprovedAt ? ` on ${formatDateTime(job.focApprovedAt)}` : ""}
           </p>
         )}
 
-        {canEdit && !locked && !editing && (
+        {canEdit && !locked && !editing && billingLockedByTechCollection && (
+          <p className="text-[11px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+            Technician has already collected {formatCurrency(collectedPayment.fieldCollected)} for
+            this job — the billing option can no longer be changed.
+          </p>
+        )}
+        {canEdit && !locked && !editing && !billingLockedByTechCollection && (
           <button
             type="button"
             onClick={() => setEditing(true)}
@@ -214,10 +236,27 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
         {editing && (
           <div className="p-3 rounded-lg border border-zinc-200 bg-zinc-50 space-y-3">
             <label className="flex items-center gap-2 font-semibold">
-              <input type="checkbox" checked={isFoc} disabled={!canApproveFoc} onChange={(e) => setIsFoc(e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={isFoc}
+                disabled={!canApproveFoc || focBlockedByCollection || billingLockedByTechCollection}
+                onChange={(e) => setIsFoc(e.target.checked)}
+              />
               <Gift className="w-3.5 h-3.5 text-purple-700" /> FOC — referred by an external company (customer pays 0)
               {!canApproveFoc && <span className="text-[10px] text-zinc-500">(requires jobs.approve_foc)</span>}
             </label>
+            {focBlockedByCollection && (
+              <p className="text-[11px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                {formatCurrency(collectedPayment.total)} already collected for this job
+                {Number(collectedPayment.fieldCollected) > 0
+                  ? ` (field ${formatCurrency(collectedPayment.fieldCollected)})`
+                  : ""}
+                {Number(collectedPayment.officeCollected) > 0
+                  ? ` (office ${formatCurrency(collectedPayment.officeCollected)})`
+                  : ""}{" "}
+                — a job whose payment is collected cannot be marked FOC.
+              </p>
+            )}
             {isFoc && (
               <div className="grid md:grid-cols-2 gap-3">
                 <div className="h-8 px-2 rounded border border-zinc-200 bg-white flex items-center text-xs truncate">
@@ -245,13 +284,13 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
               </div>
             )}
             {!isFoc && (
-              <select value={mode} onChange={(e) => setMode(e.target.value)} className="h-8 px-2 rounded border border-zinc-300 bg-white">
+              <select value={mode} disabled={billingLockedByTechCollection} onChange={(e) => setMode(e.target.value)} className="h-8 px-2 rounded border border-zinc-300 bg-white disabled:opacity-60">
                 <option value="technician">Technician collects payment on site</option>
                 <option value="office">Office / accountant collects (technician collects nothing)</option>
               </select>
             )}
             <div className="flex gap-2">
-              <button type="button" disabled={busy} onClick={saveBilling} className="h-8 px-3 rounded-lg bg-[#0D7A5F] text-white font-bold">
+              <button type="button" disabled={busy || billingLockedByTechCollection} onClick={saveBilling} className="h-8 px-3 rounded-lg bg-[#0D7A5F] text-white font-bold disabled:opacity-50">
                 Save
               </button>
               <button type="button" onClick={() => setEditing(false)} className="h-8 px-3 rounded-lg border border-zinc-300 bg-white">
@@ -303,7 +342,7 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
               <input
                 value={focPay.reference}
                 onChange={(e) => setFocPay({ ...focPay, reference: e.target.value })}
-                placeholder="Ref / cheque #"
+                placeholder="Ref / cheque # (required)" required
                 className="h-8 px-2 rounded border border-zinc-300 bg-white"
               />
               <button type="submit" disabled={busy} className="h-8 px-3 rounded-lg bg-purple-700 text-white font-bold">
@@ -383,19 +422,28 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
           </div>
         )}
 
-        {/* Discount requests */}
+        {/* Discount requests — for the accountant only pending requests
+            awaiting approval show in this financial view. */}
+        {(!isAccountantExact || visibleRequests.length > 0) && (
         <div>
           <h4 className="text-[11px] font-bold uppercase text-zinc-600 mb-1.5 flex items-center gap-1.5">
-            <BadgePercent className="w-3.5 h-3.5 text-amber-600" /> Technician discount requests
+            <BadgePercent className="w-3.5 h-3.5 text-amber-600" />{" "}
+            {isAccountantExact ? "Discount Requested — approval" : "Technician discount requests"}
           </h4>
-          {requests.length === 0 ? (
+          {visibleRequests.length === 0 ? (
             <p className="text-zinc-500">No discount requests.</p>
           ) : (
             <div className="divide-y divide-zinc-100 border border-zinc-200 rounded-lg">
-              {requests.map((r) => {
+              {visibleRequests.map((r) => {
                 const item = r.itemId ? (job.items || []).find((i: any) => i.id === r.itemId) : null;
                 return (
-                  <div key={r.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    key={r.id}
+                    id={`discount-request-${r.id}`}
+                    className={`px-3 py-2 flex flex-wrap items-center justify-between gap-2 scroll-mt-24 ${
+                      r.status === "pending" ? "bg-amber-50/60" : ""
+                    }`}
+                  >
                     <div className="space-y-0.5">
                       <div className="font-semibold">
                         {r.discountType === "percent" ? `${r.discountValue}%` : formatCurrency(r.discountValue)}{" "}
@@ -462,6 +510,7 @@ export default function JobBillingDiscountPanel({ job, onChanged }: { job: any; 
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   );

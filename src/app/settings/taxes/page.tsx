@@ -161,6 +161,13 @@ export default function TaxSettingsPage() {
   }, [rates, policy]);
 
   const disabled = !canEdit || saving || loadFailed;
+  const disabledReason = loadFailed
+    ? "Tax settings did not load — reload before saving"
+    : !canEdit
+      ? "Read-only: needs settings.taxes or settings.accounting"
+      : saving
+        ? "Saving…"
+        : undefined;
   if (!hasPermission("settings.taxes") && !hasPermission("settings.accounting")) {
     return (
       <div className="space-y-6">
@@ -188,7 +195,7 @@ export default function TaxSettingsPage() {
           <Link href="/accounts/tax-report" className="h-8 px-3 rounded-lg border border-[#E4E4E7] text-xs font-semibold inline-flex items-center gap-1.5">
             <FileBarChart className="w-3.5 h-3.5" /> Tax report
           </Link>
-          <button type="button" onClick={save} disabled={disabled} className="h-8 px-4 rounded-lg bg-[#0D7A5F] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50">
+          <button type="button" onClick={save} disabled={disabled} title={disabled ? disabledReason : undefined} className="h-8 px-4 rounded-lg bg-[#0D7A5F] text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50">
             <Save className="w-3.5 h-3.5" /> {saving ? "Saving…" : "Save tax settings"}
           </button>
         </div>
@@ -212,6 +219,7 @@ export default function TaxSettingsPage() {
           <button
             type="button"
             disabled={disabled}
+            title={disabled ? disabledReason : undefined}
             onClick={() => setRates((p) => [...p, { id: newId(), name: "", code: "", type: "sales_tax", rate: 0, appliesTo: "sales", inclusive: false, isDefault: false, active: true, effectiveFrom: null, accountRole: "sales_tax_payable" }])}
             className="h-8 px-3 rounded-lg border border-[#E4E4E7] text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
           >

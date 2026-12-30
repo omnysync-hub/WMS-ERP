@@ -1,5 +1,6 @@
 "use client";
-import { pushSharedSetting } from "@/lib/sharedSettings";
+import { pushSharedSettings } from "@/lib/sharedSettings";
+import { useRole } from "@/contexts/RoleContext";
 
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
@@ -71,6 +72,8 @@ const DEFAULT_MODELS = [
 ];
 
 export default function ProductDropdownSettingsPage() {
+  const { hasPermission } = useRole();
+  const canWrite = hasPermission("jobs.manage") || hasPermission("inventory.restock");
   const [equipmentTypes, setEquipmentTypes] = useState<string[]>(DEFAULT_EQUIPMENT_TYPES);
   const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [brands, setBrands] = useState<string[]>(DEFAULT_BRANDS);
@@ -130,28 +133,38 @@ export default function ProductDropdownSettingsPage() {
     };
   }, []);
 
-  const saveSettings = (
+  const saveSettings = async (
     nextEquip = equipmentTypes,
     nextBrands = brands,
     nextModels = models
-  ) => {
+  ): Promise<boolean> => {
+    if (!canWrite) {
+      notify.error("You do not have permission to change product dropdowns (needs jobs.manage or inventory.restock). Nothing was saved.");
+      return false;
+    }
     try {
+      // One atomic PUT for all three lists; local state/cache only after it lands.
+      await pushSharedSettings({
+        custom_equipment_types: nextEquip,
+        custom_hvac_brands: nextBrands,
+        custom_hvac_models: nextModels,
+      });
       localStorage.setItem("custom_equipment_types", JSON.stringify(nextEquip));
       localStorage.setItem("custom_hvac_brands", JSON.stringify(nextBrands));
       localStorage.setItem("custom_hvac_models", JSON.stringify(nextModels));
-      Promise.all([
-        pushSharedSetting("custom_equipment_types", nextEquip),
-        pushSharedSetting("custom_hvac_brands", nextBrands),
-        pushSharedSetting("custom_hvac_models", nextModels),
-      ]).catch((err) => notify.error(err.message));
+      setEquipmentTypes(nextEquip);
+      setBrands(nextBrands);
+      setModels(nextModels);
       window.dispatchEvent(new Event("storage"));
       window.dispatchEvent(new CustomEvent("custom_equipment_types_updated", { detail: nextEquip }));
       window.dispatchEvent(new CustomEvent("custom_hvac_brands_updated", { detail: nextBrands }));
       window.dispatchEvent(new CustomEvent("custom_hvac_models_updated", { detail: nextModels }));
       setSavedNotice("Settings saved! Searchable textboxes and dropdowns synced across the system.");
       setTimeout(() => setSavedNotice(""), 4000);
-    } catch (e) {
-      console.error("Failed saving dropdown settings", e);
+      return true;
+    } catch (e: any) {
+      notify.error(e?.message || "Could not save dropdown settings on the server. Nothing was changed.");
+      return false;
     }
   };
 
@@ -173,16 +186,13 @@ export default function ProductDropdownSettingsPage() {
 
     if (category === "equip") {
       const next = equipmentTypes.map((x) => (x === original ? trimmed : x));
-      setEquipmentTypes(next);
-      saveSettings(next, brands, models);
+      void saveSettings(next, brands, models);
     } else if (category === "brand") {
       const next = brands.map((x) => (x === original ? trimmed : x));
-      setBrands(next);
-      saveSettings(equipmentTypes, next, models);
+      void saveSettings(equipmentTypes, next, models);
     } else if (category === "model") {
       const next = models.map((x) => (x === original ? trimmed : x));
-      setModels(next);
-      saveSettings(equipmentTypes, brands, next);
+      void saveSettings(equipmentTypes, brands, next);
     }
 
     handleCancelEdit();
@@ -193,45 +203,36 @@ export default function ProductDropdownSettingsPage() {
     e.preventDefault();
     if (!newEquip.trim() || equipmentTypes.includes(newEquip.trim())) return;
     const next = [...equipmentTypes, newEquip.trim()];
-    setEquipmentTypes(next);
-    setNewEquip("");
-    saveSettings(next, brands, models);
+    void saveSettings(next, brands, models).then((ok) => { if (ok) setNewEquip(""); });
   };
 
   const handleDeleteEquip = (item: string) => {
     const next = equipmentTypes.filter((x) => x !== item);
-    setEquipmentTypes(next);
-    saveSettings(next, brands, models);
+    void saveSettings(next, brands, models);
   };
 
   const handleAddBrand = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newBrand.trim() || brands.includes(newBrand.trim())) return;
     const next = [...brands, newBrand.trim()];
-    setBrands(next);
-    setNewBrand("");
-    saveSettings(equipmentTypes, next, models);
+    void saveSettings(equipmentTypes, next, models).then((ok) => { if (ok) setNewBrand(""); });
   };
 
   const handleDeleteBrand = (item: string) => {
     const next = brands.filter((x) => x !== item);
-    setBrands(next);
-    saveSettings(equipmentTypes, next, models);
+    void saveSettings(equipmentTypes, next, models);
   };
 
   const handleAddModel = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newModel.trim() || models.includes(newModel.trim())) return;
     const next = [...models, newModel.trim()];
-    setModels(next);
-    setNewModel("");
-    saveSettings(equipmentTypes, brands, next);
+    void saveSettings(equipmentTypes, brands, next).then((ok) => { if (ok) setNewModel(""); });
   };
 
   const handleDeleteModel = (item: string) => {
     const next = models.filter((x) => x !== item);
-    setModels(next);
-    saveSettings(equipmentTypes, brands, next);
+    void saveSettings(equipmentTypes, brands, next);
   };
 
   const handleResetDefaults = () => {
@@ -241,10 +242,7 @@ export default function ProductDropdownSettingsPage() {
       confirmLabel: "Reset to defaults",
       danger: true,
       action: () => {
-        setEquipmentTypes(DEFAULT_EQUIPMENT_TYPES);
-        setBrands(DEFAULT_BRANDS);
-        setModels(DEFAULT_MODELS);
-        saveSettings(DEFAULT_EQUIPMENT_TYPES, DEFAULT_BRANDS, DEFAULT_MODELS);
+        void saveSettings(DEFAULT_EQUIPMENT_TYPES, DEFAULT_BRANDS, DEFAULT_MODELS);
       },
     });
   };
@@ -263,11 +261,14 @@ export default function ProductDropdownSettingsPage() {
       <PageHeader
         moduleName="Settings"
         currentView="Product, Brand & Model Dropdown Options"
-        primaryAction={{
-          label: "Reset to Defaults",
-          onClick: handleResetDefaults,
-        }}
+        primaryAction={canWrite ? { label: "Reset to Defaults", onClick: handleResetDefaults } : undefined}
       />
+
+      {!canWrite && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-semibold">
+          Read-only: changing product dropdowns needs the jobs.manage or inventory.restock permission.
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Link
@@ -383,7 +384,7 @@ export default function ProductDropdownSettingsPage() {
               />
               <button
                 type="submit"
-                disabled={!newEquip.trim()}
+                disabled={!canWrite || !newEquip.trim()} title={!canWrite ? "Needs jobs.manage or inventory.restock" : undefined}
                 className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-40 text-white rounded-lg text-xs font-bold transition shadow-2xs"
               >
                 Add
@@ -436,14 +437,16 @@ export default function ProductDropdownSettingsPage() {
                       <button
                         type="button"
                         onClick={() => handleStartEdit("equip", item)}
+                        disabled={!canWrite}
                         className="text-[#71717A] hover:text-[#0D7A5F] transition p-1"
-                        title="Edit / Rename"
+                        title={!canWrite ? "Needs jobs.manage or inventory.restock" : "Edit / Rename"}
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDeleteEquip(item)}
+                        disabled={!canWrite}
                         className="text-[#71717A] hover:text-rose-600 transition p-1"
                         title="Remove from options"
                       >
@@ -479,7 +482,7 @@ export default function ProductDropdownSettingsPage() {
               />
               <button
                 type="submit"
-                disabled={!newBrand.trim()}
+                disabled={!canWrite || !newBrand.trim()} title={!canWrite ? "Needs jobs.manage or inventory.restock" : undefined}
                 className="px-3 py-1.5 bg-purple-700 hover:bg-purple-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition shadow-2xs"
               >
                 Add
@@ -532,14 +535,16 @@ export default function ProductDropdownSettingsPage() {
                       <button
                         type="button"
                         onClick={() => handleStartEdit("brand", item)}
+                        disabled={!canWrite}
                         className="text-[#71717A] hover:text-purple-700 transition p-1"
-                        title="Edit / Rename"
+                        title={!canWrite ? "Needs jobs.manage or inventory.restock" : "Edit / Rename"}
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDeleteBrand(item)}
+                        disabled={!canWrite}
                         className="text-[#71717A] hover:text-rose-600 transition p-1"
                         title="Remove from options"
                       >
@@ -575,7 +580,7 @@ export default function ProductDropdownSettingsPage() {
               />
               <button
                 type="submit"
-                disabled={!newModel.trim()}
+                disabled={!canWrite || !newModel.trim()} title={!canWrite ? "Needs jobs.manage or inventory.restock" : undefined}
                 className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 disabled:opacity-40 text-white rounded-lg text-xs font-bold transition shadow-2xs"
               >
                 Add
@@ -628,14 +633,16 @@ export default function ProductDropdownSettingsPage() {
                       <button
                         type="button"
                         onClick={() => handleStartEdit("model", item)}
+                        disabled={!canWrite}
                         className="text-[#71717A] hover:text-amber-700 transition p-1"
-                        title="Edit / Rename"
+                        title={!canWrite ? "Needs jobs.manage or inventory.restock" : "Edit / Rename"}
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => handleDeleteModel(item)}
+                        disabled={!canWrite}
                         className="text-[#71717A] hover:text-rose-600 transition p-1"
                         title="Remove from options"
                       >

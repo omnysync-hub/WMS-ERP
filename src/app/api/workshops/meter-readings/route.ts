@@ -14,6 +14,8 @@ import {
   AutoExpenseService,
   getAutoExpenseSettings,
 } from "@/lib/services/AutoExpenseService";
+import { HrmService } from "@/lib/services/HrmService";
+import { AuditService } from "@/lib/services/AuditService";
 import {
   isVehicleAsset,
   registrationOf,
@@ -39,10 +41,27 @@ export async function OPTIONS(req: NextRequest) {
  * Duplicate policy: one reading per bike + day + period. A second submit
  * is REJECTED (409) — readings are the fuel-audit record, so corrections
  * go through a manager rather than silently replacing the original.
+ *
+ * Client rule (2026-12-30 voice notes): the evening (afternoon) reading
+ * IS next morning's starting reading, so going forward the rider only
+ * uploads the evening reading — the morning start auto-carries from
+ * yesterday's evening (a morning submit is still accepted for old app
+ * builds / a bike's first-ever day). When a reading is wrong (e.g.
+ * morning 1100, evening typed 2100 = 1000 km instead of 1200 = 100 km)
+ * the ACCOUNTANT (or manager/admin) reverses it here; the rider then
+ * re-enters the corrected reading in the app. Reversal is audit-logged
+ * and reconciles auto petrol for the day + next day; it is refused
+ * once that petrol money is already paid/accrued.
  */
 
 const PERIODS = ["morning", "afternoon"] as const;
 type Period = (typeof PERIODS)[number];
+
+/** Accountant reviews + reverses meter readings (client 2026-12-30);
+ *  scoped to THIS endpoint only — workshops gates stay unchanged. */
+function isAccountant(actor: ErpActor): boolean {
+  return (actor?.role || "").toLowerCase() === "accountant";
+}
 
 /** Same per-photo cap JobsService.completeJob applies to proof photos. */
 const MAX_PHOTO_CHARS = 2_700_000;
@@ -53,6 +72,8 @@ function parseReadingDate(raw: unknown): Date | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw.trim());
   if (!m) return null;
   const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  // Reject rolled-over calendar dates (2026-02-31 -> Mar 3).
+  if (d.getUTCFullYear() !== Number(m[1]) || d.getUTCMonth() !== Number(m[2]) - 1 || d.getUTCDate() !== Number(m[3])) return null;
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
@@ -64,6 +85,41 @@ function dateKey(d: Date): string {
 function todayReadingDate(): Date {
   const { year, month, day } = pktParts(new Date());
   return new Date(Date.UTC(year, month, day));
+}
+
+const MAX_ODOMETER_KM = 2000000;
+
+/** Odometer monotonicity (pass4 13 P2): a reading may not go below the
+ *  bike's previous reading or above its next one (same-day morning /
+ *  afternoon ordering included). Returns an error message or null. */
+async function odometerRollbackError(
+  bikeRegNo: string,
+  readingDate: Date,
+  period: string,
+  odometerKm: number,
+  excludeId?: string
+): Promise<string | null> {
+  const rows = await prisma.bikeMeterReading.findMany({
+    where: { bikeRegNo, ...(excludeId ? { id: { not: excludeId } } : {}) },
+    select: { readingDate: true, period: true, odometerKm: true },
+    orderBy: [{ readingDate: "asc" }, { createdAt: "asc" }],
+  });
+  const key = (d: Date, p: string) => d.getTime() * 2 + (p === "afternoon" ? 1 : 0);
+  const mine = key(readingDate, period);
+  let prev: (typeof rows)[number] | null = null;
+  let next: (typeof rows)[number] | null = null;
+  for (const r of rows) {
+    const k = key(r.readingDate, r.period);
+    if (k < mine && (!prev || k > key(prev.readingDate, prev.period))) prev = r;
+    if (k > mine && (!next || k < key(next.readingDate, next.period))) next = r;
+  }
+  if (prev && odometerKm < prev.odometerKm) {
+    return `Odometer ${odometerKm} km is below this bike's previous reading of ${prev.odometerKm} km (${prev.period}, ${dateKey(prev.readingDate)}). Check the meter photo and value — if the meter was replaced, ask a manager to record the correction.`;
+  }
+  if (next && odometerKm > next.odometerKm) {
+    return `Odometer ${odometerKm} km is above this bike's next reading of ${next.odometerKm} km (${next.period}, ${dateKey(next.readingDate)}). Check the meter photo and value.`;
+  }
+  return null;
 }
 
 function dayRange(date: Date): { gte: Date; lt: Date } {
@@ -139,10 +195,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const odometerKm = Number(body.odometerKm);
-    if (!Number.isFinite(odometerKm) || odometerKm < 0) {
+    const odometerKm = typeof body.odometerKm === "boolean" ? NaN : Number(body.odometerKm);
+    if (!Number.isFinite(odometerKm) || odometerKm < 0 || odometerKm > MAX_ODOMETER_KM) {
       return NextResponse.json(
-        { error: "Odometer reading (km) is required and must be a number of 0 or more." },
+        { error: `Odometer reading (km) is required and must be between 0 and ${MAX_ODOMETER_KM.toLocaleString()}.` },
         { status: 400 }
       );
     }
@@ -185,12 +241,21 @@ export async function POST(req: NextRequest) {
     if (existing) {
       return NextResponse.json(
         {
-          error: `A ${period} reading for bike ${bikeRegNo} on ${dateKey(readingDate)} has already been submitted by ${existing.employee?.name || "another rider"}. If it is wrong, ask a manager to correct it.`,
+          error: `A ${period} reading for bike ${bikeRegNo} on ${dateKey(readingDate)} has already been submitted by ${existing.employee?.name || "another rider"}. If it is wrong, ask the accountant or a manager to reverse it so you can re-enter it.`,
           code: "DUPLICATE_READING",
         },
         { status: 409 }
       );
     }
+
+    if (readingDate.getTime() > todayReadingDate().getTime()) {
+      return NextResponse.json(
+        { error: `Reading date ${dateKey(readingDate)} is in the future. Submit the reading on the day it was taken.` },
+        { status: 400 }
+      );
+    }
+    const rollback = await odometerRollbackError(bikeRegNo, readingDate, period, odometerKm);
+    if (rollback) return NextResponse.json({ error: rollback, code: "ODOMETER_ROLLBACK" }, { status: 400 });
 
     try {
       const created = await prisma.bikeMeterReading.create({
@@ -216,7 +281,7 @@ export async function POST(req: NextRequest) {
       if (err?.code === "P2002") {
         return NextResponse.json(
           {
-            error: `A ${period} reading for bike ${bikeRegNo} on ${dateKey(readingDate)} has already been submitted. If it is wrong, ask a manager to correct it.`,
+            error: `A ${period} reading for bike ${bikeRegNo} on ${dateKey(readingDate)} has already been submitted. If it is wrong, ask the accountant or a manager to reverse it so you can re-enter it.`,
             code: "DUPLICATE_READING",
           },
           { status: 409 }
@@ -227,7 +292,7 @@ export async function POST(req: NextRequest) {
   } catch (err: any) {
     console.error("POST /api/workshops/meter-readings error:", err);
     return NextResponse.json(
-      { error: err.message || "Failed to save the meter reading" },
+      { error: "Failed to save the meter reading" },
       { status: 500 }
     );
   }
@@ -239,8 +304,10 @@ export async function GET(req: NextRequest) {
     if (resolved.error) return resolved.error;
     const actor = resolved.actor;
 
-    const participantGate = await workshopParticipantGate(actor);
-    if (participantGate) return participantGate;
+    if (!isAccountant(actor)) {
+      const participantGate = await workshopParticipantGate(actor);
+      if (participantGate) return participantGate;
+    }
 
     const { searchParams } = new URL(req.url);
 
@@ -261,7 +328,7 @@ export async function GET(req: NextRequest) {
 
     // Reviewers (ERP admin / manager, or jobs.reports holders) see every
     // bike; everyone else sees only their own submissions.
-    const isReviewer = workshopReportsGate(actor) === null;
+    const isReviewer = isAccountant(actor) || workshopReportsGate(actor) === null;
 
     const where: any = { readingDate: dayRange(readingDate) };
     if (bikeFilter) where.bikeRegNo = bikeFilter;
@@ -361,11 +428,17 @@ export async function GET(req: NextRequest) {
       entry: { morning: any | null; afternoon: any | null },
       registered: RegisteredBike | null
     ) => {
-      const missing = PERIODS.filter((p) => !entry[p]);
       const carriedStartKm =
         !entry.morning && suggestedStarts[bikeRegNo] != null
           ? suggestedStarts[bikeRegNo]
           : null;
+      // Evening-only going forward (2026-12-30): a carried start means
+      // the morning is NOT missing — only the evening upload is owed.
+      // Morning counts missing only on a bike's first-ever day (no
+      // carried start and no explicit morning reading).
+      const missing: string[] = [];
+      if (!entry.morning && carriedStartKm == null) missing.push("morning");
+      if (!entry.afternoon) missing.push("afternoon");
       const startKm = entry.morning?.odometerKm ?? carriedStartKm;
       const distanceKm =
         entry.afternoon && startKm != null && entry.afternoon.odometerKm >= startKm
@@ -455,7 +528,7 @@ export async function GET(req: NextRequest) {
   } catch (err: any) {
     console.error("GET /api/workshops/meter-readings error:", err);
     return NextResponse.json(
-      { error: err.message || "Failed to load meter readings" },
+      { error: "Failed to load meter readings" },
       { status: 500 }
     );
   }
@@ -476,18 +549,145 @@ export async function PATCH(req: NextRequest) {
     if (resolved.error) return resolved.error;
     const actor = resolved.actor;
 
-    const gate = workshopReportsGate(actor);
-    if (gate) return gate;
+    if (!isAccountant(actor)) {
+      const gate = workshopReportsGate(actor);
+      if (gate) return gate;
+    }
 
     const body = await req.json().catch(() => ({} as any));
+
+    // Workshop-scoped rider assignment (button sweep W-2): reviewers who
+    // pass the reports gate may assign a rider to a BIKE asset here,
+    // without needing hrm.manage_employees on the HRM assets API.
+    // Non-vehicle assets are refused so this cannot become a general
+    // asset-assignment bypass.
+    if (body.action === "assign_rider") {
+      const assetId = typeof body.assetId === "string" ? body.assetId : "";
+      const employeeId = typeof body.employeeId === "string" ? body.employeeId : "";
+      if (!assetId || !employeeId) {
+        return NextResponse.json({ error: "assetId and employeeId are required." }, { status: 400 });
+      }
+      const asset = await prisma.asset.findUnique({ where: { id: assetId } });
+      if (!asset) return NextResponse.json({ error: "Bike asset not found." }, { status: 404 });
+      if (!isVehicleAsset(asset)) {
+        return NextResponse.json({ error: "Only vehicle (bike) assets can be assigned from meter readings." }, { status: 400 });
+      }
+      const assigned = await HrmService.assignAsset({
+        assetId,
+        employeeId,
+        conditionNotes: "Assigned from Bike Meter Readings",
+        assignedBy: actor.name || "Bike Meter Readings",
+      });
+      await AuditService.logActivity({
+        actorName: actor.name, actorRole: actor.role, actorId: actor.id,
+        category: "DATA_MUTATION", action: "ASSET_ASSIGNED",
+        target: `Asset: ${assigned.tag} (${assigned.id})`, metadata: { employeeId, via: "meter-readings" },
+      });
+      return NextResponse.json({ success: true, asset: assigned });
+    }
+
+
+    // Reverse a wrong reading (client 2026-12-30): accountant, manager
+    // or admin deletes the entry (audit-logged with its full values) so
+    // the technician can re-enter the corrected reading in the app.
+    // Auto petrol for the day — and the next day, whose start this
+    // evening reading feeds — is reconciled immediately, so the wrong
+    // distance stops driving money even before the re-entry lands.
+    if (body.action === "reverse") {
+      const actorRole = (actor.role || "").toLowerCase();
+      if (!["accountant", "manager", "admin"].includes(actorRole)) {
+        return NextResponse.json(
+          { error: "Forbidden: reversing a meter reading requires the accountant, a manager or admin.", code: "PERMISSION_DENIED" },
+          { status: 403 }
+        );
+      }
+      const id = typeof body.id === "string" ? body.id : "";
+      if (!id) {
+        return NextResponse.json({ error: "Reading id is required." }, { status: 400 });
+      }
+      const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 500) : "";
+      const existing = await prisma.bikeMeterReading.findUnique({
+        where: { id },
+        include: { employee: { select: { id: true, name: true } } },
+      });
+      if (!existing) {
+        return NextResponse.json({ error: "Reading not found — it may already have been reversed." }, { status: 404 });
+      }
+      const day = dateKey(existing.readingDate);
+      const nextDayDate = new Date(existing.readingDate.getTime() + 24 * 60 * 60 * 1000);
+      const nextDay = dateKey(nextDayDate);
+      // Paid-money guard: if the auto petrol this reading drives is
+      // already paid or hisaab-accrued, reversing + re-entry cannot
+      // move that money back — refuse and point at the claim instead.
+      const affectedKeys = [
+        `petrol:${existing.bikeRegNo}:${day}`,
+        ...(existing.period === "afternoon" ? [`petrol:${existing.bikeRegNo}:${nextDay}`] : []),
+      ];
+      const paidClaims = await prisma.jobExpenseClaim.findMany({
+        where: {
+          source: "auto_petrol",
+          sourceKey: { in: affectedKeys },
+          OR: [{ paidAmount: { gt: 0 } }, { accruedAt: { not: null } }, { status: { in: ["paid", "partially_paid"] } }],
+        },
+        select: { id: true, amount: true, paidAmount: true, status: true, sourceKey: true },
+      });
+      if (paidClaims.length > 0) {
+        return NextResponse.json(
+          {
+            error: `This reading's auto petrol expense is already paid/accrued (${paidClaims.map((c) => `${c.sourceKey} Rs ${c.amount}`).join(", ")}), so it cannot be reversed. Adjust the paid petrol claim in Expenses instead.`,
+            code: "PETROL_ALREADY_PAID",
+          },
+          { status: 409 }
+        );
+      }
+      await prisma.bikeMeterReading.delete({ where: { id } });
+      await AuditService.logActivity({
+        actorName: actor.name, actorRole: actor.role, actorId: actor.id,
+        category: "DATA_MUTATION", action: "METER_READING_REVERSED",
+        target: `BikeMeterReading: ${existing.bikeRegNo} ${existing.period} ${day} ${existing.odometerKm} km (${existing.id})`,
+        metadata: {
+          bikeRegNo: existing.bikeRegNo, period: existing.period, readingDate: day,
+          odometerKm: existing.odometerKm, employeeId: existing.employeeId,
+          employeeName: existing.employee?.name ?? null,
+          submittedAt: existing.createdAt.toISOString(), reason: reason || null,
+          via: "meter-readings",
+        },
+      });
+      try {
+        await AutoExpenseService.syncPetrolForBikeDay(existing.bikeRegNo, day);
+        await AutoExpenseService.syncPetrolForBikeDay(existing.bikeRegNo, nextDay);
+      } catch (syncErr) {
+        console.error("Reading reversed but petrol sync failed:", syncErr);
+      }
+      return NextResponse.json({
+        success: true,
+        reversed: {
+          id: existing.id, bikeRegNo: existing.bikeRegNo, period: existing.period,
+          readingDate: day, odometerKm: existing.odometerKm,
+          employeeName: existing.employee?.name ?? null,
+        },
+        message: "Reading reversed. The technician can now re-enter the corrected reading in the app.",
+      });
+    }
+
+    // Reading correction is manager/admin only (W-3; the UI hides the
+    // button for other reviewers and the API now enforces the same).
+    const actorRole = (actor.role || "").toLowerCase();
+    if (actorRole !== "admin" && actorRole !== "manager") {
+      return NextResponse.json(
+        { error: "Forbidden: correcting a meter reading requires a manager or admin. Ask a manager to correct it.", code: "PERMISSION_DENIED" },
+        { status: 403 }
+      );
+    }
+
     const id = typeof body.id === "string" ? body.id : "";
     if (!id) {
       return NextResponse.json({ error: "Reading id is required." }, { status: 400 });
     }
-    const odometerKm = Number(body.odometerKm);
-    if (!Number.isFinite(odometerKm) || odometerKm < 0) {
+    const odometerKm = typeof body.odometerKm === "boolean" ? NaN : Number(body.odometerKm);
+    if (!Number.isFinite(odometerKm) || odometerKm < 0 || odometerKm > MAX_ODOMETER_KM) {
       return NextResponse.json(
-        { error: "Odometer reading (km) must be a number of 0 or more." },
+        { error: `Odometer reading (km) must be between 0 and ${MAX_ODOMETER_KM.toLocaleString()}.` },
         { status: 400 }
       );
     }
@@ -496,6 +696,8 @@ export async function PATCH(req: NextRequest) {
     if (!existing) {
       return NextResponse.json({ error: "Reading not found." }, { status: 404 });
     }
+    const rollback = await odometerRollbackError(existing.bikeRegNo, existing.readingDate, existing.period, odometerKm, id);
+    if (rollback) return NextResponse.json({ error: rollback, code: "ODOMETER_ROLLBACK" }, { status: 400 });
 
     const updated = await prisma.bikeMeterReading.update({
       where: { id },
@@ -516,7 +718,7 @@ export async function PATCH(req: NextRequest) {
   } catch (err: any) {
     console.error("PATCH /api/workshops/meter-readings error:", err);
     return NextResponse.json(
-      { error: err.message || "Failed to correct the meter reading" },
+      { error: "Failed to correct the meter reading" },
       { status: 500 }
     );
   }

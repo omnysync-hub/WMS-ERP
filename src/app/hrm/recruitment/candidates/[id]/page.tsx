@@ -19,6 +19,7 @@ function pktDateTimeLocalString(d: Date): string {
   return `${s.getUTCFullYear()}-${p(s.getUTCMonth() + 1)}-${p(s.getUTCDate())}T${p(s.getUTCHours())}:${p(s.getUTCMinutes())}`;
 }
 import { useCompanyProfile } from "@/hooks/useCompanyProfile";
+import { useRole } from "@/contexts/RoleContext";
 import {
   User,
   Phone,
@@ -37,6 +38,8 @@ import {
 
 export default function CandidateDetailPage() {
   const { profile } = useCompanyProfile();
+  const { hasPermission } = useRole();
+  const canManageEmployees = hasPermission("hrm.manage_employees");
   const params = useParams();
   const router = useRouter();
   const candidateId = params.id as string;
@@ -98,6 +101,9 @@ export default function CandidateDetailPage() {
       if (res.ok) {
         setNotification(`Candidate stage updated to ${newStage}.`);
         loadCandidate();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        alert(data.error || "Failed to update candidate stage");
       }
     } catch (e: any) {
       alert(e.message);
@@ -215,6 +221,7 @@ export default function CandidateDetailPage() {
         subtitle={`Candidate for ${candidate.requisition?.role || "Open Role"} • Pipeline Stage: ${candidate.stage}`}
         actions={
           <div className="flex items-center gap-2">
+            {canManageEmployees && (
             <button
               onClick={() => setShowInterviewModal(true)}
               className="h-8 px-3 rounded-lg border border-[#E4E4E7] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition"
@@ -222,6 +229,8 @@ export default function CandidateDetailPage() {
               <Calendar className="w-3.5 h-3.5 text-[#71717A]" />
               Schedule Interview
             </button>
+            )}
+            {canManageEmployees && (
             <button
               onClick={() => setShowOfferModal(true)}
               className="h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
@@ -229,6 +238,7 @@ export default function CandidateDetailPage() {
               <DollarSign className="w-3.5 h-3.5" />
               Prepare Offer
             </button>
+            )}
             <Link
               href="/hrm?tab=recruitment"
               className="h-8 px-3 rounded-lg bg-[#F4F4F5] hover:bg-[#E4E4E7] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition"
@@ -263,6 +273,8 @@ export default function CandidateDetailPage() {
             return (
               <button
                 key={st}
+                disabled={!canManageEmployees}
+                title={canManageEmployees ? undefined : "Read-only: changing stage requires the manage-employees permission"}
                 onClick={() => handleStageChange(st)}
                 className={`flex-1 py-2 px-3 rounded-lg text-xs font-bold transition text-center border ${
                   isCurrent
@@ -334,6 +346,7 @@ export default function CandidateDetailPage() {
                 <Calendar className="w-4 h-4 text-[#0D7A5F]" />
                 Interview Rounds ({candidate.interviews?.length || 0})
               </h2>
+              {canManageEmployees && (
               <button
                 onClick={() => setShowInterviewModal(true)}
                 className="text-xs text-[#0D7A5F] hover:underline font-semibold flex items-center gap-1"
@@ -341,6 +354,7 @@ export default function CandidateDetailPage() {
                 <Plus className="w-3.5 h-3.5" />
                 Schedule Round
               </button>
+              )}
             </div>
 
             {candidate.interviews && candidate.interviews.length > 0 ? (
@@ -381,6 +395,7 @@ export default function CandidateDetailPage() {
                 <DollarSign className="w-4 h-4 text-[#0D7A5F]" />
                 Job Offers & Conversion to Employee
               </h2>
+              {canManageEmployees && (
               <button
                 onClick={() => setShowOfferModal(true)}
                 className="text-xs text-[#0D7A5F] hover:underline font-semibold flex items-center gap-1"
@@ -388,6 +403,7 @@ export default function CandidateDetailPage() {
                 <Plus className="w-3.5 h-3.5" />
                 New Offer
               </button>
+              )}
             </div>
 
             {candidate.offers && candidate.offers.length > 0 ? (
@@ -407,7 +423,7 @@ export default function CandidateDetailPage() {
                       </p>
                     </div>
 
-                    {offer.status !== "Accepted" ? (
+                    {offer.status !== "Accepted" && canManageEmployees ? (
                       <button
                         onClick={() => handleAcceptOffer(offer.id)}
                         className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-bold transition shadow-xs flex items-center gap-1.5 shrink-0"
@@ -431,7 +447,7 @@ export default function CandidateDetailPage() {
       </div>
 
       {/* Schedule Interview Modal */}
-      {showInterviewModal && (
+      {showInterviewModal && canManageEmployees && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in">
           <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl border border-[#EDEDED] text-xs">
             <h3 className="text-sm font-bold text-[#18181B]">Schedule Candidate Interview</h3>
@@ -492,7 +508,7 @@ export default function CandidateDetailPage() {
       )}
 
       {/* Prepare Offer Modal */}
-      {showOfferModal && (
+      {showOfferModal && canManageEmployees && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 animate-in fade-in">
           <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-2xl border border-[#EDEDED] text-xs">
             <h3 className="text-sm font-bold text-[#18181B]">Generate Employment Offer</h3>

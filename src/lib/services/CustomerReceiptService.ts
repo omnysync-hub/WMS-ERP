@@ -68,6 +68,150 @@ export class CustomerReceiptService {
     return Math.max(0, r2((agg._sum.credit || 0) - (agg._sum.debit || 0)));
   }
 
+  /**
+   * Advance money that is NOT the customer's to spend on an unrelated
+   * invoice (module 17 R3): unadjusted advances on open POS bookings plus
+   * recorded advances of the customer's other projects (only where the
+   * advance was actually credited to 21105). The pool in 21105 is fungible
+   * in the GL, so without this fence a job/estimate invoice auto-consumed a
+   * booking advance and the POS sale then debited 21105 a second time,
+   * driving the customer's advance liability negative.
+   */
+  static async ringFencedAdvance(
+    tx: Tx,
+    customerId: string,
+    opts?: { exceptProjectId?: string | null; exceptJobId?: string | null }
+  ): Promise<number> {
+    const bookings = await tx.posBooking.findMany({
+      where: { customerId, status: { in: ["reserved", "partially_sold"] } },
+      select: { advancePaid: true, advanceAdjusted: true },
+    });
+    let ringFenced = bookings.reduce(
+      (sum, b) => sum + Math.max(0, r2((b.advancePaid || 0) - (b.advanceAdjusted || 0))),
+      0
+    );
+    const projects = await tx.project.findMany({
+      where: { customerId, ...(opts?.exceptProjectId ? { id: { not: opts.exceptProjectId } } : {}) },
+      select: { id: true, advanceAmount: true, advanceAdjustedAmount: true },
+    });
+    for (const pr of projects) {
+      const remainder = Math.max(0, r2((pr.advanceAmount || 0) - (pr.advanceAdjustedAmount || 0)));
+      if (remainder <= 0.005) continue;
+      const credited = await tx.journalEntry.findFirst({
+        where: {
+          status: { in: ["posted", "reversed", "reversal"] },
+          OR: [
+            { idempotencyKey: `project_advance:${pr.id}` },
+            { refType: "customer_advance", refId: pr.id },
+          ],
+        },
+        select: { id: true },
+      });
+      if (credited) ringFenced = r2(ringFenced + remainder);
+    }
+    // Job ring-fence (pass5-02 P5-1): field-collection / office advances
+    // credited to 21105 for a specific job belong to THAT job's invoice.
+    // Pooled per customer, Job A's collection auto-paid Job B's invoice
+    // (finalized first) and left A looking uncollected. Remaining per
+    // job = advance credits tagged to the job (settlement_collection /
+    // settlement_handover (field collection pre-invoice, pass5 integrator
+    // settlement_adjustment via its settlements, customer_advance with
+    // refId = job) minus advance already adjusted against that job's
+    // invoices (21105 debits in customer_payment journals). Cancelled
+    // jobs release their fence; the invoice's own job is excepted.
+    const advAcc = await AccountMappingService.resolveAccountOptional({
+      transactionType: "customer_advance_liability",
+      prismaClient: tx,
+    });
+    if (advAcc) {
+      const jobs = await tx.job.findMany({
+        where: {
+          customerId,
+          status: { not: "Cancelled" },
+          ...(opts?.exceptJobId ? { id: { not: opts.exceptJobId } } : {}),
+        },
+        select: { id: true },
+      });
+      if (jobs.length > 0) {
+        const jobIds = jobs.map((j) => j.id);
+        const [settlements, jobInvoices] = await Promise.all([
+          tx.hisaabSettlement.findMany({
+            where: { jobId: { in: jobIds } },
+            select: { id: true, jobId: true },
+          }),
+          tx.invoice.findMany({
+            where: { jobId: { in: jobIds } },
+            select: { id: true, jobId: true },
+          }),
+        ]);
+        const settlementJob = new Map(settlements.map((s) => [s.id, s.jobId]));
+        const invoiceJob = new Map(jobInvoices.map((i) => [i.id, i.jobId]));
+        const refIds = [...jobIds, ...settlements.map((s) => s.id), ...jobInvoices.map((i) => i.id)];
+        const lines = await tx.journalLine.findMany({
+          where: {
+            accountId: advAcc.id,
+            partyType: "customer",
+            partyId: customerId,
+            journalEntry: {
+              status: { in: ["posted", "reversed", "reversal"] },
+              refType: {
+                in: ["settlement_collection", "settlement_handover", "settlement_adjustment", "customer_advance", "customer_payment"],
+              },
+              refId: { in: refIds },
+            },
+          },
+          select: {
+            debit: true,
+            credit: true,
+            journalEntry: { select: { refType: true, refId: true } },
+          },
+        });
+        const creditedByJob = new Map<string, number>();
+        const consumedByJob = new Map<string, number>();
+        for (const line of lines) {
+          const refType = line.journalEntry.refType;
+          const refId = line.journalEntry.refId || "";
+          if (refType === "customer_payment") {
+            const jobId = invoiceJob.get(refId);
+            if (jobId)
+              consumedByJob.set(jobId, r2((consumedByJob.get(jobId) || 0) + line.debit - line.credit));
+          } else {
+            const jobId =
+              refType === "customer_advance" ? (jobIds.includes(refId) ? refId : null) : settlementJob.get(refId);
+            if (jobId)
+              creditedByJob.set(jobId, r2((creditedByJob.get(jobId) || 0) + line.credit - line.debit));
+          }
+        }
+        for (const jobId of jobIds) {
+          const remaining = r2((creditedByJob.get(jobId) || 0) - (consumedByJob.get(jobId) || 0));
+          if (remaining > 0.005) ringFenced = r2(ringFenced + remaining);
+        }
+      }
+    }
+    return r2(ringFenced);
+  }
+
+  /**
+   * Advance that may settle an invoice: the 21105 balance above every
+   * ring-fence except the invoice's own project's. For a non-project
+   * invoice this is the unrestricted advance only.
+   */
+  static async availableAdvanceForInvoice(
+    tx: Tx,
+    customerId: string,
+    projectId?: string | null,
+    jobId?: string | null
+  ): Promise<number> {
+    const [total, ringFenced] = await Promise.all([
+      this.availableAdvance(tx, customerId),
+      this.ringFencedAdvance(tx, customerId, {
+        exceptProjectId: projectId || null,
+        exceptJobId: jobId || null,
+      }),
+    ]);
+    return Math.max(0, r2(total - ringFenced));
+  }
+
   /** Money received before any invoice: Dr Cash/Bank / Cr 21105 Customer Advances (party = customer). */
   static async recordAdvance(
     tx: Tx,
@@ -86,6 +230,17 @@ export class CustomerReceiptService {
   ) {
     const amount = r2(params.amount);
     if (!(amount > 0)) throw new Error("Advance amount must be greater than zero.");
+    if (params.idempotencyKey) {
+      // Serialize same-key retries and return the original journal WITHOUT
+      // writing a second sub-ledger credit (post() alone dedupes the
+      // journal; the sub-ledger row below would still duplicate).
+      await tx.$executeRawUnsafe("SELECT pg_advisory_xact_lock(hashtext($1))", `record_advance:${params.idempotencyKey}`);
+      const existing = await tx.journalEntry.findUnique({
+        where: { idempotencyKey: params.idempotencyKey },
+        include: { lines: { include: { account: true } } },
+      });
+      if (existing) return existing;
+    }
     const advAcc = await AccountMappingService.resolveAccount({ transactionType: "customer_advance_liability", prismaClient: tx });
     const journal = await AccountsPostingService.post({
       ...(params.date ? { date: params.date } : {}),
@@ -118,9 +273,18 @@ export class CustomerReceiptService {
   /**
    * A payment that names no invoice ("on account"):
    *   1. settles the customer's open invoices, oldest first (one customer_payment voucher per invoice),
+   *   1b. then open POS credit balances, oldest first — PosSale.balanceDue is
+   *       reduced in the same transaction (module 17 R4: previously the GL /
+   *       sub-ledger settled but the POS balance stayed collectible at the
+   *       counter, so the same receivable could be collected twice),
    *   2. then any other balance the customer owes on AR (opening balances, manual debits),
    *   3. and only what is left over becomes a customer advance (Cr 21105).
    * The customer's balance comes from the customer sub-ledger (kept for every invoice / payment).
+   *
+   * Idempotency: when the caller supplies a key, every leg journal carries a
+   * derived key and a retry returns the original result without posting,
+   * settling or crediting anything twice (the key was previously accepted
+   * and ignored, so a double-submit double-receipted).
    */
   static async receiveOnAccount(
     tx: Tx,
@@ -136,6 +300,25 @@ export class CustomerReceiptService {
       "SELECT pg_advisory_xact_lock(hashtext($1))",
       `customer_receipt:${params.customerId}`
     );
+    const keyPrefix = params.idempotencyKey ? `onacct:${params.customerId}:${params.idempotencyKey}` : null;
+    if (keyPrefix) {
+      const existing = await tx.journalEntry.findFirst({
+        where: { idempotencyKey: { startsWith: `${keyPrefix}:` } },
+        orderBy: { createdAt: "asc" },
+        include: { lines: { include: { account: true } } },
+      });
+      if (existing) {
+        return {
+          toAr: 0,
+          toAdvance: 0,
+          settled: [] as { invoiceNumber: string; amount: number; source: "invoice" | "pos_sale" }[],
+          journalEntryId: existing.id,
+          journal: existing,
+          documentNumber: params.documentNumber,
+          duplicate: true,
+        };
+      }
+    }
     // Owed = sum of the entries, NOT the last row's stored runningBalance
     // (opening/reversal rows carry 0 and can sort last — the exact value
     // SubLedgerService warns is untrustworthy; a payment after such a row
@@ -149,7 +332,7 @@ export class CustomerReceiptService {
     const toAdvance = r2(amount - toAr);
     const arAcc = await AccountMappingService.resolveAccount({ transactionType: "customer_payment_receivable", prismaClient: tx });
     const party = { partyType: "customer", partyId: params.customerId };
-    const settled: { invoiceNumber: string; amount: number }[] = [];
+    const settled: { invoiceNumber: string; amount: number; source: "invoice" | "pos_sale" }[] = [];
     let firstJournalId: string | null = null;
 
     // 1. Open invoices, oldest first.
@@ -170,6 +353,7 @@ export class CustomerReceiptService {
         refId: inv.id,
         postedBy: params.postedBy,
         actorRole: params.postedByRole,
+        idempotencyKey: keyPrefix ? `${keyPrefix}:inv:${inv.id}` : null,
         lines: [
           { accountId: params.receivingAccount.id, debit: part, credit: 0 },
           { accountId: arAcc.id, debit: 0, credit: part, ...party },
@@ -179,7 +363,11 @@ export class CustomerReceiptService {
       firstJournalId = firstJournalId || je.id;
       await tx.invoice.update({
         where: { id: inv.id },
-        data: { status: r2(paid + part) >= inv.amount - 0.01 ? "paid" : "partially_paid" },
+        data: {
+          status: r2(paid + part) >= inv.amount - 0.01 ? "paid" : "partially_paid",
+          amountPaid: r2(Math.min(inv.amount, paid + part)),
+          balanceDue: r2(Math.max(0, inv.amount - paid - part)),
+        },
       });
       if ((inv as any).projectId) {
         await (tx as any).project.update({
@@ -187,10 +375,80 @@ export class CustomerReceiptService {
           data: { paidAmount: { increment: part } },
         }).catch(() => null);
       }
-      settled.push({ invoiceNumber: inv.invoiceNumber, amount: part });
+      settled.push({ invoiceNumber: inv.invoiceNumber, amount: part, source: "invoice" });
       toAr = r2(toAr - part);
     }
-    // 2. Remaining balance owed that is not on an invoice.
+
+    // 1b. Open POS credit balances, oldest first (R4). Collectible balance
+    // excludes pending-clearance cheques: that part of balanceDue is not in
+    // AR yet and settles through cheque clearing, never through here.
+    if (toAr > 0.005) {
+      const openSales = await tx.posSale.findMany({
+        where: { customerId: params.customerId, status: "completed", balanceDue: { gt: 0.005 } },
+        orderBy: { createdAt: "asc" },
+      });
+      let posSeq = 0;
+      for (const sale of openSales) {
+        if (toAr <= 0.005) break;
+        // Re-read under a row lock: a counter recovery may be settling the
+        // same sale concurrently (POS recovery locks the PosSale row too).
+        await tx.$queryRawUnsafe('SELECT id FROM "PosSale" WHERE id = $1 FOR UPDATE', sale.id);
+        const fresh = await tx.posSale.findUnique({ where: { id: sale.id } });
+        if (!fresh || fresh.status !== "completed" || !(fresh.balanceDue > 0.005)) continue;
+        const pendingCheques = await tx.posPayment.aggregate({
+          where: { saleId: sale.id, method: "cheque", status: "pending_clearance" },
+          _sum: { amount: true, whtAmount: true },
+        });
+        const pendingTotal = r2((pendingCheques._sum.amount || 0) + (pendingCheques._sum.whtAmount || 0));
+        const collectible = r2(fresh.balanceDue - pendingTotal);
+        if (collectible <= 0.005) continue;
+        const part = r2(Math.min(collectible, toAr));
+        const je = await AccountsPostingService.post({
+          ...(params.date ? { date: params.date } : {}),
+          memo: `${params.memo} (on-account against POS invoice ${fresh.saleNumber})`,
+          refType: "pos_recovery",
+          refId: fresh.id,
+          postedBy: params.postedBy,
+          actorRole: params.postedByRole,
+          idempotencyKey: keyPrefix ? `${keyPrefix}:pos:${fresh.id}` : null,
+          lines: [
+            { accountId: params.receivingAccount.id, debit: part, credit: 0 },
+            { accountId: arAcc.id, debit: 0, credit: part, ...party },
+          ],
+          tx,
+        });
+        firstJournalId = firstJournalId || je.id;
+        posSeq += 1;
+        await tx.posSale.update({
+          where: { id: fresh.id },
+          data: { amountPaid: { increment: part }, balanceDue: { decrement: part } },
+        });
+        // Recovery history on the sale, mirroring the counter recovery door
+        // (no register session: this money was received in Accounts).
+        await tx.posPayment.create({
+          data: {
+            paymentNumber: `${params.documentNumber}-POS${posSeq}`,
+            saleId: fresh.id,
+            customerId: params.customerId,
+            customerName: fresh.customerName,
+            salesmanName: fresh.salesmanName,
+            branch: fresh.branch,
+            kind: "recovery",
+            method: params.receivingAccount.code === "11103" ? "bank" : params.receivingAccount.code === "11104" ? "wallet" : "cash",
+            amount: part,
+            reference: params.documentNumber,
+            status: "received",
+            receivedBy: params.postedBy,
+            journalEntryId: je.id,
+            isTestData: fresh.isTestData,
+          },
+        });
+        settled.push({ invoiceNumber: fresh.saleNumber, amount: part, source: "pos_sale" });
+        toAr = r2(toAr - part);
+      }
+    }
+
+    // 2. Remaining balance owed that is not on an invoice or POS sale.
     if (toAr > 0.005) {
       const je = await AccountsPostingService.post({
         ...(params.date ? { date: params.date } : {}),
@@ -199,6 +457,7 @@ export class CustomerReceiptService {
         refId: params.customerId,
         postedBy: params.postedBy,
         actorRole: params.postedByRole,
+        idempotencyKey: keyPrefix ? `${keyPrefix}:ar` : null,
         lines: [
           { accountId: params.receivingAccount.id, debit: toAr, credit: 0 },
           { accountId: arAcc.id, debit: 0, credit: toAr, ...party },
@@ -234,6 +493,7 @@ export class CustomerReceiptService {
           postedByRole: params.postedByRole,
           date: params.date,
           documentNumber: `${params.documentNumber}-ADV`,
+          idempotencyKey: keyPrefix ? `${keyPrefix}:adv` : null,
         })
       : null;
     return {
@@ -243,6 +503,7 @@ export class CustomerReceiptService {
       journalEntryId: firstJournalId || advance?.id || null,
       journal: advance || (firstJournalId ? await tx.journalEntry.findUnique({ where: { id: firstJournalId }, include: { lines: { include: { account: true } } } }) : null),
       documentNumber: params.documentNumber,
+      duplicate: false,
     };
   }
 
@@ -284,11 +545,44 @@ export class CustomerReceiptService {
     params: { invoiceId: string; postedBy: string }
   ): Promise<number> {
     const invoice = await tx.invoice.findUnique({ where: { id: params.invoiceId } });
-    if (!invoice || !invoice.customerId || invoice.status === "paid" || invoice.status === "cancelled") return 0;
-    const available = await this.availableAdvance(tx, invoice.customerId);
-    if (!(available > 0.005)) return 0;
+    if (!invoice || !invoice.customerId || invoice.status === "cancelled") return 0;
+    // Serialize advance consumption per customer (same lock as
+    // receiveOnAccount): two invoices raised concurrently for one customer
+    // could both read the same advance balance and adjust it twice.
+    await tx.$executeRawUnsafe(
+      "SELECT pg_advisory_xact_lock(hashtext($1))",
+      `customer_receipt:${invoice.customerId}`
+    );
+    // Ring-fence (R3): POS booking advances and other projects' advances are
+    // never consumed here; this invoice's own project advance may be.
     const paid = await this.paidToDate(tx, invoice.id);
     const outstanding = r2(invoice.amount - paid);
+    if (!(outstanding > 0.005)) {
+      // Heal a stale cache (pass5-02 P5-1: status "paid" with
+      // amountPaid 0 / balanceDue still full inverted the notebook).
+      const healedPaid = r2(Math.min(invoice.amount, Math.max(0, paid)));
+      if (
+        Math.abs((invoice.amountPaid || 0) - healedPaid) > 0.005 ||
+        Math.abs((invoice.balanceDue ?? invoice.amount) - r2(Math.max(0, invoice.amount - healedPaid))) > 0.005
+      ) {
+        await tx.invoice.update({
+          where: { id: invoice.id },
+          data: {
+            amountPaid: healedPaid,
+            balanceDue: r2(Math.max(0, invoice.amount - healedPaid)),
+            status: healedPaid >= invoice.amount - 0.01 ? "paid" : healedPaid > 0.005 ? "partially_paid" : "unpaid",
+          },
+        });
+      }
+      return 0;
+    }
+    const available = await this.availableAdvanceForInvoice(
+      tx,
+      invoice.customerId,
+      (invoice as any).projectId || null,
+      (invoice as any).jobId || null
+    );
+    if (!(available > 0.005)) return 0;
     const amount = r2(Math.min(available, outstanding));
     if (!(amount > 0.005)) return 0;
 
@@ -306,7 +600,14 @@ export class CustomerReceiptService {
       tx,
     });
     const fullyPaid = r2(paid + amount) >= invoice.amount - 0.01;
-    await tx.invoice.update({ where: { id: invoice.id }, data: { status: fullyPaid ? "paid" : "partially_paid" } });
+    await tx.invoice.update({
+      where: { id: invoice.id },
+      data: {
+        status: fullyPaid ? "paid" : "partially_paid",
+        amountPaid: r2(Math.min(invoice.amount, paid + amount)),
+        balanceDue: r2(Math.max(0, invoice.amount - paid - amount)),
+      },
+    });
     if ((invoice as any).projectId) {
       await (tx as any).project.update({
         where: { id: (invoice as any).projectId },

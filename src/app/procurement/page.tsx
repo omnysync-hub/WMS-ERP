@@ -17,6 +17,7 @@ import { formatCurrency, cn } from "@/lib/utils";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
+import { notify } from "@/lib/notify";
 import {
   ShoppingCart,
   Building2,
@@ -73,6 +74,7 @@ function ProcurementPageContent() {
   });
   const [queueFilter, setQueueFilter] = useState<QueueFilter>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const [vendors, setVendors] = useState<any[]>([]);
   const [prs, setPrs] = useState<any[]>([]);
@@ -118,6 +120,7 @@ function ProcurementPageContent() {
   const [initialPrForRfq, setInitialPrForRfq] = useState<any | null>(null);
   const [presetPoForGrn, setPresetPoForGrn] = useState<any | null>(null);
   const [presetInvoiceForPay, setPresetInvoiceForPay] = useState<any | null>(null);
+  const [presetVendorForPo, setPresetVendorForPo] = useState<any | null>(null);
 
   const canSeeTab = useCallback(
     (tab: ProcurementStage) => {
@@ -136,7 +139,15 @@ function ProcurementPageContent() {
   const canViewCosts = hasPermission("procurement.costs.view") || activeRole === "admin";
 
   const loadAllData = useCallback(async () => {
+    // Fetch gate (pass2-07 P3-2): a role with no procurement tab must
+    // not fire the bootstrap fetch at all (403 + console spam); the
+    // restricted panel below is the message.
+    if (visibleTabs.length === 0) {
+      setLoading(false);
+      return;
+    }
     try {
+      setLoadError(null);
       const res = await fetch("/api/procurement?view=all", {
         headers: procurementActorHeaders(
           activeRole,
@@ -162,12 +173,15 @@ function ProcurementPageContent() {
       setProjects(data.projects || []);
       if (data.kpi) setKpi(data.kpi);
       if (data.reports) setReportsData(data.reports);
-    } catch (err) {
-      console.error("Failed to load procurement data:", err);
+    } catch (err: any) {
+      // Visible banner + Refresh, no console.error spam (pass2-07).
+      if (err?.name !== "AbortError") {
+        setLoadError(err?.message || "Failed to load procurement data. Please retry.");
+      }
     } finally {
       setLoading(false);
     }
-  }, [activeRole, currentPersona?.name, activeUser?.name, activeUser?.id]);
+  }, [activeRole, currentPersona?.name, activeUser?.name, activeUser?.id, visibleTabs.length]);
 
   useEffect(() => {
     setLoading(true);
@@ -219,7 +233,10 @@ function ProcurementPageContent() {
   }, [canSeeTab]);
 
   const goQueue = (tab: ProcurementStage, filter?: string) => {
-    if (!canSeeTab(tab)) return;
+    if (!canSeeTab(tab)) {
+      notify.warning(`Missing permission to open the ${tab} tab.`, { title: "Permission Denied" });
+      return;
+    }
     setQueueFilter(filter || null);
     setActiveTab(tab);
     if (typeof window !== "undefined") {
@@ -231,22 +248,39 @@ function ProcurementPageContent() {
   };
 
   const handleNavigateToRfq = (pr: any) => {
+    if (!canSeeTab("rfqs")) {
+      notify.warning("Missing permission: procurement.rfq.manage", { title: "Permission Denied" });
+      return;
+    }
     setInitialPrForRfq(pr);
-    if (canSeeTab("rfqs")) setActiveTab("rfqs");
+    setActiveTab("rfqs");
   };
 
   const handleOpenGrnModal = (po: any) => {
+    if (!canSeeTab("grns") || !hasPermission("procurement.grn.create")) {
+      notify.warning("Missing permission: procurement.grn.create", { title: "Permission Denied" });
+      return;
+    }
     setPresetPoForGrn(po);
-    if (canSeeTab("grns")) setActiveTab("grns");
+    setActiveTab("grns");
   };
 
   const handleNavigateToPayment = (inv: any) => {
+    if (!canSeeTab("payments")) {
+      notify.warning("Missing permission: procurement.payment.record", { title: "Permission Denied" });
+      return;
+    }
     setPresetInvoiceForPay(inv);
-    if (canSeeTab("payments")) setActiveTab("payments");
+    setActiveTab("payments");
   };
 
-  const handleSelectVendorForPo = (_vendor: any) => {
-    if (canSeeTab("pos")) setActiveTab("pos");
+  const handleSelectVendorForPo = (vendor: any) => {
+    if (!hasPermission("procurement.po.create")) {
+      notify.warning("Missing permission: procurement.po.create", { title: "Permission Denied" });
+      return;
+    }
+    setPresetVendorForPo(vendor);
+    setActiveTab("pos");
   };
 
   const pendingApprovalsCount =
@@ -405,7 +439,7 @@ function ProcurementPageContent() {
       <div className="space-y-4">
         {/* Role-specific Metric KPI Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
-          {roleChips.map((chip) => {
+          {roleChips.filter((chip) => canSeeTab(chip.tab)).map((chip) => {
             const isSelected = activeTab === chip.tab && (!chip.filter || queueFilter === chip.filter);
             const Icon = chip.icon || FileText;
             const isAlert = chip.tone === "red" && Number(chip.value) > 0;
@@ -549,7 +583,24 @@ function ProcurementPageContent() {
           })}
         </div>
 
-        {loading ? (
+        {loadError && visibleTabs.length > 0 && (
+          <div className="bg-rose-50 border border-rose-200 rounded-xl px-4 py-3 text-xs text-rose-800 flex items-center justify-between gap-3" role="alert">
+            <span>{loadError}</span>
+            <button type="button" onClick={() => loadAllData()} className="shrink-0 font-bold underline">Retry</button>
+          </div>
+        )}
+
+        {visibleTabs.length === 0 ? (
+          <div className="bg-white border border-rose-200 rounded-xl p-8 text-center space-y-3 shadow-xs">
+            <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
+              <ShieldAlert className="w-6 h-6" />
+            </div>
+            <h3 className="text-base font-bold text-[#18181B]">Procurement Access Restricted</h3>
+            <p className="text-xs text-[#71717A] max-w-md mx-auto">
+              No procurement permissions are enabled for your account or role, so there are no procurement tabs to show. Please contact your administrator.
+            </p>
+          </div>
+        ) : loading ? (
           <div className="bg-white border border-[#EDEDED] rounded-xl p-12 text-center text-slate-500">
             <RefreshCw className="w-5 h-5 animate-spin mx-auto text-[#0D7A5F] mb-3" />
             <span className="text-xs">Loading procurement…</span>
@@ -604,6 +655,7 @@ function ProcurementPageContent() {
                 onOpenGrnModal={handleOpenGrnModal}
                 queueFilter={queueFilter}
                 initialAction={actionParam}
+                presetVendorForPo={presetVendorForPo}
               />
             )}
 

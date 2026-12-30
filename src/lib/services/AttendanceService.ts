@@ -3,6 +3,9 @@ import { pktParts, pktStartOfDay, pktEndOfDay, pktDateString } from "@/lib/pktTi
 
 export interface AttendanceSubmissionPayload {
   employeeId: string;
+  /** Project site punch (slice07): links the log to the project and
+   *  evaluates the project's site zone when one is set. */
+  projectId?: string;
   geofenceZoneId?: string; // claimed zone ID
   lat: number;
   lng: number;
@@ -109,6 +112,7 @@ export class AttendanceService {
   ): Promise<AttendanceVerificationResult> {
     const {
       employeeId,
+      projectId: requestedProjectId,
       geofenceZoneId,
       lat,
       lng,
@@ -226,8 +230,8 @@ export class AttendanceService {
     const todaysLogs = await prisma.attendanceLog.findMany({
       where: { employeeId, timestamp: { gte: dayStart, lte: dayEnd } },
       orderBy: { timestamp: "asc" },
-      select: { notes: true, punchType: true },
-    });
+      select: { notes: true, punchType: true, projectId: true },
+    } as any);
     const typedToday = todaysLogs
       .map((l) =>
         l.punchType === "CHECK_OUT" || l.notes?.startsWith("[CHECK_OUT]")
@@ -254,6 +258,41 @@ export class AttendanceService {
       };
     }
 
+    // 2b. Project site link (slice07): roster + execution stage gate;
+    // check-out inherits the day's check-in project when none is sent.
+    let projectId: string | null = requestedProjectId ? String(requestedProjectId) : null;
+    let projectZone: any = null;
+    let projectLabel = "";
+    if (!projectId && punchType === "CHECK_OUT") {
+      const checkInLog = (todaysLogs as any[]).find((l) => l.punchType === "CHECK_IN" || l.notes?.startsWith("[CHECK_IN]"));
+      if (checkInLog?.projectId) projectId = checkInLog.projectId;
+    }
+    if (projectId) {
+      const project: any = await (prisma as any).project.findUnique({
+        where: { id: projectId },
+        select: { id: true, projectNumber: true, stage: true, supervisorId: true, managerId: true, assistantManagerId: true, engineerId: true, geofenceZoneId: true },
+      });
+      if (!project) {
+        return { status: "rejected", code: "PROJECT_NOT_FOUND", message: "Project not found for this attendance punch." };
+      }
+      projectLabel = project.projectNumber || "";
+      const onRoster =
+        [project.supervisorId, project.managerId, project.assistantManagerId, project.engineerId].includes(employeeId) ||
+        !!(await prisma.projectTeamMember.findUnique({
+          where: { projectId_employeeId: { projectId, employeeId } }, select: { id: true },
+        }));
+      if (!onRoster) {
+        return { status: "rejected", code: "NOT_ON_PROJECT_TEAM", message: `You are not on the ${projectLabel} project team, so this punch cannot be marked as site attendance.` };
+      }
+      if (project.stage !== "in_execution" && punchType === "CHECK_IN") {
+        return { status: "rejected", code: "PROJECT_NOT_IN_EXECUTION", message: `Project ${projectLabel} is not in execution (stage: ${project.stage}); site attendance starts in execution.` };
+      }
+      if (project.geofenceZoneId) {
+        projectZone = await prisma.geofenceZone.findUnique({ where: { id: project.geofenceZoneId } });
+        if (projectZone && !projectZone.isActive) projectZone = null;
+      }
+    }
+
     // 3. Geofence — prefer staff-assigned sites; never trust client withinGeofence
     const assignments = await prisma.employeeGeofenceAssignment.findMany({
       where: { employeeId },
@@ -276,7 +315,9 @@ export class AttendanceService {
     }
 
     const scopedToAssignment = assignedActive.length > 0;
-    const candidateZones = scopedToAssignment ? assignedActive : allActiveZones;
+    // Project punch with a site zone: roster membership is the
+    // assignment, the project zone is the candidate (slice07).
+    const candidateZones = projectZone ? [projectZone] : scopedToAssignment ? assignedActive : allActiveZones;
 
     let targetZone = null as (typeof candidateZones)[0] | null;
     let distanceToTarget = Infinity;
@@ -384,7 +425,9 @@ export class AttendanceService {
     if (!withinGeofence && evaluatedZone) {
       flaggedForReview = true;
       flagReasons.push(
-        scopedToAssignment
+        projectZone
+          ? `Outside project ${projectLabel} site zone "${evaluatedZone.name}". Measured ${Math.round(evaluatedDistance)}m (allowed ${evaluatedZone.radiusMeters}m).`
+          : scopedToAssignment
           ? `Outside assigned site "${evaluatedZone.name}". Measured ${Math.round(
               evaluatedDistance
             )}m (allowed ${evaluatedZone.radiusMeters}m).`
@@ -464,7 +507,8 @@ export class AttendanceService {
         punchType,
         punchDay: pktDateString(captureTime),
         timestamp: captureTime,
-      },
+        projectId,
+      } as any,
       include: {
         employee: {
           select: {

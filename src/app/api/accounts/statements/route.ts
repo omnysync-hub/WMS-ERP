@@ -463,6 +463,9 @@ export async function GET(req: NextRequest) {
       : new Date();
     if (Number.isNaN(asOf.getTime())) return NextResponse.json({ error: "Invalid as-of date" }, { status: 400 });
     if (mode === "directory") return NextResponse.json({ success: true, ...(await directory(asOf)) });
+    if (mode !== "statement") {
+      return NextResponse.json({ error: `Unknown statements mode '${mode}'. Use directory or statement.` }, { status: 400 });
+    }
 
     const type = params.get("type") as PartyType;
     const id = params.get("id");

@@ -375,8 +375,9 @@ export default function ProcurementApprovalsTab({
                             refNumber: pr.prNumber,
                           })
                         }
-                        disabled={isSubmitting}
-                        className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-bold transition flex items-center gap-1"
+                        disabled={isSubmitting || !canApprovePr}
+                        title={!canApprovePr ? "Missing permission: procurement.pr.approve" : undefined}
+                        className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-bold transition flex items-center gap-1 disabled:opacity-50"
                       >
                         <XCircle className="w-3.5 h-3.5" /> Reject
                       </button>

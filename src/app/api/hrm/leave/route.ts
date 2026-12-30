@@ -4,6 +4,7 @@ import { HrmService } from "@/lib/services/HrmService";
 import { prisma } from "@/lib/prisma";
 import { resolveJobsActor, actorHasPermission } from "@/lib/auth/erpActor";
 import { AuditService } from "@/lib/services/AuditService";
+import { actorEmployeeId } from "@/lib/hr/actorEmployee";
 
 async function auditLeave(actor: any, action: string, target: string, metadata: any = {}) {
   await AuditService.logActivity({
@@ -49,8 +50,11 @@ export async function GET(req: NextRequest) {
 
     let reportingManagerId = searchParams.get("reportingManagerId") || undefined;
     const managerScope = searchParams.get("managerOnly") === "true";
+    // Pass4-12 P1: reportingManagerId is an EMPLOYEE id; actor.id is the
+    // ERP user id. Resolve the linked employee or managerOnly matched 0.
+    const linkedEmployeeId = await actorEmployeeId(resolved.actor.id);
     if (managerScope && !reportingManagerId) {
-      reportingManagerId = resolved.actor.id;
+      reportingManagerId = linkedEmployeeId || resolved.actor.id;
     }
 
     // IDOR fix (deep audit 2026-12-16): a non-HR caller may only scope to
@@ -80,7 +84,7 @@ export async function GET(req: NextRequest) {
             return NextResponse.json({ error: "You can only view your own leave records or your direct reports." }, { status: 403 });
           }
         } else {
-          employeeId = resolved.actor.id;
+          employeeId = linkedEmployeeId || resolved.actor.id;
         }
       }
     }
@@ -100,7 +104,13 @@ export async function GET(req: NextRequest) {
       });
     }
 
-    return NextResponse.json({ requests, leaveTypes, holidays, balances });
+    // Pass5 fix-C: negative balance = over-entitlement unpaid days, named.
+    const flaggedBalances = balances.map((b: any) => ({
+      ...b,
+      unpaidDays: Math.max(0, -Number(b.balance || 0)),
+      overEntitlementDays: Math.max(0, -Number(b.balance || 0)),
+    }));
+    return NextResponse.json({ requests, leaveTypes, holidays, balances: flaggedBalances });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
   }
@@ -255,8 +265,24 @@ export async function POST(req: NextRequest) {
       ]);
       return NextResponse.json({ success: true, leaveTypes, holidays });
     } else if (action === "request") {
+      // Self-service: the actor id is the ERP user id, not the employee id —
+      // resolve the linked employee so Profile leave requests land correctly.
+      let selfEmployeeId = resolved.actor.id;
+      if (!canManage) {
+        const linked = await prisma.employee.findFirst({
+          where: { OR: [{ id: resolved.actor.id }, { erpUserId: resolved.actor.id }] },
+          select: { id: true },
+        });
+        if (!linked) {
+          return NextResponse.json(
+            { error: "Your login is not linked to an employee record. Ask HR to link it before requesting leave." },
+            { status: 404 }
+          );
+        }
+        selfEmployeeId = linked.id;
+      }
       const result = await HrmService.requestLeave({
-        employeeId: canManage && typeof body.employeeId === "string" ? body.employeeId : resolved.actor.id,
+        employeeId: canManage && typeof body.employeeId === "string" ? body.employeeId : selfEmployeeId,
         leaveTypeId: body.leaveTypeId,
         startDate: body.startDate,
         endDate: body.endDate,
@@ -291,9 +317,17 @@ export async function POST(req: NextRequest) {
       });
       if (!reqRecord) return NextResponse.json({ error: "Leave request not found." }, { status: 404 });
 
-      const isReportingManager = reqRecord.employee?.reportingManagerId === resolved.actor.id;
+      const approverEmployeeId = await actorEmployeeId(resolved.actor.id);
+      const isReportingManager =
+        Boolean(reqRecord.employee?.reportingManagerId) &&
+        (reqRecord.employee?.reportingManagerId === resolved.actor.id ||
+          reqRecord.employee?.reportingManagerId === approverEmployeeId) &&
+        reqRecord.employee?.id !== approverEmployeeId;
       if (!canManage && !isReportingManager) {
         return NextResponse.json({ error: "Only the designated Reporting Manager or HR Administrator can approve this leave." }, { status: 403 });
+      }
+      if (reqRecord.employee?.id === approverEmployeeId) {
+        return NextResponse.json({ error: "You cannot approve your own leave. Your reporting manager or HR must approve it." }, { status: 403 });
       }
 
       const approverTitle = isReportingManager
@@ -313,7 +347,12 @@ export async function POST(req: NextRequest) {
       });
       if (!reqRecord) return NextResponse.json({ error: "Leave request not found." }, { status: 404 });
 
-      const isReportingManager = reqRecord.employee?.reportingManagerId === resolved.actor.id;
+      const rejecterEmployeeId = await actorEmployeeId(resolved.actor.id);
+      const isReportingManager =
+        Boolean(reqRecord.employee?.reportingManagerId) &&
+        (reqRecord.employee?.reportingManagerId === resolved.actor.id ||
+          reqRecord.employee?.reportingManagerId === rejecterEmployeeId) &&
+        reqRecord.employee?.id !== rejecterEmployeeId;
       if (!canManage && !isReportingManager) {
         return NextResponse.json({ error: "Only the designated Reporting Manager or HR Administrator can reject this leave." }, { status: 403 });
       }

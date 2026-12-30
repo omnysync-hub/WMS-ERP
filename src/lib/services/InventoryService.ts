@@ -118,7 +118,7 @@ export class InventoryService {
   static async consumeStock(
     productId: string,
     quantity: number,
-    refType: "job_consumption" | "pos_sale",
+    refType: "job_consumption" | "pos_sale" | "project_dc",
     refId?: string,
     notes?: string,
     outerTx?: Prisma.TransactionClient
@@ -283,13 +283,23 @@ export class InventoryService {
       if (stockReturn.acknowledgedAt) {
         return stockReturn; // idempotent no-op
       }
-      // Terminal-status guard (mirrors JobsService.recordStockReturn):
-      // acknowledging a return restocks and reverses COGS — never against a
-      // job whose billing is locked, or the customer stays billed for
-      // material that came back.
+      // Terminal-status guard (module 08 deadlock fix): a return filed
+      // BEFORE finalization may still be acknowledged on a Finalized job.
+      // finalizeJob now refuses to finalize over an unacknowledged return,
+      // but jobs finalized before that gate existed — and the race where a
+      // return is filed between the gate check and the finalize claim —
+      // would otherwise deadlock: verifyJob refuses while a return is
+      // unacknowledged, so acknowledgement must stay possible or only an
+      // auditor send-back (reversing revenue/invoice) could escape. The
+      // invoice bills actual quantities used, so restocking unused
+      // material + reversing its COGS does not change what the customer
+      // was billed. Recording a NEW return on a finalized job stays
+      // locked (JobsService.recordStockReturn), and acknowledgement stays
+      // locked once the job is Verified (audit closed) or Cancelled.
       if (
-        stockReturn.job.finalizedAt ||
-        ["Finalized", "Verified", "Cancelled"].includes(stockReturn.job.status)
+        ["Verified", "Cancelled", "Canceled", "Closed", "TechnicianReassigned"].includes(
+          stockReturn.job.status
+        )
       ) {
         throw new Error(
           `Cannot acknowledge a stock return for Job ${stockReturn.job.jobNumber} in status '${stockReturn.job.status}': its billing is locked.`

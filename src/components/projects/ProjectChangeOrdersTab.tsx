@@ -82,10 +82,16 @@ export default function ProjectChangeOrdersTab({
   const [submitting, setSubmitting] = useState(false);
 
   function handleAddNewItemRow() {
+    const used = new Set([
+      ...boqItems.map((b) => String(b.itemCode || "").toUpperCase()),
+      ...newItems.map((i) => i.itemCode.toUpperCase()),
+    ]);
+    let n = 1;
+    while (used.has(`BOQ-VAR-${n}`)) n += 1;
     setNewItems([
       ...newItems,
       {
-        itemCode: `BOQ-VAR-${newItems.length + 1}`,
+        itemCode: `BOQ-VAR-${n}`,
         description: "",
         unit: "unit",
         plannedQty: 1,
@@ -104,9 +110,8 @@ export default function ProjectChangeOrdersTab({
       (sum, item) => sum + (Number(item.plannedQty) || 0) * (Number(item.unitRate) || 0),
       0
     );
-    if (calculated > 0) {
-      setAmountImpact(calculated);
-    }
+    // Amount always follows the lines (incl. negative deduction lines).
+    setAmountImpact(Math.round(calculated * 100) / 100);
   }
 
   function handleRemoveItemRow(index: number) {
@@ -119,10 +124,58 @@ export default function ProjectChangeOrdersTab({
     setAmountImpact(calculated);
   }
 
+  const itemsTotal = Math.round(
+    newItems.reduce((sum, i) => sum + (Number(i.plannedQty) || 0) * (Number(i.unitRate) || 0), 0) * 100
+  ) / 100;
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting) return;
     if (!title.trim()) {
       showToast("Change order title is required.", "error");
+      return;
+    }
+    if (!requestedBy.trim()) {
+      showToast("Requested By is required.", "error");
+      return;
+    }
+    for (const i of newItems) {
+      const touched = i.description.trim() || Number(i.unitRate) !== 0 || Number(i.plannedQty) !== 1;
+      if (!touched) continue;
+      if (!i.description.trim()) {
+        showToast(`Line ${i.itemCode} has qty/rate but no description.`, "error");
+        return;
+      }
+      if (!(Number(i.plannedQty) > 0)) {
+        showToast(`Line ${i.itemCode}: qty must be greater than 0 (use a negative rate for deductions).`, "error");
+        return;
+      }
+    }
+    const codes = newItems.filter((i) => i.description.trim()).map((i) => i.itemCode.trim().toUpperCase());
+    if (new Set(codes).size !== codes.length) {
+      showToast("Duplicate BOQ item codes in change order lines.", "error");
+      return;
+    }
+    const hasItems = newItems.some((i) => i.description.trim());
+    const amount = hasItems ? itemsTotal : Number(amountImpact) || 0;
+    if (amount === 0) {
+      showToast("Amount impact cannot be zero.", "error");
+      return;
+    }
+    if (amount < 0 && !hasItems) {
+      showToast("A negative (deduction) change order needs deduction lines with negative rates summing to the amount.", "error");
+      return;
+    }
+    if (hasItems && amount < 0 && newItems.some((i) => i.description.trim() && Number(i.unitRate) > 0)) {
+      showToast("Deduction change order lines must carry negative rates.", "error");
+      return;
+    }
+    if (hasItems && amount > 0 && newItems.some((i) => i.description.trim() && Number(i.unitRate) < 0)) {
+      showToast("Addition change order lines must carry positive rates.", "error");
+      return;
+    }
+    if (!Number.isInteger(Number(daysImpact))) {
+      showToast("Schedule impact must be a whole number of days (negative = acceleration).", "error");
       return;
     }
 
@@ -137,10 +190,8 @@ export default function ProjectChangeOrdersTab({
           title,
           description,
           requestedBy,
-          amountImpact: newItems.filter((i) => i.description.trim()).length
-            ? Math.round(newItems.filter((i) => i.description.trim()).reduce((sum, i) => sum + (Number(i.plannedQty) || 0) * (Number(i.unitRate) || 0), 0) * 100) / 100
-            : Number(amountImpact) || 0,
-          daysImpact: Number(daysImpact) || 0,
+          amountImpact: amount,
+          daysImpact: Math.trunc(Number(daysImpact) || 0),
           newBoqItems: newItems.filter((i) => i.description.trim()),
         }),
       });
@@ -164,6 +215,12 @@ export default function ProjectChangeOrdersTab({
   }
 
   async function decideChangeOrder(changeOrderId: string, approve: boolean) {
+    if (submitting) return;
+    const co = changeOrders.find((c) => c.id === changeOrderId);
+    if (co && !window.confirm(
+      `${approve ? "Approve" : "Reject"} ${co.changeNumber} (${co.amountImpact < 0 ? "−" : "+"}${formatCurrency(Math.abs(co.amountImpact))}, ${co.daysImpact} days)?` +
+        (approve ? ` Baseline moves from R${Math.max(0, currentRevision - 1)} to R${currentRevision}.` : "")
+    )) return;
     try {
       setSubmitting(true);
       const res = await fetch("/api/projects", {
@@ -175,7 +232,7 @@ export default function ProjectChangeOrdersTab({
       if (!res.ok) throw new Error(data.error || "Failed to update change order.");
       showToast(
         approve
-          ? `Change Order ${data.changeNumber} approved. Scope baseline updated to Rev ${currentRevision + 1}.`
+          ? `Change Order ${data.changeNumber} approved. Scope baseline updated to R${currentRevision}.`
           : `Change Order ${data.changeNumber} rejected.`,
         "success"
       );
@@ -215,8 +272,14 @@ export default function ProjectChangeOrdersTab({
             </div>
           </div>
 
+          {!canManageCO && (
+            <span className="text-[11px] text-[#71717A] italic">
+              View only — creating a change order needs the projects.manage permission.
+            </span>
+          )}
           {canManageCO && (
           <button
+            id="project-change-order-create"
             type="button"
             onClick={() => setShowDrawer(true)}
             className="flex items-center gap-1.5 px-3 py-2 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs"
@@ -238,9 +301,10 @@ export default function ProjectChangeOrdersTab({
         {changeOrders.length === 0 ? (
           <div className="p-12 text-center space-y-2">
             <ShieldCheck className="w-8 h-8 text-[#A1A1AA] mx-auto" />
-            <div className="text-xs font-bold text-[#18181B]">Initial Baseline Scope (Rev 1.0)</div>
+            <div className="text-xs font-bold text-[#18181B]">Initial Baseline Scope (R0)</div>
             <p className="text-xs text-[#71717A] max-w-sm mx-auto">
               No change orders or client variations have been registered yet for this project.
+              {!canManageCO && " Creating one needs the projects.manage permission."}
             </p>
           </div>
         ) : (
@@ -300,7 +364,7 @@ export default function ProjectChangeOrdersTab({
                         {co.amountImpact < 0 ? "−" : "+"}{formatCurrency(Math.abs(co.amountImpact))}
                       </div>
                       <div className="text-[11px] text-[#71717A]">
-                        {co.daysImpact > 0 ? `+${co.daysImpact} days schedule extension` : "Zero schedule delay"}
+                        {co.daysImpact > 0 ? `+${co.daysImpact} days schedule extension` : co.daysImpact < 0 ? `${co.daysImpact} days (acceleration)` : "Zero schedule delay"}
                       </div>
                     </div>
                   </div>
@@ -340,7 +404,7 @@ export default function ProjectChangeOrdersTab({
                 Issue Project Change Order (Variation)
               </div>
               <div className="text-xs text-[#71717A]">
-                Will bump baseline to Revision {currentRevision + 1}.0
+                On approval, baseline moves from R{Math.max(0, currentRevision - 1)} to R{currentRevision}
               </div>
             </div>
           </div>
@@ -360,7 +424,7 @@ export default function ProjectChangeOrdersTab({
               disabled={submitting}
               className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs disabled:opacity-50"
             >
-              {submitting ? "Approving..." : "Approve & Update Baseline"}
+              {submitting ? "Submitting..." : "Submit for Approval"}
             </button>
           </div>
         }
@@ -396,10 +460,11 @@ export default function ProjectChangeOrdersTab({
 
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">
-                Schedule Impact (Days)
+                Schedule Impact (Days, negative = acceleration)
               </label>
               <input
                 type="number"
+                step="1"
                 value={daysImpact}
                 onChange={(e) => setDaysImpact(e.target.value)}
                 className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]"
@@ -409,13 +474,15 @@ export default function ProjectChangeOrdersTab({
 
           <div>
             <label className="text-xs font-semibold text-[#52525B] block mb-1">
-              Net Budget Impact (PKR)
+              Net Budget Impact (PKR){newItems.some((i) => i.description.trim()) ? " — sum of lines below" : ""}
             </label>
             <input
               type="number"
               step="any"
               required
-              value={amountImpact}
+              readOnly={newItems.some((i) => i.description.trim())}
+              title={newItems.some((i) => i.description.trim()) ? "Derived from the scope lines below" : "Manual amount (add lines for deductions)"}
+              value={newItems.some((i) => i.description.trim()) ? itemsTotal : amountImpact}
               onChange={(e) => setAmountImpact(e.target.value)}
               className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-bold"
             />
@@ -485,6 +552,8 @@ export default function ProjectChangeOrdersTab({
                   />
                   <input
                     type="number"
+                    min="0.01"
+                    step="any"
                     value={item.plannedQty}
                     onChange={(e) => handleItemChange(idx, "plannedQty", e.target.value)}
                     placeholder="Qty"
@@ -492,9 +561,10 @@ export default function ProjectChangeOrdersTab({
                   />
                   <input
                     type="number"
+                    step="any"
                     value={item.unitRate}
                     onChange={(e) => handleItemChange(idx, "unitRate", e.target.value)}
-                    placeholder="Rate (PKR)"
+                    placeholder="Rate (negative = deduction)"
                     className="w-full min-w-0 p-1.5 text-xs bg-white border border-[#D4D4D8] rounded"
                   />
                 </div>

@@ -31,7 +31,7 @@ export default function TaxInvoiceDocument({
   const invNum =
     invoiceNumber ||
     job.invoice?.invoiceNumber ||
-    `INV-${job.jobNumber || "DRAFT"}`;
+    "DRAFT";
 
   // Calculate billable items and total (support manual lines if provided)
   const billableItems = customItems && customItems.length > 0

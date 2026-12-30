@@ -45,6 +45,7 @@ export default function VendorsTab({
 }: VendorsTabProps) {
   const { currentRole, activeRole, hasPermission, currentPersona, activeUser } = useRole();
   const canManageVendor = hasPermission("procurement.vendor.manage");
+  const canCreatePo = hasPermission("procurement.po.create");
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("all");
   const [selectedStatus, setSelectedStatus] = useState("all");
@@ -419,7 +420,7 @@ export default function VendorsTab({
                             <Edit2 className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        {onSelectVendorForPo && v.status === "Active" && (
+                        {onSelectVendorForPo && canCreatePo && v.status === "Active" && (
                           <button
                             onClick={() => onSelectVendorForPo(v)}
                             title="Issue Purchase Order"

@@ -5,6 +5,7 @@ import PageHeader from "@/components/layout/PageHeader";
 import Link from "next/link";
 import { Gauge, RefreshCw, AlertTriangle, CheckCircle2, X, UserCheck } from "lucide-react";
 import DateField from "@/components/ui/DateField";
+import { useRole } from "@/contexts/RoleContext";
 
 /**
  * Bike Meter Readings — manager review surface for the fleet-bike daily
@@ -13,7 +14,7 @@ import DateField from "@/components/ui/DateField";
  * Data: GET /api/workshops/meter-readings?date=YYYY-MM-DD (reviewer gate:
  * admin / manager / jobs.reports). Registered bikes (vehicle assets in
  * HRM → Assets) all appear with their assigned rider — a bike with no
- * readings on the selected day is flagged missing morning + afternoon.
+ * readings on the selected day is flagged missing its evening reading.
  * The rider can be assigned/changed here through the existing asset
  * assignment API; the bike number always comes from registration.
  */
@@ -61,16 +62,23 @@ function ReadingCell({
   reading,
   label,
   onCorrected,
+  canCorrect = false,
+  canReverse = false,
 }: {
   reading: Reading | null;
   label: string;
   onCorrected?: () => void;
+  /** Manager/admin correction only (route comment: "ask a manager"). */
+  canCorrect?: boolean;
+  /** Accountant/manager/admin reversal — technician then re-enters. */
+  canReverse?: boolean;
 }) {
   const [zoomed, setZoomed] = useState(false);
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
   const [editError, setEditError] = useState("");
+  const [reversing, setReversing] = useState(false);
   if (!reading) {
     return (
       <div className="flex items-center gap-2 text-sm text-amber-600">
@@ -102,6 +110,30 @@ function ReadingCell({
       setEditError(e?.message || "Could not correct the reading.");
     } finally {
       setSaving(false);
+    }
+  }
+  async function reverseReading() {
+    if (!reading) return;
+    const reason = window.prompt(
+      `Reverse this ${label.toLowerCase()} reading (${reading.odometerKm.toLocaleString()} km)?\n\nIt will be removed and the auto petrol recalculated. The technician must then re-enter the corrected reading in the app.\n\nReason (optional):`,
+      ""
+    );
+    if (reason === null) return;
+    try {
+      setReversing(true);
+      setEditError("");
+      const res = await fetch("/api/workshops/meter-readings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reverse", id: reading.id, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || "Could not reverse the reading.");
+      onCorrected?.();
+    } catch (e: any) {
+      setEditError(e?.message || "Could not reverse the reading.");
+    } finally {
+      setReversing(false);
     }
   }
   return (
@@ -149,7 +181,7 @@ function ReadingCell({
             </div>
             {editError && <div className="text-xs text-red-600">{editError}</div>}
           </div>
-        ) : (
+        ) : canCorrect ? (
           <button
             type="button"
             onClick={() => {
@@ -161,7 +193,18 @@ function ReadingCell({
           >
             Correct reading
           </button>
+        ) : null}
+        {!editing && canReverse && (
+          <button
+            type="button"
+            onClick={reverseReading}
+            disabled={reversing}
+            className="mt-1 ml-3 text-xs font-semibold text-red-600 hover:underline disabled:opacity-50"
+          >
+            {reversing ? "Reversing…" : "Reverse reading"}
+          </button>
         )}
+        {!editing && editError && <div className="text-xs text-red-600 mt-1">{editError}</div>}
       </div>
       {zoomed && (
         <div
@@ -189,6 +232,13 @@ function ReadingCell({
 }
 
 export default function BikeMeterReadingsPage() {
+  const { activeRole, hasPermission } = useRole();
+  const role = (activeRole || "").toLowerCase();
+  const canCorrectReading = role === "admin" || role === "manager";
+  // Client 2026-12-30: accountant (or manager/admin) reverses a wrong
+  // reading so the technician re-enters it corrected in the app.
+  const canReverseReading = canCorrectReading || role === "accountant";
+  const canOpenSettings = hasPermission("settings.accounting") || hasPermission("jobs.manage");
   const [date, setDate] = useState<string>(todayKey());
   const [bikeFilter, setBikeFilter] = useState("");
   const [bikes, setBikes] = useState<BikeDay[]>([]);
@@ -238,15 +288,17 @@ export default function BikeMeterReadingsPage() {
     try {
       setAssignBusy(true);
       setAssignError("");
-      const res = await fetch("/api/hrm/assets", {
-        method: "POST",
+      // Workshop-scoped assign (W-2): the HRM assets API requires
+      // hrm.manage_employees, which manager/auditor reviewers of this
+      // page typically lack. This endpoint shares the meter-readings
+      // reports gate and only assigns vehicle (bike) assets.
+      const res = await fetch("/api/workshops/meter-readings", {
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          action: "assign",
+          action: "assign_rider",
           assetId: bike.assetId,
           employeeId: assignRiderId,
-          conditionNotes: "Assigned from Bike Meter Readings",
-          assignedBy: "Bike Meter Readings",
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -266,7 +318,7 @@ export default function BikeMeterReadingsPage() {
       <PageHeader
         moduleName="Workshops"
         title="Bike Meter Readings"
-        subtitle="Daily fuel-meter readings (morning start + afternoon return) submitted by riders from the Bikes app."
+        subtitle="Evening fuel-meter readings submitted by riders — the morning start auto-carries from yesterday's evening reading. Wrong reading? Reverse it and the technician re-enters it corrected."
       />
 
       <div className="flex flex-wrap items-end gap-3">
@@ -315,18 +367,22 @@ export default function BikeMeterReadingsPage() {
             <strong>Per-km rate not set — auto fuel expense is off.</strong> Meter readings are
             recorded, but no fuel expense is created until the rate is set.
           </span>
+          {canOpenSettings && (
           <Link href="/settings/auto-expenses" className="font-bold text-[#0D7A5F] underline">
             Set it in Settings → Auto Expenses
           </Link>
+          )}
         </div>
       )}
       {!loading && !error && petrolRatePerKm != null && (
         <div className="rounded border border-emerald-200 bg-emerald-50 text-emerald-900 px-4 py-3 text-sm">
           Auto fuel expense is <strong>on</strong>: distance × Rs {petrolRatePerKm}/km posts to the
           rider&apos;s expenses automatically.{" "}
+          {canOpenSettings && (
           <Link href="/settings/auto-expenses" className="font-bold text-[#0D7A5F] underline">
             Change rate
           </Link>
+          )}
         </div>
       )}
 
@@ -440,22 +496,22 @@ export default function BikeMeterReadingsPage() {
                 <div>
                   <div className="text-xs uppercase tracking-wide text-zinc-400 mb-1">Morning (start)</div>
                   {bike.morning ? (
-                    <ReadingCell reading={bike.morning} label="Morning" onCorrected={loadData} />
+                    <ReadingCell reading={bike.morning} label="Morning" onCorrected={loadData} canCorrect={canCorrectReading} canReverse={canReverseReading} />
                   ) : bike.carriedStartKm != null ? (
                     <div className="text-sm text-zinc-600">
                       <span className="font-semibold text-zinc-800">
                         {bike.carriedStartKm.toLocaleString()} km
                       </span>{" "}
-                      — carried from yesterday&apos;s ending reading (no morning reading submitted;
-                      the rider can still submit one to override it)
+                      — auto morning start, carried from yesterday&apos;s evening reading
+                      (no morning upload needed)
                     </div>
                   ) : (
                     <ReadingCell reading={null} label="Morning" />
                   )}
                 </div>
                 <div>
-                  <div className="text-xs uppercase tracking-wide text-zinc-400 mb-1">Afternoon (return)</div>
-                  <ReadingCell reading={bike.afternoon} label="Afternoon" onCorrected={loadData} />
+                  <div className="text-xs uppercase tracking-wide text-zinc-400 mb-1">Evening (return)</div>
+                  <ReadingCell reading={bike.afternoon} label="Evening" onCorrected={loadData} canCorrect={canCorrectReading} canReverse={canReverseReading} />
                 </div>
               </div>
 
@@ -489,7 +545,7 @@ export default function BikeMeterReadingsPage() {
 
       <p className="text-xs text-zinc-400">
         Registered bikes come from HRM → Assets (Company Vehicles with a registration number). A
-        registered bike with no readings today is shown as missing both readings; the assigned
+        registered bike with no readings today is shown as missing its evening reading; the assigned
         rider&apos;s app stamps this registration automatically.
       </p>
     </div>

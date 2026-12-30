@@ -5,13 +5,18 @@ import PageHeader from "@/components/layout/PageHeader";
 import LiveMap, { TechnicianPin } from "@/components/maps/LiveMap";
 import DispatchTechDrawer from "@/components/drawers/DispatchTechDrawer";
 import StatusBadge from "@/components/ui/StatusBadge";
-import { Users, Briefcase, MapPin, RefreshCw, CheckCircle2, ChevronRight, Phone, ShieldCheck } from "lucide-react";
+import { Users, Briefcase, MapPin, RefreshCw, CheckCircle2, ChevronRight, Phone, ShieldCheck, Lock } from "lucide-react";
+import { useRole } from "@/contexts/RoleContext";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
 import { presenceLine, sortPresentFirst, techPresence } from "@/lib/presenceDisplay";
 import { formatPktTime } from "@/lib/pktTime";
 
 export default function DispatchMapPage() {
+  const { currentPersona, hasPermission } = useRole();
+  const canViewMap = hasPermission("dispatch.view_map");
+  const canAssign = hasPermission("jobs.reassign_tech") || hasPermission("dispatch.assign_job");
+  const canSurveillance = hasPermission("dispatch.surveillance");
   const [technicians, setTechnicians] = useState<any[]>([]);
   const [unassignedJobs, setUnassignedJobs] = useState<any[]>([]);
   const [machineSync, setMachineSync] = useState<any>(null);
@@ -68,7 +73,7 @@ export default function DispatchMapPage() {
         body: JSON.stringify({
           action: "assign",
           technicianId,
-          actor: "Zeeshan Ahmed (Dispatcher)",
+          actor: currentPersona?.name || "Dispatcher",
         }),
       });
       if (!res.ok) {
@@ -88,8 +93,8 @@ export default function DispatchMapPage() {
         jobNumber: jobObj?.jobNumber,
         technicianId,
         technicianName: assignedTech?.name,
-        actor: "Dispatcher Zeeshan Ahmed",
-        message: `Dispatcher assigned Job #${jobObj?.jobNumber || ""} to ${assignedTech?.name || "Technician"}`,
+        actor: currentPersona?.name || "Dispatcher",
+        message: `${currentPersona?.name || "Dispatcher"} assigned Job #${jobObj?.jobNumber || ""} to ${assignedTech?.name || "Technician"}`,
         payload: { job: jobObj },
       });
     } catch (e: any) {
@@ -108,6 +113,20 @@ export default function DispatchMapPage() {
     presentTodayOnly ? technicians.filter((t) => techPresence(t).present) : technicians
   );
 
+  if (!canViewMap) {
+    return (
+      <div className="p-8 max-w-xl mx-auto text-center space-y-3">
+        <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
+          <Lock className="w-6 h-6" />
+        </div>
+        <h3 className="text-base font-bold text-[#18181B]">Dispatch Map Access Restricted</h3>
+        <p className="text-xs text-[#71717A]">
+          The dispatch map requires the <code className="font-mono text-rose-700 bg-rose-50 px-1 py-0.5 rounded">dispatch.view_map</code> permission. Please contact your administrator.
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto">
       {/* Enterprise Page Header */}
@@ -116,11 +135,13 @@ export default function DispatchMapPage() {
         title="Live Field Dispatch & Proximity Map"
         subtitle="Real-time GPS technician tracking and proximity-based job assignment"
         secondaryActions={[
-          {
-            label: "Surveillance & Playback",
-            icon: <ShieldCheck className="w-3.5 h-3.5" />,
-            href: "/dispatch/surveillance",
-          },
+          ...(canSurveillance
+            ? [{
+                label: "Surveillance & Playback",
+                icon: <ShieldCheck className="w-3.5 h-3.5" />,
+                href: "/dispatch/surveillance",
+              }]
+            : []),
           {
             label: "Refresh Pins",
             icon: <RefreshCw className="w-3.5 h-3.5" />,
@@ -354,6 +375,7 @@ export default function DispatchMapPage() {
         technician={selectedTech}
         unassignedJobs={unassignedJobs}
         onAssignJob={handleAssignJob}
+        canAssign={canAssign}
       />
     </div>
   );

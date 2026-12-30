@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import PageHeader from "@/components/layout/PageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
+import DateField from "@/components/ui/DateField";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
 import {
   User,
@@ -24,11 +25,38 @@ import {
   Box,
 } from "lucide-react";
 import toast from "@/lib/toast";
+import Link from "next/link";
 
 export default function MyProfilePage() {
   const [employee, setEmployee] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<"assets" | "leaves" | "payslips">("assets");
+  const [leaveForm, setLeaveForm] = useState({ leaveTypeId: "", startDate: "", endDate: "", reason: "" });
+  const [leaveSubmitting, setLeaveSubmitting] = useState(false);
+
+  const submitLeaveRequest = async () => {
+    if (!leaveForm.leaveTypeId || !leaveForm.startDate || !leaveForm.endDate || !leaveForm.reason.trim()) {
+      toast.error("Pick a leave type, start and end dates, and give a reason.");
+      return;
+    }
+    try {
+      setLeaveSubmitting(true);
+      const res = await fetch("/api/hrm/leave", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "request", employeeId: employee?.id, ...leaveForm }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Could not submit the leave request.");
+      toast.success("Leave request submitted for approval.");
+      setLeaveForm({ leaveTypeId: "", startDate: "", endDate: "", reason: "" });
+      fetchProfile();
+    } catch (err: any) {
+      toast.error(err.message || "Could not submit the leave request.");
+    } finally {
+      setLeaveSubmitting(false);
+    }
+  };
 
   const fetchProfile = async () => {
     try {
@@ -38,7 +66,7 @@ export default function MyProfilePage() {
         throw new Error("Failed to load employee profile");
       }
       const data = await res.json();
-      setEmployee(data.employee);
+      setEmployee(data.employee || null);
     } catch (err: any) {
       console.error(err);
       toast.error(err.message || "Failed to load profile details");
@@ -79,6 +107,13 @@ export default function MyProfilePage() {
         title="My Profile & Assigned Assets"
         subtitle="View your company equipment custody, personnel records, and workplace entitlements."
         actions={
+          <div className="flex items-center gap-2">
+          <Link
+            href="/change-password"
+            className="flex items-center gap-2 px-3.5 py-2 text-xs font-semibold rounded-lg border border-[#EDEDED] bg-white hover:bg-[#F9FAFB] text-[#18181B] transition shadow-xs"
+          >
+            Change Password
+          </Link>
           <button
             onClick={fetchProfile}
             disabled={loading}
@@ -87,6 +122,7 @@ export default function MyProfilePage() {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
             Refresh
           </button>
+          </div>
         }
       />
 
@@ -395,6 +431,36 @@ export default function MyProfilePage() {
               </div>
 
               <div className="pt-4 border-t border-[#EDEDED] space-y-3">
+                <h4 className="text-sm font-bold text-[#18181B]">Request Leave</h4>
+                <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                  <select
+                    value={leaveForm.leaveTypeId}
+                    onChange={(e) => setLeaveForm((f) => ({ ...f, leaveTypeId: e.target.value }))}
+                    className="rounded-lg border border-[#D4D4D8] px-2.5 py-2 text-xs bg-white"
+                    aria-label="Leave type"
+                  >
+                    <option value="">Select leave type…</option>
+                    {(employee.leaveBalances || []).map((lb: any) => (
+                      <option key={lb.id} value={lb.leaveType?.id || lb.leaveTypeId}>
+                        {lb.leaveType?.name || "Leave"} ({lb.balance} days)
+                      </option>
+                    ))}
+                  </select>
+                  <DateField aria-label="Start date" value={leaveForm.startDate} onChange={(e) => setLeaveForm((f) => ({ ...f, startDate: e.target.value }))} className="rounded-lg border border-[#D4D4D8] px-2.5 py-2 text-xs" />
+                  <DateField aria-label="End date" value={leaveForm.endDate} onChange={(e) => setLeaveForm((f) => ({ ...f, endDate: e.target.value }))} className="rounded-lg border border-[#D4D4D8] px-2.5 py-2 text-xs" />
+                  <input type="text" aria-label="Reason" placeholder="Reason" value={leaveForm.reason} onChange={(e) => setLeaveForm((f) => ({ ...f, reason: e.target.value }))} className="rounded-lg border border-[#D4D4D8] px-2.5 py-2 text-xs" />
+                </div>
+                <button
+                  type="button"
+                  onClick={submitLeaveRequest}
+                  disabled={leaveSubmitting}
+                  className="px-4 py-2 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold disabled:opacity-50"
+                >
+                  {leaveSubmitting ? "Submitting…" : "Submit Leave Request"}
+                </button>
+              </div>
+
+              <div className="pt-4 border-t border-[#EDEDED] space-y-3">
                 <h4 className="text-sm font-bold text-[#18181B]">Recent Leave Requests</h4>
                 {employee.leaveRequests && employee.leaveRequests.length > 0 ? (
                   <div className="space-y-2">
@@ -420,11 +486,22 @@ export default function MyProfilePage() {
           {/* TAB 3: PAYSLIPS */}
           {activeTab === "payslips" && (
             <div className="bg-white border border-[#EDEDED] rounded-2xl p-6 shadow-xs space-y-4">
-              <div>
-                <h3 className="text-base font-bold text-[#18181B]">Monthly Payslips</h3>
-                <p className="text-xs text-[#71717A]">
-                  Official monthly salary statements issued to you.
-                </p>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-[#18181B]">Monthly Payslips</h3>
+                  <p className="text-xs text-[#71717A]">
+                    Official monthly salary statements issued to you.
+                  </p>
+                </div>
+                {employee.payslips && employee.payslips.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-[#EDEDED] bg-white hover:bg-[#F9FAFB] shadow-xs"
+                  >
+                    Print Payslips
+                  </button>
+                )}
               </div>
 
               {employee.payslips && employee.payslips.length > 0 ? (

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import PageHeader from "@/components/layout/PageHeader";
@@ -40,6 +40,10 @@ export default function AuditorVerificationPage() {
 
   const [queue, setQueue] = useState<any[]>([]);
   const [pendingCount, setPendingCount] = useState(0);
+  // Paginated light queue (pass5-02 P5-3): 50 rows/page, photos lazy.
+  const PAGE_SIZE = 50;
+  const [pageOffset, setPageOffset] = useState(0);
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [notification, setNotification] = useState("");
@@ -73,34 +77,44 @@ export default function AuditorVerificationPage() {
     );
   }, [activeRole, currentPersona]);
 
+  const loadSeq = useRef(0);
   const loadQueue = useCallback(async () => {
     if (!canVerify) {
       setLoading(false);
       return;
     }
+    const seq = ++loadSeq.current;
     try {
       setLoading(true);
       setError("");
       const params = new URLSearchParams();
+      params.set("limit", String(PAGE_SIZE));
+      params.set("offset", String(pageOffset));
       if (search.trim()) params.set("search", search.trim());
       const res = await fetch(`/api/jobs/verification?${params.toString()}`, {
         headers: actorHeaders(),
       });
       const data = await res.json();
+      if (seq !== loadSeq.current) return; // stale response, a newer load owns the screen
       if (!res.ok) throw new Error(data.error || "Failed to load verification queue");
       setQueue(Array.isArray(data.queue) ? data.queue : []);
       setPendingCount(Number(data.pendingCount) || 0);
+      setTotal(Number(data.total ?? data.pendingCount) || 0);
     } catch (e: any) {
+      if (seq !== loadSeq.current) return;
       setError(e.message || "Failed to load queue");
       setQueue([]);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
-  }, [actorHeaders, canVerify, search]);
+  }, [actorHeaders, canVerify, search, pageOffset]);
 
+  // Debounced: typing in search must not fire a heavy queue load per
+  // keystroke (pass4 D-19 loading/badge mismatch).
   useEffect(() => {
-    loadQueue();
-  }, [loadQueue]);
+    const t = setTimeout(() => loadQueue(), search ? 350 : 0);
+    return () => clearTimeout(t);
+  }, [loadQueue, search]);
 
   const jobTotal = (job: any) => {
     const items = job.items || [];
@@ -114,6 +128,22 @@ export default function AuditorVerificationPage() {
 
   const openVerify = (job: any) => {
     setSelectedJob(job);
+    // Queue rows are light (no base64 photos, pass5-02 P5-3): fetch this
+    // job's completion photos only, then merge into the modal state.
+    if (!job.completionPhotos) {
+      fetch(`/api/jobs/verification?photosFor=${encodeURIComponent(job.id)}`, {
+        headers: actorHeaders(),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (d?.completionPhotos) {
+            setSelectedJob((prev: any) =>
+              prev && prev.id === job.id ? { ...prev, completionPhotos: d.completionPhotos } : prev
+            );
+          }
+        })
+        .catch(() => undefined);
+    }
     setChecklist({
       workConfirmed: false,
       paymentReconciled: false,
@@ -227,7 +257,7 @@ export default function AuditorVerificationPage() {
           { label: "Auditor Verification" },
         ]}
         title="Auditor Verification Queue"
-        subtitle="Finalized jobs awaiting checklist approval. Verified follows Finalized (accountant lock) per LOGICS."
+        subtitle="Completed jobs awaiting auditor checklist approval (verification finalizes first when needed)."
         badge={
           <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
             <ShieldCheck className="w-3.5 h-3.5 text-[#0D7A5F]" />
@@ -285,7 +315,7 @@ export default function AuditorVerificationPage() {
             <input
               type="search"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => { setSearch(e.target.value); setPageOffset(0); }}
               placeholder="Search job / customer…"
               className="w-full h-8 pl-9 pr-3 rounded-lg border border-[#E4E4E7] bg-white text-xs focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
             />
@@ -297,7 +327,7 @@ export default function AuditorVerificationPage() {
         ) : queue.length === 0 ? (
           <div className="p-12 text-center text-xs text-[#71717A]">
             <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto mb-2" />
-            No Finalized jobs awaiting verification.
+            No jobs awaiting verification.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -354,14 +384,14 @@ export default function AuditorVerificationPage() {
                                   : "bg-emerald-50 text-emerald-800 border border-emerald-200"
                               )}
                             >
-                              ✓ {latestCall.customerSatisfaction || "Feedback Logged"}
+                              ✓ {latestCall.customerSatisfaction || latestCall.outcome || "Feedback Logged"}{latestCall.rating ? ` · ${latestCall.rating}/5` : ""}
                             </span>
-                            {latestCall.customerRemarks && (
+                            {(latestCall.customerRemarks || latestCall.remarks) && (
                               <p
                                 className="text-[10px] text-[#71717A] line-clamp-1 italic max-w-xs"
-                                title={latestCall.customerRemarks}
+                                title={latestCall.customerRemarks || latestCall.remarks}
                               >
-                                &ldquo;{latestCall.customerRemarks}&rdquo;
+                                &ldquo;{latestCall.customerRemarks || latestCall.remarks}&rdquo;
                               </p>
                             )}
                           </div>
@@ -413,6 +443,32 @@ export default function AuditorVerificationPage() {
           </div>
         )}
       </div>
+
+      {total > PAGE_SIZE && (
+        <div className="flex items-center justify-between text-xs text-[#52525B]">
+          <span>
+            Showing {queue.length ? pageOffset + 1 : 0}–{pageOffset + queue.length} of {total} awaiting verification
+          </span>
+          <span className="inline-flex gap-2">
+            <button
+              type="button"
+              disabled={loading || pageOffset === 0}
+              onClick={() => setPageOffset(Math.max(0, pageOffset - PAGE_SIZE))}
+              className="h-8 px-3 rounded-lg border border-[#E4E4E7] bg-white font-semibold disabled:opacity-50"
+            >
+              Previous
+            </button>
+            <button
+              type="button"
+              disabled={loading || pageOffset + queue.length >= total}
+              onClick={() => setPageOffset(pageOffset + PAGE_SIZE)}
+              className="h-8 px-3 rounded-lg border border-[#E4E4E7] bg-white font-semibold disabled:opacity-50"
+            >
+              Next
+            </button>
+          </span>
+        </div>
+      )}
 
       {/* VERIFY MODAL */}
       {showVerifyModal && selectedJob && (

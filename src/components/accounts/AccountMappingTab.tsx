@@ -683,11 +683,11 @@ export default function AccountMappingTab({
                                 </select>
                               </div>
 
-                              {setupMode && (
+                              {canConfigure && (
                                 <button
                                   type="button"
                                   onClick={() => setCreateFor(item)}
-                                  disabled={isSaving}
+                                  disabled={isSaving || !canConfigure}
                                   className="h-[34px] px-3 rounded-lg border border-[#0D7A5F] text-[#0D7A5F] hover:bg-emerald-50 text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
                                   title="Create a custom account and map it to this transaction"
                                 >

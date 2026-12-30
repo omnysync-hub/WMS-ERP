@@ -5,6 +5,7 @@ import React, { useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import { useRole } from "@/contexts/RoleContext";
 import {
   Briefcase,
   Plus,
@@ -36,6 +37,10 @@ const DEFAULT_JOB_TYPES = [
 ];
 
 export default function JobTypesSettingsPage() {
+  const { hasPermission } = useRole();
+  // A1: writes need jobs.manage|settings.accounting on the server; without
+  // either this page is read-only (no local-only "saved" state).
+  const canWrite = hasPermission("jobs.manage") || hasPermission("settings.accounting");
   const [jobTypes, setJobTypes] = useState<string[]>(DEFAULT_JOB_TYPES);
   const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
   const [newJobType, setNewJobType] = useState("");
@@ -90,24 +95,26 @@ export default function JobTypesSettingsPage() {
     };
   }, []);
 
-  const persistJobTypes = (next: string[], actionNotice: string) => {
+  const persistJobTypes = async (next: string[], actionNotice: string): Promise<boolean> => {
+    if (!canWrite) {
+      setErrorMessage("You do not have permission to change job types (needs jobs.manage or settings.accounting). Nothing was saved.");
+      return false;
+    }
     try {
+      // Server first: only mirror locally + show success after the PUT lands.
+      await pushSharedSetting("custom_job_types", next);
       localStorage.setItem("custom_job_types", JSON.stringify(next));
-      pushSharedSetting("custom_job_types", next).catch((err) => setErrorMessage(err.message));
       window.dispatchEvent(new Event("storage"));
       window.dispatchEvent(new CustomEvent("custom_job_types_updated", { detail: next }));
       setJobTypes(next);
       setSavedNotice(actionNotice);
       setErrorMessage("");
       setTimeout(() => setSavedNotice(""), 3500);
-
-      // If currently selected preview item was deleted, pick the first
-      if (!next.includes(previewSelected) && next.length > 0) {
-        setPreviewSelected(next[0]);
-      }
-    } catch (e) {
-      console.error("Failed persisting job types", e);
-      setErrorMessage("Could not save to browser storage.");
+      if (!next.includes(previewSelected) && next.length > 0) setPreviewSelected(next[0]);
+      return true;
+    } catch (e: any) {
+      setErrorMessage(e?.message || "Could not save job types on the server. Nothing was changed.");
+      return false;
     }
   };
 
@@ -122,8 +129,9 @@ export default function JobTypesSettingsPage() {
     }
 
     const next = [...jobTypes, trimmed];
-    persistJobTypes(next, `Added "${trimmed}" to Job Types dropdown.`);
-    setNewJobType("");
+    void persistJobTypes(next, `Added "${trimmed}" to Job Types dropdown.`).then((ok) => {
+      if (ok) setNewJobType("");
+    });
   };
 
   const startEditing = (index: number, currentVal: string) => {
@@ -153,12 +161,12 @@ export default function JobTypesSettingsPage() {
     }
 
     const next = jobTypes.map((item) => (item === originalVal ? trimmed : item));
-    persistJobTypes(next, `Updated "${originalVal}" to "${trimmed}".`);
-    if (previewSelected === originalVal) {
-      setPreviewSelected(trimmed);
-    }
-    setEditingIndex(null);
-    setEditingValue("");
+    void persistJobTypes(next, `Updated "${originalVal}" to "${trimmed}".`).then((ok) => {
+      if (!ok) return;
+      if (previewSelected === originalVal) setPreviewSelected(trimmed);
+      setEditingIndex(null);
+      setEditingValue("");
+    });
   };
 
   const handleDelete = (item: string) => {
@@ -171,7 +179,7 @@ export default function JobTypesSettingsPage() {
       message: "It will disappear from the job-type dropdown for every user. Existing jobs keep their recorded type.",
       confirmLabel: "Remove job type",
       danger: true,
-      action: () => persistJobTypes(jobTypes.filter((x) => x !== item), `Removed "${item}" from Job Types.`),
+      action: () => void persistJobTypes(jobTypes.filter((x) => x !== item), `Removed "${item}" from Job Types.`),
     });
   };
 
@@ -182,8 +190,9 @@ export default function JobTypesSettingsPage() {
       confirmLabel: "Reset to defaults",
       danger: true,
       action: () => {
-        persistJobTypes(DEFAULT_JOB_TYPES, "Reset all Job Types to standard HVAC defaults.");
-        setPreviewSelected(DEFAULT_JOB_TYPES[0]);
+        void persistJobTypes(DEFAULT_JOB_TYPES, "Reset all Job Types to standard HVAC defaults.").then((ok) => {
+          if (ok) setPreviewSelected(DEFAULT_JOB_TYPES[0]);
+        });
       },
     });
   };
@@ -216,11 +225,18 @@ export default function JobTypesSettingsPage() {
       <PageHeader
         moduleName="Settings"
         currentView="Job Nature / Type Dropdown Options"
-        primaryAction={{
-          label: "Reset to HVAC Defaults",
-          onClick: handleResetDefaults,
-        }}
+        primaryAction={
+          canWrite
+            ? { label: "Reset to HVAC Defaults", onClick: handleResetDefaults }
+            : undefined
+        }
       />
+
+      {!canWrite && (
+        <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-semibold">
+          Read-only: changing job types needs the jobs.manage or settings.accounting permission.
+        </div>
+      )}
 
       {/* Breadcrumb Navigation & Badges */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -312,7 +328,8 @@ export default function JobTypesSettingsPage() {
                 />
                 <button
                   type="submit"
-                  disabled={!newJobType.trim()}
+                  disabled={!canWrite || !newJobType.trim()}
+                  title={!canWrite ? "Needs jobs.manage or settings.accounting" : undefined}
                   className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-40 text-white rounded-lg text-xs font-bold transition shadow-2xs flex items-center gap-1.5 shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -435,8 +452,9 @@ export default function JobTypesSettingsPage() {
                         <button
                           type="button"
                           onClick={() => startEditing(idx, item)}
+                            disabled={!canWrite}
                           className="text-[#71717A] hover:text-[#0D7A5F] hover:bg-white border border-transparent hover:border-[#EDEDED] transition p-1.5 rounded-md"
-                          title={`Edit / Rename "${item}"`}
+                          title={!canWrite ? "Needs jobs.manage or settings.accounting" : `Edit / Rename "${item}"`}
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
@@ -445,8 +463,9 @@ export default function JobTypesSettingsPage() {
                         <button
                           type="button"
                           onClick={() => handleDelete(item)}
+                            disabled={!canWrite}
                           className="text-[#71717A] hover:text-rose-600 hover:bg-rose-50 border border-transparent hover:border-rose-200 transition p-1.5 rounded-md"
-                          title={`Remove "${item}"`}
+                          title={!canWrite ? "Needs jobs.manage or settings.accounting" : `Remove ${item}`}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -462,6 +481,7 @@ export default function JobTypesSettingsPage() {
               <button
                 type="button"
                 onClick={handleResetDefaults}
+                disabled={!canWrite} title={!canWrite ? "Needs jobs.manage or settings.accounting" : undefined}
                 className="text-[#0D7A5F] hover:underline font-semibold flex items-center gap-1"
               >
                 <RotateCcw className="w-3 h-3" />

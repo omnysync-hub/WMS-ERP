@@ -14,6 +14,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { formatCurrency, formatDateTime, cn } from "@/lib/utils";
+import { useRole } from "@/contexts/RoleContext";
 
 interface ProcurementReportsTabProps {
   reportsData: {
@@ -32,13 +33,18 @@ export default function ProcurementReportsTab({
   reportsData,
   onRefresh,
 }: ProcurementReportsTabProps) {
+  const { activeRole, hasPermission } = useRole();
+  // Pass5 fix-C: PR-blind roles (purchasing/auditor) must not see the
+  // Pending Requisitions report chip at all — rows were stripped server
+  // side, leaving a count chip over an empty table.
+  const canViewPrs = ["procurement.view_pr", "procurement.pr.create", "procurement.pr.submit", "procurement.pr.approve"].some((k) => hasPermission(k));
   const [activeReport, setActiveReport] = useState<
     | "pending_prs"
     | "open_pos"
     | "overdue_deliveries"
     | "grn_pending_invoice"
     | "vendor_spend"
-  >("pending_prs");
+  >(canViewPrs ? "pending_prs" : "open_pos");
 
   // GR/IR clearing account code, resolved live from the account mappings
   // (grn_receipt_clearing). Falls back to a generic label when the mappings
@@ -46,6 +52,10 @@ export default function ProcurementReportsTab({
   const [grIrAccountCode, setGrIrAccountCode] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
+    // Pass5 fix-C: mappings view needs financial_reports and is closed to
+    // the accountant role — fetching it as purchasing/accountant only
+    // produced a 403 console error; keep the generic label instead.
+    if (!hasPermission("accounts.financial_reports") || activeRole === "accountant") return;
     (async () => {
       try {
         const res = await fetch("/api/accounts?view=account_mappings");
@@ -65,7 +75,7 @@ export default function ProcurementReportsTab({
   }, []);
 
   const reportTabs = [
-    { id: "pending_prs", label: "a. Pending Requisitions", count: reportsData.pendingRequisitions.length, icon: FileText },
+    ...(canViewPrs ? [{ id: "pending_prs", label: "a. Pending Requisitions", count: reportsData.pendingRequisitions.length, icon: FileText }] : []),
     { id: "open_pos", label: "b. Open Purchase Orders", count: reportsData.openPurchaseOrders.length, icon: ShoppingCart },
     { id: "overdue_deliveries", label: "c. Overdue Deliveries", count: reportsData.overdueDeliveries.length, icon: AlertTriangle, isAlert: reportsData.overdueDeliveries.length > 0 },
     { id: "grn_pending_invoice", label: "d. GRN Pending Invoice", count: reportsData.grnPendingInvoice.length, icon: PackageCheck },
@@ -120,7 +130,7 @@ export default function ProcurementReportsTab({
       </div>
 
       {/* Report 1: Pending Requisitions */}
-      {activeReport === "pending_prs" && (
+      {canViewPrs && activeReport === "pending_prs" && (
         <div className="bg-white border border-[#EDEDED] rounded-xl p-4 space-y-3 shadow-2xs">
           <div className="flex justify-between items-center border-b border-[#EDEDED] pb-2">
             <div>

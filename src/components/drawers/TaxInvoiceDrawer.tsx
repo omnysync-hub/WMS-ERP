@@ -74,7 +74,7 @@ export default function TaxInvoiceDrawer({
     setShowPrintView(false);
 
     const defaultNumber =
-      job?.invoice?.invoiceNumber || `INV-${job?.jobNumber || ""}`;
+      job?.invoice?.invoiceNumber || "";
     setCustomInvoiceNumber(defaultNumber);
     setDiscountAmount(job?.discountAmount || 0);
 

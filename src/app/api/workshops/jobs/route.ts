@@ -4,8 +4,30 @@ import { NextRequest, NextResponse } from "next/server";
 import { corsHeadersFor } from "@/lib/cors";
 import { prisma } from "@/lib/prisma";
 import { WorkshopService, WorkshopType } from "@/lib/services/WorkshopService";
-import { resolveJobsActor, workshopAuthGate, workshopRoleGate } from "@/lib/auth/erpActor";
-import { workshopActionGate, workshopParticipantGate } from "@/lib/auth/workshopGate";
+import { resolveJobsActor, workshopAuthGate } from "@/lib/auth/erpActor";
+import { resolveWorkshopIdentity, workshopActionGate, workshopParticipantGate } from "@/lib/auth/workshopGate";
+
+function safeWorkshopError(err: any, fallback: string): string {
+  const msg = String(err?.message || "");
+  return /prisma|invocation|P2\d{3}|unique constraint|foreign key/i.test(msg) ? fallback : msg || fallback;
+}
+
+/** Mechanic own-scope (pass4 13 P2): only the assigned mechanic may
+ *  diagnose / request material / test / complete / record scrap on a
+ *  card. Supervisor, manager and storekeeper are exempt. */
+async function mechanicOwnScopeError(actor: any, jobCardId: string): Promise<string | null> {
+  const identity = await resolveWorkshopIdentity(actor);
+  if (identity.workshopRole !== "mechanic") return null;
+  const card = await prisma.workshopJobCard.findUnique({
+    where: { id: jobCardId },
+    select: { assignedStaffId: true },
+  });
+  if (!card) return "Workshop Job Card not found";
+  if (!identity.employeeId || card.assignedStaffId !== identity.employeeId) {
+    return "This Job Card is assigned to another mechanic. Only the assigned mechanic can work it — ask your supervisor to reassign it.";
+  }
+  return null;
+}
 
 
 export async function OPTIONS(req: NextRequest) {
@@ -126,7 +148,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ success: true, count: jobs.length, data: jobs });
   } catch (err: any) {
     console.error("GET /api/workshops/jobs error:", err);
-    return NextResponse.json({ error: err.message || "Failed to fetch workshop jobs" }, { status: 500 });
+    return NextResponse.json({ error: "Failed to fetch workshop jobs" }, { status: 500 });
   }
 }
 
@@ -140,6 +162,28 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
     const { action } = body;
+
+    // Per-app separation on every action, not just create: a Bikes-app
+    // session must not approve/issue/close an HVAC job by id (and vice versa).
+    if (actor?.app === "bikes" || actor?.app === "hvac") {
+      let targetType: string | null | undefined = body.workshopType;
+      if (!targetType && body.jobCardId) {
+        const target = await prisma.workshopJobCard.findUnique({
+          where: { id: body.jobCardId },
+          select: { workshopType: true },
+        });
+        targetType = target?.workshopType;
+      }
+      if (!targetType && body.requisitionId) {
+        const target = await prisma.workshopMaterialRequisition.findUnique({
+          where: { id: body.requisitionId },
+          select: { jobCard: { select: { workshopType: true } } },
+        });
+        targetType = target?.jobCard?.workshopType;
+      }
+      const appGuard = workshopAppGuard(actor.app, targetType);
+      if (appGuard) return appGuard;
+    }
 
     switch (action) {
       case "create": {
@@ -183,6 +227,7 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        { const scopeError = await mechanicOwnScopeError(actor, jobCardId); if (scopeError) return NextResponse.json({ error: scopeError }, { status: 403 }); }
         const updated = await WorkshopService.saveDiagnosis(
           jobCardId,
           { inspectionFindings, workRequired, estimatedHours, estimatedCost },
@@ -197,7 +242,7 @@ export async function POST(req: NextRequest) {
 
       case "approve_diagnosis":
       case "approve": {
-        const gate = workshopRoleGate(actor, ["admin", "manager"]);
+        const gate = await workshopActionGate(actor, { workshopRoles: ["manager"], erpRoles: ["admin", "manager"] });
         if (gate) return gate;
         const { jobCardId, reason } = body;
         if (!jobCardId) return NextResponse.json({ error: "jobCardId is required" }, { status: 400 });
@@ -216,7 +261,7 @@ export async function POST(req: NextRequest) {
 
       case "reject_diagnosis":
       case "reject": {
-        const gate = workshopRoleGate(actor, ["admin", "manager"]);
+        const gate = await workshopActionGate(actor, { workshopRoles: ["manager"], erpRoles: ["admin", "manager"] });
         if (gate) return gate;
         const { jobCardId, reason } = body;
         if (!jobCardId) return NextResponse.json({ error: "jobCardId is required" }, { status: 400 });
@@ -245,6 +290,7 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        { const scopeError = await mechanicOwnScopeError(actor, jobCardId); if (scopeError) return NextResponse.json({ error: scopeError }, { status: 403 }); }
         const requisitions = await WorkshopService.requestMaterial(jobCardId, items, actorName);
         return NextResponse.json({
           success: true,
@@ -254,7 +300,7 @@ export async function POST(req: NextRequest) {
       }
 
       case "issue_material": {
-        const gate = workshopRoleGate(actor, ["admin", "manager", "storekeeper"]);
+        const gate = await workshopActionGate(actor, { workshopRoles: ["manager", "storekeeper"], erpRoles: ["admin", "manager", "storekeeper"] });
         if (gate) return gate;
         const { requisitionId, issuedQty } = body;
         if (!requisitionId || issuedQty == null) {
@@ -308,6 +354,7 @@ export async function POST(req: NextRequest) {
         if (gate) return gate;
         const { jobCardId, testingPressurePsi, testingLeakTest, testingRunTestAmps, testingNotes } = body;
         if (!jobCardId) return NextResponse.json({ error: "jobCardId is required" }, { status: 400 });
+        { const scopeError = await mechanicOwnScopeError(actor, jobCardId); if (scopeError) return NextResponse.json({ error: scopeError }, { status: 403 }); }
         const updated = await WorkshopService.recordTesting(
           jobCardId,
           { testingPressurePsi, testingLeakTest, testingRunTestAmps, testingNotes },
@@ -333,6 +380,7 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        { const scopeError = await mechanicOwnScopeError(actor, jobCardId); if (scopeError) return NextResponse.json({ error: scopeError }, { status: 403 }); }
         const updated = await WorkshopService.completeJob(jobCardId, workDoneSummary, actorName);
         return NextResponse.json({
           success: true,
@@ -353,6 +401,7 @@ export async function POST(req: NextRequest) {
             { status: 400 }
           );
         }
+        { const scopeError = await mechanicOwnScopeError(actor, jobCardId); if (scopeError) return NextResponse.json({ error: scopeError }, { status: 403 }); }
         const scrap = await WorkshopService.recordScrapItem(
           jobCardId,
           { itemDescription, quantity, unit, customerKept },
@@ -367,7 +416,7 @@ export async function POST(req: NextRequest) {
 
       case "close_job":
       case "close": {
-        const gate = workshopRoleGate(actor, ["admin", "manager"]);
+        const gate = await workshopActionGate(actor, { workshopRoles: ["manager"], erpRoles: ["admin", "manager"] });
         if (gate) return gate;
         const { jobCardId, closeNotes, deliveryStatus, deliveredTo } = body;
         if (!jobCardId) return NextResponse.json({ error: "jobCardId is required" }, { status: 400 });
@@ -391,6 +440,6 @@ export async function POST(req: NextRequest) {
     }
   } catch (err: any) {
     console.error("POST /api/workshops/jobs error:", err);
-    return NextResponse.json({ error: err.message || "Failed to process workshop action" }, { status: 400 });
+    return NextResponse.json({ error: safeWorkshopError(err, "Failed to process workshop action. Check the details and retry.") }, { status: 400 });
   }
 }

@@ -3,8 +3,10 @@ import { ERP_SESSION_COOKIE, authenticateErpRequest, clearErpSessionCookie, setE
 import { stampActorHeaders, stripActorHeaders } from "@/lib/auth/actorHeaders";
 import { signedOverridesFor } from "@/lib/auth/roleStore";
 import { actorHasPermission } from "@/lib/auth/erpActor";
+import { roleHome } from "@/lib/roleHome";
 import {
   contentLengthTooLarge,
+  MAX_EXCEL_UPLOAD_BYTES,
   MAX_JOB_JSON_BYTES,
   MAX_PHOTO_UPLOAD_BYTES,
 } from "@/lib/requestBody";
@@ -41,7 +43,7 @@ function isPublic(request: NextRequest) {
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
-  const { applyCors, corsHeadersFor } = await import("@/lib/cors");
+  const { applyCors, corsHeadersFor, isForeignOriginMutation } = await import("@/lib/cors");
   const withCors = <T extends NextResponse>(response: T): T => applyCors(response, request);
 
   // Clean JSON 413 for oversized job/photo bodies on every host (Jobs QA
@@ -51,9 +53,11 @@ export async function middleware(request: NextRequest) {
   if (request.method === "POST" || request.method === "PATCH" || request.method === "PUT") {
     const cap = pathname.startsWith("/api/mobile/photos")
       ? MAX_PHOTO_UPLOAD_BYTES
-      : pathname.startsWith("/api/jobs")
-        ? MAX_JOB_JSON_BYTES
-        : null;
+      : pathname.startsWith("/api/estimates/excel")
+        ? MAX_EXCEL_UPLOAD_BYTES
+        : pathname.startsWith("/api/jobs")
+          ? MAX_JOB_JSON_BYTES
+          : null;
     if (cap) {
       const tooLarge = contentLengthTooLarge(request, cap);
       if (tooLarge) return withCors(tooLarge);
@@ -66,6 +70,26 @@ export async function middleware(request: NextRequest) {
       status: 204,
       headers: corsHeadersFor(request),
     });
+  }
+
+  // CSRF Origin check (pass5-08 L-6 / S3: foreign-Origin cookie mutation
+  // created a row, 201). Cookie-authenticated API mutations only: Bearer
+  // (mobile token) calls, the mobile auth/refresh doors and the ZKBio
+  // machine ingest are token-authenticated, not cookie CSRF, and native
+  // apps send no Origin. Login itself is checked too (login CSRF).
+  if (
+    pathname.startsWith("/api/") &&
+    !pathname.startsWith("/api/mobile/") &&
+    pathname !== "/api/integrations/zkbio/punches" &&
+    !(request.headers.get("authorization") || "").startsWith("Bearer ") &&
+    isForeignOriginMutation(request)
+  ) {
+    return withCors(
+      NextResponse.json(
+        { error: "Cross-site request refused. Reload the ERP and try again.", code: "CSRF_ORIGIN_MISMATCH" },
+        { status: 403 }
+      )
+    );
   }
 
   if (isPublic(request) && pathname !== "/login") {
@@ -221,13 +245,10 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
-  const getRoleLandingPath = (role: string) => {
-    const r = (role || "").toLowerCase();
-    if (r === "admin") return "/dashboards";
-    if (r === "hr") return "/hrm";
-    if (r === "storekeeper") return "/inventory";
-    return "/jobs";
-  };
+  // Pass4-14 P2: this 4-role map sent draftsman/purchasing/cashier/
+  // salesman to /jobs (restricted dead-end / silent redirect). Shared
+  // role-home map with login + root page.
+  const getRoleLandingPath = (role: string) => roleHome(role);
 
   if (pathname === "/login") {
     const landing = getRoleLandingPath(auth.user.role);
@@ -265,16 +286,101 @@ export async function middleware(request: NextRequest) {
     return NextResponse.redirect(deniedUrl);
   }
 
-  // Dashboards are strictly restricted to Admin role
-  if ((pathname === "/dashboards" || pathname.startsWith("/dashboards/")) && auth.user.role !== "admin") {
+  // Dashboards (module 22): every office role lands on My Approvals;
+  // stats sections are permission-scoped inside /api/dashboards/stats.
+  // Technicians use the field app / jobs, not the command center.
+  if ((pathname === "/dashboards" || pathname.startsWith("/dashboards/")) && auth.user.role === "technician") {
     const deniedUrl = new URL(getRoleLandingPath(auth.user.role), request.url);
     deniedUrl.searchParams.set("access", "denied");
     return NextResponse.redirect(deniedUrl);
   }
 
-  if (pathname.startsWith("/api/dashboards") && auth.user.role !== "admin") {
+  // QA defect fix 2026-12-24: page shells must not open for roles the
+  // data APIs refuse (accountant /jobs/new + /jobs/verification P1;
+  // engineer/draftsman /estimates + /accounts, salesman /procurement
+  // P2 shell-open with 403 console spam). Redirect denied pages to the
+  // role landing with access=denied, same as users-roles above. APIs
+  // keep their own gates; this only closes the shell.
+  const PAGE_GATES: Array<{ prefix: string; anyOf: string[] }> = [
+    { prefix: "/jobs/new", anyOf: ["jobs.create_job"] },
+    { prefix: "/jobs/verification", anyOf: ["jobs.verify"] },
+    { prefix: "/estimates", anyOf: ["estimates.view"] },
+    {
+      prefix: "/accounts",
+      anyOf: [
+        "accounts.general_ledger",
+        "accounts.post_entries",
+        "accounts.chart_of_accounts",
+        "accounts.financial_reports",
+        "accounts.approve_vouchers",
+        "accounts.cashier_register",
+      ],
+    },
+    {
+      prefix: "/procurement",
+      anyOf: [
+        "procurement.view_pr",
+        "procurement.create_pr",
+        "procurement.pr.create",
+        "procurement.pr.submit",
+        "procurement.pr.approve",
+        "procurement.po.create",
+        "procurement.po.approve",
+        "procurement.po.send",
+        "procurement.approve_po",
+        "procurement.rfq.manage",
+        "procurement.rfq.award",
+        "procurement.grn",
+        "procurement.grn.create",
+        "procurement.grn.quality",
+        "procurement.bills",
+        "procurement.payments",
+        "procurement.invoice.create",
+        "procurement.invoice.match",
+        "procurement.invoice.approve",
+        "procurement.payment.record",
+        "procurement.vendor.manage",
+        "procurement.costs.view",
+        "procurement.reports.view",
+      ],
+    },
+  ];
+  // POS shell (pass5-08 L-7): while POS is hidden (pos_enabled absent/
+  // false, client decision 2026-12-24) the page shell must not render
+  // either — APIs already 403 POS_DISABLED and the nav hides it, but a
+  // direct /pos visit rendered the terminal shell. Redirect to the role
+  // landing like the other page gates. Fail-open on a settings read
+  // error so a DB blink never locks an enabled POS out.
+  if (pathname === "/pos" || pathname.startsWith("/pos/")) {
+    let posEnabled = true;
+    try {
+      const { isPosEnabled } = await import("@/lib/pos/posFlag");
+      posEnabled = await isPosEnabled();
+    } catch {
+      posEnabled = true;
+    }
+    if (!posEnabled) {
+      const deniedUrl = new URL(getRoleLandingPath(auth.user.role), request.url);
+      deniedUrl.searchParams.set("access", "denied");
+      deniedUrl.searchParams.set("pos", "hidden");
+      return NextResponse.redirect(deniedUrl);
+    }
+  }
+
+  for (const gateDef of PAGE_GATES) {
+    if (
+      (pathname === gateDef.prefix || pathname.startsWith(`${gateDef.prefix}/`)) &&
+      !gateDef.anyOf.some((k) => can(k))
+    ) {
+      const deniedUrl = new URL(getRoleLandingPath(auth.user.role), request.url);
+      deniedUrl.searchParams.set("access", "denied");
+      return NextResponse.redirect(deniedUrl);
+    }
+  }
+
+  if (pathname.startsWith("/api/dashboards") && auth.user.role === "technician") {
     return NextResponse.json(
-      { error: "Forbidden: Dashboards are restricted strictly to Administrators.", code: "FORBIDDEN" },
+      { error: "Forbidden: Dashboards are for office roles.", code: "FORBIDDEN" },
       { status: 403 }
     );
   }

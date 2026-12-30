@@ -4,6 +4,7 @@ import React, { useState, useEffect } from "react";
 import PageHeader from "@/components/layout/PageHeader";
 import { Wallet, CheckCircle2, Loader2, Plus, Trash2, Info } from "lucide-react";
 import { notify } from "@/lib/notify";
+import { useRole } from "@/contexts/RoleContext";
 import {
   DEFAULT_PAYROLL_SETTINGS,
   PAYROLL_SETTINGS_KEY,
@@ -25,6 +26,8 @@ const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Frida
  * absent/tax/EOBI modes for a single run.
  */
 export default function PayrollSettingsPage() {
+  const { hasPermission } = useRole();
+  const canWrite = hasPermission("settings.accounting") || hasPermission("hrm.payroll");
   const [settings, setSettings] = useState<PayrollSettings>({ ...DEFAULT_PAYROLL_SETTINGS });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -113,6 +116,17 @@ export default function PayrollSettingsPage() {
       onChange={(e) => onChange(Number(e.target.value) || 0)}
     />
   );
+
+  if (!canWrite) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Payroll Settings" />
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+          You do not have permission to change these settings (needs settings.accounting or hrm.payroll).
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -531,6 +545,15 @@ export default function PayrollSettingsPage() {
               <p className="text-[11px] text-[#71717A]">
                 At most this much of a salary is recovered against advances each cycle
                 (default 40%). The rest carries forward.
+              </p>
+            </div>
+            <div className="space-y-1.5">
+              <label className={labelCls}>Advance grant cap (months of salary, 0 = none)</label>
+              {numInput(settings.advanceGrantCapMonths, (n) => patch({ advanceGrantCapMonths: n }), { max: 24 })}
+              <p className="text-[11px] text-[#71717A]">
+                Total outstanding advances for one employee cannot exceed this
+                many months of their salary when a new advance is granted
+                (default 1). Set 0 to remove the grant cap.
               </p>
             </div>
             <div className="space-y-1.5">
