@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
  * posted invoices are never edited (correction only by return/credit note).
  */
 import { NextRequest, NextResponse } from "next/server";
+import { posCatalogGuard, posWriteGuard } from "@/lib/pos/posFlag";
 import { prisma } from "@/lib/prisma";
 import { apiErrorResponse } from "@/lib/apiError";
 import { requirePermission, actorHasPermission } from "@/lib/auth/erpActor";
@@ -15,7 +16,7 @@ import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { SubLedgerService } from "@/lib/services/SubLedgerService";
-import { loadPosSettings, ensurePosAccounts, priceCart, docNumber, posAudit, tenderMapping, r2, PosSettings, sanitizePosSettings } from "@/lib/pos/posFlow";
+import { loadPosSettings, ensurePosAccounts, priceCart, docNumber, posAudit, tenderMapping, r2, PosSettings, sanitizePosSettings, parsePosDate, pktDueDate, posCreditExposure, posOverdueCount } from "@/lib/pos/posFlow";
 import { canSeeCosts } from "@/lib/auth/exposure";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { pktDateString } from "@/lib/pktTime";
@@ -69,6 +70,7 @@ function tenderError(rows: any[]): string | null {
     if (!Number.isFinite(Number(p.amount)) || Number(p.amount) <= 0) return "Every payment amount must be above zero";
     if ((m === "card" || m === "bank") && !String(p.reference || "").trim()) return `${m === "card" ? "Card" : "Bank transfer"} payment needs a reference`;
     if (m === "cheque" && (!String(p.reference || "").trim() || !String(p.bankName || "").trim() || !p.chequeDate)) return "Cheque payment needs cheque number, bank name and cheque date";
+    if (m === "cheque" && !parsePosDate(p.chequeDate)) return "Cheque date is not a valid date";
   }
   return null;
 }
@@ -83,7 +85,11 @@ async function nextSequential(tx: any, model: string, field: string, prefix: str
   const rows = await tx[model].findMany({ where: { [field]: { startsWith: head } }, select: { [field]: true } });
   let max = 0;
   for (const r of rows) {
-    const n = parseInt(String(r[field]).slice(head.length), 10);
+    const suffix = String(r[field]).slice(head.length);
+    // A manually typed FBR-YYYY-9999999 must not permanently inflate the
+    // local sequence (audit M-29): local numbers are exactly 6 digits.
+    if (!/^\d{6}$/.test(suffix)) continue;
+    const n = parseInt(suffix, 10);
     if (Number.isFinite(n) && n > max) max = n;
   }
   return `${head}${String(max + 1).padStart(6, "0")}`;
@@ -91,15 +97,109 @@ async function nextSequential(tx: any, model: string, field: string, prefix: str
 
 /** Does a bound approval cover a gate? (audit C1) Type, customer, ceilings
  *  and expiry must all match; consumption is claimed in the sale tx. */
-function approvalCovers(approval: any, gate: "discount" | "credit", ctx: { customerId?: string | null; percent?: number; amount?: number }) {
+function approvalCovers(approval: any, gate: "discount" | "credit", ctx: { customerId?: string | null; percent?: number; amount?: number; requestedBy?: string }) {
   if (!approval || approval.status !== "approved" || approval.consumedAt) return false;
   if (approval.expiresAt && new Date(approval.expiresAt) < new Date()) return false;
-  if (gate === "discount" && !["discount", "below_min", "credit"].includes(approval.type)) return false;
+  // Audit H-7: a credit approval NEVER waives the discount gate, and one
+  // approval waives one gate only.
+  if (gate === "discount" && !["discount", "below_min"].includes(approval.type)) return false;
   if (gate === "credit" && approval.type !== "credit") return false;
   if ((approval.customerId || null) !== (ctx.customerId || null)) return false;
-  if (ctx.percent !== undefined && Number(approval.percent || 0) + 0.01 < ctx.percent) return false;
-  if (ctx.amount !== undefined && Number(approval.amount || 0) + 0.01 < ctx.amount) return false;
+  // Audit M-25: only the salesman who requested it may spend it.
+  if (ctx.requestedBy && approval.requestedBy && approval.requestedBy !== ctx.requestedBy) return false;
+  if (gate === "credit") {
+    return ctx.amount === undefined || Number(approval.amount || 0) + 0.01 >= ctx.amount;
+  }
+  // Discount: check the ceiling(s) actually requested — percent-only and
+  // amount-only approvals both work; if both were requested both must cover.
+  const pct = Number(approval.percent || 0);
+  const amt = Number(approval.amount || 0);
+  if (pct <= 0 && amt <= 0) return false;
+  if (pct > 0 && ctx.percent !== undefined && pct + 0.01 < ctx.percent) return false;
+  if (amt > 0 && ctx.amount !== undefined && amt + 0.01 < ctx.amount) return false;
   return true;
+}
+
+/** Payout (refund) tender -> mapping. A refund BY cheque credits bank
+ *  (we issue the cheque), never Cheques in Clearing; an advance share
+ *  re-credits Customer Advances; a WHT share credits WHT receivable. */
+function payoutMapping(method: string): string {
+  switch (method) {
+    case "cash": return "pos_counter_cash";
+    case "card": return "pos_card_clearing";
+    case "bank": case "cheque": case "transfer": return "pos_sale_bank";
+    case "advance": return "pos_customer_advances";
+    case "wht": return "wht_receivable";
+    default: throw new Error(`Unsupported refund method: ${method}`);
+  }
+}
+
+/** Allocate a payout pro-rata across money actually received (audit C-4):
+ *  sale + advance + recovery tenders that are received/cleared, plus WHT
+ *  withheld, net of prior refund payouts per method. Pending/bounced
+ *  cheques are not received money and never fund a cash payout. Any
+ *  remainder (received < payout) falls to cash only up to the cash cap
+ *  already applied — callers must surface it; here it is returned so the
+ *  caller can fail closed instead of inventing money. */
+function allocatePayout(payments: any[], payout: number) {
+  const received = new Map<string, number>();
+  for (const p of payments) {
+    if (["sale", "advance", "recovery"].includes(p.kind) && ["received", "cleared"].includes(p.status)) {
+      const m = p.method === "advance" ? "advance" : p.method;
+      received.set(m, r2((received.get(m) || 0) + Number(p.amount || 0)));
+      if (Number(p.whtAmount || 0) > 0) received.set("wht", r2((received.get("wht") || 0) + Number(p.whtAmount)));
+    }
+    if (p.kind === "refund" && p.status === "refunded") {
+      const m = p.method === "advance" ? "advance" : p.method;
+      received.set(m, r2((received.get(m) || 0) - Number(p.amount || 0)));
+    }
+  }
+  for (const [k, v] of received) if (v <= 0) received.delete(k);
+  const totalReceived = r2([...received.values()].reduce((a, b) => a + b, 0));
+  const parts: Array<{ method: string; amount: number }> = [];
+  if (payout <= 0) return { parts, remainder: 0, totalReceived };
+  let allocated = 0;
+  const entries = [...received.entries()];
+  entries.forEach(([method, cap], idx) => {
+    const share = idx === entries.length - 1
+      ? r2(Math.min(cap, payout - allocated))
+      : r2(Math.min(cap, totalReceived > 0 ? (payout * cap) / totalReceived : 0));
+    if (share > 0) { parts.push({ method, amount: share }); allocated = r2(allocated + share); }
+  });
+  // Rounding/cap remainder: top up methods that still have headroom.
+  let remainder = r2(payout - allocated);
+  if (remainder > 0) {
+    for (const part of parts) {
+      const headroom = r2((received.get(part.method) || 0) - part.amount);
+      const add = Math.min(headroom, remainder);
+      if (add > 0) { part.amount = r2(part.amount + add); remainder = r2(remainder - add); }
+      if (remainder <= 0) break;
+    }
+  }
+  return { parts, remainder: Math.max(0, remainder), totalReceived };
+}
+
+/** Increment register tender totals for non-sale money (audit M-21):
+ *  booking advances and recoveries count toward card/bank/cheque totals,
+ *  cash toward cashInTotal. Guarded on the session still being open. */
+async function sessionTenderTotals(tx: any, sessionId: string | null, rows: Array<{ method: string; amount: number }>, sign: 1 | -1) {
+  if (!sessionId || !rows.length) return;
+  const sum = (m: string) => r2(rows.filter((r) => r.method === m).reduce((a, r) => a + Number(r.amount || 0), 0)) * sign;
+  const data: any = {};
+  if (sum("card")) data.cardTotal = { increment: sum("card") };
+  if (sum("bank")) data.bankTotal = { increment: sum("bank") };
+  if (sum("cheque")) data.chequeTotal = { increment: sum("cheque") };
+  if (sign > 0 && sum("cash")) data.cashInTotal = { increment: sum("cash") };
+  if (sign < 0 && sum("cash")) data.refundsTotal = { increment: -sum("cash") };
+  if (!Object.keys(data).length) return;
+  const upd = await tx.posRegisterSession.updateMany({ where: { id: sessionId, status: "open" }, data });
+  if (upd.count !== 1) throw new Error("Register was closed during this transaction — reopen the shift and retry");
+}
+
+/** Validate a branch label against Settings locations (audit M-24). */
+function branchError(branch: any, settings: PosSettings): string | null {
+  if (branch === undefined || branch === null || branch === "") return null;
+  return settings.locations.includes(String(branch)) ? null : `Branch/location must be one of: ${settings.locations.join(", ")}`;
 }
 
 /** Normalise + price cart lines from the client against the price list. */
@@ -111,7 +211,7 @@ async function buildLines(rawItems: any[], opts: { allowCustomPrice?: boolean } 
   const lines: any[] = [];
   for (const raw of rawItems) {
     const qty = Number(raw.quantity);
-    if (!Number.isFinite(qty) || qty <= 0) throw new Error("Every line needs a quantity above zero");
+    if (!Number.isFinite(qty) || qty <= 0 || qty > 100000) throw new Error("Every line needs a quantity above zero (max 100,000)");
     if (raw.productId) {
       const p = byId.get(String(raw.productId));
       if (!p) throw new Error("A cart product no longer exists");
@@ -129,14 +229,17 @@ async function buildLines(rawItems: any[], opts: { allowCustomPrice?: boolean } 
         productId: p.id, description: p.name, quantity: qty, unitPrice: r2(unitPrice),
         discountAmount: r2(Math.min(Math.max(0, Number(raw.discountAmount) || 0), qty * unitPrice)),
         withInstallation: !!raw.withInstallation,
-        installationCharge: r2(Math.max(0, Number(raw.installationCharge) || 0)),
+        // Installation charge sanity cap (audit M-26): never above the
+        // unit's own price — tax-base shifting via inflated installation
+        // charges is blocked; a genuine higher charge needs the price list.
+        installationCharge: r2(Math.min(unitPrice, Math.max(0, Number(raw.installationCharge) || 0))),
         lineType: "product", minPrice: Number(p.minPrice) || 0, costPrice: Number(p.costPrice) || 0,
         isSerialized: !!p.isSerialized, forDirectSale: !!p.forDirectSale, unit: p.unit, sku: p.sku,
       });
     } else {
       const unitPrice = Number(raw.unitPrice);
       if (!String(raw.description || "").trim()) throw new Error("Service lines need a description");
-      if (!Number.isFinite(unitPrice) || unitPrice <= 0) throw new Error("Service lines need a price above zero (use a discount for a free service)");
+      if (!Number.isFinite(unitPrice) || unitPrice <= 0 || unitPrice > 10000000) throw new Error("Service lines need a price above zero (use a discount for a free service)");
       lines.push({
         productId: null, description: String(raw.description).trim(), quantity: qty, unitPrice: r2(unitPrice),
         discountAmount: r2(Math.min(Math.max(0, Number(raw.discountAmount) || 0), qty * unitPrice)),
@@ -164,11 +267,16 @@ function approvalNeeded(lines: any[], priced: any, settings: PosSettings) {
 }
 
 async function nextJobNumber(tx: any) {
-  const count = await tx.job.count();
-  let n = count + 1;
-  // eslint-disable-next-line no-await-in-loop
-  while (await tx.job.findUnique({ where: { jobNumber: `JOB-2026-${String(n).padStart(4, "0")}` } })) n++;
-  return `JOB-2026-${String(n).padStart(4, "0")}`;
+  await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pos_job_number`);
+  const year = pktDateString().slice(0, 4);
+  const head = `JOB-${year}-`;
+  const rows = await tx.job.findMany({ where: { jobNumber: { startsWith: head } }, select: { jobNumber: true } });
+  let max = 0;
+  for (const r of rows) {
+    const n = parseInt(String(r.jobNumber).slice(head.length), 10);
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return `${head}${String(max + 1).padStart(4, "0")}`;
 }
 
 export async function GET(req: NextRequest) {
@@ -195,6 +303,7 @@ export async function GET(req: NextRequest) {
       approvals: ["pos.approve", "pos.quotation", "pos.sale"],
       recoveries: ["pos.recoveries", "pos.reports", "pos.approve"],
       reports: ["pos.reports", "pos.approve"],
+      register_sessions: ["accounts.cashier_register", "pos.sale", "pos.reports", "pos.approve"],
     };
     const readPerms = READ_PERMISSIONS[action];
     if (!readPerms) return err("Invalid action", 400);
@@ -203,7 +312,13 @@ export async function GET(req: NextRequest) {
     const stripSerialCost = (row: any) => (seeCosts || !row ? row : { ...row, costPrice: null });
 
     if (action === "overview") {
-      await ensurePosAccounts().catch((e) => console.error("[pos] ensurePosAccounts failed:", e));
+      // POS hidden = overview closed too (pass4 13 P3): settings,
+      // discount limits, tax rates, open session and credit totals
+      // stayed readable while the module was hidden. History/report
+      // reads below remain permission-gated for audit.
+      const overviewGuard = await posCatalogGuard();
+      if (overviewGuard) return overviewGuard;
+      await ensurePosAccounts(); // L-35: never swallow setup failure
       const [session, pendingApprovals, quotations, bookings, deliveriesPending, warranties, returnsPending, creditSales] = await Promise.all([
         openSession(),
         db.posApproval.count({ where: { status: "pending" } }),
@@ -212,10 +327,10 @@ export async function GET(req: NextRequest) {
         db.posSale.count({ where: { deliveryStatus: { in: ["pending", "partial"] }, status: "completed" } }),
         db.posWarranty.count({ where: { status: "active" } }),
         db.posReturn.count({ where: { status: "pending_approval" } }),
-        db.posSale.aggregate({ where: { balanceDue: { gt: 0 } }, _sum: { balanceDue: true }, _count: true }),
+        db.posSale.aggregate({ where: { balanceDue: { gt: 0 }, status: "completed", isTestData: false }, _sum: { balanceDue: true }, _count: true }),
       ]);
       const today = pktDateString();
-      const daySales = await db.posSale.findMany({ where: { createdAt: { gte: new Date(`${today}T00:00:00+05:00`) }, status: "completed" }, select: { totalAmount: true, discountAmount: true } });
+      const daySales = await db.posSale.findMany({ where: { createdAt: { gte: new Date(`${today}T00:00:00+05:00`), lte: new Date(`${today}T23:59:59.999+05:00`) }, status: "completed", isTestData: false }, select: { totalAmount: true, discountAmount: true } });
       return NextResponse.json({
         success: true, settings, session, actor: gate.actor,
         counts: {
@@ -227,6 +342,10 @@ export async function GET(req: NextRequest) {
     }
 
     if (action === "catalog") {
+      // POS hidden = catalog closed (QA 2026-12-25 P1-3), same as the
+      // legacy /api/pos catalog: no costPrice/customer directory.
+      const catalogGuard = await posCatalogGuard();
+      if (catalogGuard) return catalogGuard;
       const [products, customers, serialCounts] = await Promise.all([
         db.product.findMany({ orderBy: { name: "asc" } }),
         db.customer.findMany({ orderBy: { name: "asc" }, select: { id: true, name: true, phone: true, addressText: true, cnic: true, ntnNumber: true, strnNumber: true, creditApproved: true, creditLimit: true, creditTermsDays: true, taxInclusive: true, taxExempt: true, salesmanName: true } }),
@@ -245,6 +364,10 @@ export async function GET(req: NextRequest) {
         success: true, settings, serialCounts,
         customers: customers.map((c: any) => ({
           ...c,
+          // Phone/address only for roles that sell/quote/recover (M-27,
+          // same masking as the legacy route).
+          phone: seeCredit ? c.phone : "",
+          addressText: seeCredit ? c.addressText : "",
           cnic: seeCnic ? c.cnic : null,
           ntnNumber: seeCredit ? c.ntnNumber : null,
           strnNumber: seeCredit ? c.strnNumber : null,
@@ -293,15 +416,17 @@ export async function GET(req: NextRequest) {
     }
 
     if (action === "recoveries") {
-      const sales = await db.posSale.findMany({ where: { balanceDue: { gt: 0 }, status: "completed" }, orderBy: { dueDate: "asc" }, take: 500 });
-      const recoveriesTotal = await db.posSale.count({ where: { balanceDue: { gt: 0 }, status: "completed" } });
-      const now = Date.now();
+      const sales = await db.posSale.findMany({ where: { balanceDue: { gt: 0 }, status: "completed", isTestData: false }, orderBy: { dueDate: "asc" }, take: 500 });
+      const recoveriesTotal = await db.posSale.count({ where: { balanceDue: { gt: 0 }, status: "completed", isTestData: false } });
+      // Ageing by PKT calendar days (audit L-34), not 24h ms windows.
+      const pktDayNum = (d: Date) => Math.floor((d.getTime() + 5 * 3600000) / 86400000);
+      const todayNum = pktDayNum(new Date());
+      const ageOf = (s: any) => todayNum - pktDayNum(new Date(s.dueDate || s.createdAt));
       const bucket = (s: any) => {
-        const base = new Date(s.dueDate || s.createdAt).getTime();
-        const days = Math.floor((now - base) / 86400000);
+        const days = ageOf(s);
         return days <= 0 ? "current" : days <= 30 ? "1-30" : days <= 60 ? "31-60" : "over60";
       };
-      const rows = sales.map((s: any) => ({ ...s, bucket: bucket(s), ageDays: Math.max(0, Math.floor((now - new Date(s.dueDate || s.createdAt).getTime()) / 86400000)) }));
+      const rows = sales.map((s: any) => ({ ...s, bucket: bucket(s), ageDays: Math.max(0, ageOf(s)) }));
       const bySalesman: Record<string, any> = {};
       for (const r of rows) {
         const k = r.salesmanName || "Unassigned";
@@ -313,13 +438,15 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: true, rows, bySalesman: Object.values(bySalesman), truncated: recoveriesTotal > rows.length, totalOpen: recoveriesTotal, pendingCheques });
     }
 
+    if (action === "register_sessions") return NextResponse.json({ success: true, sessions: await db.posRegisterSession.findMany({ orderBy: { openedAt: "desc" }, take: 30 }) });
     if (action === "reports") {
       const from = sp.get("from") ? new Date(`${sp.get("from")}T00:00:00+05:00`) : new Date(Date.now() - 30 * 86400000);
       const to = sp.get("to") ? new Date(`${sp.get("to")}T23:59:59+05:00`) : new Date();
+      const REPORT_CAP = 1000;
       const [sales, payments, returns, sessions, bookings, serials, warranties] = await Promise.all([
-        db.posSale.findMany({ where: { createdAt: { gte: from, lte: to } }, include: { items: { include: { product: { select: { name: true, sku: true } } } } }, orderBy: { createdAt: "desc" } }),
-        db.posPayment.findMany({ where: { createdAt: { gte: from, lte: to } }, orderBy: { createdAt: "desc" } }),
-        db.posReturn.findMany({ where: { createdAt: { gte: from, lte: to } }, include: { items: true }, orderBy: { createdAt: "desc" } }),
+        db.posSale.findMany({ where: { createdAt: { gte: from, lte: to }, isTestData: false }, include: { items: { include: { product: { select: { name: true, sku: true } } } } }, orderBy: { createdAt: "desc" }, take: REPORT_CAP }),
+        db.posPayment.findMany({ where: { createdAt: { gte: from, lte: to }, isTestData: false }, orderBy: { createdAt: "desc" }, take: REPORT_CAP }),
+        db.posReturn.findMany({ where: { createdAt: { gte: from, lte: to }, isTestData: false }, include: { items: true }, orderBy: { createdAt: "desc" }, take: REPORT_CAP }),
         db.posRegisterSession.findMany({ orderBy: { openedAt: "desc" }, take: 30 }),
         db.posBooking.findMany({ where: { status: { in: ["reserved", "partially_sold"] } }, include: { items: true } }),
         db.posUnitSerial.findMany({ include: { product: { select: { name: true, sku: true } } }, orderBy: { updatedAt: "desc" }, take: 500 }),
@@ -336,7 +463,10 @@ export async function GET(req: NextRequest) {
         success: true, from, to,
         dailyByBranch: sumBy(liveSales, (s: any) => `${pktDateString(new Date(s.createdAt))} · ${s.branch || "Counter"}`, (s: any) => s.totalAmount),
         bySalesman: sumBy(liveSales, (s: any) => s.salesmanName || "Unassigned", (s: any) => s.totalAmount),
-        byPaymentMethod: sumBy(payments.filter((p: any) => ["sale", "advance", "recovery"].includes(p.kind) && p.method !== "advance"), (p: any) => p.method, (p: any) => p.amount),
+        // Collected money only: pending/bounced cheques and refunded
+        // tenders are not collections (audit M-27).
+        byPaymentMethod: sumBy(payments.filter((p: any) => ["sale", "advance", "recovery"].includes(p.kind) && p.method !== "advance" && ["received", "cleared"].includes(p.status)), (p: any) => p.method, (p: any) => p.amount),
+        truncated: sales.length >= REPORT_CAP || payments.length >= REPORT_CAP || returns.length >= REPORT_CAP,
         discounts: liveSales.filter((s: any) => s.discountAmount > 0).map((s: any) => ({ saleNumber: s.saleNumber, customer: s.customerName, salesman: s.salesmanName, discount: s.discountAmount, total: s.totalAmount, date: s.createdAt })),
         unitsByModel: sumBy(liveSales.flatMap((s: any) => s.items.filter((i: any) => i.productId)), (i: any) => i.product?.name || i.description || "Item", (i: any) => i.quantity),
         sales, payments, returns, sessions, bookings, serials: serials.map(stripSerialCost),
@@ -374,6 +504,7 @@ const ACTION_PERMISSIONS: Record<string, string[]> = {
   close_register: ["accounts.cashier_register"],
   cash_drop: ["accounts.cashier_register"],
   deposit_cash: ["accounts.cashier_register", "pos.recoveries"],
+  set_fbr_number: ["pos.sale", "pos.approve"],
   warranty_claim: ["pos.warranty"],
   create_complaint_job: ["pos.warranty"],
   log_feedback: ["pos.warranty"],
@@ -392,6 +523,8 @@ export async function POST(req: NextRequest) {
 
 async function postFlow(req: NextRequest) {
   try {
+    const posGuard = await posWriteGuard();
+    if (posGuard) return posGuard;
     const body = await req.json();
     const action = String(body.action || "");
     const perms = ACTION_PERMISSIONS[action];
@@ -406,7 +539,9 @@ async function postFlow(req: NextRequest) {
     const actor = gate.actor;
     const settings = await loadPosSettings();
     await ensurePosAccounts(); // money actions must not proceed against missing POS accounts/mappings
-    const isTest = !!body.isTestData;
+    // Audit H-17: only an approver may flag documents as test data; a
+    // salesman flagging a real sale "test" to hide it is ignored.
+    const isTest = !!body.isTestData && actorHasPermission(actor, "pos.approve");
 
     if (action === "save_settings") {
       const next = sanitizePosSettings({ ...settings, ...(body.settings || {}) }, settings);
@@ -417,10 +552,23 @@ async function postFlow(req: NextRequest) {
         next.salesmanDiscountLimitPercent > settings.salesmanDiscountLimitPercent ||
         next.managerDiscountLimitPercent > settings.managerDiscountLimitPercent ||
         next.fbrMode !== settings.fbrMode ||
+        next.fbrPrefix !== settings.fbrPrefix ||
         (settings.requireOpenRegister && !next.requireOpenRegister) ||
-        (settings.blockOverdueCredit && !next.blockOverdueCredit);
+        (settings.blockOverdueCredit && !next.blockOverdueCredit) ||
+        // Audit H-14: tax cuts, variance-threshold raises and credit-term
+        // widening are just as sensitive as discount limits.
+        next.goodsTaxRatePercent < settings.goodsTaxRatePercent ||
+        next.installationTaxRatePercent < settings.installationTaxRatePercent ||
+        next.varianceApprovalThreshold > settings.varianceApprovalThreshold ||
+        next.defaultCreditTermsDays > settings.defaultCreditTermsDays ||
+        next.overdueBlockDays > settings.overdueBlockDays ||
+        next.cardChargesMaxPercent > settings.cardChargesMaxPercent ||
+        next.whtMaxPercent > settings.whtMaxPercent ||
+        next.managerCreditOverrideMaxAmount > settings.managerCreditOverrideMaxAmount ||
+        next.taxInclusiveDefault !== settings.taxInclusiveDefault ||
+        JSON.stringify(next.locations) !== JSON.stringify(settings.locations);
       if (sensitiveChanged && !actorHasPermission(actor, "pos.approve")) {
-        return err("Raising discount limits, changing FBR mode, or disabling register/overdue controls needs Manager approval (pos.approve)", 403);
+        return err("Raising discount/variance/card-charge/WHT/override limits, cutting tax rates, widening credit terms, changing FBR mode/prefix, locations or tax-inclusive default, or disabling register/overdue controls needs Manager approval (pos.approve)", 403);
       }
       await db.appSetting.upsert({ where: { key: "pos_settings" }, create: { key: "pos_settings", value: next, updatedBy: actor.name }, update: { value: next, updatedBy: actor.name } });
       await posAudit(actor, "Updated POS AC Hub settings", "AppSetting:pos_settings", next);
@@ -432,42 +580,56 @@ async function postFlow(req: NextRequest) {
       if (creditTouched && !actorHasPermission(actor, "pos.price_list")) {
         return err("Credit approval and limits are set by Head of Accounts (pos.price_list)", 403);
       }
-      // Tax-exempt status and identity fields on an EXISTING customer are
-      // Head-of-Accounts data (audit H10) — a salesman creating a customer
-      // may capture them, but may not rewrite them afterwards.
       const privilegedCustomer = hasAny(actor, ["pos.price_list", "pos.approve"]);
       if (body.taxExempt !== undefined && !privilegedCustomer) return err("Tax-exempt status is set by Head of Accounts", 403);
-      if (body.id && !privilegedCustomer) {
-        const existing = await db.customer.findUnique({ where: { id: String(body.id) } });
-        if (!existing) return err("Customer not found", 404);
-        const identityChanged =
-          (body.cnic !== undefined && (body.cnic || null) !== (existing.cnic || null)) ||
-          (body.ntnNumber !== undefined && (body.ntnNumber || null) !== (existing.ntnNumber || null)) ||
-          (body.strnNumber !== undefined && (body.strnNumber || null) !== (existing.strnNumber || null)) ||
-          (body.taxInclusive !== undefined && !!body.taxInclusive !== !!existing.taxInclusive);
-        if (identityChanged) return err("CNIC / tax IDs / tax-inclusive flag on an existing customer are edited by Head of Accounts", 403);
-      }
       if (body.cnic && !/^\d{5}-?\d{7}-?\d$/.test(String(body.cnic).trim())) return err("CNIC must be 13 digits (#####-#######-#)");
-      const data: any = {
-        name: String(body.name || "").trim(), phone: String(body.phone || "").trim(),
-        addressText: String(body.addressText || "").trim() || "—",
-        email: body.email || null, cnic: body.cnic || null, ntnNumber: body.ntnNumber || null, strnNumber: body.strnNumber || null,
-        taxInclusive: !!body.taxInclusive,
-        // Salesman attribution is the actor, not client-spoofable (audit M3);
-        // only privileged roles may assign a different salesman.
-        salesmanName: privilegedCustomer ? (body.salesmanName || null) : actor.name,
-        ...(body.taxExempt !== undefined ? { taxExempt: !!body.taxExempt } : {}),
-      };
-      if (!data.name || !data.phone) return err("Customer name and phone are required");
-      if (creditTouched) {
-        data.creditApproved = !!body.creditApproved;
-        data.creditLimit = r2(Math.max(0, Number(body.creditLimit) || 0));
-        data.creditTermsDays = Math.max(0, parseInt(body.creditTermsDays) || settings.defaultCreditTermsDays);
+      // Patch semantics (audit H-13): only fields actually sent are
+      // written — omitting CNIC/NTN/STRN/email/tax-inclusive can no
+      // longer wipe them, and a salesman editing a customer can no
+      // longer steal salesman attribution or rewrite name/phone.
+      let existing: any = null;
+      if (body.id) {
+        existing = await db.customer.findUnique({ where: { id: String(body.id) } });
+        if (!existing) return err("Customer not found", 404);
+        if (!privilegedCustomer) {
+          const identityChanged =
+            (body.cnic !== undefined && (body.cnic || null) !== (existing.cnic || null)) ||
+            (body.ntnNumber !== undefined && (body.ntnNumber || null) !== (existing.ntnNumber || null)) ||
+            (body.strnNumber !== undefined && (body.strnNumber || null) !== (existing.strnNumber || null)) ||
+            (body.taxInclusive !== undefined && !!body.taxInclusive !== !!existing.taxInclusive);
+          if (identityChanged) return err("CNIC / tax IDs / tax-inclusive flag on an existing customer are edited by Head of Accounts", 403);
+          if (body.name !== undefined && String(body.name).trim() !== existing.name) return err("Customer name on an existing customer is edited by Head of Accounts", 403);
+          if (body.phone !== undefined && String(body.phone).trim() !== existing.phone) return err("Customer phone on an existing customer is edited by Head of Accounts (credit/recovery lookup depends on it)", 403);
+          if (body.salesmanName !== undefined && (body.salesmanName || null) !== (existing.salesmanName || null)) return err("Salesman attribution is set by Head of Accounts", 403);
+        }
       }
-      const customer = body.id
-        ? await db.customer.update({ where: { id: String(body.id) }, data })
+      const data: any = {};
+      if (!existing || body.name !== undefined) data.name = String(body.name || "").trim();
+      if (!existing || body.phone !== undefined) data.phone = String(body.phone || "").trim();
+      if (body.addressText !== undefined) data.addressText = String(body.addressText || "").trim() || "—";
+      else if (!existing) data.addressText = "—";
+      for (const f of ["email", "cnic", "ntnNumber", "strnNumber"]) {
+        if (body[f] !== undefined) data[f] = body[f] ? String(body[f]).trim() : null;
+      }
+      if (body.taxInclusive !== undefined) data.taxInclusive = !!body.taxInclusive;
+      if (body.taxExempt !== undefined) data.taxExempt = !!body.taxExempt;
+      if (!existing) data.salesmanName = privilegedCustomer ? (body.salesmanName || null) : actor.name;
+      else if (privilegedCustomer && body.salesmanName !== undefined) data.salesmanName = body.salesmanName || null;
+      if (!existing && (!data.name || !data.phone)) return err("Customer name and phone are required");
+      if (existing && ((data.name !== undefined && !data.name) || (data.phone !== undefined && !data.phone))) return err("Customer name and phone cannot be blanked");
+      // Duplicate phone guard (H-13): credit-by-phone must stay unambiguous.
+      const phoneToCheck = data.phone !== undefined ? data.phone : existing?.phone;
+      if (phoneToCheck) {
+        const dup = await db.customer.findFirst({ where: { phone: phoneToCheck, ...(existing ? { id: { not: existing.id } } : {}) }, select: { id: true, name: true } });
+        if (dup) return err(`Phone ${phoneToCheck} already belongs to customer "${dup.name}" — use that customer instead of creating a duplicate`, 409);
+      }
+      if (body.creditApproved !== undefined) data.creditApproved = !!body.creditApproved;
+      if (body.creditLimit !== undefined) data.creditLimit = r2(Math.max(0, Number(body.creditLimit) || 0));
+      if (body.creditTermsDays !== undefined) { const d = parseInt(body.creditTermsDays); data.creditTermsDays = Number.isFinite(d) ? Math.max(0, d) : settings.defaultCreditTermsDays; }
+      const customer = existing
+        ? await db.customer.update({ where: { id: existing.id }, data })
         : await db.customer.create({ data });
-      await posAudit(actor, `${body.id ? "Edited" : "Created"} POS customer ${customer.name}`, `Customer:${customer.id}`);
+      await posAudit(actor, `${existing ? "Edited" : "Created"} POS customer ${customer.name}`, `Customer:${customer.id}`);
       return NextResponse.json({ success: true, customer });
     }
 
@@ -483,7 +645,7 @@ async function postFlow(req: NextRequest) {
       }
       if (body.category !== undefined) data.category = body.category || null;
       if (body.isSerialized !== undefined) data.isSerialized = !!body.isSerialized;
-      if (body.warrantyMonths !== undefined) data.warrantyMonths = Math.max(0, parseInt(body.warrantyMonths) || 0);
+      if (body.warrantyMonths !== undefined) { const m = parseInt(body.warrantyMonths); data.warrantyMonths = Number.isFinite(m) ? Math.max(0, m) : 0; }
       // Min-vs-sale judged on the MERGED values (audit H10), not only when
       // both fields arrive together.
       const mergedUnit = data.unitPrice !== undefined ? data.unitPrice : p.unitPrice;
@@ -529,7 +691,11 @@ async function postFlow(req: NextRequest) {
       if (orderPct < 0 || orderPct > 100) return err("Order discount percent must be between 0 and 100");
       const priced = priceCart(lines, settings, { taxInclusive, orderDiscountPercent: orderPct, taxExempt: !!customer.taxExempt });
       const need = approvalNeeded(lines, priced, settings);
-      if (body.validUntil && new Date(body.validUntil) < new Date()) return err("Quotation validity date cannot be in the past");
+      const qBranchErr = branchError(body.branch, settings);
+      if (qBranchErr) return err(qBranchErr);
+      const validUntil = body.validUntil ? parsePosDate(body.validUntil, true) : null;
+      if (body.validUntil && !validUntil) return err("Quotation validity date is not a valid date");
+      if (validUntil && validUntil < new Date()) return err("Quotation validity date cannot be in the past");
       // A manager may self-approve only within the manager limit and never
       // below minimum price (audit C1) — those need a second approver.
       const canSelfApprove = actorHasPermission(actor, "pos.approve") && !need.discountOverManager && need.belowMin.length === 0;
@@ -542,7 +708,7 @@ async function postFlow(req: NextRequest) {
           subtotal: priced.goodsGross, discountAmount: priced.discountAmount, discountPercent: priced.discountPercent,
           taxAmount: priced.taxAmount, taxInclusive, installationTotal: priced.installationTotal,
           totalAmount: priced.total,
-          validUntil: body.validUntil ? new Date(body.validUntil) : new Date(Date.now() + 30 * 86400000), notes: body.notes || null, isTestData: isTest,
+          validUntil: validUntil || pktDueDate(30), notes: body.notes || null, isTestData: isTest,
           approvedBy: needsApproval ? null : actor.name, approvedAt: needsApproval ? null : new Date(),
           items: { create: lines.map((l: any) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: l.unitPrice, discountAmount: l.discountAmount, withInstallation: l.withInstallation, installationCharge: l.installationCharge, lineType: l.lineType })) },
         },
@@ -562,7 +728,8 @@ async function postFlow(req: NextRequest) {
       const type = String(body.type || "discount");
       if (!["discount", "below_min", "credit"].includes(type)) return err("Approval type must be discount, below_min or credit");
       const amount = r2(Number(body.amount) || 0);
-      const percent = r2(Number(body.percent) || 0);
+      // A credit approval carries no discount percent (audit H-7).
+      const percent = type === "credit" ? 0 : r2(Number(body.percent) || 0);
       if (amount < 0 || percent < 0 || percent > 100) return err("Approval amount/percent out of range");
       if (type === "credit" && amount <= 0) return err("Credit approval needs the credit amount being requested");
       if (type !== "credit" && percent <= 0 && amount <= 0) return err("Discount approval needs the discount percent/amount being requested");
@@ -583,19 +750,20 @@ async function postFlow(req: NextRequest) {
       const approval = await db.posApproval.findUnique({ where: { id: String(body.approvalId || "") } });
       if (!approval) return err("Approval not found", 404);
       if (approval.status !== "pending") return err("Approval already decided");
-      // No self-decision (audit C1): the requester can never approve their
-      // own discount/credit/return/variance, manager or not.
+      // Expired requests cannot be revived by deciding them (audit M-25);
+      // expiry is never reset on approve.
+      if (approval.expiresAt && new Date(approval.expiresAt) < new Date()) return err("Approval request has expired — raise a fresh request", 409);
       if (approval.requestedBy && approval.requestedBy === actor.name) return err("You cannot decide your own approval request — another Manager must decide it", 403);
       const approve = !!body.approve;
-      // Merged 2026-12-16: POS atomic pending claim + 7-day expiry +
-      // no self-decision, inside UI batch's single transaction so the
-      // quotation/return side-effect can never silently fail (D-07).
+      // ONE transaction for claim + linked document + Z-variance GL
+      // (audit H-12): a posting failure rolls the decision back instead
+      // of leaving an approved variance with no journal.
       let updated: any;
       try {
         updated = await db.$transaction(async (tx: any) => {
           const claimed = await tx.posApproval.updateMany({
             where: { id: approval.id, status: "pending" },
-            data: { status: approve ? "approved" : "rejected", decidedBy: actor.name, decidedAt: new Date(), decisionNote: body.note || null, ...(approve ? { expiresAt: new Date(Date.now() + 7 * 86400000) } : {}) },
+            data: { status: approve ? "approved" : "rejected", decidedBy: actor.name, decidedAt: new Date(), decisionNote: body.note || null },
           });
           if (claimed.count !== 1) throw new Error("APPROVAL_ALREADY_DECIDED");
           if (approval.refType === "quotation") {
@@ -606,28 +774,50 @@ async function postFlow(req: NextRequest) {
             const r = await tx.posReturn.updateMany({ where: { id: approval.refId, status: "pending_approval" }, data: { status: approve ? "approved" : "rejected", approvedBy: approve ? actor.name : null, approvedAt: approve ? new Date() : null } });
             if (r.count !== 1) throw new Error("APPROVAL_DOC_NOT_PENDING");
           }
+          if (approval.refType === "register_session") {
+            await lockRow(tx, "PosRegisterSession", approval.refId);
+            const session = await tx.posRegisterSession.findUnique({ where: { id: approval.refId } });
+            if (!session || session.varianceStatus !== "pending") throw new Error("APPROVAL_DOC_NOT_PENDING");
+            const varianceClaim = await tx.posRegisterSession.updateMany({ where: { id: session.id, varianceStatus: "pending" }, data: { varianceStatus: approve ? "approved" : "rejected", varianceApprovedBy: actor.name, varianceApprovedAt: new Date() } });
+            if (varianceClaim.count !== 1) throw new Error("APPROVAL_DOC_NOT_PENDING");
+            const discrepancy = r2(session.discrepancy || 0);
+            if (discrepancy !== 0) {
+              const counter = await accountFor("pos_counter_cash", tx);
+              const amt = r2(Math.abs(discrepancy));
+              if (approve) {
+                const shortOver = await accountFor("pos_cash_short_over", tx);
+                await AccountsPostingService.post({
+                  memo: `Z close cash ${discrepancy < 0 ? "short" : "over"} ${session.sessionNumber} (Manager approved)`,
+                  refType: "pos_cash_variance", refId: session.id, postedBy: actor.name, tx,
+                  lines: discrepancy < 0
+                    ? [{ accountId: shortOver.id, debit: amt, credit: 0 }, { accountId: counter.id, debit: 0, credit: amt }]
+                    : [{ accountId: counter.id, debit: amt, credit: 0 }, { accountId: shortOver.id, debit: 0, credit: amt }],
+                });
+              } else if (discrepancy < 0) {
+                // Rejected shortage: the cashier owes it (H-12) — counter
+                // GL still moves to the counted amount.
+                const receivable = await accountFor("pos_cashier_receivable", tx);
+                await AccountsPostingService.post({
+                  memo: `Z close cash short ${session.sessionNumber} (variance REJECTED — cashier ${session.cashierName} owes PKR ${amt})`,
+                  refType: "pos_cash_variance", refId: session.id, postedBy: actor.name, tx,
+                  lines: [{ accountId: receivable.id, debit: amt, credit: 0 }, { accountId: counter.id, debit: 0, credit: amt }],
+                });
+              } else {
+                const shortOver = await accountFor("pos_cash_short_over", tx);
+                await AccountsPostingService.post({
+                  memo: `Z close cash over ${session.sessionNumber} (variance rejected — overage taken to Cash Short & Over)`,
+                  refType: "pos_cash_variance", refId: session.id, postedBy: actor.name, tx,
+                  lines: [{ accountId: counter.id, debit: amt, credit: 0 }, { accountId: shortOver.id, debit: 0, credit: amt }],
+                });
+              }
+            }
+          }
           return tx.posApproval.findUnique({ where: { id: approval.id } });
         });
       } catch (e: any) {
         if (e?.message === "APPROVAL_ALREADY_DECIDED") return err("Approval already decided", 409);
         if (e?.message === "APPROVAL_DOC_NOT_PENDING") return err("Linked document is no longer pending approval", 409);
         throw e;
-      }
-      if (approval.refType === "register_session") {
-        const session = await db.posRegisterSession.findUnique({ where: { id: approval.refId } });
-        const varianceClaim = session ? await db.posRegisterSession.updateMany({ where: { id: session.id, varianceStatus: "pending" }, data: { varianceStatus: approve ? "approved" : "rejected", varianceApprovedBy: approve ? actor.name : null, varianceApprovedAt: approve ? new Date() : null } }) : { count: 0 };
-        if (session && approve && session.discrepancy && varianceClaim.count === 1) {
-          const counter = await accountFor("pos_counter_cash");
-          const shortOver = await accountFor("pos_cash_short_over");
-          const amt = r2(Math.abs(session.discrepancy));
-          await AccountsPostingService.post({
-            memo: `Z close cash ${session.discrepancy < 0 ? "short" : "over"} ${session.sessionNumber} (Manager approved)`,
-            refType: "pos_cash_variance", refId: session.id, postedBy: actor.name,
-            lines: session.discrepancy < 0
-              ? [{ accountId: shortOver.id, debit: amt, credit: 0 }, { accountId: counter.id, debit: 0, credit: amt }]
-              : [{ accountId: counter.id, debit: amt, credit: 0 }, { accountId: shortOver.id, debit: 0, credit: amt }],
-          });
-        }
       }
       await posAudit(actor, `${approve ? "Approved" : "Rejected"} POS ${approval.type} ${approval.refNumber || approval.refId}`, `PosApproval:${approval.id}`);
       return NextResponse.json({ success: true, approval: updated });
@@ -673,6 +863,18 @@ async function postFlow(req: NextRequest) {
       if (tenderErr) return err(tenderErr);
       const advanceTotal = r2(advances.reduce((s, a) => s + Number(a.amount), 0));
       if (advanceTotal > priced.total + 0.01) return err("Advance cannot exceed booking total");
+      const bBranchErr = branchError(body.branch, settings);
+      if (bBranchErr) return err(bBranchErr);
+      const deliveryDate = body.deliveryDate ? parsePosDate(body.deliveryDate) : null;
+      if (body.deliveryDate && !deliveryDate) return err("Delivery date is not a valid date");
+      // Conversion honours the approved quotation total (audit H-20):
+      // tax-rate / tax-exempt changes since approval must not silently
+      // reprice the customer's signed total.
+      if (quotation && Math.abs(priced.total - quotation.totalAmount) > 1) {
+        return err(`Booking total PKR ${priced.total} no longer matches the approved quotation total PKR ${quotation.totalAmount} (tax settings or customer tax status changed since approval) — raise a fresh quotation at current rates`, 409);
+      }
+      // Uncleared cheques are not advance money yet (audit C-3).
+      const advanceReceived = r2(advances.filter((a) => a.method !== "cheque").reduce((sum, a) => sum + Number(a.amount), 0));
       const session = await openSession();
       if (advances.length && settings.requireOpenRegister && !session) return err("No open register shift — Cashier must open the shift before taking an advance", 409);
       const allowShortfall = !!body.allowShortfall;
@@ -700,7 +902,7 @@ async function postFlow(req: NextRequest) {
             const poLines = await tx.purchaseOrderItem.findMany({
               where: { productId, po: { status: { in: ["approved", "sent_to_vendor", "sent", "partially_received"] } } },
               select: { quantity: true, quantityReceived: true },
-            }).catch(() => []);
+            }); // L-35: a DB error here must fail, not read as "no PO"
             const openPoQty = poLines.reduce((sum: number, i: any) => sum + Math.max(0, (i.quantity || 0) - (i.quantityReceived || 0)), 0);
             if (openPoQty < qty - (bal - res) - 1e-9) throw new Error(`Shortfall for "${desc}" needs an open purchase order covering ${r2(qty - (bal - res))} more unit(s) (open PO qty ${r2(openPoQty)})`);
           }
@@ -713,7 +915,7 @@ async function postFlow(req: NextRequest) {
             subtotal: priced.goodsGross, discountAmount: priced.discountAmount, taxAmount: priced.taxAmount,
             taxInclusive, installationTotal: priced.installationTotal,
             totalAmount: priced.total,
-            advancePaid: advanceTotal, deliveryDate: body.deliveryDate ? new Date(body.deliveryDate) : null,
+            advancePaid: advanceReceived, deliveryDate,
             notes: body.notes || null, isTestData: isTest,
             items: { create: lines.map((l: any) => ({ productId: l.productId, description: l.description, quantity: l.quantity, reservedQty: l.productId ? l.quantity : 0, unitPrice: l.unitPrice, discountAmount: l.discountAmount, withInstallation: l.withInstallation, installationCharge: l.installationCharge, lineType: l.lineType })) },
           },
@@ -742,15 +944,14 @@ async function postFlow(req: NextRequest) {
           linesJ.push({ accountId: advAccount.id, debit: 0, credit: advanceTotal, partyType: "customer", partyId: customer.id });
           const je = await AccountsPostingService.post({ memo: `Booking advance ${created.bookingNumber} — ${customer.name}`, refType: "pos_booking_advance", refId: created.id, postedBy: actor.name, lines: linesJ, tx });
           for (const a of advances) {
-            await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), bookingId: created.id, sessionId: session?.id || null, customerId: customer.id, customerName: customer.name, salesmanName: created.salesmanName, branch: created.branch, kind: "advance", method: String(a.method), amount: r2(Number(a.amount)), reference: a.reference || null, bankName: a.bankName || null, chequeDate: a.chequeDate ? new Date(a.chequeDate) : null, status: a.method === "cheque" ? "pending_clearance" : "received", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
+            await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), bookingId: created.id, sessionId: session?.id || null, customerId: customer.id, customerName: customer.name, salesmanName: created.salesmanName, branch: created.branch, kind: "advance", method: String(a.method), amount: r2(Number(a.amount)), reference: a.reference || null, bankName: a.bankName || null, chequeDate: a.chequeDate ? parsePosDate(a.chequeDate) : null, status: a.method === "cheque" ? "pending_clearance" : "received", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
           }
-          if (session) {
-            const cashAdv = r2(advances.filter((a) => a.method === "cash").reduce((s, a) => s + Number(a.amount), 0));
-            if (cashAdv > 0) {
-              const upd = await tx.posRegisterSession.updateMany({ where: { id: session.id, status: "open" }, data: { cashInTotal: { increment: cashAdv } } });
-              if (upd.count !== 1) throw new Error("Register was closed while taking the advance — reopen the shift and retry");
-            }
+          // Sub-ledger carries the advance (audit M-30), received part only;
+          // a cheque share credits the sub-ledger when it clears.
+          if (advanceReceived > 0) {
+            await SubLedgerService.recordCustomerEntry({ customerId: customer.id, entryType: "advance", documentNumber: created.bookingNumber, journalEntryId: je.id, debit: 0, credit: advanceReceived, notes: `Booking advance ${created.bookingNumber}`, tx } as any);
           }
+          if (session) await sessionTenderTotals(tx, session.id, advances.map((a) => ({ method: String(a.method), amount: Number(a.amount) })), 1);
         }
         return created;
       });
@@ -762,29 +963,73 @@ async function postFlow(req: NextRequest) {
       const booking = await db.posBooking.findUnique({ where: { id: String(body.bookingId || "") }, include: { payments: true } });
       if (!booking) return err("Booking not found", 404);
       if (booking.status === "cancelled" || booking.status === "completed") return err(`Booking is already ${booking.status}`);
+      // Ownership (audit H-11): only the booking's salesman or an approver
+      // may cancel it and free its reservations.
+      if (booking.salesmanId && actor.id && booking.salesmanId !== actor.id && !actorHasPermission(actor, "pos.approve")) {
+        return err(`Booking belongs to ${booking.salesmanName || "another salesman"} — only they or a Manager can cancel it`, 403);
+      }
       const refundable = r2(booking.advancePaid - booking.advanceAdjusted);
       if (refundable > 0 && !actorHasPermission(actor, "pos.approve")) return err("Cancelling a booking with an advance needs Manager approval", 403);
-      // Cash refund goes through today's drawer (audit H13).
       const session = await openSession();
-      const firstMethod = booking.payments.find((p: any) => p.kind === "advance")?.method || "cash";
-      if (refundable > 0 && firstMethod === "cash" && settings.requireOpenRegister && !session) return err("Cash advance refund needs an open register shift", 409);
       await db.$transaction(async (tx: any) => {
         await lockRow(tx, "PosBooking", booking.id);
-        const fresh = await tx.posBooking.findUnique({ where: { id: booking.id } });
+        const fresh = await tx.posBooking.findUnique({ where: { id: booking.id }, include: { payments: true } });
         if (!fresh || ["cancelled", "completed"].includes(fresh.status)) throw new Error(`Booking is already ${fresh?.status || "missing"}`);
         const refundNow = r2(fresh.advancePaid - fresh.advanceAdjusted);
+        // Per-tender refund (audit H-11): allocate across advance tenders
+        // actually received, never 100% by the first method. Pending
+        // cheques pay out nothing — they are cancelled against clearing
+        // (or bank for pre-clearing-account legacy cheques).
+        const clearingAcc = await accountFor("pos_cheque_clearing", tx);
+        const pendingCheques = fresh.payments.filter((x: any) => x.kind === "advance" && x.method === "cheque" && x.status === "pending_clearance");
+        let legacyPendingTotal = 0;
+        for (const pc of pendingCheques) {
+          let debitedClearing = false;
+          if (pc.journalEntryId) {
+            const lines = await tx.journalLine.findMany({ where: { journalEntryId: pc.journalEntryId, accountId: clearingAcc.id } });
+            debitedClearing = lines.some((l: any) => (l.debit || 0) > 0);
+          }
+          if (!debitedClearing) legacyPendingTotal = r2(legacyPendingTotal + Number(pc.amount || 0));
+          const advAccount = await accountFor("pos_customer_advances", tx);
+          const creditAcc = debitedClearing ? clearingAcc : await accountFor("pos_sale_bank", tx);
+          await AccountsPostingService.post({ memo: `Booking cancel — pending cheque ${pc.reference || ""} cancelled ${booking.bookingNumber}`, refType: "pos_booking_refund", refId: booking.id, postedBy: actor.name, tx, lines: [{ accountId: advAccount.id, debit: r2(pc.amount), credit: 0, partyType: "customer", partyId: booking.customerId }, { accountId: creditAcc.id, debit: 0, credit: r2(pc.amount) }] });
+          await tx.posPayment.update({ where: { id: pc.id }, data: { status: "cancelled" } });
+        }
+        const payoutTotal = r2(refundNow - legacyPendingTotal);
+        const { parts, remainder } = allocatePayout(fresh.payments, Math.max(0, payoutTotal));
+        if (payoutTotal > 0.01 && remainder > 0.01) throw new Error(`Advance refund PKR ${payoutTotal} exceeds advance tenders actually received — reconcile the booking payments with Head of Accounts before cancelling`);
+        const cashPart = r2(parts.filter((x) => x.method === "cash").reduce((a, x) => a + x.amount, 0));
+        if (cashPart > 0) {
+          if (settings.requireOpenRegister && !session) throw new Error("Cash advance refund needs an open register shift");
+          if (session) {
+            await lockRow(tx, "PosRegisterSession", session.id);
+            const freshSession = await tx.posRegisterSession.findUnique({ where: { id: session.id } });
+            if (!freshSession || freshSession.status !== "open") throw new Error("Register was closed during the refund — reopen the shift and retry");
+            const drawer = r2(freshSession.openingFloat + freshSession.cashSalesAmount + freshSession.cashInTotal - freshSession.cashOutTotal - (freshSession.refundsTotal || 0));
+            if (cashPart > drawer + 0.01) throw new Error(`Cash refund PKR ${cashPart} exceeds drawer contents PKR ${drawer} — top up the drawer or refund after deposit`);
+          }
+        }
         const claimed = await tx.posBooking.updateMany({ where: { id: booking.id, status: fresh.status }, data: { status: "cancelled" } });
         if (claimed.count !== 1) throw new Error("Booking changed while cancelling — refresh and retry");
         await tx.posUnitSerial.updateMany({ where: { bookingId: booking.id, status: "reserved" }, data: { status: "available", bookingId: null, customerId: null, customerName: null } });
-        if (refundNow > 0) {
+        if (parts.length) {
           const advAccount = await accountFor("pos_customer_advances", tx);
-          const refundAcc = await accountFor(tenderMapping(firstMethod), tx);
-          await AccountsPostingService.post({ memo: `Booking cancel advance refund ${booking.bookingNumber} (original method ${firstMethod})`, refType: "pos_booking_refund", refId: booking.id, postedBy: actor.name, lines: [{ accountId: advAccount.id, debit: refundNow, credit: 0, partyType: "customer", partyId: booking.customerId }, { accountId: refundAcc.id, debit: 0, credit: refundNow }], tx });
-          await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), bookingId: booking.id, sessionId: session?.id || null, customerId: booking.customerId, customerName: booking.customerName, kind: "refund", method: firstMethod, amount: refundNow, status: "refunded", receivedBy: actor.name, isTestData: isTest } });
-          if (session && firstMethod === "cash") {
-            const upd = await tx.posRegisterSession.updateMany({ where: { id: session.id, status: "open" }, data: { refundsTotal: { increment: refundNow } } });
-            if (upd.count !== 1) throw new Error("Register was closed during the refund — reopen the shift and retry");
+          const jLines: any[] = [{ accountId: advAccount.id, debit: payoutTotal, credit: 0, partyType: "customer", partyId: booking.customerId }];
+          for (const part of parts) {
+            const acc = await accountFor(payoutMapping(part.method), tx);
+            jLines.push({ accountId: acc.id, debit: 0, credit: part.amount });
           }
+          const je = await AccountsPostingService.post({ memo: `Booking cancel advance refund ${booking.bookingNumber} (${parts.map((x) => `${x.method} ${x.amount}`).join(", ")})`, refType: "pos_booking_refund", refId: booking.id, postedBy: actor.name, lines: jLines, tx });
+          for (const part of parts) {
+            await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), bookingId: booking.id, sessionId: session?.id || null, customerId: booking.customerId, customerName: booking.customerName, kind: "refund", method: part.method, amount: part.amount, status: "refunded", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
+          }
+          if (session) await sessionTenderTotals(tx, session.id, parts, -1);
+        }
+        // Sub-ledger: advance credit is reversed for everything that was
+        // credited (received tenders + legacy pending cheques) (M-30).
+        const subLedgerDebit = r2(payoutTotal + legacyPendingTotal);
+        if (subLedgerDebit > 0 && booking.customerId) {
+          await SubLedgerService.recordCustomerEntry({ customerId: booking.customerId, entryType: "advance", documentNumber: `${booking.bookingNumber}-RF`, debit: subLedgerDebit, credit: 0, notes: `Booking cancelled, advance refunded ${booking.bookingNumber}`, tx } as any);
         }
       });
       await posAudit(actor, `Cancelled booking ${booking.bookingNumber}, advance refunded PKR ${refundable}`, `PosBooking:${booking.id}`);
@@ -890,11 +1135,32 @@ async function postFlow(req: NextRequest) {
       const payments: any[] = Array.isArray(body.payments) ? body.payments.filter((p: any) => Number(p.amount) > 0) : [];
       const tenderErr = tenderError(payments);
       if (tenderErr) return err(tenderErr);
+      const saleBranchErr = branchError(body.branch, settings);
+      if (saleBranchErr) return err(saleBranchErr);
+      // Conversion honours the approved source total (audit H-20): the
+      // tax implied by today's settings must match the tax baked into
+      // the approved document for the same net value. (Tax-inclusive
+      // documents keep the same customer total either way.)
+      if (sourceDoc && !taxInclusive) {
+        const netSource = r2((sourceDoc.subtotal || 0) - (sourceDoc.discountAmount || 0) + (sourceDoc.installationTotal || 0));
+        const netNow = r2(priced.goodsNet + priced.installationTotal);
+        if (netSource > 0 && netNow > 0) {
+          const expectedTax = r2(((sourceDoc.taxAmount || 0) * netNow) / netSource);
+          if (Math.abs(priced.taxAmount - expectedTax) > Math.max(1, expectedTax * 0.001)) {
+            return err(`Tax on this sale PKR ${priced.taxAmount} no longer matches the approved ${booking ? "booking" : "quotation"} (expected PKR ${expectedTax} for this portion; tax settings or customer tax status changed since approval) — raise a fresh quotation at current rates`, 409);
+          }
+        }
+      }
       const paidNow = r2(payments.reduce((s, p) => s + Number(p.amount), 0));
+      // Uncleared cheques do not reduce the balance (audit C-3): the
+      // cheque portion stays in balanceDue (credit gate + recoveries see
+      // it) until clear_cheque; the AR journal line excludes it because
+      // Cheques in Clearing already carries that debit.
+      const chequePending = r2(payments.filter((x) => x.method === "cheque").reduce((sum, x) => sum + Number(x.amount), 0));
       const advanceAvailable = booking ? r2(booking.advancePaid - booking.advanceAdjusted) : 0;
       const advanceUsed = r2(Math.min(Math.max(0, Number(body.advanceUsed ?? advanceAvailable) || 0), advanceAvailable, total));
-      const balanceDue = r2(total - paidNow - advanceUsed);
-      if (balanceDue < -0.01) return err("Payments exceed the invoice total");
+      if (paidNow + advanceUsed > total + 0.01) return err("Payments exceed the invoice total");
+      const balanceDue = r2(total - (paidNow - chequePending) - advanceUsed);
 
       // Discount / below-minimum / credit gates (audit C1/C2/C3). A bound,
       // single-use approval or a within-limit manager override can waive
@@ -905,31 +1171,38 @@ async function postFlow(req: NextRequest) {
       if (body.approvalId) approval = await db.posApproval.findUnique({ where: { id: String(body.approvalId) } });
       const managerOverride = !!body.managerOverride && actorHasPermission(actor, "pos.approve") && !need.discountOverManager && need.belowMin.length === 0;
       const discountGateNeeded = (need.discountOverLimit || need.belowMin.length > 0) && !sourceDoc;
-      const discountWaived = managerOverride || approvalCovers(approval, "discount", { customerId: customer?.id || null, percent: priced.discountPercent, amount: priced.discountAmount });
+      const discountWaived = managerOverride || approvalCovers(approval, "discount", { customerId: customer?.id || null, percent: priced.discountPercent, amount: priced.discountAmount, requestedBy: actor.name });
       if (discountGateNeeded && !discountWaived) {
         return err(`Manager approval required: ${need.belowMin.length ? `below minimum price (${need.belowMin.join(", ")})` : `discount ${priced.discountPercent}% above salesman limit ${settings.salesmanDiscountLimitPercent}%`}. Request a bound approval for this customer/discount, then sell with it.`, 409, { needsApproval: true, ...need, discountPercent: priced.discountPercent });
       }
       let creditGateNeeded = false;
+      let managerCreditOverride = false;
       if (balanceDue > 0.01) {
         if (!customer) return err("Credit/balance sale needs a registered customer");
-        const outstanding = await db.posSale.aggregate({ where: { customerId: customer.id, balanceDue: { gt: 0 }, status: "completed" }, _sum: { balanceDue: true } });
-        const exposure = r2((outstanding._sum.balanceDue || 0) + balanceDue);
+        // Exposure includes non-POS debt via the sub-ledger (audit C-6).
+        const { exposureBase } = await posCreditExposure(db, customer.id);
+        const exposure = r2(exposureBase + balanceDue);
         const creditOk = customer.creditApproved && customer.creditLimit > 0 && exposure <= customer.creditLimit + 0.01;
-        const overdue = settings.blockOverdueCredit ? await db.posSale.count({ where: { customerId: customer.id, balanceDue: { gt: 0 }, status: "completed", dueDate: { lt: new Date(Date.now() - settings.overdueBlockDays * 86400000) } } }) : 0;
+        const overdue = await posOverdueCount(db, customer.id, settings);
         creditGateNeeded = !creditOk || overdue > 0;
-        const creditWaived = (!!body.managerOverride && actorHasPermission(actor, "pos.approve")) || approvalCovers(approval, "credit", { customerId: customer.id, amount: balanceDue });
+        // Manager self-override is capped (audit H-8): exposure may not
+        // exceed max(approved limit, Settings override cap). Beyond that
+        // a bound approval from another manager is required.
+        const overrideCap = Math.max(customer.creditApproved ? customer.creditLimit || 0 : 0, settings.managerCreditOverrideMaxAmount || 0);
+        managerCreditOverride = !!body.managerOverride && actorHasPermission(actor, "pos.approve") && exposure <= overrideCap + 0.01;
+        const creditWaived = managerCreditOverride || approvalCovers(approval, "credit", { customerId: customer.id, amount: balanceDue, requestedBy: actor.name });
         if (creditGateNeeded && !creditWaived) {
           return err(!customer.creditApproved ? "Customer is not an approved credit customer — Manager credit approval required for this customer and amount"
             : overdue > 0 ? "Customer has overdue credit invoices — blocked until paid or Manager approves this credit amount"
             : `Credit exposure PKR ${exposure} exceeds limit PKR ${customer.creditLimit} — Manager credit approval required for this amount`, 409, { needsApproval: true, type: "credit", balanceDue });
         }
       }
-      const approvalNeededForSale = discountGateNeeded || creditGateNeeded;
-      const managerCreditOverride = !!body.managerOverride && actorHasPermission(actor, "pos.approve");
       const approvalRelied = !!approval && (
-        (discountGateNeeded && !managerOverride && approvalCovers(approval, "discount", { customerId: customer?.id || null, percent: priced.discountPercent, amount: priced.discountAmount })) ||
-        (creditGateNeeded && !managerCreditOverride && approvalCovers(approval, "credit", { customerId: customer?.id || null, amount: balanceDue }))
+        (discountGateNeeded && !managerOverride && approvalCovers(approval, "discount", { customerId: customer?.id || null, percent: priced.discountPercent, amount: priced.discountAmount, requestedBy: actor.name })) ||
+        (creditGateNeeded && !managerCreditOverride && approvalCovers(approval, "credit", { customerId: customer?.id || null, amount: balanceDue, requestedBy: actor.name }))
       );
+      const overrideRelied = (discountGateNeeded && managerOverride) || (creditGateNeeded && managerCreditOverride);
+      // creditTermsDays 0 = unset in the schema, so it falls back to Settings.
       const termsDays = customer?.creditTermsDays || settings.defaultCreditTermsDays;
       // FBR number (audit H2): manual typed numbers are duplicate-checked;
       // local mode is sequential inside the tx; integration mode stamps NO
@@ -975,6 +1248,25 @@ async function postFlow(req: NextRequest) {
           const freshSession = await tx.posRegisterSession.findUnique({ where: { id: session.id }, select: { status: true } });
           if (freshSession?.status !== "open") throw new Error("Register was closed while selling — reopen the shift and retry");
         }
+        // Credit re-check INSIDE the tx under the Customer row lock
+        // (audit C-6): concurrent credit sales can no longer both pass
+        // against the same pre-transaction exposure.
+        if (customer && balanceDue > 0.01 && (!creditGateNeeded || managerCreditOverride)) {
+          const freshCustomer = await tx.customer.findUnique({ where: { id: customer.id } });
+          const { exposureBase } = await posCreditExposure(tx, customer.id);
+          const exposureNow = r2(exposureBase + balanceDue);
+          const overdueNow = await posOverdueCount(tx, customer.id, settings);
+          const capNow = managerCreditOverride
+            ? Math.max(freshCustomer?.creditApproved ? freshCustomer.creditLimit || 0 : 0, settings.managerCreditOverrideMaxAmount || 0)
+            : freshCustomer?.creditLimit || 0;
+          if (exposureNow > capNow + 0.01 || (!managerCreditOverride && (!freshCustomer?.creditApproved || overdueNow > 0))) {
+            throw new Error(`Credit exposure PKR ${exposureNow} now exceeds the customer's approved limit PKR ${freshCustomer?.creditLimit || 0} (another sale may have just posted) — Manager credit approval required`);
+          }
+        }
+        if (manualFbr) {
+          const dupNow = await tx.posSale.findFirst({ where: { fbrInvoiceNumber: manualFbr }, select: { saleNumber: true } });
+          if (dupNow) throw new Error(`FBR invoice number ${manualFbr} is already used on ${dupNow.saleNumber}`);
+        }
         // Stock: aggregated claims under product locks, availability net of
         // other bookings' reservations, decided inside the tx (C4/D2).
         const wanted = aggregateQty(lines);
@@ -1004,12 +1296,13 @@ async function postFlow(req: NextRequest) {
             bookingId: booking?.id || null, quotationId: booking?.quotationId || quotation?.id || null,
             fbrInvoiceNumber, fbrStatus: manualFbr ? "manual" : settings.fbrMode === "integration" ? "pending_integration" : settings.fbrMode === "manual" ? "manual_pending" : "local",
             taxInclusive, installationTotal: priced.installationTotal,
-            amountPaid: r2(paidNow + advanceUsed), balanceDue: Math.max(0, balanceDue),
-            dueDate: balanceDue > 0.01 ? new Date(Date.now() + termsDays * 86400000) : null,
+            amountPaid: r2(paidNow - chequePending + advanceUsed), balanceDue: Math.max(0, balanceDue),
+            dueDate: balanceDue > 0.01 ? pktDueDate(termsDays) : null,
             deliveryStatus: lines.some((l: any) => l.isSerialized || l.withInstallation) || booking ? "pending" : "not_required",
             sessionId: session?.id || null, notes: body.notes || null, status: "completed", isTestData: isTest,
             cashAmount: r2(payments.filter((p) => p.method === "cash").reduce((s, p) => s + Number(p.amount), 0)),
-            cardAmount: r2(payments.filter((p) => p.method !== "cash").reduce((s, p) => s + Number(p.amount), 0)),
+            // Card part only (audit M-21): bank/cheque are not card sales.
+            cardAmount: r2(payments.filter((p) => p.method === "card").reduce((s, p) => s + Number(p.amount), 0)),
             items: { create: lines.map((l: any) => ({ productId: l.productId, description: l.description, quantity: l.quantity, unitPrice: l.unitPrice, discountAmount: r2(l.discountAmount + (priced.goodsGross > 0 ? (priced.orderDiscount * l.quantity * l.unitPrice) / priced.goodsGross : 0)), withInstallation: l.withInstallation, installationCharge: l.installationCharge, lineType: l.lineType })) },
           },
           include: { items: true },
@@ -1051,9 +1344,10 @@ async function postFlow(req: NextRequest) {
           const acc = await accountFor("pos_customer_advances", tx);
           jLines.push({ accountId: acc.id, debit: advanceUsed, credit: 0, partyType: "customer", partyId: customer?.id });
         }
-        if (balanceDue > 0.01) {
+        const arDebit = r2(balanceDue - chequePending);
+        if (arDebit > 0.01) {
           const acc = await accountFor("pos_sale_receivable", tx);
-          jLines.push({ accountId: acc.id, debit: r2(balanceDue), credit: 0, partyType: "customer", partyId: customer?.id });
+          jLines.push({ accountId: acc.id, debit: arDebit, credit: 0, partyType: "customer", partyId: customer?.id });
         }
         const goodsRevenueExTax = taxInclusive && !taxExempt ? r2(priced.goodsNet - goodsTax) : priced.goodsNet;
         const installRevenueExTax = taxInclusive && !taxExempt ? r2(priced.installationTotal - praTax) : priced.installationTotal;
@@ -1084,13 +1378,18 @@ async function postFlow(req: NextRequest) {
         }
         const je = await AccountsPostingService.post({ memo: `POS AC Hub invoice ${created.saleNumber} — ${created.customerName} (salesman ${created.salesmanName}, ${created.branch})`, refType: "pos_sale", refId: created.id, postedBy: actor.name, lines: [...merged.values()], tx });
         for (const p of payments) {
-          await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), saleId: created.id, sessionId: session?.id || null, customerId: customer?.id || null, customerName: created.customerName, salesmanName: created.salesmanName, branch: created.branch, kind: "sale", method: String(p.method), amount: r2(Number(p.amount)), reference: p.reference || null, bankName: p.bankName || null, chequeDate: p.chequeDate ? new Date(p.chequeDate) : null, status: p.method === "cheque" ? "pending_clearance" : "received", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
+          await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), saleId: created.id, sessionId: session?.id || null, customerId: customer?.id || null, customerName: created.customerName, salesmanName: created.salesmanName, branch: created.branch, kind: "sale", method: String(p.method), amount: r2(Number(p.amount)), reference: p.reference || null, bankName: p.bankName || null, chequeDate: p.chequeDate ? parsePosDate(p.chequeDate) : null, status: p.method === "cheque" ? "pending_clearance" : "received", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
         }
         if (advanceUsed > 0) {
           await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), saleId: created.id, bookingId: booking.id, customerId: customer?.id || null, customerName: created.customerName, salesmanName: created.salesmanName, branch: created.branch, kind: "advance", method: "advance", amount: advanceUsed, status: "received", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
         }
-        if (customer && balanceDue > 0.01) {
-          await SubLedgerService.recordCustomerEntry({ customerId: customer.id, entryType: "invoice", documentNumber: created.saleNumber, journalEntryId: je.id, debit: r2(balanceDue), credit: 0, notes: `POS AC Hub credit balance ${created.saleNumber}`, tx } as any);
+        if (customer && arDebit > 0.01) {
+          await SubLedgerService.recordCustomerEntry({ customerId: customer.id, entryType: "invoice", documentNumber: created.saleNumber, journalEntryId: je.id, debit: arDebit, credit: 0, notes: `POS AC Hub credit balance ${created.saleNumber}`, tx } as any);
+        }
+        // Advance adjustment in the sub-ledger (audit M-30): the advance
+        // credit is consumed against this invoice.
+        if (customer && advanceUsed > 0) {
+          await SubLedgerService.recordCustomerEntry({ customerId: customer.id, entryType: "advance", documentNumber: created.saleNumber, journalEntryId: je.id, debit: advanceUsed, credit: 0, notes: `Booking advance adjusted on ${created.saleNumber}`, tx } as any);
         }
         // COGS posts at SALE for every product line (audit H5/D11): stock
         // leaves the ledger at sale, so GL inventory and COGS move with it.
@@ -1129,16 +1428,21 @@ async function postFlow(req: NextRequest) {
               cardTotal: { increment: r2(payments.filter((p) => p.method === "card").reduce((s, p) => s + Number(p.amount), 0)) },
               bankTotal: { increment: r2(payments.filter((p) => p.method === "bank").reduce((s, p) => s + Number(p.amount), 0)) },
               chequeTotal: { increment: r2(payments.filter((p) => p.method === "cheque").reduce((s, p) => s + Number(p.amount), 0)) },
-              creditTotal: { increment: Math.max(0, r2(balanceDue)) },
+              creditTotal: { increment: Math.max(0, r2(balanceDue - chequePending)) },
             },
           });
         }
         if (approvalRelied && approval) {
           await tx.posApproval.update({ where: { id: approval.id }, data: { refId: created.id, refNumber: created.saleNumber } });
         }
+        if (overrideRelied) {
+          // Every manager self-override leaves a consumed approval record
+          // (audit H-8), not just an audit line.
+          await tx.posApproval.create({ data: { type: creditGateNeeded && managerCreditOverride ? "credit" : "discount", refType: "sale", refId: created.id, refNumber: created.saleNumber, requestedBy: actor.name, decidedBy: actor.name, decidedAt: new Date(), status: "consumed", consumedAt: new Date(), customerId: customer?.id || null, amount: creditGateNeeded ? balanceDue : priced.discountAmount, percent: priced.discountPercent, reason: `Manager self-override at counter by ${actor.name} (${discountGateNeeded ? "discount" : ""}${discountGateNeeded && creditGateNeeded ? "+" : ""}${creditGateNeeded ? "credit" : ""})` } });
+        }
         return created;
       });
-      await posAudit(actor, `POS AC Hub sale ${sale.saleNumber} PKR ${total} FBR ${sale.fbrInvoiceNumber || "pending"} paid ${paidNow} advance ${advanceUsed} credit ${Math.max(0, balanceDue)}`, `PosSale:${sale.id}`);
+      await posAudit(actor, `POS AC Hub sale ${sale.saleNumber} PKR ${total} FBR ${sale.fbrInvoiceNumber || "pending"} paid ${paidNow} advance ${advanceUsed} credit ${Math.max(0, balanceDue)}${chequePending > 0 ? ` (cheque pending clearance ${chequePending})` : ""}${overrideRelied ? " [MANAGER OVERRIDE]" : ""}`, `PosSale:${sale.id}`);
       return NextResponse.json({ success: true, sale, priced: { ...priced, total, goodsTax, praTax } });
     }
 
@@ -1149,6 +1453,16 @@ async function postFlow(req: NextRequest) {
       const amount = r2(Number(body.amount) || 0);
       const wht = r2(Math.max(0, Number(body.whtAmount) || 0));
       if (amount <= 0) return err("Recovery amount must be above zero");
+      // WHT is not an uncapped write-off (audit H-16): certificate
+      // reference required, and above the Settings % of the invoice a
+      // Manager (pos.approve) must record it.
+      if (wht > 0) {
+        if (!String(body.whtReference || body.reference || "").trim()) return err("WHT deduction needs the WHT certificate/reference number");
+        const whtCap = r2(((sale.totalAmount || 0) * settings.whtMaxPercent) / 100);
+        if (wht > whtCap + 0.01 && !actorHasPermission(actor, "pos.approve")) {
+          return err(`WHT PKR ${wht} exceeds ${settings.whtMaxPercent}% of invoice PKR ${sale.totalAmount} (cap PKR ${whtCap}) — Manager approval required`, 403);
+        }
+      }
       const method = String(body.method || "cash");
       const tenderErr = tenderError([{ method, amount, reference: body.reference, bankName: body.bankName, chequeDate: body.chequeDate }]);
       if (tenderErr) return err(tenderErr);
@@ -1158,23 +1472,37 @@ async function postFlow(req: NextRequest) {
         await lockRow(tx, "PosSale", sale.id);
         const fresh = await tx.posSale.findUnique({ where: { id: sale.id } });
         if (!fresh || fresh.status !== "completed") throw new Error("Invoice changed — refresh and retry");
-        if (amount + wht > fresh.balanceDue + 0.01) throw new Error(`Recovery exceeds balance due PKR ${fresh.balanceDue}`);
-        const tenderAcc = await accountFor(tenderMapping(method), tx);
-        const arAcc = await accountFor("pos_sale_receivable", tx);
-        const jLines: any[] = [{ accountId: tenderAcc.id, debit: amount, credit: 0 }];
-        if (wht > 0) { const whtAcc = await accountFor("wht_receivable", tx); jLines.push({ accountId: whtAcc.id, debit: wht, credit: 0 }); }
-        jLines.push({ accountId: arAcc.id, debit: 0, credit: r2(amount + wht), partyType: "customer", partyId: sale.customerId });
-        const je = await AccountsPostingService.post({ memo: `Recovery against ${sale.saleNumber} — ${sale.customerName} (${method})`, refType: "pos_recovery", refId: sale.id, postedBy: actor.name, lines: jLines, tx });
-        const payment = await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), saleId: sale.id, sessionId: session?.id || null, customerId: sale.customerId, customerName: sale.customerName, salesmanName: sale.salesmanName, branch: sale.branch, kind: "recovery", method, amount, whtAmount: wht, reference: body.reference || null, bankName: body.bankName || null, chequeDate: body.chequeDate ? new Date(body.chequeDate) : null, status: method === "cheque" ? "pending_clearance" : "received", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
-        const updated = await tx.posSale.update({ where: { id: sale.id }, data: { amountPaid: { increment: r2(amount + wht) }, balanceDue: { decrement: r2(amount + wht) } } });
-        if (sale.customerId) await SubLedgerService.recordCustomerEntry({ customerId: sale.customerId, entryType: "receipt", documentNumber: payment.paymentNumber, journalEntryId: je.id, debit: 0, credit: r2(amount + wht), notes: `POS recovery ${sale.saleNumber}`, tx } as any);
-        if (session && method === "cash") {
-          const upd = await tx.posRegisterSession.updateMany({ where: { id: session.id, status: "open" }, data: { cashInTotal: { increment: amount } } });
-          if (upd.count !== 1) throw new Error("Register was closed during recovery — reopen the shift and retry");
+        // Pending recovery cheques already earmark part of the balance;
+        // they cannot be collected twice (audit C-3).
+        const pendingAgg = await tx.posPayment.aggregate({ where: { saleId: sale.id, kind: "recovery", method: "cheque", status: "pending_clearance" }, _sum: { amount: true, whtAmount: true } });
+        const pendingTotal = r2((pendingAgg._sum.amount || 0) + (pendingAgg._sum.whtAmount || 0));
+        if (amount + wht + pendingTotal > fresh.balanceDue + 0.01) throw new Error(`Recovery exceeds balance due PKR ${fresh.balanceDue}${pendingTotal > 0 ? ` (PKR ${pendingTotal} already pending cheque clearance)` : ""}`);
+        let je: any;
+        if (method === "cheque") {
+          // Not collected until cleared (C-3): Dr Cheques in Clearing,
+          // Cr Customer Advances (pending bucket). Balance, sub-ledger
+          // and WHT move only on clear_cheque.
+          const clearingAcc = await accountFor("pos_cheque_clearing", tx);
+          const advAcc = await accountFor("pos_customer_advances", tx);
+          je = await AccountsPostingService.post({ memo: `Recovery cheque pending clearance against ${sale.saleNumber} — ${sale.customerName}`, refType: "pos_recovery", refId: sale.id, postedBy: actor.name, tx, lines: [{ accountId: clearingAcc.id, debit: amount, credit: 0 }, { accountId: advAcc.id, debit: 0, credit: amount, partyType: "customer", partyId: sale.customerId }] });
+        } else {
+          const tenderAcc = await accountFor(tenderMapping(method), tx);
+          const arAcc = await accountFor("pos_sale_receivable", tx);
+          const jLines: any[] = [{ accountId: tenderAcc.id, debit: amount, credit: 0 }];
+          if (wht > 0) { const whtAcc = await accountFor("wht_receivable", tx); jLines.push({ accountId: whtAcc.id, debit: wht, credit: 0 }); }
+          jLines.push({ accountId: arAcc.id, debit: 0, credit: r2(amount + wht), partyType: "customer", partyId: sale.customerId });
+          je = await AccountsPostingService.post({ memo: `Recovery against ${sale.saleNumber} — ${sale.customerName} (${method})${wht > 0 ? ` WHT ${wht} ref ${body.whtReference || body.reference}` : ""}`, refType: "pos_recovery", refId: sale.id, postedBy: actor.name, lines: jLines, tx });
         }
+        const payment = await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), saleId: sale.id, sessionId: session?.id || null, customerId: sale.customerId, customerName: sale.customerName, salesmanName: sale.salesmanName, branch: sale.branch, kind: "recovery", method, amount, whtAmount: wht, reference: body.reference || null, bankName: body.bankName || null, chequeDate: body.chequeDate ? parsePosDate(body.chequeDate) : null, status: method === "cheque" ? "pending_clearance" : "received", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
+        let updated = fresh;
+        if (method !== "cheque") {
+          updated = await tx.posSale.update({ where: { id: sale.id }, data: { amountPaid: { increment: r2(amount + wht) }, balanceDue: { decrement: r2(amount + wht) } } });
+          if (sale.customerId) await SubLedgerService.recordCustomerEntry({ customerId: sale.customerId, entryType: "receipt", documentNumber: payment.paymentNumber, journalEntryId: je.id, debit: 0, credit: r2(amount + wht), notes: `POS recovery ${sale.saleNumber}`, tx } as any);
+        }
+        if (session) await sessionTenderTotals(tx, session.id, [{ method, amount }], 1);
         return { payment, sale: updated };
       });
-      await posAudit(actor, `Recovery PKR ${amount} against ${sale.saleNumber} (${method})`, `PosSale:${sale.id}`);
+      await posAudit(actor, `Recovery PKR ${amount} against ${sale.saleNumber} (${method})${method === "cheque" ? " — pending clearance, balance unchanged until cleared" : ""}`, `PosSale:${sale.id}`);
       return NextResponse.json({ success: true, ...result });
     }
 
@@ -1183,17 +1511,33 @@ async function postFlow(req: NextRequest) {
       const charges = r2(Math.max(0, Number(body.charges) || 0));
       if (gross <= 0 || charges >= gross) return err("Enter gross card amount and charges below it");
       if (!String(body.reference || "").trim()) return err("Card settlement needs the bank settlement reference");
+      // Charges cap (audit H-10): above the Settings % needs pos.approve.
+      const chargesCap = r2((gross * settings.cardChargesMaxPercent) / 100);
+      if (charges > chargesCap + 0.01 && !actorHasPermission(actor, "pos.approve")) {
+        return err(`Card charges PKR ${charges} exceed ${settings.cardChargesMaxPercent}% of gross PKR ${gross} (cap PKR ${chargesCap}) — Manager approval required`, 403);
+      }
       const result = await db.$transaction(async (tx: any) => {
         await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pos_card_settlement`);
-        // Cap at unsettled card tenders (audit M6): clearing can never be
-        // driven negative by repeat/unlimited settlements.
-        const [cardTenders, priorSettlements, dupRef] = await Promise.all([
-          tx.posPayment.aggregate({ where: { method: "card", kind: { in: ["sale", "advance", "recovery"] }, status: "received" }, _sum: { amount: true } }),
+        // Unsettled = card tenders actually received on live documents,
+        // net of card refunds and prior settlements (audit H-10).
+        // Refunded sales / cancelled bookings / test data never count.
+        const [tenders, priorSettlements, cardRefunds, dupRef] = await Promise.all([
+          tx.posPayment.findMany({ where: { method: "card", kind: { in: ["sale", "advance", "recovery"] }, status: { in: ["received", "cleared"] }, isTestData: false }, select: { amount: true, saleId: true, bookingId: true } }),
           tx.posPayment.aggregate({ where: { kind: "card_settlement" }, _sum: { amount: true } }),
+          tx.posPayment.aggregate({ where: { kind: "refund", method: "card", status: "refunded", isTestData: false }, _sum: { amount: true } }),
           tx.posPayment.findFirst({ where: { kind: "card_settlement", reference: String(body.reference).trim() }, select: { id: true } }),
         ]);
         if (dupRef) throw new Error(`Settlement reference ${body.reference} is already recorded`);
-        const unsettled = r2((cardTenders._sum.amount || 0) - (priorSettlements._sum.amount || 0));
+        const saleIds = [...new Set(tenders.map((t: any) => t.saleId).filter(Boolean))];
+        const bookingIds = [...new Set(tenders.map((t: any) => t.bookingId).filter(Boolean))];
+        const [sales, bookings] = await Promise.all([
+          saleIds.length ? tx.posSale.findMany({ where: { id: { in: saleIds } }, select: { id: true, status: true } }) : [],
+          bookingIds.length ? tx.posBooking.findMany({ where: { id: { in: bookingIds } }, select: { id: true, status: true } }) : [],
+        ]);
+        const deadSales = new Set(sales.filter((x: any) => x.status !== "completed").map((x: any) => x.id));
+        const deadBookings = new Set(bookings.filter((x: any) => x.status === "cancelled").map((x: any) => x.id));
+        const liveTenders = r2(tenders.filter((t: any) => !(t.saleId && deadSales.has(t.saleId)) && !(t.bookingId && deadBookings.has(t.bookingId))).reduce((a: number, t: any) => a + Number(t.amount || 0), 0));
+        const unsettled = r2(liveTenders - (cardRefunds._sum.amount || 0) - (priorSettlements._sum.amount || 0));
         if (gross > unsettled + 0.01) throw new Error(`Gross settlement PKR ${gross} exceeds unsettled card payments PKR ${unsettled}`);
         const bank = await accountFor("pos_sale_bank", tx);
         const clearing = await accountFor("pos_card_clearing", tx);
@@ -1214,9 +1558,13 @@ async function postFlow(req: NextRequest) {
     }
 
     if (action === "clear_cheque" || action === "bounce_cheque") {
-      // Cheque lifecycle (audit H1): pending_clearance -> cleared, or
-      // bounced with the money put back where it came from. Guarded claim
-      // so a cheque can only be decided once.
+      // Cheque lifecycle (audit C-3/H-19): pending_clearance -> cleared
+      // (money moves clearing -> bank and only NOW reduces balances /
+      // becomes usable advance) or bounced (put back where it came
+      // from). Legacy cheques tendered before the clearing account
+      // existed debited bank directly and already reduced balances —
+      // detected from their original journal so they are never
+      // double-counted.
       const payment = await db.posPayment.findUnique({ where: { id: String(body.paymentId || "") } });
       if (!payment) return err("Payment not found", 404);
       if (payment.method !== "cheque") return err("Only cheque payments clear/bounce here");
@@ -1228,25 +1576,90 @@ async function postFlow(req: NextRequest) {
           data: { status: bounce ? "bounced" : "cleared" },
         });
         if (claim.count !== 1) throw new Error("Cheque was already decided — refresh and retry");
-        if (!bounce) return { paymentId: payment.id, status: "cleared" };
         const amount = r2(payment.amount);
+        const wht = r2(payment.whtAmount || 0);
+        const clearingAcc = await accountFor("pos_cheque_clearing", tx);
         const bankAcc = await accountFor("pos_sale_bank", tx);
+        let debitedClearing = false;
+        if (payment.journalEntryId) {
+          const lines = await tx.journalLine.findMany({ where: { journalEntryId: payment.journalEntryId, accountId: clearingAcc.id } });
+          debitedClearing = lines.some((l: any) => (l.debit || 0) > 0);
+        }
+        if (!bounce) {
+          if (!debitedClearing) return { paymentId: payment.id, status: "cleared", legacy: true };
+          await AccountsPostingService.post({ memo: `Cheque cleared ${payment.reference || ""} PKR ${amount}`, refType: "pos_cheque_clear", refId: payment.id, postedBy: actor.name, tx, lines: [{ accountId: bankAcc.id, debit: amount, credit: 0 }, { accountId: clearingAcc.id, debit: 0, credit: amount }] });
+          if (payment.kind === "advance" && payment.bookingId) {
+            await lockRow(tx, "PosBooking", payment.bookingId);
+            const booking = await tx.posBooking.findUnique({ where: { id: payment.bookingId } });
+            if (!booking) throw new Error("Booking not found");
+            if (booking.status === "cancelled") throw new Error("Booking was cancelled — this cleared cheque is a customer credit; record it manually with Head of Accounts");
+            await tx.posBooking.update({ where: { id: booking.id }, data: { advancePaid: { increment: amount } } });
+            if (payment.customerId) await SubLedgerService.recordCustomerEntry({ customerId: payment.customerId, entryType: "advance", documentNumber: booking.bookingNumber, debit: 0, credit: amount, notes: `Booking advance cheque cleared ${payment.reference || ""}`, tx } as any);
+          } else if (payment.saleId && payment.kind === "recovery") {
+            await lockRow(tx, "PosSale", payment.saleId);
+            const sale = await tx.posSale.findUnique({ where: { id: payment.saleId } });
+            if (!sale || sale.status !== "completed") throw new Error(`Invoice is ${sale?.status || "missing"} — cleared recovery cheque needs manual posting with Head of Accounts`);
+            if (amount + wht > sale.balanceDue + 0.01) throw new Error(`Cleared cheque PKR ${amount + wht} exceeds invoice balance PKR ${sale.balanceDue} — reconcile manually with Head of Accounts`);
+            const advAcc = await accountFor("pos_customer_advances", tx);
+            const arAcc = await accountFor("pos_sale_receivable", tx);
+            const jLines: any[] = [{ accountId: advAcc.id, debit: amount, credit: 0, partyType: "customer", partyId: payment.customerId }];
+            if (wht > 0) { const whtAcc = await accountFor("wht_receivable", tx); jLines.push({ accountId: whtAcc.id, debit: wht, credit: 0 }); }
+            jLines.push({ accountId: arAcc.id, debit: 0, credit: r2(amount + wht), partyType: "customer", partyId: payment.customerId });
+            const je = await AccountsPostingService.post({ memo: `Recovery cheque cleared ${payment.reference || ""} — invoice ${sale.saleNumber}`, refType: "pos_recovery", refId: sale.id, postedBy: actor.name, tx, lines: jLines });
+            await tx.posSale.update({ where: { id: sale.id }, data: { amountPaid: { increment: r2(amount + wht) }, balanceDue: { decrement: r2(amount + wht) } } });
+            if (payment.customerId) await SubLedgerService.recordCustomerEntry({ customerId: payment.customerId, entryType: "receipt", documentNumber: payment.paymentNumber, journalEntryId: je.id, debit: 0, credit: r2(amount + wht), notes: `POS recovery cheque cleared ${sale.saleNumber}`, tx } as any);
+          } else if (payment.saleId) {
+            await lockRow(tx, "PosSale", payment.saleId);
+            const sale = await tx.posSale.findUnique({ where: { id: payment.saleId } });
+            if (!sale || sale.status !== "completed") throw new Error(`Invoice is ${sale?.status || "missing"} — cleared cheque needs manual posting with Head of Accounts`);
+            if (amount > sale.balanceDue + 0.01) throw new Error(`Cleared cheque PKR ${amount} exceeds invoice balance PKR ${sale.balanceDue} — reconcile manually with Head of Accounts`);
+            await tx.posSale.update({ where: { id: sale.id }, data: { amountPaid: { increment: amount }, balanceDue: { decrement: amount } } });
+          } else {
+            throw new Error("Cheque payment is not linked to a booking or invoice");
+          }
+          return { paymentId: payment.id, status: "cleared" };
+        }
+        // Bounce.
         if (payment.kind === "advance" && payment.bookingId) {
           await lockRow(tx, "PosBooking", payment.bookingId);
           const booking = await tx.posBooking.findUnique({ where: { id: payment.bookingId } });
           if (!booking) throw new Error("Booking not found");
-          if (booking.advanceAdjusted > 0) throw new Error("Advance cheque already adjusted against a sale — bounce it against that invoice manually with Head of Accounts");
           const advAcc = await accountFor("pos_customer_advances", tx);
-          await AccountsPostingService.post({ memo: `Cheque bounced ${payment.reference || ""} — booking advance ${booking.bookingNumber}`, refType: "pos_cheque_bounce", refId: payment.id, postedBy: actor.name, tx, lines: [{ accountId: advAcc.id, debit: amount, credit: 0, partyType: "customer", partyId: payment.customerId }, { accountId: bankAcc.id, debit: 0, credit: amount }] });
-          await tx.posBooking.update({ where: { id: booking.id }, data: { advancePaid: { decrement: amount } } });
+          if (debitedClearing) {
+            // Advance was never usable, so nothing to claw back (C-3/H-19):
+            // cancel the pending liability against clearing.
+            await AccountsPostingService.post({ memo: `Cheque bounced ${payment.reference || ""} — booking advance ${booking.bookingNumber}`, refType: "pos_cheque_bounce", refId: payment.id, postedBy: actor.name, tx, lines: [{ accountId: advAcc.id, debit: amount, credit: 0, partyType: "customer", partyId: payment.customerId }, { accountId: clearingAcc.id, debit: 0, credit: amount }] });
+          } else {
+            if (booking.advanceAdjusted > 0) throw new Error("Advance cheque already adjusted against a sale — bounce it against that invoice manually with Head of Accounts");
+            await AccountsPostingService.post({ memo: `Cheque bounced ${payment.reference || ""} — booking advance ${booking.bookingNumber}`, refType: "pos_cheque_bounce", refId: payment.id, postedBy: actor.name, tx, lines: [{ accountId: advAcc.id, debit: amount, credit: 0, partyType: "customer", partyId: payment.customerId }, { accountId: bankAcc.id, debit: 0, credit: amount }] });
+            await tx.posBooking.update({ where: { id: booking.id }, data: { advancePaid: { decrement: amount } } });
+            if (payment.customerId) await SubLedgerService.recordCustomerEntry({ customerId: payment.customerId, entryType: "advance", documentNumber: `${booking.bookingNumber}-CHQ`, debit: amount, credit: 0, notes: `Advance cheque bounced ${payment.reference || ""}`, tx } as any);
+          }
         } else if (payment.saleId) {
           await lockRow(tx, "PosSale", payment.saleId);
-          const sale = await tx.posSale.findUnique({ where: { id: payment.saleId } });
+          const sale = await tx.posSale.findUnique({ where: { id: payment.saleId }, include: { returns: true } });
           if (!sale) throw new Error("Invoice not found");
+          // Never resurrect a refunded/returned invoice (audit H-19).
+          if (sale.status !== "completed") throw new Error(`Invoice is ${sale.status} — bounced cheque must be recorded as a customer receivable manually with Head of Accounts, not against this invoice`);
+          if (sale.returns.some((r: any) => ["received", "completed"].includes(r.status))) throw new Error("Goods were already returned/refunded on this invoice — bounced cheque must be recorded manually with Head of Accounts");
           const arAcc = await accountFor("pos_sale_receivable", tx);
-          const je = await AccountsPostingService.post({ memo: `Cheque bounced ${payment.reference || ""} — invoice ${sale.saleNumber}`, refType: "pos_cheque_bounce", refId: payment.id, postedBy: actor.name, tx, lines: [{ accountId: arAcc.id, debit: amount, credit: 0, partyType: "customer", partyId: payment.customerId }, { accountId: bankAcc.id, debit: 0, credit: amount }] });
-          await tx.posSale.update({ where: { id: sale.id }, data: { amountPaid: { decrement: amount }, balanceDue: { increment: amount }, dueDate: sale.dueDate || new Date(Date.now() + settings.defaultCreditTermsDays * 86400000) } });
-          if (payment.customerId) await SubLedgerService.recordCustomerEntry({ customerId: payment.customerId, entryType: "invoice", documentNumber: `${sale.saleNumber}-CHQ`, journalEntryId: je.id, debit: amount, credit: 0, notes: `Cheque bounced ${payment.reference || ""} vs ${sale.saleNumber}`, tx } as any);
+          if (payment.kind === "recovery" && debitedClearing) {
+            const advAcc = await accountFor("pos_customer_advances", tx);
+            await AccountsPostingService.post({ memo: `Recovery cheque bounced ${payment.reference || ""} — invoice ${sale.saleNumber} (balance was never reduced)`, refType: "pos_cheque_bounce", refId: payment.id, postedBy: actor.name, tx, lines: [{ accountId: advAcc.id, debit: amount, credit: 0, partyType: "customer", partyId: payment.customerId }, { accountId: clearingAcc.id, debit: 0, credit: amount }] });
+          } else if (debitedClearing) {
+            // Sale cheque: balanceDue already includes it; AR now becomes real.
+            const je = await AccountsPostingService.post({ memo: `Cheque bounced ${payment.reference || ""} — invoice ${sale.saleNumber}`, refType: "pos_cheque_bounce", refId: payment.id, postedBy: actor.name, tx, lines: [{ accountId: arAcc.id, debit: amount, credit: 0, partyType: "customer", partyId: payment.customerId }, { accountId: clearingAcc.id, debit: 0, credit: amount }] });
+            if (!sale.dueDate) await tx.posSale.update({ where: { id: sale.id }, data: { dueDate: pktDueDate(settings.defaultCreditTermsDays) } });
+            if (payment.customerId) await SubLedgerService.recordCustomerEntry({ customerId: payment.customerId, entryType: "invoice", documentNumber: `${sale.saleNumber}-CHQ`, journalEntryId: je.id, debit: amount, credit: 0, notes: `Cheque bounced ${payment.reference || ""} vs ${sale.saleNumber}`, tx } as any);
+          } else {
+            // Legacy: bank was debited and balance reduced at tender.
+            const totalBack = payment.kind === "recovery" ? r2(amount + wht) : amount;
+            const jLines: any[] = [{ accountId: arAcc.id, debit: totalBack, credit: 0, partyType: "customer", partyId: payment.customerId }, { accountId: bankAcc.id, debit: 0, credit: amount }];
+            if (payment.kind === "recovery" && wht > 0) { const whtAcc = await accountFor("wht_receivable", tx); jLines.push({ accountId: whtAcc.id, debit: 0, credit: wht }); }
+            const je = await AccountsPostingService.post({ memo: `Cheque bounced ${payment.reference || ""} — invoice ${sale.saleNumber}`, refType: "pos_cheque_bounce", refId: payment.id, postedBy: actor.name, tx, lines: jLines });
+            await tx.posSale.update({ where: { id: sale.id }, data: { amountPaid: { decrement: totalBack }, balanceDue: { increment: totalBack }, dueDate: sale.dueDate || pktDueDate(settings.defaultCreditTermsDays) } });
+            if (payment.customerId) await SubLedgerService.recordCustomerEntry({ customerId: payment.customerId, entryType: "invoice", documentNumber: `${sale.saleNumber}-CHQ`, journalEntryId: je.id, debit: totalBack, credit: 0, notes: `Cheque bounced ${payment.reference || ""} vs ${sale.saleNumber}`, tx } as any);
+          }
         } else {
           throw new Error("Cheque payment is not linked to a booking or invoice");
         }
@@ -1259,6 +1672,14 @@ async function postFlow(req: NextRequest) {
     if (action === "register_serials") {
       const product = await db.product.findUnique({ where: { id: String(body.productId || "") } });
       if (!product) return err("Select the AC model/product", 404);
+      const serialLocErr = branchError(body.location, settings);
+      if (serialLocErr) return err(serialLocErr);
+      // Flipping a stocked non-serialized product to serialized would
+      // strand its existing stock (audit M-32, same guard as update_price).
+      if (!product.isSerialized) {
+        const onHand = await InventoryService.ledgerBalance(prisma, product.id);
+        if (Math.abs(onHand) > 1e-9 && !body.addToStock) return err(`"${product.name}" has ${onHand} non-serialized stock on hand — it cannot become serialized until that stock is cleared (existing stock would become unsellable)`, 409);
+      }
       const pairs: any[] = Array.isArray(body.pairs) ? body.pairs : [];
       if (!pairs.length) return err("Enter at least one indoor + outdoor serial pair");
       const norm = (v: any) => String(v || "").trim().toUpperCase();
@@ -1312,7 +1733,7 @@ async function postFlow(req: NextRequest) {
           // GRN procurement already stocked these units (ledger + GL). The
           // serial registration must not stock them a second time: only
           // stock in when no GRN stock ledger exists for this GRN/product.
-          const grnLedger = await tx.stockLedger.findFirst({ where: { productId: product.id, refType: "grn", refId: { in: [grnItem.grnId, grnItem.grn?.grnNumber || ""] } }, select: { id: true } });
+          const grnLedger = await tx.stockLedger.findFirst({ where: { productId: product.id, direction: "in", refId: { in: [grnItem.grnId, grnItem.grn?.grnNumber || ""] } }, select: { id: true } }); // any prior stock-in path, not just refType grn (M-32)
           if (grnLedger) throw new Error("This GRN already added the units to stock via procurement — register the serials WITHOUT 'add to stock' to avoid double stocking");
         }
         const rows: any[] = [];
@@ -1363,9 +1784,21 @@ async function postFlow(req: NextRequest) {
       if (!sale) return err("Invoice not found", 404);
       if (sale.status !== "completed") return err(`Invoice is ${sale.status}`);
       if (!String(body.driverName || "").trim() || !String(body.vehicleNumber || "").trim()) return err("Gate pass needs driver name and vehicle number");
+      const dBranchErr = branchError(body.branch, settings);
+      if (dBranchErr) return err(dBranchErr);
+      // Unsigned gate pass needs a Manager (audit M-31).
+      if (!String(body.signatureName || "").trim() && !actorHasPermission(actor, "pos.approve")) return err("Gate pass needs the receiver's signature name — a Manager (pos.approve) may override for an unsigned delivery", 403);
+      // Goods do not leave on an uncleared cheque (audit C-3) unless a
+      // Manager releases them.
+      const pendingCheque = await db.posPayment.findFirst({ where: { saleId: sale.id, method: "cheque", status: "pending_clearance" }, select: { reference: true, amount: true } });
+      if (pendingCheque && !actorHasPermission(actor, "pos.approve")) return err(`Cheque ${pendingCheque.reference || ""} PKR ${pendingCheque.amount} is pending clearance — delivery is blocked until it clears or a Manager releases it`, 409);
       const alreadyDelivered = new Map<string, number>();
       for (const d of sale.deliveryNotes) for (const i of d.items) if (i.saleItemId) alreadyDelivered.set(i.saleItemId, (alreadyDelivered.get(i.saleItemId) || 0) + i.quantity);
-      const rawInput: any[] = Array.isArray(body.items) && body.items.length ? body.items : sale.items.filter((i: any) => i.productId).map((i: any) => ({ saleItemId: i.id, quantity: i.quantity - (alreadyDelivered.get(i.id) || 0) })).filter((i: any) => i.quantity > 0);
+      // Returned units are no longer deliverable (audit C-2).
+      const saleReturns = await db.posReturn.findMany({ where: { saleId: sale.id, status: { in: ["pending_approval", "approved", "received", "completed"] } }, include: { items: true } });
+      const alreadyReturned = new Map<string, number>();
+      for (const r of saleReturns) for (const i of r.items) if (i.saleItemId) alreadyReturned.set(i.saleItemId, (alreadyReturned.get(i.saleItemId) || 0) + i.quantity);
+      const rawInput: any[] = Array.isArray(body.items) && body.items.length ? body.items : sale.items.filter((i: any) => i.productId).map((i: any) => ({ saleItemId: i.id, quantity: i.quantity - (alreadyDelivered.get(i.id) || 0) - (alreadyReturned.get(i.id) || 0) })).filter((i: any) => i.quantity > 0);
       if (!rawInput.length) return err("Nothing to deliver on this invoice");
       // Aggregate duplicate delivery lines per sale item (audit H3/C4).
       const byItem = new Map<string, { saleItemId: string; quantity: number; serialPairs: any[] }>();
@@ -1384,6 +1817,9 @@ async function postFlow(req: NextRequest) {
         if (!freshSale || freshSale.status !== "completed") throw new Error(`Invoice is ${freshSale?.status || "missing"}`);
         const deliveredQty = new Map<string, number>();
         for (const d of freshSale.deliveryNotes) for (const i of d.items) if (i.saleItemId) deliveredQty.set(i.saleItemId, (deliveredQty.get(i.saleItemId) || 0) + i.quantity);
+        const freshReturns = await tx.posReturn.findMany({ where: { saleId: sale.id, status: { in: ["pending_approval", "approved", "received", "completed"] } }, include: { items: true } });
+        const returnedQty = new Map<string, number>();
+        for (const r of freshReturns) for (const i of r.items) if (i.saleItemId) returnedQty.set(i.saleItemId, (returnedQty.get(i.saleItemId) || 0) + i.quantity);
         const delivery = await tx.posDeliveryNote.create({
           data: {
             deliveryNumber: docNumber("DLV"), gatePassNumber: docNumber("GP"), saleId: sale.id,
@@ -1400,7 +1836,7 @@ async function postFlow(req: NextRequest) {
           if (!item) throw new Error("Delivery line does not belong to this invoice");
           if (!item.productId) throw new Error(`"${item.description}" is a service line and is not delivered`);
           const qty = Number(raw.quantity);
-          const remaining = item.quantity - (deliveredQty.get(item.id) || 0);
+          const remaining = item.quantity - (deliveredQty.get(item.id) || 0) - (returnedQty.get(item.id) || 0); // C-2
           if (!Number.isFinite(qty) || qty <= 0 || qty > remaining + 1e-9) throw new Error(`Delivery quantity for "${item.description}" exceeds remaining ${remaining}`);
           const isSerialized = !!item.product?.isSerialized;
           if (isSerialized && !Number.isInteger(qty)) throw new Error(`"${item.description}" is serialized — delivery quantity must be a whole number`);
@@ -1494,7 +1930,7 @@ async function postFlow(req: NextRequest) {
         const doneQty = new Map<string, number>();
         for (const d of allDeliveries) for (const i of d.items) if (i.saleItemId) doneQty.set(i.saleItemId, (doneQty.get(i.saleItemId) || 0) + i.quantity);
         const productItems = freshSale.items.filter((i: any) => i.productId);
-        const fully = productItems.every((i: any) => (doneQty.get(i.id) || 0) >= i.quantity - 1e-9);
+        const fully = productItems.every((i: any) => (doneQty.get(i.id) || 0) + (returnedQty.get(i.id) || 0) >= i.quantity - 1e-9);
         await tx.posSale.update({ where: { id: sale.id }, data: { deliveryStatus: fully ? "delivered" : "partial" } });
         const full = await tx.posDeliveryNote.findUnique({ where: { id: delivery.id }, include: { items: true } });
         return { delivery: full, job, installJobSkipped };
@@ -1532,15 +1968,55 @@ async function postFlow(req: NextRequest) {
       const linked = sale.installationJobId === job.id || (await db.posWarranty.count({ where: { saleId: sale.id, installationJobId: job.id } })) > 0;
       if (!linked) return err("This job is not the installation job for that invoice", 409);
       if (job.customerId !== sale.customerId) return err("Job customer does not match the invoice customer", 409);
+      // Job must still be open (audit H-15): extras cannot be billed
+      // against a completed/cancelled installation forever.
+      if (["Completed", "Finalized", "Cancelled", "Verified"].includes(job.status)) return err(`Installation job is ${job.status} — extras can no longer be billed against it`, 409);
       const qty = Number(body.quantity) || 1;
       const rate = r2(Number(body.unitRate) || 0);
       if (!Number.isFinite(qty) || qty <= 0 || rate <= 0 || !String(body.description || "").trim()) return err("Extra needs description, quantity above zero and a rate above zero");
       const amount = r2(qty * rate);
       const pra = r2((amount * settings.installationTaxRatePercent) / 100);
       const billed = r2(amount + pra);
+      // Credit gate like create_sale (audit H-15): this is a credit
+      // invoice and counts against the customer's limit/overdue block.
+      const extraCustomer = sale.customerId ? await db.customer.findUnique({ where: { id: sale.customerId } }) : null;
+      let extraApproval: any = null;
+      if (body.approvalId) extraApproval = await db.posApproval.findUnique({ where: { id: String(body.approvalId) } });
+      let extraOverride = false;
+      if (extraCustomer) {
+        const { exposureBase } = await posCreditExposure(db, extraCustomer.id);
+        const exposure = r2(exposureBase + billed);
+        const creditOk = extraCustomer.creditApproved && extraCustomer.creditLimit > 0 && exposure <= extraCustomer.creditLimit + 0.01;
+        const overdue = await posOverdueCount(db, extraCustomer.id, settings);
+        if (!creditOk || overdue > 0) {
+          const overrideCap = Math.max(extraCustomer.creditApproved ? extraCustomer.creditLimit || 0 : 0, settings.managerCreditOverrideMaxAmount || 0);
+          extraOverride = !!body.managerOverride && actorHasPermission(actor, "pos.approve") && exposure <= overrideCap + 0.01;
+          const approved = approvalCovers(extraApproval, "credit", { customerId: extraCustomer.id, amount: billed, requestedBy: actor.name });
+          if (!extraOverride && !approved) {
+            return err(`Installation extra PKR ${billed} on credit exceeds the customer's approved credit (exposure PKR ${exposure}, limit PKR ${extraCustomer.creditLimit || 0}${overdue > 0 ? ", overdue invoices exist" : ""}) — Manager credit approval required`, 409, { needsApproval: true, type: "credit", balanceDue: billed });
+          }
+          if (!approved) extraApproval = null;
+        } else {
+          extraApproval = null;
+        }
+      }
+      let manualFbrExtra: string | null = null;
+      if (body.fbrInvoiceNumber) {
+        if (settings.fbrMode !== "manual") return err("FBR invoice number is system-generated in the current FBR mode — do not type one");
+        manualFbrExtra = String(body.fbrInvoiceNumber).trim();
+      }
       const result = await db.$transaction(async (tx: any) => {
+        if (extraCustomer) await lockRow(tx, "Customer", extraCustomer.id);
+        if (extraApproval) {
+          const claim = await tx.posApproval.updateMany({ where: { id: extraApproval.id, status: "approved", consumedAt: null }, data: { status: "consumed", consumedAt: new Date() } });
+          if (claim.count !== 1) throw new Error("Approval was already used or changed — request a fresh approval");
+        }
+        if (manualFbrExtra) {
+          const dup = await tx.posSale.findFirst({ where: { fbrInvoiceNumber: manualFbrExtra }, select: { saleNumber: true } });
+          if (dup) throw new Error(`FBR invoice number ${manualFbrExtra} is already used on ${dup.saleNumber}`);
+        }
         const item = await tx.jobItem.create({ data: { jobId: job.id, description: String(body.description).trim(), quantityPlanned: qty, quantityActual: qty, unitRate: rate } });
-        const fbrInvoiceNumber = settings.fbrMode === "local" ? await nextSequential(tx, "posSale", "fbrInvoiceNumber", settings.fbrPrefix || "FBR") : null;
+        const fbrInvoiceNumber = manualFbrExtra || (settings.fbrMode === "local" ? await nextSequential(tx, "posSale", "fbrInvoiceNumber", settings.fbrPrefix || "FBR") : null);
         const supplementary = await tx.posSale.create({
           data: {
             saleNumber: docNumber("INV"), totalAmount: billed, subtotal: 0, discountAmount: 0, taxAmount: pra,
@@ -1548,9 +2024,9 @@ async function postFlow(req: NextRequest) {
             customerName: sale.customerName, customerPhone: sale.customerPhone, customerId: sale.customerId,
             cashierName: actor.name, salesmanId: actor.id, salesmanName: sale.salesmanName, branch: sale.branch,
             quotationId: sale.quotationId, bookingId: sale.bookingId,
-            fbrInvoiceNumber, fbrStatus: settings.fbrMode === "integration" ? "pending_integration" : settings.fbrMode === "manual" ? "manual_pending" : "local",
+            fbrInvoiceNumber, fbrStatus: manualFbrExtra ? "manual" : settings.fbrMode === "integration" ? "pending_integration" : settings.fbrMode === "manual" ? "manual_pending" : "local",
             taxInclusive: false, installationTotal: amount, amountPaid: 0, balanceDue: billed,
-            dueDate: new Date(Date.now() + settings.defaultCreditTermsDays * 86400000),
+            dueDate: pktDueDate(settings.defaultCreditTermsDays),
             deliveryStatus: "not_required", status: "completed", isTestData: isTest,
             notes: `Installation extra on ${job.jobNumber} against ${sale.saleNumber}: ${String(body.description).trim()}`,
             items: { create: [{ productId: null, description: `Installation extra — ${String(body.description).trim()}`, quantity: qty, unitPrice: rate, discountAmount: 0, withInstallation: false, installationCharge: 0, lineType: "service" }] },
@@ -1638,7 +2114,10 @@ async function postFlow(req: NextRequest) {
       // returned again for a second payout.
       if (sale.status !== "completed") return err(`Invoice is ${sale.status}; it cannot be returned`, 409);
       if (!String(body.reason || "").trim()) return err("Return reason is required");
-      const returnType = body.returnType === "exchange" ? "exchange" : "return";
+      // Exchange is not implemented as a replacement sale (audit M-22):
+      // fail closed instead of recording a fake exchange.
+      if (body.returnType === "exchange") return err("Exchange is not available — process a return (credit note) and raise a new sale for the replacement unit", 409);
+      const returnType = "return";
       // Refund is by the ORIGINAL method only; a different method needs an
       // approver choosing it explicitly.
       let refundMethod = "original";
@@ -1661,6 +2140,16 @@ async function postFlow(req: NextRequest) {
       }
       const rawItems = [...aggregated.values()];
       if (!rawItems.length) return err("Select items to return against the invoice");
+      // Consumed installation is not refundable (audit M-22).
+      let installationConsumed = false;
+      if (sale.installationJobId) {
+        const installJob = await db.job.findUnique({ where: { id: sale.installationJobId }, select: { status: true } });
+        if (installJob && ["Completed", "CompletedPendingVerification", "Finalized", "Verified"].includes(installJob.status)) installationConsumed = true;
+      }
+      if (!installationConsumed) {
+        const installedSerials = await db.posUnitSerial.count({ where: { saleId: sale.id, status: "installed" } });
+        if (installedSerials > 0) installationConsumed = true;
+      }
       let refundNet = 0; // goods + installation net of discount, before tax handling
       let installGross = 0;
       const itemsData: any[] = [];
@@ -1673,18 +2162,28 @@ async function postFlow(req: NextRequest) {
         if (item.product?.isSerialized && !Number.isInteger(qty)) return err(`"${item.description}" is serialized — return quantity must be a whole number`);
         const maxQty = item.quantity - (alreadyReturned.get(item.id) || 0);
         if (qty > maxQty + 1e-9) return err(`Only ${maxQty} of "${item.description}" can still be returned`);
-        const lineNet = r2((item.unitPrice * qty) - (item.discountAmount * qty) / item.quantity + (item.withInstallation ? item.installationCharge * qty : 0));
+        if (!item.productId && !actorHasPermission(actor, "pos.approve")) return err(`Service line "${item.description}" can only be returned with Manager approval (pos.approve)`, 403);
+        const installRefundable = item.withInstallation && !installationConsumed;
+        const lineNet = r2((item.unitPrice * qty) - (item.discountAmount * qty) / item.quantity + (installRefundable ? item.installationCharge * qty : 0));
         refundNet = r2(refundNet + lineNet);
-        if (item.withInstallation) installGross = r2(installGross + item.installationCharge * qty);
+        if (installRefundable) installGross = r2(installGross + item.installationCharge * qty);
         itemsData.push({ saleItemId: item.id, productId: item.productId, description: item.description, quantity: qty, unitPrice: item.unitPrice, serialId: raw.serialId || null, indoorSerial: raw.indoorSerial || null, outdoorSerial: raw.outdoorSerial || null, condition });
       }
       // Tax portion from the INVOICE's own tax (audit H8), pro-rated by the
       // returned share of the invoice net — never today's settings rates.
-      const invoiceNet = r2((sale.subtotal || 0) - (sale.discountAmount || 0) + (sale.installationTotal || 0));
+      const invoiceNet = r2((sale.subtotal || 0) - (sale.discountAmount || 0) + (installationConsumed ? 0 : sale.installationTotal || 0));
       const share = invoiceNet > 0 ? Math.min(1, refundNet / invoiceNet) : 0;
       const taxPortion = r2((sale.taxAmount || 0) * share);
       const refund = sale.taxInclusive ? refundNet : r2(refundNet + taxPortion);
-      const originalMethod = sale.payments.find((p: any) => p.kind === "sale")?.method || "cash";
+      // Approver sees the actual payout split (audit C-4), estimated
+      // against today's balance; receive_return recomputes it live.
+      const estAgainst = r2(Math.min(refund, sale.balanceDue || 0));
+      const estPayout = r2(refund - estAgainst);
+      const estAlloc = allocatePayout(sale.payments, estPayout);
+      const splitText = estPayout > 0
+        ? estAlloc.parts.map((x) => `${x.method} PKR ${x.amount}`).join(", ") + (estAlloc.remainder > 0.01 ? `, UNFUNDED PKR ${estAlloc.remainder}` : "")
+        : "against balance only";
+      const originalMethod = estAlloc.parts[0]?.method || "original";
       const ret = await db.$transaction(async (tx: any) => {
         await lockRow(tx, "PosSale", sale.id);
         const fresh = await tx.posSale.findUnique({ where: { id: sale.id }, include: { returns: { include: { items: true } } } });
@@ -1708,7 +2207,7 @@ async function postFlow(req: NextRequest) {
           },
           include: { items: true },
         });
-        await tx.posApproval.create({ data: { type: "return", refType: "return", refId: created.id, refNumber: created.returnNumber, requestedBy: actor.name, customerId: sale.customerId, amount: refund, expiresAt: new Date(Date.now() + 7 * 86400000), reason: `${returnType} vs ${sale.saleNumber}: ${created.reason} (refund by ${refundMethod === "original" ? `original method: ${originalMethod}` : refundMethod})` } });
+        await tx.posApproval.create({ data: { type: "return", refType: "return", refId: created.id, refNumber: created.returnNumber, requestedBy: actor.name, customerId: sale.customerId, amount: refund, expiresAt: new Date(Date.now() + 7 * 86400000), reason: `${returnType} vs ${sale.saleNumber}: ${created.reason} (refund split: ${refundMethod === "original" ? splitText : refundMethod}${installationConsumed ? "; installation already consumed, not refunded" : ""})` } });
         return created;
       });
       await posAudit(actor, `Raised ${returnType} ${ret.returnNumber} PKR ${refund} against ${sale.saleNumber} (pending Manager approval)`, `PosReturn:${ret.id}`);
@@ -1721,12 +2220,23 @@ async function postFlow(req: NextRequest) {
       if (ret.status !== "approved") return err(`Return is ${ret.status}; Manager must approve before warehouse receives it`);
       const sale = ret.sale;
       if (sale.status !== "completed") return err(`Invoice is ${sale.status}; return cannot be received against it`, 409);
-      const originalMethod = sale.payments.find((p: any) => p.kind === "sale")?.method || "cash";
-      const refundMethod = ret.refundMethod === "original" ? originalMethod : ret.refundMethod;
-      if (!TENDER_METHODS.includes(refundMethod)) return err(`Refund method ${refundMethod} is not supported`);
+      // Decide pending cheques first (audit C-3/H-19): receiving a return
+      // while a cheque is uncleared would double-count the balance.
+      const pendingCheque = sale.payments.find((x: any) => x.method === "cheque" && x.status === "pending_clearance");
+      if (pendingCheque) return err(`Cheque ${pendingCheque.reference || ""} PKR ${pendingCheque.amount} on this invoice is pending clearance — clear or bounce it before receiving the return`, 409);
+      const refundMethod = ret.refundMethod; // "original" = pro-rata split (C-4)
+      if (refundMethod !== "original" && !TENDER_METHODS.includes(refundMethod)) return err(`Refund method ${refundMethod} is not supported`);
       const session = await openSession();
       const payoutEstimate = r2(ret.totalRefund - Math.min(ret.totalRefund, sale.balanceDue || 0));
-      if (payoutEstimate > 0 && refundMethod === "cash" && settings.requireOpenRegister && !session) return err("Cash refund payout needs an open register shift", 409);
+      const estParts = refundMethod === "original" ? allocatePayout(sale.payments, payoutEstimate).parts : [{ method: refundMethod, amount: payoutEstimate }];
+      const estCash = r2(estParts.filter((x) => x.method === "cash").reduce((a, x) => a + x.amount, 0));
+      if (estCash > 0 && settings.requireOpenRegister && !session) return err("Cash refund payout needs an open register shift", 409);
+      let installationConsumed = false;
+      if (sale.installationJobId) {
+        const installJob = await db.job.findUnique({ where: { id: sale.installationJobId }, select: { status: true } });
+        if (installJob && ["Completed", "CompletedPendingVerification", "Finalized", "Verified"].includes(installJob.status)) installationConsumed = true;
+      }
+      if (!installationConsumed && (await db.posUnitSerial.count({ where: { saleId: sale.id, status: "installed" } })) > 0) installationConsumed = true;
       // Manual FBR credit-note duplicate check (audit H2).
       let manualFbrCn: string | null = null;
       if (body.fbrCreditNoteNumber) {
@@ -1790,6 +2300,10 @@ async function postFlow(req: NextRequest) {
             }
           }
         }
+        if (manualFbrCn) {
+          const dupCn = await tx.posReturn.findFirst({ where: { fbrCreditNoteNumber: manualFbrCn }, select: { returnNumber: true } });
+          if (dupCn) throw new Error(`FBR credit-note number ${manualFbrCn} is already used on ${dupCn.returnNumber}`);
+        }
         const creditNoteNumber = docNumber("CN");
         const fbrCreditNoteNumber = manualFbrCn || (settings.fbrMode === "local" ? await nextSequential(tx, "posReturn", "fbrCreditNoteNumber", `${settings.fbrPrefix || "FBR"}-CN`) : null);
         const returnsAcc = await accountFor("pos_sales_returns", tx);
@@ -1800,7 +2314,7 @@ async function postFlow(req: NextRequest) {
           const saleItem = sale.items.find((x: any) => x.id === i.saleItemId);
           if (!saleItem) continue;
           goodsGrossNet = r2(goodsGrossNet + saleItem.unitPrice * i.quantity - (saleItem.discountAmount * i.quantity) / saleItem.quantity);
-          if (saleItem.withInstallation) installGross = r2(installGross + saleItem.installationCharge * i.quantity);
+          if (saleItem.withInstallation && !installationConsumed) installGross = r2(installGross + saleItem.installationCharge * i.quantity);
         }
         const exTaxTotal = r2(ret.totalRefund - ret.taxAmount);
         const installExTax = goodsGrossNet + installGross > 0 ? r2((exTaxTotal * installGross) / (goodsGrossNet + installGross)) : 0;
@@ -1816,30 +2330,105 @@ async function postFlow(req: NextRequest) {
         }
         const againstBalance = r2(Math.min(ret.totalRefund, freshSale.balanceDue || 0));
         const payout = r2(ret.totalRefund - againstBalance);
+        // Pro-rata across tenders actually received (audit C-4). A
+        // manager-chosen single method is honoured as recorded.
+        const freshPayments = await tx.posPayment.findMany({ where: { saleId: sale.id } });
+        let payoutParts: Array<{ method: string; amount: number }> = [];
+        if (payout > 0) {
+          if (refundMethod === "original") {
+            const alloc = allocatePayout(freshPayments, payout);
+            if (alloc.remainder > 0.01) throw new Error(`Refund payout PKR ${payout} exceeds money actually received on this invoice by PKR ${alloc.remainder} — reconcile with Head of Accounts before paying out`);
+            payoutParts = alloc.parts;
+          } else {
+            payoutParts = [{ method: refundMethod, amount: payout }];
+          }
+          const cashPart = r2(payoutParts.filter((x) => x.method === "cash").reduce((a, x) => a + x.amount, 0));
+          if (cashPart > 0) {
+            if (!session) throw new Error("Cash refund payout needs an open register shift");
+            await lockRow(tx, "PosRegisterSession", session.id);
+            const freshSession = await tx.posRegisterSession.findUnique({ where: { id: session.id } });
+            if (!freshSession || freshSession.status !== "open") throw new Error("Register was closed during the refund payout — reopen the shift and retry");
+            const drawer = r2(freshSession.openingFloat + freshSession.cashSalesAmount + freshSession.cashInTotal - freshSession.cashOutTotal - (freshSession.refundsTotal || 0));
+            if (cashPart > drawer + 0.01) throw new Error(`Cash refund PKR ${cashPart} exceeds drawer contents PKR ${drawer} — top up the drawer first`);
+          }
+        }
         if (againstBalance > 0) { const arAcc = await accountFor("pos_sale_receivable", tx); jLines.push({ accountId: arAcc.id, debit: 0, credit: againstBalance, partyType: "customer", partyId: sale.customerId }); }
-        if (payout > 0) { const payAcc = await accountFor(tenderMapping(refundMethod), tx); jLines.push({ accountId: payAcc.id, debit: 0, credit: payout }); }
+        for (const part of payoutParts) {
+          const payAcc = await accountFor(payoutMapping(part.method), tx);
+          jLines.push({ accountId: payAcc.id, debit: 0, credit: part.amount, ...(part.method === "advance" ? { partyType: "customer", partyId: sale.customerId } : {}) });
+        }
         const je = await AccountsPostingService.post({ memo: `Sales return credit note ${creditNoteNumber} vs ${sale.saleNumber} (FBR ${fbrCreditNoteNumber || "pending"})`, refType: "pos_return", refId: ret.id, postedBy: actor.name, lines: jLines, tx });
         if (cogsBack > 0) {
           const cogsAcc = await accountFor("pos_cogs_expense", tx);
           await AccountsPostingService.post({ memo: `Stock back from return ${ret.returnNumber}`, refType: "inventory_cogs", refId: ret.id, postedBy: actor.name, lines: [...[...cogsByStock.entries()].filter(([, v]) => v > 0).map(([accountId, v]) => ({ accountId, debit: v, credit: 0 })), { accountId: cogsAcc.id, debit: 0, credit: cogsBack }], tx });
         }
-        if (payout > 0) {
-          await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), saleId: sale.id, sessionId: session?.id || null, customerId: sale.customerId, customerName: sale.customerName, salesmanName: sale.salesmanName, branch: ret.branch, kind: "refund", method: refundMethod, amount: payout, status: "refunded", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
-          if (session && refundMethod === "cash") {
-            const upd = await tx.posRegisterSession.updateMany({ where: { id: session.id, status: "open" }, data: { refundsTotal: { increment: payout } } });
-            if (upd.count !== 1) throw new Error("Register was closed during the refund payout — reopen the shift and retry");
+        for (const part of payoutParts) {
+          await tx.posPayment.create({ data: { paymentNumber: docNumber("PAY"), saleId: sale.id, sessionId: session?.id || null, customerId: sale.customerId, customerName: sale.customerName, salesmanName: sale.salesmanName, branch: ret.branch, kind: "refund", method: part.method, amount: part.amount, status: "refunded", receivedBy: actor.name, journalEntryId: je.id, isTestData: isTest } });
+        }
+        if (session && payoutParts.length) await sessionTenderTotals(tx, session.id, payoutParts.filter((x) => x.method !== "advance" && x.method !== "wht"), -1);
+        // Balance/paid + customer sub-ledger move with the credit note.
+        // The advance share re-credits the customer's advance balance in
+        // the sub-ledger too (audit M-30); cash/card shares leave the
+        // sub-ledger untouched.
+        const advanceShare = r2(payoutParts.filter((x) => x.method === "advance").reduce((a, x) => a + x.amount, 0));
+        await tx.posSale.update({ where: { id: sale.id }, data: { balanceDue: { decrement: againstBalance }, amountPaid: { decrement: payout } } });
+        if (sale.customerId && againstBalance + advanceShare > 0) {
+          await SubLedgerService.recordCustomerEntry({ customerId: sale.customerId, entryType: "credit_note", documentNumber: creditNoteNumber, journalEntryId: je.id, debit: 0, credit: r2(againstBalance + advanceShare), notes: `POS return ${ret.returnNumber} vs ${sale.saleNumber}`, tx } as any);
+        }
+        // Delivery status reflects returns (audit C-2).
+        {
+          const [deliveries, allReturns, saleItems] = await Promise.all([
+            tx.posDeliveryNote.findMany({ where: { saleId: sale.id }, include: { items: true } }),
+            tx.posReturn.findMany({ where: { saleId: sale.id, status: { in: ["approved", "received", "completed"] } }, include: { items: true } }),
+            tx.posSaleItem.findMany({ where: { saleId: sale.id } }),
+          ]);
+          const delivered = new Map<string, number>();
+          for (const d of deliveries) for (const i of d.items) if (i.saleItemId) delivered.set(i.saleItemId, (delivered.get(i.saleItemId) || 0) + i.quantity);
+          const returned = new Map<string, number>();
+          for (const r of allReturns) for (const i of r.items) if (i.saleItemId) returned.set(i.saleItemId, (returned.get(i.saleItemId) || 0) + i.quantity);
+          const productItems = saleItems.filter((i: any) => i.productId);
+          if (productItems.length) {
+            const allCovered = productItems.every((i: any) => (delivered.get(i.id) || 0) + (returned.get(i.id) || 0) >= i.quantity - 1e-9);
+            const anyDelivered = productItems.some((i: any) => (delivered.get(i.id) || 0) > 0);
+            await tx.posSale.update({ where: { id: sale.id }, data: { deliveryStatus: allCovered ? (anyDelivered ? "delivered" : "not_required") : anyDelivered ? "partial" : "pending" } });
           }
         }
-        // Balance/paid + customer sub-ledger move with the credit note (H8).
-        await tx.posSale.update({ where: { id: sale.id }, data: { balanceDue: { decrement: againstBalance }, amountPaid: { decrement: payout } } });
-        if (againstBalance > 0 && sale.customerId) {
-          await SubLedgerService.recordCustomerEntry({ customerId: sale.customerId, entryType: "credit_note", documentNumber: creditNoteNumber, journalEntryId: je.id, debit: 0, credit: againstBalance, notes: `POS return ${ret.returnNumber} vs ${sale.saleNumber}`, tx } as any);
-        }
         const updated = await tx.posReturn.update({ where: { id: ret.id }, data: { status: "completed", creditNoteNumber, fbrCreditNoteNumber, journalEntryId: je.id }, include: { items: true } });
-        return { return: updated, payout, againstBalance, refundMethod };
+        return { return: updated, payout, againstBalance, refundMethod, payoutParts };
       });
-      await posAudit(actor, `Received return ${ret.returnNumber}, credit note ${result.return.creditNoteNumber}, refund PKR ${result.payout} by ${result.refundMethod}`, `PosReturn:${ret.id}`);
+      await posAudit(actor, `Received return ${ret.returnNumber}, credit note ${result.return.creditNoteNumber}, refund PKR ${result.payout} (${result.payoutParts.map((x: any) => `${x.method} ${x.amount}`).join(", ") || "against balance"})`, `PosReturn:${ret.id}`);
       return NextResponse.json({ success: true, ...result });
+    }
+
+    if (action === "set_fbr_number") {
+      // Complete a manual-mode document that was posted without its typed
+      // FBR number (audit M-29). Print-only: no FBR submission happens.
+      if (settings.fbrMode !== "manual") return err("FBR numbers are system-generated in the current FBR mode");
+      const number = String(body.fbrInvoiceNumber || body.fbrCreditNoteNumber || "").trim();
+      if (!number) return err("Enter the FBR number from the FBR portal/print");
+      if (body.saleId) {
+        const sale = await db.posSale.findUnique({ where: { id: String(body.saleId) } });
+        if (!sale) return err("Invoice not found", 404);
+        if (sale.fbrInvoiceNumber) return err(`Invoice already has FBR number ${sale.fbrInvoiceNumber}`, 409);
+        const dup = await db.posSale.findFirst({ where: { fbrInvoiceNumber: number }, select: { saleNumber: true } });
+        if (dup) return err(`FBR invoice number ${number} is already used on ${dup.saleNumber}`, 409);
+        const updated = await db.posSale.updateMany({ where: { id: sale.id, fbrInvoiceNumber: null }, data: { fbrInvoiceNumber: number, fbrStatus: "manual" } });
+        if (updated.count !== 1) return err("Invoice changed — refresh and retry", 409);
+        await posAudit(actor, `Recorded manual FBR number ${number} on ${sale.saleNumber}`, `PosSale:${sale.id}`);
+        return NextResponse.json({ success: true });
+      }
+      if (body.returnId) {
+        const ret = await db.posReturn.findUnique({ where: { id: String(body.returnId) } });
+        if (!ret) return err("Return not found", 404);
+        if (ret.fbrCreditNoteNumber) return err(`Return already has FBR credit-note number ${ret.fbrCreditNoteNumber}`, 409);
+        const dup = await db.posReturn.findFirst({ where: { fbrCreditNoteNumber: number }, select: { returnNumber: true } });
+        if (dup) return err(`FBR credit-note number ${number} is already used on ${dup.returnNumber}`, 409);
+        const updated = await db.posReturn.updateMany({ where: { id: ret.id, fbrCreditNoteNumber: null }, data: { fbrCreditNoteNumber: number } });
+        if (updated.count !== 1) return err("Return changed — refresh and retry", 409);
+        await posAudit(actor, `Recorded manual FBR credit-note number ${number} on ${ret.returnNumber}`, `PosReturn:${ret.id}`);
+        return NextResponse.json({ success: true });
+      }
+      return err("Select the invoice or return for this FBR number");
     }
 
     if (action === "open_register") {
@@ -1851,9 +2440,14 @@ async function postFlow(req: NextRequest) {
       if (pendingVariance) return err(`Z variance on ${pendingVariance.sessionNumber} (PKR ${pendingVariance.discrepancy}) is awaiting Manager decision — decide it in Approvals before opening the next shift`, 409);
       const float = r2(Number(body.openingFloat) || 0);
       if (!Number.isFinite(float) || float < 0) return err("Opening float cannot be negative");
+      const regBranchErr = branchError(body.branch, settings);
+      if (regBranchErr) return err(regBranchErr);
       let session: any;
       try {
         session = await db.$transaction(async (tx: any) => {
+          await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pos_open_register`);
+          const alreadyOpen = await tx.posRegisterSession.findFirst({ where: { status: "open" }, select: { sessionNumber: true, cashierName: true } });
+          if (alreadyOpen) throw new Error(`Register ${alreadyOpen.sessionNumber} is already open by ${alreadyOpen.cashierName} (one cashier per register per shift)`);
           const created = await tx.posRegisterSession.create({
             data: { sessionNumber: docNumber("REG"), cashierName: actor.name, cashierId: actor.id, openingFloat: float, status: "open", branch: body.branch || settings.locations[1] || "Counter", notes: body.notes || null },
           });
@@ -1915,9 +2509,11 @@ async function postFlow(req: NextRequest) {
       let counted: number;
       if (body.denominations && typeof body.denominations === "object" && Object.keys(body.denominations).length) {
         counted = 0;
+        const PKR_DENOMS = new Set([5000, 1000, 500, 100, 50, 20, 10, 5, 2, 1]);
         for (const [denom, count] of Object.entries(body.denominations)) {
           const d = Number(denom), c = Number(count);
-          if (!Number.isFinite(d) || d <= 0 || !Number.isInteger(c) || c < 0) return err("Denomination counts must be whole numbers of 0 or more");
+          if (!PKR_DENOMS.has(d)) return err(`Denomination PKR ${denom} is not a PKR note/coin denomination`);
+          if (!Number.isInteger(c) || c < 0 || c > 100000) return err("Denomination counts must be whole numbers of 0 or more");
           counted = r2(counted + d * c);
         }
       } else if (body.closingCash !== undefined && body.closingCash !== null && body.closingCash !== "") {
@@ -1962,15 +2558,21 @@ async function postFlow(req: NextRequest) {
       if (!session) return err("Register session not found", 404);
       if (session.status !== "closed") return err("Deposit is made against a closed Z report");
       if (session.depositStatus === "deposited") return err("Cash already deposited for this Z report");
+      if (session.varianceStatus === "pending") return err("Z variance is awaiting Manager decision — deposit is blocked until it is decided (Approvals)", 409);
+      const depositDate = body.depositDate ? parsePosDate(body.depositDate) : null;
+      if (body.depositDate && !depositDate) return err("Deposit date is not a valid date");
       if (!String(body.reference || "").trim()) return err("Bank deposit needs the deposit reference/slip number");
       const amount = r2(Number(body.amount ?? session.closingCash) || 0);
       if (amount <= 0) return err("Deposit amount must be above zero");
       // Deposit equals the counted Z cash (audit H9) — no arbitrary amounts.
       if (Math.abs(amount - (session.closingCash || 0)) > 0.01) return err(`Deposit PKR ${amount} must equal counted Z cash PKR ${session.closingCash}`, 409);
       const result = await db.$transaction(async (tx: any) => {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `pos_cash_deposit`);
+        const dupRef = await tx.posRegisterSession.findFirst({ where: { depositReference: String(body.reference).trim(), id: { not: session.id } }, select: { sessionNumber: true } });
+        if (dupRef) throw new Error(`Deposit reference ${String(body.reference).trim()} is already recorded against Z ${dupRef.sessionNumber}`);
         const claim = await tx.posRegisterSession.updateMany({
-          where: { id: session.id, status: "closed", depositStatus: { not: "deposited" } },
-          data: { depositStatus: "deposited", depositAmount: amount, depositDate: body.depositDate ? new Date(body.depositDate) : new Date(), depositReference: String(body.reference).trim(), depositedBy: actor.name },
+          where: { id: session.id, status: "closed", depositStatus: { not: "deposited" }, varianceStatus: { not: "pending" } },
+          data: { depositStatus: "deposited", depositAmount: amount, depositDate: depositDate || new Date(), depositReference: String(body.reference).trim(), depositedBy: actor.name },
         });
         if (claim.count !== 1) throw new Error("Cash was already deposited for this Z report");
         const bank = await accountFor("pos_sale_bank", tx);

@@ -136,7 +136,8 @@ export default function InventoryPurchasingPage() {
   // the API would reject with 403. Read-only stock viewing stays available to
   // inventory.view_stock holders.
   const canRestock = hasPermission("inventory.restock");
-  const canCreateProduct = canRestock || hasPermission("inventory.stock_units");
+  // Pass5 fix-C: accountant cannot create products (API mirrors this).
+  const canCreateProduct = activeRole !== "accountant" && (canRestock || hasPermission("inventory.stock_units"));
   const canEditProduct = canRestock || hasPermission("inventory.stock_units");
   const canFulfillRequests =
     hasPermission("inventory.storekeeper_queue") || hasPermission("jobs.issue_stock");
@@ -147,6 +148,11 @@ export default function InventoryPurchasingPage() {
   const canAdjust = hasPermission("inventory.adjustments");
   const canWorkshopConsume = hasPermission("inventory.workshop_consumption");
   const canToolCrib = hasPermission("inventory.tool_crib");
+  // Branch/bin register writes (shared setting workman_warehouse_branches)
+  const canManageBranches = canRestock || canTransfer || hasPermission("settings.accounting");
+  const canStockUnits = hasPermission("inventory.stock_units");
+  const canOpeningStock = hasPermission("inventory.opening_stock");
+  const canSeeCosts = hasPermission("inventory.view_costs");
 
   const [activeTab, setActiveTab] = useState<"stock" | "storekeeper" | "branches">("stock");
 
@@ -297,6 +303,11 @@ export default function InventoryPurchasingPage() {
   // Quick Edit Modal State (Rate / Cost / Unit update)
   const [editingProduct, setEditingProduct] = useState<any>(null);
   const [editPrice, setEditPrice] = useState("");
+  const [openingStockProduct, setOpeningStockProduct] = useState<any | null>(null);
+  const [openingQty, setOpeningQty] = useState("");
+  const [openingUnitCost, setOpeningUnitCost] = useState("");
+  const [openingNotes, setOpeningNotes] = useState("");
+  const [isSavingOpening, setIsSavingOpening] = useState(false);
   const [editCost, setEditCost] = useState("");
   const [editUnit, setEditUnit] = useState("");
   const [isUpdatingProduct, setIsUpdatingProduct] = useState(false);
@@ -371,6 +382,7 @@ export default function InventoryPurchasingPage() {
     // (perf round 2). Its error handling is unchanged: a failed/unreadable
     // fetch resolves to null and the legacy AP option stays.
     const mappingsPromise = (async () => {
+      if (!hasPermission("accounts.financial_reports")) return null;
       try {
         const res = await fetch("/api/accounts?view=account_mappings");
         if (res.ok) {
@@ -385,6 +397,7 @@ export default function InventoryPurchasingPage() {
     (async () => {
       let accounts: { code: string; name: string }[] = [];
       try {
+        if (!hasPermission("accounts.financial_reports")) throw new Error("skip cashbook");
         const res = await fetch("/api/accounts?view=cashbook");
         if (res.ok) {
           const data = await res.json();
@@ -601,6 +614,22 @@ export default function InventoryPurchasingPage() {
     setFulfillConfirm({ request: req, product: prod, quantity: remaining });
   };
 
+
+  const handleRejectRequest = async (req: any) => {
+    const note = window.prompt(`Reject material request "${req.item}"? Reason (required, technician sees it):`);
+    if (!note?.trim()) return;
+    try {
+      const res = await fetch("/api/inventory", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "reject_request", requestId: req.id, note: note.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Reject failed.");
+      notify.success("Material request rejected — technician notified via job history.");
+      loadData();
+    } catch (e: any) { notify.error(e.message); }
+  };
+
   // Storekeeper fulfill tech inventory request (runs only from the
   // confirmation dialog's Confirm button).
   const executeFulfillRequest = async () => {
@@ -723,7 +752,7 @@ export default function InventoryPurchasingPage() {
           unit: effectiveUnit,
           costPrice: Number(newProductCost) || 0,
           unitPrice: Number(newProductPrice) || 0,
-          stockQuantity: Number(newProductQty) || 0,
+          stockQuantity: canOpeningStock ? (Number(newProductQty) || 0) : 0,
           reorderLevel: Number(newProductMinAlert) || 5,
           notes: "Initial inventory setup",
         }),
@@ -801,6 +830,37 @@ export default function InventoryPurchasingPage() {
     }
   };
 
+  // Set Opening Stock on an existing item (inventory.opening_stock, I-5)
+  const handleSetOpeningStock = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!openingStockProduct) return;
+    const qty = Number(openingQty);
+    if (!Number.isFinite(qty) || qty <= 0) { notify.warning("Enter an opening quantity greater than zero."); return; }
+    try {
+      setIsSavingOpening(true);
+      const res = await fetch("/api/inventory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "set_opening_stock",
+          productId: openingStockProduct.id,
+          quantity: qty,
+          ...(openingUnitCost !== "" ? { unitCost: Number(openingUnitCost) } : {}),
+          notes: openingNotes || undefined,
+        }),
+      });
+      if (!res.ok) { const err = await res.json(); throw new Error(err.error); }
+      setOpeningStockProduct(null);
+      setOpeningQty(""); setOpeningUnitCost(""); setOpeningNotes("");
+      notify.success(`Opening stock recorded for ${openingStockProduct.name}.`);
+      loadData();
+    } catch (err: any) {
+      notify.error(err.message);
+    } finally {
+      setIsSavingOpening(false);
+    }
+  };
+
   // Quick Update Service / Product Rate & Unit
   const handleQuickUpdateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -816,7 +876,11 @@ export default function InventoryPurchasingPage() {
           id: editingProduct.id,
           unit: isService ? (editingProduct.unit || "service") : (editUnit.trim() || undefined),
           unitPrice: Number(editPrice) || 0,
-          costPrice: isService ? (Number(editPrice) || 0) : (Number(editCost) || 0),
+          // Cost-masked users (no inventory.view_costs, e.g. storekeeper)
+          // must not overwrite cost with the masked/blank value they see.
+          ...(canSeeCosts
+            ? { costPrice: isService ? (Number(editPrice) || 0) : (Number(editCost) || 0) }
+            : {}),
         }),
       });
       if (!res.ok) {
@@ -1892,7 +1956,7 @@ export default function InventoryPurchasingPage() {
                             <div className="flex items-center justify-end gap-1.5">
                               {isService ? (
                                 <>
-                                  {!isStorekeeper && canEditProduct && (
+                                  {canEditProduct && (
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -1920,7 +1984,7 @@ export default function InventoryPurchasingPage() {
                                 </>
                               ) : (
                                 <>
-                                  {!isStorekeeper && canEditProduct && (
+                                  {canEditProduct && (
                                     <button
                                       type="button"
                                       onClick={() => {
@@ -1934,6 +1998,21 @@ export default function InventoryPurchasingPage() {
                                     >
                                       <Pencil className="w-3 h-3" />
                                       Edit
+                                    </button>
+                                  )}
+                                  {canOpeningStock && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setOpeningStockProduct(p);
+                                        setOpeningQty("");
+                                        setOpeningUnitCost(canSeeCosts ? String(p.costPrice || "") : "");
+                                        setOpeningNotes("");
+                                      }}
+                                      className="h-7 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs cursor-pointer focus-visible:outline-none"
+                                      title="Set opening stock for this item"
+                                    >
+                                      Opening Stock
                                     </button>
                                   )}
                                   {canRestock && (
@@ -2199,6 +2278,14 @@ export default function InventoryPurchasingPage() {
                                   </span>
                                 </span>
                               ) : (
+                                <span className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleRejectRequest(req)}
+                                  className="h-8 px-3 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center gap-1.5 transition"
+                                >
+                                  Reject
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => handleFulfillRequestClick(req)}
@@ -2207,6 +2294,7 @@ export default function InventoryPurchasingPage() {
                                   <Package className="w-3.5 h-3.5" />
                                   Issue & Deduct Stock
                                 </button>
+                                </span>
                               )
                             ) : (
                               <span className="text-xs text-[#71717A] font-medium">Awaiting storekeeper</span>
@@ -2446,6 +2534,7 @@ export default function InventoryPurchasingPage() {
               </p>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
+              {canManageBranches && (<>
               <button
                 type="button"
                 disabled={branches.length === 0}
@@ -2466,6 +2555,7 @@ export default function InventoryPurchasingPage() {
                 <Plus className="w-3.5 h-3.5" />
                 + Add Warehouse / Branch
               </button>
+              </>)}
             </div>
           </div>
 
@@ -2482,9 +2572,11 @@ export default function InventoryPurchasingPage() {
                 warehouse/depot branches here and they will be saved on the server
                 for every user — no sample depots are shown.
               </p>
+              {canManageBranches && (
               <button type="button" onClick={openCreateBranchModal} className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5">
                 <Plus className="w-3.5 h-3.5" /> Register first branch
               </button>
+              )}
             </div>
           )}
 
@@ -2514,6 +2606,7 @@ export default function InventoryPurchasingPage() {
                         <span className="text-[9px] px-2 py-0.5 rounded-full font-bold bg-[#F4F4F5] text-[#18181B] font-mono">
                           {b.badge}
                         </span>
+                        {canManageBranches && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -2525,6 +2618,7 @@ export default function InventoryPurchasingPage() {
                         >
                           <Pencil className="w-3 h-3" />
                         </button>
+                        )}
                       </div>
                     </div>
 
@@ -2563,6 +2657,7 @@ export default function InventoryPurchasingPage() {
             })}
 
             {/* Quick Add Branch Card */}
+            {canManageBranches && (
             <div
               onClick={openCreateBranchModal}
               className="p-4 rounded-xl border border-dashed border-[#D4D4D8] hover:border-[#0D7A5F] bg-white hover:bg-emerald-50/20 transition cursor-pointer flex flex-col items-center justify-center text-center group min-h-[140px]"
@@ -2577,6 +2672,7 @@ export default function InventoryPurchasingPage() {
                 Register depot, regional hub, or workshop
               </span>
             </div>
+            )}
           </div>
 
           {/* Selected Branch Details & Storage Bins Strip */}
@@ -2606,6 +2702,7 @@ export default function InventoryPurchasingPage() {
               </div>
 
               <div className="flex items-center gap-2 flex-wrap">
+                {canManageBranches && (<>
                 <button
                   type="button"
                   onClick={() => openEditBranchModal(currentBranch)}
@@ -2625,7 +2722,7 @@ export default function InventoryPurchasingPage() {
                   <MapPin className="w-3 h-3 text-emerald-700" />
                   + Add Bin / Zone
                 </button>
-                {currentBranch.id && !currentBranch.isCentral && (
+                {currentBranch.id && !currentBranch.isCentral && canManageBranches && (
                   <button
                     type="button"
                     onClick={() => handleDeleteBranch(currentBranch.id)}
@@ -2635,6 +2732,7 @@ export default function InventoryPurchasingPage() {
                     <Trash2 className="w-3 h-3" />
                   </button>
                 )}
+                </>)}
               </div>
             </div>
 
@@ -2653,6 +2751,7 @@ export default function InventoryPurchasingPage() {
                   {loc}
                 </span>
               ))}
+              {canManageBranches && (
               <button
                 type="button"
                 onClick={() => {
@@ -2663,6 +2762,7 @@ export default function InventoryPurchasingPage() {
               >
                 + New Location
               </button>
+              )}
             </div>
           </div>
 
@@ -3991,7 +4091,7 @@ export default function InventoryPurchasingPage() {
                           {u}
                         </option>
                       ))}
-                      <option value="CUSTOM">+ Other Custom Unit...</option>
+                      {canStockUnits && <option value="CUSTOM">+ Other Custom Unit...</option>}
                     </select>
                     {isCustomUnit && (
                       <input
@@ -4062,15 +4162,17 @@ export default function InventoryPurchasingPage() {
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="text-xs font-semibold text-[#18181B] block mb-1">
-                      Initial Opening Stock *
+                      Initial Opening Stock {canOpeningStock ? "*" : "(needs inventory.opening_stock)"}
                     </label>
                     <input
                       type="number"
                       min="0"
-                      value={newProductQty}
+                      value={canOpeningStock ? newProductQty : "0"}
                       onChange={(e) => setNewProductQty(e.target.value)}
-                      className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none font-mono font-bold"
-                      required
+                      disabled={!canOpeningStock}
+                      title={!canOpeningStock ? "Opening stock requires the inventory.opening_stock permission; the item is created with zero stock." : undefined}
+                      className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none font-mono font-bold disabled:opacity-50"
+                      required={canOpeningStock}
                     />
                   </div>
                   <div>
@@ -4201,6 +4303,32 @@ export default function InventoryPurchasingPage() {
             </div>
       </SideDrawer>
 
+      {openingStockProduct && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setOpeningStockProduct(null)}>
+          <form onSubmit={handleSetOpeningStock} className="bg-white rounded-xl shadow-xl w-full max-w-md p-5 space-y-4" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-sm font-bold text-[#18181B]">Set Opening Stock — {openingStockProduct.name}</h3>
+            <div>
+              <label className="block text-xs font-semibold text-[#3F3F46] mb-1">Opening quantity *</label>
+              <input type="number" min="0" step="any" required value={openingQty} onChange={(e) => setOpeningQty(e.target.value)} className="w-full border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs font-mono" />
+            </div>
+            {canSeeCosts && (
+              <div>
+                <label className="block text-xs font-semibold text-[#3F3F46] mb-1">Unit cost (PKR)</label>
+                <input type="number" min="0" step="any" value={openingUnitCost} onChange={(e) => setOpeningUnitCost(e.target.value)} className="w-full border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs font-mono" />
+              </div>
+            )}
+            <div>
+              <label className="block text-xs font-semibold text-[#3F3F46] mb-1">Notes</label>
+              <input type="text" value={openingNotes} onChange={(e) => setOpeningNotes(e.target.value)} className="w-full border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs" />
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
+              <button type="button" onClick={() => setOpeningStockProduct(null)} className="px-3.5 py-1.5 text-xs font-semibold text-[#71717A] hover:bg-[#F4F4F5] rounded-lg">Cancel</button>
+              <button type="submit" disabled={isSavingOpening} className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-50 text-white rounded-lg text-xs font-bold">{isSavingOpening ? "Saving..." : "Record Opening Stock"}</button>
+            </div>
+          </form>
+        </div>
+      )}
+
       {/* QUICK EDIT SERVICE / PRODUCT RATE SIDE DRAWER */}
       <SideDrawer
         isOpen={Boolean(editingProduct)}
@@ -4237,7 +4365,7 @@ export default function InventoryPurchasingPage() {
             {isServiceProduct(editingProduct) ? (
               <div>
                 <label className="font-semibold text-[#18181B] block mb-1">
-                  Cost (PKR) *
+                  {canSeeCosts ? "Cost (PKR) *" : "Billing rate (PKR) * (cost masked)"}
                 </label>
                 <input
                   type="number"
@@ -4298,15 +4426,19 @@ export default function InventoryPurchasingPage() {
 
                 <div>
                   <label className="font-semibold text-[#18181B] block mb-1">
-                    Standard Labor / Base Cost (PKR)
+                    Standard Labor / Base Cost (PKR){canSeeCosts ? "" : " (masked)"}
                   </label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={editCost}
-                    onChange={(e) => setEditCost(e.target.value)}
-                    className="w-full bg-[#FAFAFA] p-2.5 rounded-lg border border-[#D4D4D8] font-mono font-bold text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
-                  />
+                  {canSeeCosts ? (
+                    <input
+                      type="number"
+                      min="0"
+                      value={editCost}
+                      onChange={(e) => setEditCost(e.target.value)}
+                      className="w-full bg-[#FAFAFA] p-2.5 rounded-lg border border-[#D4D4D8] font-mono font-bold text-xs focus:ring-2 focus:ring-indigo-500 focus:outline-none"
+                    />
+                  ) : (
+                    <div className="w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#E4E4E7] font-mono text-xs text-[#71717A]">••••••</div>
+                  )}
                 </div>
               </>
             )}
