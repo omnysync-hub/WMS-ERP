@@ -46,6 +46,28 @@ export interface CreateWorkshopJobCardInput {
   assignedStaffName?: string;
 }
 
+function cleanText(v: unknown, label: string, max = 500, required = false): string | null {
+  if (v === undefined || v === null || v === "") {
+    if (required) throw new Error(`${label} is required.`);
+    return null;
+  }
+  if (typeof v !== "string") throw new Error(`${label} must be text.`);
+  const t = v.trim();
+  if (required && !t) throw new Error(`${label} is required.`);
+  if (t.length > max) throw new Error(`${label} cannot exceed ${max.toLocaleString()} characters.`);
+  return t || null;
+}
+function cleanNumber(v: unknown, label: string, opts: { min?: number; max?: number; integer?: boolean } = {}): number | null {
+  if (v === undefined || v === null || v === "") return null;
+  if (typeof v === "boolean") throw new Error(`${label} must be a number.`);
+  const n = Number(v);
+  if (!Number.isFinite(n)) throw new Error(`${label} must be a number.`);
+  if (opts.integer && !Number.isInteger(n)) throw new Error(`${label} must be a whole number.`);
+  if (opts.min !== undefined && n < opts.min) throw new Error(`${label} cannot be less than ${opts.min}.`);
+  if (opts.max !== undefined && n > opts.max) throw new Error(`${label} cannot exceed ${opts.max.toLocaleString()}.`);
+  return n;
+}
+
 export class WorkshopService {
   /**
    * Generates next sequential job card number:
@@ -71,9 +93,19 @@ export class WorkshopService {
    * Step 1: Create Job Card (Responsible: Workshop Supervisor)
    */
   static async createJobCard(data: CreateWorkshopJobCardInput, actorName = "Workshop Supervisor") {
-    if (!data.complaint || !data.complaint.trim()) {
-      throw new Error("Complaint / Initial Fault Description is required.");
+    if (data.workshopType !== "bike" && data.workshopType !== "hvac") {
+      throw new Error("workshopType must be 'bike' or 'hvac'.");
     }
+    const complaint = cleanText(data.complaint, "Complaint / Initial Fault Description", 2000, true)!;
+    const currentKm = cleanNumber(data.currentKm, "Current km", { min: 0, max: 2000000 });
+    for (const [v, label] of [
+      [data.bikeRegNo, "Bike registration"], [data.chassisNumber, "Chassis number"],
+      [data.engineNumber, "Engine number"], [data.bikeMakeModel, "Bike make/model"],
+      [data.unitType, "Unit type"], [data.brandModel, "Brand/model"],
+      [data.serialNumber, "Serial number"], [data.customerSite, "Customer site"],
+      [data.compressorSpec, "Compressor spec"], [data.refrigerantType, "Refrigerant type"],
+      [data.customerName, "Customer name"], [data.customerPhone, "Customer phone"],
+    ] as const) cleanText(v, label, 200);
 
     if (data.workshopType === "bike") {
       if (!data.bikeRegNo?.trim()) {
@@ -84,12 +116,34 @@ export class WorkshopService {
         throw new Error("Unit Type and Brand/Model are required for HVAC Workshop job cards.");
       }
     }
-
-    const jobNumber = await this.generateJobCardNumber(data.workshopType);
+    if (data.customerId) {
+      const customer = await prisma.customer.findUnique({ where: { id: String(data.customerId) }, select: { id: true } });
+      if (!customer) throw new Error("Customer not found. Pick an existing customer and retry.");
+    }
+    if (data.assignedStaffId) {
+      const staff = await prisma.employee.findUnique({ where: { id: String(data.assignedStaffId) }, select: { id: true } });
+      if (!staff) throw new Error("Assigned staff member not found.");
+    }
 
     const initialStatus: WorkshopJobStatus = data.assignedStaffId ? "Assigned" : "Open";
 
-    const jobCard = await prisma.workshopJobCard.create({
+    // Number generation + create under one lock: count+1 raced into
+    // duplicate job numbers on concurrent creates.
+    const jobCard = await prisma.$transaction(async (tx) => {
+      const year = pktParts().year;
+      const prefix = data.workshopType === "bike" ? `BJC-${year}-` : `HJC-${year}-`;
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `workshop_job_number:${prefix}`);
+      const rows = await tx.workshopJobCard.findMany({
+        where: { workshopType: data.workshopType, jobNumber: { startsWith: prefix } },
+        select: { jobNumber: true },
+      });
+      let seq = 1;
+      for (const r of rows) {
+        const n = parseInt(String(r.jobNumber).slice(prefix.length), 10);
+        if (Number.isFinite(n) && n >= seq) seq = n + 1;
+      }
+      const jobNumber = `${prefix}${String(seq).padStart(4, "0")}`;
+      return tx.workshopJobCard.create({
       data: {
         jobNumber,
         workshopType: data.workshopType,
@@ -97,7 +151,7 @@ export class WorkshopService {
         bikeRegNo: data.bikeRegNo?.trim().toUpperCase() || null,
         chassisNumber: data.chassisNumber?.trim().toUpperCase() || null,
         engineNumber: data.engineNumber?.trim().toUpperCase() || null,
-        currentKm: data.currentKm != null ? Number(data.currentKm) : null,
+        currentKm,
         bikeMakeModel: data.bikeMakeModel?.trim() || null,
         unitType: data.unitType?.trim() || null,
         brandModel: data.brandModel?.trim() || null,
@@ -108,7 +162,7 @@ export class WorkshopService {
         customerId: data.customerId || null,
         customerName: data.customerName?.trim() || null,
         customerPhone: data.customerPhone?.trim() || null,
-        complaint: data.complaint.trim(),
+        complaint,
         supervisorName: data.supervisorName || actorName,
         supervisorId: data.supervisorId || null,
         assignedStaffId: data.assignedStaffId || null,
@@ -131,7 +185,8 @@ export class WorkshopService {
         scrapItems: true,
         toolIssues: true,
       },
-    });
+      });
+    }, { maxWait: 10000, timeout: 30000 });
 
     return jobCard;
   }
@@ -187,35 +242,50 @@ export class WorkshopService {
     },
     mechanicName = "Technician"
   ) {
+    const findings = cleanText(data.inspectionFindings, "Inspection findings", 2000, true)!;
+    const workRequired = cleanText(data.workRequired, "Work required", 2000, true)!;
+    const estimatedHours = cleanNumber(data.estimatedHours, "Estimated hours", { min: 0, max: 1000 });
+    const estimatedCost = cleanNumber(data.estimatedCost, "Estimated cost", { min: 0, max: 10000000 }) ?? 0;
     const jobCard = await prisma.workshopJobCard.findUnique({ where: { id: jobCardId } });
     if (!jobCard) throw new Error("Workshop Job Card not found");
 
-    if (jobCard.status === "Closed") {
-      throw new Error("Cannot modify diagnosis on a closed Job Card.");
+    // Diagnosis only before approval (pass4 13 P2): re-diagnosing while
+    // Pending Approval overwrote the estimate the manager was reviewing.
+    if (!["Open", "Assigned", "Under Inspection", "Rejected"].includes(jobCard.status)) {
+      throw new Error(
+        `Diagnosis cannot be changed while the Job Card is "${jobCard.status}". ` +
+          (jobCard.status === "Pending Approval"
+            ? "It is awaiting manager approval — the manager must reject it before a new diagnosis."
+            : "Manager approval has already been given for this card.")
+      );
     }
 
-    const updated = await prisma.workshopJobCard.update({
-      where: { id: jobCardId },
-      data: {
-        inspectionFindings: data.inspectionFindings.trim(),
-        workRequired: data.workRequired.trim(),
-        estimatedHours: data.estimatedHours ? Number(data.estimatedHours) : null,
-        estimatedCost: data.estimatedCost ? Number(data.estimatedCost) : 0,
-        diagnosedAt: new Date(),
-        diagnosedBy: mechanicName,
-        approvalStatus: "pending",
-        status: "Pending Approval",
-        statusLogs: {
-          create: {
-            fromStatus: jobCard.status,
-            toStatus: "Pending Approval",
-            changedBy: mechanicName,
-            notes: `Diagnosis submitted for Manager Approval: ${data.workRequired.slice(0, 100)}`,
-          },
+    const updated = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.workshopJobCard.updateMany({
+        where: { id: jobCardId, status: jobCard.status },
+        data: {
+          inspectionFindings: findings,
+          workRequired,
+          estimatedHours,
+          estimatedCost,
+          diagnosedAt: new Date(),
+          diagnosedBy: mechanicName,
+          approvalStatus: "pending",
+          status: "Pending Approval",
         },
-      },
+      });
+      if (claimed.count === 0) throw new Error("Job Card changed while the diagnosis was being saved. Refresh and retry.");
+      await tx.workshopStatusLog.create({
+        data: {
+          jobCardId,
+          fromStatus: jobCard.status,
+          toStatus: "Pending Approval",
+          changedBy: mechanicName,
+          notes: `Diagnosis submitted for Manager Approval: ${workRequired.slice(0, 100)}`,
+        },
+      });
+      return tx.workshopJobCard.findUnique({ where: { id: jobCardId } });
     });
-
     return updated;
   }
 
@@ -238,28 +308,36 @@ export class WorkshopService {
       );
     }
 
+    if (action !== "approve" && action !== "reject") throw new Error("Action must be 'approve' or 'reject'.");
+    const cleanReason = cleanText(reason, "Reason", 1000);
     const nextStatus: WorkshopJobStatus = action === "approve" ? "Approved" : "Rejected";
 
-    const updated = await prisma.workshopJobCard.update({
-      where: { id: jobCardId },
-      data: {
-        approvalStatus: action === "approve" ? "approved" : "rejected",
-        managerApprovedAt: new Date(),
-        managerApprovedBy: managerName,
-        rejectionReason: action === "reject" ? reason || "Diagnosis rejected by manager" : null,
-        status: nextStatus,
-        statusLogs: {
-          create: {
-            fromStatus: jobCard.status,
-            toStatus: nextStatus,
-            changedBy: managerName,
-            notes:
-              action === "approve"
-                ? `Diagnosis approved by ${managerName}`
-                : `Diagnosis rejected by ${managerName}: ${reason || "No reason specified"}`,
-          },
+    // Exactly-one decision (pass4 13 P3 dual approve 200/200).
+    const updated = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.workshopJobCard.updateMany({
+        where: { id: jobCardId, status: jobCard.status },
+        data: {
+          approvalStatus: action === "approve" ? "approved" : "rejected",
+          managerApprovedAt: new Date(),
+          managerApprovedBy: managerName,
+          rejectionReason: action === "reject" ? cleanReason || "Diagnosis rejected by manager" : null,
+          status: nextStatus,
         },
-      },
+      });
+      if (claimed.count === 0) throw new Error("This diagnosis was already decided. Refresh and retry.");
+      await tx.workshopStatusLog.create({
+        data: {
+          jobCardId,
+          fromStatus: jobCard.status,
+          toStatus: nextStatus,
+          changedBy: managerName,
+          notes:
+            action === "approve"
+              ? `Diagnosis approved by ${managerName}`
+              : `Diagnosis rejected by ${managerName}: ${cleanReason || "No reason specified"}`,
+        },
+      });
+      return tx.workshopJobCard.findUnique({ where: { id: jobCardId } });
     });
 
     return updated;
@@ -293,15 +371,19 @@ export class WorkshopService {
     if (!items || items.length === 0) {
       throw new Error("At least one material item must be specified.");
     }
+    if (items.length > 50) throw new Error("At most 50 material items per requisition.");
 
-    const requisitionsData = items.map((it) => ({
+    const requisitionsData = items.map((it, i) => ({
       jobCardId,
       productId: it.productId || null,
-      itemCode: it.itemCode || null,
-      description: it.description.trim(),
-      unit: it.unit || "unit",
-      requestedQty: Math.max(0.01, Number(it.requestedQty) || 1),
-      unitCost: Number(it.unitCost) || 0,
+      itemCode: cleanText(it.itemCode, `Item ${i + 1} code`, 100),
+      description: cleanText(it.description, `Item ${i + 1} description`, 500, true)!,
+      unit: cleanText(it.unit, `Item ${i + 1} unit`, 50) || "unit",
+      // No silent clamping (pass4 13 P3: qty -3 was accepted and then
+      // blocked close as a pending requisition).
+      requestedQty: cleanNumber(it.requestedQty, `Item ${i + 1} requested quantity`, { min: 0.001, max: 100000 }) ??
+        (() => { throw new Error(`Item ${i + 1} requested quantity is required.`); })(),
+      unitCost: cleanNumber(it.unitCost, `Item ${i + 1} unit cost`, { min: 0, max: 10000000 }) ?? 0,
       totalCost: 0,
       status: "requested",
       requestedBy: mechanicName,
@@ -517,13 +599,14 @@ export class WorkshopService {
     const jobCard = await prisma.workshopJobCard.findUnique({ where: { id: jobCardId } });
     if (!jobCard) throw new Error("Workshop Job Card not found");
 
+    if (jobCard.status === "Closed") throw new Error("Cannot record testing on a closed Job Card.");
     const updated = await prisma.workshopJobCard.update({
       where: { id: jobCardId },
       data: {
-        testingPressurePsi: data.testingPressurePsi != null ? Number(data.testingPressurePsi) : null,
-        testingLeakTest: data.testingLeakTest || "Pass",
-        testingRunTestAmps: data.testingRunTestAmps != null ? Number(data.testingRunTestAmps) : null,
-        testingNotes: data.testingNotes?.trim() || null,
+        testingPressurePsi: cleanNumber(data.testingPressurePsi, "Testing pressure (psi)", { min: 0, max: 10000 }),
+        testingLeakTest: cleanText(data.testingLeakTest, "Leak test", 100) || "Pass",
+        testingRunTestAmps: cleanNumber(data.testingRunTestAmps, "Run test amps", { min: 0, max: 10000 }),
+        testingNotes: cleanText(data.testingNotes, "Testing notes", 2000),
         testedAt: new Date(),
         testedBy: technicianName,
       },
@@ -557,6 +640,7 @@ export class WorkshopService {
       );
     }
 
+    cleanText(workDoneSummary, "Work done summary", 2000, true);
     if (!workDoneSummary || !workDoneSummary.trim()) {
       throw new Error("Work Done Summary is required to complete the Job Card.");
     }
@@ -602,9 +686,9 @@ export class WorkshopService {
       data: {
         jobCardId,
         workshopType: jobCard.workshopType,
-        itemDescription: data.itemDescription.trim(),
-        quantity: Math.max(0.1, Number(data.quantity) || 1),
-        unit: data.unit?.trim() || (jobCard.workshopType === "bike" ? "pcs" : "kg"),
+        itemDescription: cleanText(data.itemDescription, "Scrap item description", 500, true)!,
+        quantity: cleanNumber(data.quantity ?? 1, "Scrap quantity", { min: 0.001, max: 100000 })!,
+        unit: cleanText(data.unit, "Scrap unit", 50) || (jobCard.workshopType === "bike" ? "pcs" : "kg"),
         customerKept: Boolean(data.customerKept),
         status: data.customerKept ? "disposed" : "recorded",
         disposalNotes: data.customerKept ? "Customer retained replaced parts upon delivery." : null,
@@ -665,7 +749,11 @@ export class WorkshopService {
       throw new Error("This scrap item was retained by the customer and cannot be sold or disposed.");
     }
 
-    const saleAmount = Math.max(0, Number(data.saleAmount) || 0);
+    if (data.actionType !== "sold" && data.actionType !== "disposed") {
+      throw new Error("actionType must be 'sold' or 'disposed'.");
+    }
+    const saleAmount = cleanNumber(data.saleAmount ?? 0, "Sale amount", { min: 0, max: 10000000 }) ?? 0;
+    cleanText(data.disposalNotes, "Disposal notes", 1000);
 
     // Status flip + GL in ONE transaction, and GL failures PROPAGATE.
     // Previously the journal was posted outside any transaction inside a
@@ -854,18 +942,34 @@ export class WorkshopService {
     totalQuantity: number;
     location?: string;
   }) {
-    return await prisma.workshopTool.create({
-      data: {
-        toolCode: data.toolCode.trim().toUpperCase(),
-        name: data.name.trim(),
-        category: data.category.trim(),
-        workshopType: data.workshopType || "general",
-        totalQuantity: Math.max(1, Number(data.totalQuantity) || 1),
-        availableQuantity: Math.max(1, Number(data.totalQuantity) || 1),
-        location: data.location?.trim() || null,
-        condition: "Operational",
-      },
-    });
+    const toolCode = cleanText(data.toolCode, "Tool code", 100, true)!.toUpperCase();
+    const name = cleanText(data.name, "Tool name", 200, true)!;
+    const category = cleanText(data.category, "Tool category", 100, true)!;
+    const workshopType = data.workshopType || "general";
+    if (!["bike", "hvac", "general"].includes(workshopType)) {
+      throw new Error("workshopType must be 'bike', 'hvac' or 'general'.");
+    }
+    const totalQuantity = cleanNumber(data.totalQuantity, "Total quantity", { min: 1, max: 100000, integer: true });
+    if (totalQuantity === null) throw new Error("Total quantity is required.");
+    const existing = await prisma.workshopTool.findUnique({ where: { toolCode }, select: { id: true } });
+    if (existing) throw new Error(`Tool code '${toolCode}' already exists in the register. Use a different code.`);
+    try {
+      return await prisma.workshopTool.create({
+        data: {
+          toolCode,
+          name,
+          category,
+          workshopType,
+          totalQuantity,
+          availableQuantity: totalQuantity,
+          location: cleanText(data.location, "Location", 200),
+          condition: "Operational",
+        },
+      });
+    } catch (err: any) {
+      if (err?.code === "P2002") throw new Error(`Tool code '${toolCode}' already exists in the register. Use a different code.`);
+      throw err;
+    }
   }
 
   static async issueTool(data: {
@@ -880,19 +984,31 @@ export class WorkshopService {
   }) {
     const tool = await prisma.workshopTool.findUnique({ where: { id: data.toolId } });
     if (!tool) throw new Error("Tool not found");
-
-    const qty = Math.max(1, Number(data.quantity) || 1);
-    if (tool.availableQuantity < qty) {
-      throw new Error(
-        `Insufficient tool quantity available. Available: ${tool.availableQuantity}, Requested: ${qty}`
-      );
+    cleanText(data.staffName, "Staff name", 200, true);
+    cleanText(data.notes, "Notes", 1000);
+    if (data.expectedReturnDate && Number.isNaN(new Date(data.expectedReturnDate).getTime())) {
+      throw new Error("Expected return date is not a valid date.");
     }
+    if (data.jobCardId) {
+      const card = await prisma.workshopJobCard.findUnique({ where: { id: data.jobCardId }, select: { id: true } });
+      if (!card) throw new Error("Workshop Job Card not found.");
+    }
+    const qty = cleanNumber(data.quantity, "Issue quantity", { min: 1, max: 100000, integer: true });
+    if (qty === null) throw new Error("Issue quantity is required.");
 
     const issue = await prisma.$transaction(async (tx) => {
-      await tx.workshopTool.update({
-        where: { id: data.toolId },
+      // Atomic stock claim (pass4 13 P1): concurrent issues of the last
+      // unit both succeeded on the stale availableQuantity read.
+      const claimed = await tx.workshopTool.updateMany({
+        where: { id: data.toolId, availableQuantity: { gte: qty } },
         data: { availableQuantity: { decrement: qty } },
       });
+      if (claimed.count === 0) {
+        const fresh = await tx.workshopTool.findUnique({ where: { id: data.toolId }, select: { availableQuantity: true } });
+        throw new Error(
+          `Insufficient tool quantity available. Available: ${fresh?.availableQuantity ?? 0}, Requested: ${qty}`
+        );
+      }
 
       return await tx.workshopToolIssue.create({
         data: {
@@ -929,24 +1045,16 @@ export class WorkshopService {
     if (issue.status !== "issued") {
       throw new Error("This tool issue is already marked returned or closed.");
     }
+    if (!["Operational", "Damaged", "Under Repair", "Lost"].includes(data.returnCondition)) {
+      throw new Error("Return condition must be Operational, Damaged, Under Repair or Lost.");
+    }
+    cleanText(data.notes, "Notes", 1000);
 
     const updated = await prisma.$transaction(async (tx) => {
-      // If returned in operational condition, restore available quantity
-      const isAvailableAgain = data.returnCondition === "Operational";
-
-      await tx.workshopTool.update({
-        where: { id: issue.toolId },
-        data: {
-          availableQuantity: isAvailableAgain
-            ? { increment: issue.quantity }
-            : undefined,
-          condition: data.returnCondition,
-          conditionNotes: data.notes?.trim() || null,
-        },
-      });
-
-      return await tx.workshopToolIssue.update({
-        where: { id: issueId },
+      // Claim the return first so a concurrent double-return cannot
+      // increment availableQuantity twice.
+      const claimed = await tx.workshopToolIssue.updateMany({
+        where: { id: issueId, status: "issued" },
         data: {
           status: data.returnCondition === "Operational" ? "returned" : (data.returnCondition.toLowerCase() as any),
           returnedAt: new Date(),
@@ -955,6 +1063,17 @@ export class WorkshopService {
           notes: data.notes?.trim() || issue.notes,
         },
       });
+      if (claimed.count === 0) throw new Error("This tool issue is already marked returned or closed.");
+      const isAvailableAgain = data.returnCondition === "Operational";
+      await tx.workshopTool.update({
+        where: { id: issue.toolId },
+        data: {
+          availableQuantity: isAvailableAgain ? { increment: issue.quantity } : undefined,
+          condition: data.returnCondition,
+          conditionNotes: data.notes?.trim() || null,
+        },
+      });
+      return tx.workshopToolIssue.findUnique({ where: { id: issueId } });
     });
 
     return updated;
@@ -969,15 +1088,20 @@ export class WorkshopService {
     discrepancyCount: number;
     notes?: string;
   }) {
+    if (!["bike", "hvac", "general"].includes(data.workshopType)) {
+      throw new Error("workshopType must be 'bike', 'hvac' or 'general'.");
+    }
+    const auditMonth = cleanText(data.auditMonth, "Audit month", 20, true)!;
+    if (!/^\d{4}-\d{2}$/.test(auditMonth)) throw new Error("Audit month must be YYYY-MM.");
     return await prisma.workshopToolCount.create({
       data: {
-        auditMonth: data.auditMonth,
+        auditMonth,
         workshopType: data.workshopType,
         countedBy: data.countedBy,
-        verifiedBy: data.verifiedBy || null,
-        totalToolsCounted: data.totalToolsCounted,
-        discrepancyCount: data.discrepancyCount,
-        notes: data.notes?.trim() || null,
+        verifiedBy: cleanText(data.verifiedBy, "Verified by", 200),
+        totalToolsCounted: cleanNumber(data.totalToolsCounted, "Total tools counted", { min: 0, max: 1000000, integer: true }) ?? 0,
+        discrepancyCount: cleanNumber(data.discrepancyCount, "Discrepancy count", { min: 0, max: 1000000, integer: true }) ?? 0,
+        notes: cleanText(data.notes, "Notes", 1000),
         status: "completed",
       },
     });

@@ -377,6 +377,7 @@ export default function RfqSourcingTab({
           </span>
         </div>
 
+        {canManageRfq && (
         <button
           onClick={() => {
             setShowCreateModal(true);
@@ -387,6 +388,7 @@ export default function RfqSourcingTab({
           <Plus className="w-3.5 h-3.5" />
           Create RFQ Sourcing Package
         </button>
+        )}
       </div>
 
       {/* RFQ Packages List & Side-by-Side Comparison Matrices */}
@@ -598,12 +600,14 @@ export default function RfqSourcingTab({
                                   </span>
                                 ) : (
                                   <div className="flex items-center justify-center gap-1.5">
+                                    {canManageRfq && (
                                     <button
                                       onClick={() => openQuoteModalForVendor(rv, rfq)}
                                       className="px-2 py-1 bg-white hover:bg-[#F4F4F5] text-[#18181B] rounded text-[10px] font-medium border border-[#D4D4D8]"
                                     >
                                       {isQuoted ? "Edit Quote" : "Enter Quote"}
                                     </button>
+                                    )}
 
                                     {isQuoted && !hasWinner && (
                                       <button

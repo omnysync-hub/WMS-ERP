@@ -65,9 +65,11 @@ const ACTION_PERMISSION: Record<string, string> = {
   rejected_po: "procurement.po.approve",
   send_po: "procurement.po.send",
   create_grn: "procurement.grn.create",
+  register_serials: "procurement.grn.create",
   create_supplier_invoice: "procurement.invoice.create",
   approve_supplier_invoice: "procurement.invoice.approve",
   cancel_supplier_invoice: "procurement.invoice.approve",
+  run_three_way_match: "procurement.invoice.match",
   record_payment: "procurement.payment.record",
 };
 
@@ -296,11 +298,15 @@ export async function GET(req: NextRequest) {
       ? reportsData.kpi
       : { ...reportsData.kpi, pendingPrsCount: 0 };
 
+    // Pass5 fix-C: view=all must not exceed view=vendors — roles without
+    // a vendor-view key (auditor/accountant/storekeeper) get no vendor
+    // rows at all, not merely masked bank fields.
+    const canViewVendors = ["procurement.vendor.manage", "procurement.po.create", "procurement.rfq.manage"].some((k) => actorHasPermission(actor, k));
     return NextResponse.json({
       // Deep-audit 2026-12-16 procurement #7: view=all leaked vendor bank
       // details/spend and nested invoice/PO/RFQ costs to non-cost roles;
       // maskers only nulled top-level fields. Deep-mask everything.
-      vendors: canViewCosts ? vendors : maskCostsDeep(vendors),
+      vendors: !canViewVendors ? [] : canViewCosts ? vendors : maskCostsDeep(vendors),
       prs: actorCanViewPrs ? prs : [],
       rfqs: canViewCosts ? safeRfqs : maskRfqCosts(safeRfqs),
       pos: canViewCosts ? safePos : maskPoCosts(safePos),
@@ -417,7 +423,13 @@ export async function POST(req: NextRequest) {
 
 async function postProcurement(req: NextRequest) {
   try {
-    const body = await req.json();
+    let body: any;
+    try { body = await req.json(); } catch {
+      return NextResponse.json({ error: "Request body must be valid JSON.", code: "INVALID_JSON" }, { status: 400 });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Request body must be a JSON object with an action.", code: "INVALID_JSON" }, { status: 400 });
+    }
     const { action, ...payload } = body;
 
     // Attachments may be managed by the requester side (pr.create) or the
@@ -492,12 +504,32 @@ async function postProcurement(req: NextRequest) {
         // The service calls `name.trim()` unguarded — a missing name used to
         // surface as a raw TypeError 500. Validate up front instead.
         if (!payload.name || !String(payload.name).trim()) return missingField("name");
+        // Pass5 fix-C SoD: the approving manager must not also set the
+        // vendor bank destination single-handed (create or update);
+        // purchasing/admin record bank details, manager approves spend.
+        if (actor.role === "manager" && ["bankName", "bankAccountTitle", "bankAccountNumber"].some((f) => payload[f] !== undefined && String(payload[f] ?? "").trim())) {
+          return NextResponse.json({ error: "Segregation of duties: a manager cannot set vendor bank details. Ask purchasing or admin to record them; you approve the spend.", code: "PERMISSION_DENIED" }, { status: 403 });
+        }
         const vendor = await ProcurementService.createVendor(payload, { name: actor.name, role: actor.role, id: actor.id });
         return NextResponse.json(vendor, { status: 201 });
       }
 
       case "update_vendor": {
         if (!payload.id) return missingField("id");
+        // Pass5 fix-C SoD (see create_vendor): manager bank-detail changes
+        // are refused; non-bank vendor edits stay available to the manager.
+        if (actor.role === "manager" && payload.data && typeof payload.data === "object") {
+          const bankFields = ["bankName", "bankAccountTitle", "bankAccountNumber"] as const;
+          const touched = bankFields.filter((f) => payload.data[f] !== undefined);
+          if (touched.length) {
+            const current = await prisma.vendor.findUnique({ where: { id: payload.id }, select: { bankName: true, bankAccountTitle: true, bankAccountNumber: true } });
+            if (!current) return NextResponse.json({ error: "Vendor not found." }, { status: 404 });
+            const changed = touched.some((f) => String(payload.data[f] ?? "").trim() !== String((current as any)[f] ?? "").trim());
+            if (changed) {
+              return NextResponse.json({ error: "Segregation of duties: a manager cannot change vendor bank details. Ask purchasing or admin to record them; you approve the spend.", code: "PERMISSION_DENIED" }, { status: 403 });
+            }
+          }
+        }
         const vendor = await ProcurementService.updateVendor(payload.id, payload.data, { name: actor.name, role: actor.role, id: actor.id });
         return NextResponse.json(vendor);
       }
@@ -725,6 +757,20 @@ async function postProcurement(req: NextRequest) {
         return NextResponse.json(grn, { status: 201 });
       }
 
+      case "register_serials": {
+        // Non-POS serial registration against a received GRN line
+        // (Pass4-10 D4): warehouse/storekeeper path while POS is hidden.
+        const result = await ProcurementService.registerGrnSerials({
+          grnItemId: payload.grnItemId,
+          grnId: payload.grnId,
+          productId: payload.productId,
+          pairs: payload.pairs || payload.serials,
+          location: payload.location,
+          actor: { name: actor.name, role: actor.role, id: actor.id },
+        });
+        return NextResponse.json(result, { status: 201 });
+      }
+
       case "create_supplier_invoice": {
         // The service iterates `items` unconditionally — a missing list used to
         // surface as a raw TypeError 500. Validate up front instead.
@@ -747,6 +793,15 @@ async function postProcurement(req: NextRequest) {
         const invoiceId = payload.id ?? payload.invoiceId;
         if (!invoiceId) return missingField("id");
         const invoice = await ProcurementService.approveSupplierInvoice(invoiceId, actor.name, actor.id, actor.role, payload.varianceApproved === true);
+        return NextResponse.json(invoice);
+      }
+
+      case "run_three_way_match": {
+        const invoiceId = payload.id ?? payload.invoiceId;
+        if (!invoiceId) return missingField("id");
+        const invoice = await ProcurementService.rerunThreeWayMatch(invoiceId, {
+          name: actor.name, role: actor.role, id: actor.id,
+        });
         return NextResponse.json(invoice);
       }
 

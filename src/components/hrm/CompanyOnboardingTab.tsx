@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils";
 import { CompanyProfile, EMPTY_COMPANY_PROFILE, normalizeCompanyProfile } from "@/lib/companyProfile";
 import { invalidateCompanyProfile } from "@/hooks/useCompanyProfile";
 import DateField from "@/components/ui/DateField";
+import { useRole } from "@/contexts/RoleContext";
 
 interface LeaveTypeItem {
   id: string;
@@ -75,6 +76,9 @@ const fieldClass =
   "h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-900 outline-none transition focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100";
 
 export default function CompanyOnboardingTab() {
+  const { hasPermission } = useRole();
+  const canManageEmployees = hasPermission("hrm.manage_employees");
+  const canEditProfile = hasPermission("settings.accounting") || canManageEmployees;
   const [profile, setProfile] = useState<CompanyProfile>(EMPTY_COMPANY_PROFILE);
   const [readiness, setReadiness] = useState<CompanyReadiness | null>(null);
   const [checklist, setChecklist] = useState<ChecklistItem[]>([]);
@@ -144,6 +148,7 @@ export default function CompanyOnboardingTab() {
   };
 
   const save = async () => {
+    if (!canEditProfile) return;
     setIsSaving(true);
     setMessage("");
     setError("");
@@ -182,6 +187,7 @@ export default function CompanyOnboardingTab() {
   };
 
   const deleteLeaveType = async (id: string, name: string) => {
+    if (!canManageEmployees) return;
     if (!window.confirm(`Are you sure you want to delete leave type "${name}"? This will also remove associated employee balances.`)) {
       return;
     }
@@ -221,6 +227,7 @@ export default function CompanyOnboardingTab() {
   };
 
   const deleteHoliday = async (id: string, name: string) => {
+    if (!canManageEmployees) return;
     if (!window.confirm(`Are you sure you want to delete holiday "${name}"?`)) {
       return;
     }
@@ -246,6 +253,7 @@ export default function CompanyOnboardingTab() {
   };
 
   const handleSeedDefaults = async () => {
+    if (!canManageEmployees) return;
     setIsSeedingDefaults(true);
     setError("");
     setMessage("");
@@ -267,6 +275,7 @@ export default function CompanyOnboardingTab() {
   };
 
   const saveFoundation = async (kind: "leave" | "holiday") => {
+    if (!canManageEmployees) return;
     setFoundationSaving(kind);
     setMessage("");
     setError("");
@@ -362,7 +371,7 @@ export default function CompanyOnboardingTab() {
             </span>
           </div>
 
-          <div className="grid gap-4 p-5 md:grid-cols-2">
+          <fieldset disabled={!canEditProfile} className="grid gap-4 p-5 md:grid-cols-2">
             <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
               Legal company name <span className="text-red-500">*</span>
               <input className={fieldClass} value={profile.legalName} onChange={(event) => updateField("legalName", event.target.value)} placeholder="Registered legal name" />
@@ -401,14 +410,18 @@ export default function CompanyOnboardingTab() {
                 {monthNames.map((month, index) => <option key={month} value={index + 1}>{month}</option>)}
               </select>
             </label>
-          </div>
+          </fieldset>
 
           <div className="flex items-center justify-between gap-3 border-t border-zinc-200 bg-zinc-50 px-5 py-4">
             <p className="text-xs text-zinc-500">Required fields prevent blank or demo information from appearing on official records.</p>
+            {canEditProfile ? (
             <button type="button" onClick={save} disabled={isSaving} className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#0D7A5F] px-4 text-xs font-bold text-white transition hover:bg-[#0A624C] disabled:opacity-60">
               {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               Save company profile
             </button>
+            ) : (
+              <span className="text-xs font-semibold text-zinc-500">Read-only</span>
+            )}
           </div>
         </section>
 
@@ -455,6 +468,7 @@ export default function CompanyOnboardingTab() {
               Configure company leave allowances (Annual, Sick, Casual, etc.) and official holidays. Add new types, edit allowances, or delete policies.
             </p>
           </div>
+          {canManageEmployees && (
           <button
             type="button"
             onClick={handleSeedDefaults}
@@ -469,6 +483,7 @@ export default function CompanyOnboardingTab() {
             )}
             <span>Ensure Default Leave Types</span>
           </button>
+          )}
         </div>
 
         <div className="grid gap-6 lg:grid-cols-2">
@@ -489,6 +504,7 @@ export default function CompanyOnboardingTab() {
                   : "border-zinc-200 bg-zinc-50/80"
               )}
             >
+              <fieldset disabled={!canManageEmployees} className="contents">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
                   <CalendarDays className="w-4 h-4 text-emerald-700" />
@@ -575,6 +591,7 @@ export default function CompanyOnboardingTab() {
                   </button>
                 )}
               </div>
+                          </fieldset>
             </form>
 
             {/* List of Configured Leave Types */}
@@ -587,6 +604,7 @@ export default function CompanyOnboardingTab() {
               {leaveTypes.length === 0 ? (
                 <div className="p-6 text-center rounded-xl border border-dashed border-zinc-200 bg-zinc-50/50 space-y-2">
                   <p className="text-xs text-zinc-500">No leave types configured yet.</p>
+                  {canManageEmployees && (
                   <button
                     type="button"
                     onClick={handleSeedDefaults}
@@ -595,6 +613,7 @@ export default function CompanyOnboardingTab() {
                   >
                     Click to load standard defaults (Annual, Sick, Casual, Emergency)
                   </button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-2">
@@ -625,6 +644,7 @@ export default function CompanyOnboardingTab() {
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
+                          {canManageEmployees && (
                           <button
                             type="button"
                             onClick={() => startEditLeaveType(lt)}
@@ -633,6 +653,8 @@ export default function CompanyOnboardingTab() {
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
+                          )}
+                          {canManageEmployees && (
                           <button
                             type="button"
                             onClick={() => deleteLeaveType(lt.id, lt.name)}
@@ -646,6 +668,7 @@ export default function CompanyOnboardingTab() {
                               <Trash2 className="w-3.5 h-3.5" />
                             )}
                           </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -672,6 +695,7 @@ export default function CompanyOnboardingTab() {
                   : "border-zinc-200 bg-zinc-50/80"
               )}
             >
+              <fieldset disabled={!canManageEmployees} className="contents">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
                   <Calendar className="w-4 h-4 text-emerald-700" />
@@ -753,6 +777,7 @@ export default function CompanyOnboardingTab() {
                   </button>
                 )}
               </div>
+                          </fieldset>
             </form>
 
             {/* List of Configured Holidays */}
@@ -801,6 +826,7 @@ export default function CompanyOnboardingTab() {
                           <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-md bg-zinc-100 text-zinc-800 border border-zinc-200">
                             {formattedDate}
                           </span>
+                          {canManageEmployees && (
                           <button
                             type="button"
                             onClick={() => startEditHoliday(h)}
@@ -809,6 +835,8 @@ export default function CompanyOnboardingTab() {
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
+                          )}
+                          {canManageEmployees && (
                           <button
                             type="button"
                             onClick={() => deleteHoliday(h.id, h.name)}
@@ -822,6 +850,7 @@ export default function CompanyOnboardingTab() {
                               <Trash2 className="w-3.5 h-3.5" />
                             )}
                           </button>
+                          )}
                         </div>
                       </div>
                     );

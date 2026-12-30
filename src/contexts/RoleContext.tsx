@@ -170,6 +170,25 @@ export const ERP_PERSONAS: Record<RoleType, Persona> = {
 
 import { DEFAULT_ROLE_PERMISSIONS, roleMapHasPermission } from "@/lib/permissions";
 
+/**
+ * Bounded fetch for the session bootstrap (client-meeting 2026-12-24,
+ * ~20:00: accountant stuck on "Verifying identity credentials…").
+ * The old bootstrap awaited fetch() with no timeout: one hung
+ * /api/auth/session (DB pool wait, restarting instance, dead Wi-Fi)
+ * never resolved, never rejected, and the splash screen stayed up
+ * forever with no way out short of a manual refresh.
+ */
+const SESSION_FETCH_TIMEOUT_MS = 8000;
+async function fetchWithTimeout(input: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 /** Role as returned by /api/roles (server is the source of truth). */
 export interface RoleDefinitionView {
   key: string;
@@ -395,6 +414,14 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
   const [users, setUsers] = useState<SystemUser[]>(DEFAULT_USERS);
   const [activeUserId, setActiveUserIdState] = useState<string>("usr-admin-01");
   const [sessionReady, setSessionReady] = useState(false);
+  // Bootstrap failure / slowness surface: after ~8s the splash offers
+  // Retry + Sign-in instead of spinning forever; after the bounded
+  // retries are exhausted it shows a plain error with the same actions
+  // (the old code silently reloaded the page every 5s, forever).
+  const [sessionSlow, setSessionSlow] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [bootstrapNonce, setBootstrapNonce] = useState(0);
+  const sessionRefreshInFlightRef = useRef(false);
 
   // Latest session scope, kept so ensureAdminData can run the admin-data
   // load lazily (after bootstrap) with the same gate loadAdminData applies.
@@ -408,8 +435,8 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
     const canAdmin = role === "admin" || Boolean(perms?.["settings.manage_users"] || perms?.["settings.manage_roles"]);
     if (!canAdmin) return;
     const [usersResponse, rolesResponse] = await Promise.all([
-      fetch("/api/users", { cache: "no-store" }),
-      fetch("/api/roles", { cache: "no-store" }),
+      fetchWithTimeout("/api/users", { cache: "no-store" }, 15000),
+      fetchWithTimeout("/api/roles", { cache: "no-store" }, 15000),
     ]);
     if (usersResponse.ok) {
       const usersData = await usersResponse.json();
@@ -429,28 +456,31 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
     return adminDataPromiseRef.current;
   };
 
-  const refreshSession = async (initial = false) => {
+  const refreshSession = async (initial = false): Promise<"ok" | "unauthenticated"> => {
     // Only a real "not signed in" answer (401) sends the user to /login. A network error, 502/503
     // during a deploy, or any other hiccup keeps the current screen and simply retries later.
+    // Every attempt is time-bounded (8s): a hung request aborts and counts
+    // as a failed attempt instead of freezing the splash screen.
     let sessionResponse: Response | null = null;
-    for (let attempt = 0; attempt < (initial ? 6 : 1); attempt++) {
+    const attempts = initial ? 4 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       try {
-        sessionResponse = await fetch("/api/auth/session", { cache: "no-store" });
+        sessionResponse = await fetchWithTimeout("/api/auth/session", { cache: "no-store" }, SESSION_FETCH_TIMEOUT_MS);
       } catch {
         sessionResponse = null;
       }
       if (sessionResponse && (sessionResponse.ok || sessionResponse.status === 401)) break;
-      if (initial) await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)));
+      if (attempt < attempts - 1) await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** attempt));
     }
     if (!sessionResponse) throw new Error("Session check unavailable (network).");
     if (sessionResponse.status === 401) {
       window.location.assign(`/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`);
-      return;
+      return "unauthenticated";
     }
     if (!sessionResponse.ok) throw new Error(`Session check unavailable (${sessionResponse.status}).`);
     const sessionData = await sessionResponse.json();
     const sessionUser = sessionData.user as SystemUser;
-    if (!sessionUser) return;
+    if (!sessionUser) throw new Error("Session check returned no user.");
     const perms = (sessionData.effectivePermissions || null) as Record<string, boolean> | null;
     sessionScopeRef.current = { perms, role: sessionUser.role };
     setActiveRoleState(sessionUser.role);
@@ -467,9 +497,22 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
       // effective-permissions map, which /api/auth/session already returns.
       // Shared settings lists come from the server so every user/device sees the same values.
       const can = (key: string) =>
-        sessionUser.role === "admin" || (SHARED_SETTING_PERMISSIONS[key] || []).some((k) => Boolean(perms?.[k]));
-      await syncSharedSettingsFromServer(can).catch((e) => console.error("[role] shared settings sync failed:", e));
+        sessionUser.role === "admin" ||
+        (Array.isArray(SHARED_SETTING_PERMISSIONS[key]) ? SHARED_SETTING_PERMISSIONS[key] : []).some((k) =>
+          Boolean(perms?.[k])
+        );
+      // NOT awaited: identity + permissions are already known, so the
+      // workspace opens now. A slow/hung /api/app-settings used to hold
+      // the "Verifying identity credentials…" splash hostage after a
+      // perfectly good sign-in. Lists populate via the existing
+      // broadcast when the sync lands.
+      void syncSharedSettingsFromServer(can).catch(() => {
+        // Non-fatal cache sync (pass2-07 P3-2): localStorage lists keep
+        // working and the next sign-in retries. No console error spam
+        // for a background best-effort fetch.
+      });
     }
+    return "ok";
   };
 
   // Load the signed-in user, their server-computed permissions, and (for administrators) users + roles.
@@ -482,28 +525,50 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    setSessionSlow(false);
+    setSessionError(null);
+    const slowTimer = window.setTimeout(() => {
+      if (!cancelled) setSessionSlow(true);
+    }, SESSION_FETCH_TIMEOUT_MS);
     (async () => {
       try {
-        await refreshSession(true);
-        if (!cancelled) setSessionReady(true);
+        const result = await refreshSession(true);
+        // On 401 the browser is already navigating to /login; do not
+        // flash the workspace (with default admin persona) meanwhile.
+        if (!cancelled && result === "ok") setSessionReady(true);
       } catch {
-        // Server unreachable even after retries: reload later instead of signing the user out.
-        if (!cancelled) window.setTimeout(() => window.location.reload(), 5000);
+        // Bounded retries exhausted: show Retry / Sign-in. Never sign
+        // the user out on a network failure, and never loop-reload.
+        if (!cancelled) {
+          setSessionSlow(true);
+          setSessionError("We could not verify your session. The server or your connection may be busy.");
+        }
+      } finally {
+        window.clearTimeout(slowTimer);
       }
     })();
     // Pick up permission changes made by an administrator without needing to sign in again.
+    // Guarded: focus + the 60s timer must not stack overlapping checks
+    // (each is time-bounded, but a slow server would still pile them up).
     const onFocus = () => {
-      refreshSession(false).catch((e) => console.error("[role] session refresh failed:", e));
+      if (document.hidden || sessionRefreshInFlightRef.current) return;
+      sessionRefreshInFlightRef.current = true;
+      refreshSession(false)
+        .catch((e) => console.error("[role] session refresh failed:", e))
+        .finally(() => {
+          sessionRefreshInFlightRef.current = false;
+        });
     };
     window.addEventListener("focus", onFocus);
     const timer = window.setInterval(onFocus, 60000);
     return () => {
       cancelled = true;
+      window.clearTimeout(slowTimer);
       window.removeEventListener("focus", onFocus);
       window.clearInterval(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [bootstrapNonce]);
 
   const customRoles: Record<string, Persona> = {};
   for (const def of roleDefinitions) {
@@ -751,7 +816,7 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
       {sessionReady ? (
         children
       ) : (
-        <div className="relative min-h-screen bg-[#060B09] text-white flex flex-col items-center justify-center p-6 overflow-hidden select-none">
+        <div className="relative min-h-screen bg-[#060B09] text-white flex flex-col items-center justify-center p-6 overflow-hidden select-none" style={{ backgroundColor: "#060B09", color: "#ffffff" }}>
           {/* Ambient luminous aura */}
           <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[550px] h-[550px] bg-emerald-500/10 rounded-full blur-[130px] pointer-events-none" />
           <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[280px] h-[280px] bg-teal-400/15 rounded-full blur-[70px] pointer-events-none" />
@@ -786,7 +851,7 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
               <span className="text-[10px] uppercase font-bold tracking-[0.25em] text-emerald-400 font-mono block">
                 Workman Services • WMS ERP
               </span>
-              <h2 className="text-base font-semibold tracking-tight text-white">
+              <h2 className="text-base font-semibold tracking-tight text-white" style={{ color: "#ffffff" }}>
                 Opening Secure Workspace
               </h2>
               <p className="text-xs text-zinc-400 max-w-xs leading-relaxed">
@@ -810,6 +875,37 @@ export function RoleProvider({ children }: { children: React.ReactNode }) {
               </span>
               <span className="font-mono text-[10px] text-zinc-300">256-Bit TLS • Zero-Trust Session Verification</span>
             </div>
+
+            {(sessionSlow || sessionError) && (
+              <div className="mt-6 w-full rounded-2xl border border-white/10 bg-white/5 p-4 backdrop-blur-md" role="alert">
+                <p className="text-xs font-semibold text-white">
+                  {sessionError ? "Session check could not finish" : "This is taking longer than usual"}
+                </p>
+                <p className="mt-1 text-[11px] leading-relaxed text-zinc-400">
+                  {sessionError || "Still verifying. You can keep waiting, retry now, or go back to sign in."}
+                </p>
+                <div className="mt-3 flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setBootstrapNonce((n) => n + 1)}
+                    className="h-9 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold transition"
+                  >
+                    Retry now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      window.location.assign(
+                        `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`
+                      )
+                    }
+                    className="h-9 px-4 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 text-white text-xs font-bold transition"
+                  >
+                    Go to sign in
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

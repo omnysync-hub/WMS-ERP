@@ -9,8 +9,8 @@
  * by PM / client side.
  *
  * Data: GET /api/projects/flow?projectId=…  ({ dailyProgress: [...] })
- * Actions (POST /api/projects/flow): daily_progress_post, wir_request,
- * wir_decide.
+ * Actions (POST /api/projects/flow): daily_progress_post,
+ * daily_progress_update, daily_progress_delete, wir_request, wir_decide.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -24,11 +24,14 @@ import {
   ShieldCheck,
   Users,
   Send,
+  Pencil,
+  Trash2,
 } from "lucide-react";
 import { cn, formatDate } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
+import { safeHref, isValidFileUrl, readUploadAsDataUrl, PHOTO_ACCEPT } from "@/components/projects/projectUiUtils";
 
 export interface DailyProgressPost {
   id: string;
@@ -39,6 +42,7 @@ export interface DailyProgressPost {
   teamPresent?: unknown; // Json: string[] | { name }[] | { names, count }
   problems?: string | null;
   photos?: unknown; // Json: string[] (urls / data urls)
+  boqQuantities?: unknown; // Json: [{ boqItemId, description, unit, qtyDone }]
   wirStatus?: string | null; // none | requested | approved | rejected
   wirNotes?: string | null;
   postedBy?: string | null;
@@ -79,8 +83,7 @@ const btnPrimary =
 const btnGhost =
   "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
-const PHOTO_DATA_URL_MAX_LENGTH = 2_700_000;
-const PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"];
+// Photo uploads (incl. HEIC + compression) go through projectUiUtils.
 const MAX_PHOTOS = 6;
 
 const WIR_META: Record<string, { label: string; cls: string }> = {
@@ -136,7 +139,7 @@ export default function ProjectDailyProgressTab({
   onRefresh,
   showToast,
 }: ProjectDailyProgressTabProps) {
-  const { hasPermission } = useRole();
+  const { hasPermission, activeUser } = useRole();
   const can = useCallback(
     (key: string) =>
       permissions && key in permissions ? Boolean(permissions[key]) : hasPermission(key),
@@ -145,11 +148,20 @@ export default function ProjectDailyProgressTab({
   const canManage = can("projects.manage");
   const canTasks = can("projects.tasks");
   const canDocsApprove = can("projects.documents_approve");
-  const canPost = canTasks || canManage || isSupervisor === true;
-  const canSetCompletion = isSupervisor !== false || canManage;
+  // App-only entry: supervisor/team post daily progress + work updates
+  // in Field Companion; ERP web keeps PM/AM review + WIR decision.
+  const canPost = canTasks || canManage;
+  const canSetCompletion = canManage;
   const canDecideWir = canManage || isProjectManager === true || canDocsApprove;
   // WIR request: PM/AM or supervisor (unknown supervisor state shows it).
-  const canRequestWir = canManage || isProjectManager === true || isSupervisor !== false;
+  const canRequestWir = canManage || isProjectManager === true; // supervisor raises WIR in app
+  // Correction path (QA D8): poster / supervisor / PM / manage edit or
+  // delete a post; WIR-approved posts are locked server-side.
+  const canCorrectPost = (post: DailyProgressPost) =>
+    post.wirStatus !== "approved" &&
+    (canManage || isProjectManager === true || isSupervisor === true ||
+      (!!post.postedBy && post.postedBy === activeUser?.name));
+  const canCorrectFigures = canManage || isProjectManager === true || isSupervisor === true;
 
   const [posts, setPosts] = useState<DailyProgressPost[]>([]);
   const [loading, setLoading] = useState(true);
@@ -170,8 +182,17 @@ export default function ProjectDailyProgressTab({
 
   // Per-post WIR note inputs
   const [wirNotes, setWirNotes] = useState<Record<string, string>>({});
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editWorkDone, setEditWorkDone] = useState("");
+  const [editProblems, setEditProblems] = useState("");
+  const [editCompletion, setEditCompletion] = useState("");
+  const [editQuantities, setEditQuantities] = useState<Record<string, string>>({});
+  const [search, setSearch] = useState("");
+  const [visibleCount, setVisibleCount] = useState(20);
 
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       setLoading(true);
       setLoadError(null);
@@ -182,13 +203,15 @@ export default function ProjectDailyProgressTab({
       }
       const data = await res.json().catch(() => ({}));
       const root = data?.data || data?.flow || data || {};
+      if (seq !== loadSeq.current) return;
       const list = root.dailyProgress || root.progressPosts || root.progress || [];
       setPosts(Array.isArray(list) ? list : []);
     } catch (e: any) {
+      if (seq !== loadSeq.current) return;
       setLoadError(e.message || "Could not load daily progress.");
       setPosts([]);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [projectId]);
 
@@ -204,14 +227,33 @@ export default function ProjectDailyProgressTab({
     [posts]
   );
 
-  // Latest completion % per BOQ line (newest post wins).
+  // Latest completion % per BOQ line: only posts that actually set a %
+  // count (a photo-only post must not erase it), future-dated posts ignored.
   const latestByBoq = useMemo(() => {
+    const today = pktDateString();
     const map = new Map<string, DailyProgressPost>();
     for (const p of sorted) {
-      if (p.boqItemId && !map.has(p.boqItemId)) map.set(p.boqItemId, p);
+      if (!p.boqItemId || p.completionPercent === null || p.completionPercent === undefined) continue;
+      if (String(p.date || "").slice(0, 10) > today) continue;
+      if (!map.has(p.boqItemId)) map.set(p.boqItemId, p);
     }
     return [...map.entries()];
   }, [sorted]);
+  const boqLabel = (id?: string | null) => {
+    if (!id) return null;
+    const item = boqItems.find((b) => b.id === id);
+    return item ? `${item.itemCode || "BOQ"} — ${item.description || ""}`.trim() : null;
+  };
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return sorted;
+    return sorted.filter((p) =>
+      [p.workDone, p.problems, p.postedBy, boqLabel(p.boqItemId), p.wirStatus]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q))
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sorted, search, boqItems]);
 
   const pendingWir = sorted.filter((p) => p.wirStatus === "requested").length;
 
@@ -220,6 +262,7 @@ export default function ProjectDailyProgressTab({
     extra: Record<string, any>,
     successMsg: string
   ): Promise<boolean> {
+    if (busy) return false;
     try {
       setBusy(true);
       const res = await fetch("/api/projects/flow", {
@@ -253,23 +296,13 @@ export default function ProjectDailyProgressTab({
     }
     Array.from(files)
       .slice(0, room)
-      .forEach((file) => {
-        if (!PHOTO_TYPES.includes(file.type)) {
-          showToast("Progress photos must be JPEG, PNG or WebP images.", "error");
-          return;
-        }
-        const reader = new FileReader();
-        reader.onload = () => {
-          const dataUrl = typeof reader.result === "string" ? reader.result : "";
-          if (!dataUrl) return;
-          if (dataUrl.length > PHOTO_DATA_URL_MAX_LENGTH) {
-            showToast("A photo is too large (over ~2 MB) and was skipped.", "error");
-            return;
-          }
+      .forEach(async (file) => {
+        try {
+          const dataUrl = await readUploadAsDataUrl(file, { allowPdf: false });
           setPhotos((prev) => (prev.length >= MAX_PHOTOS ? prev : [...prev, dataUrl]));
-        };
-        reader.onerror = () => showToast("Could not read a selected photo.", "error");
-        reader.readAsDataURL(file);
+        } catch (e: any) {
+          showToast(e.message || "Could not read a selected photo.", "error");
+        }
       });
   }
 
@@ -278,6 +311,15 @@ export default function ProjectDailyProgressTab({
       showToast("Pick the progress date (DD/MM/YYYY).", "error");
       return;
     }
+    const today = pktDateString();
+    if (date > today) {
+      showToast("Progress date cannot be in the future.", "error");
+      return;
+    }
+    const ageDays = Math.round((Date.parse(today) - Date.parse(date)) / 86400000);
+    if (ageDays > 7 && !window.confirm(`This post is backdated ${ageDays} days. Post it anyway?`)) return;
+    if (boqItemId && posts.some((p) => p.boqItemId === boqItemId && String(p.date || "").slice(0, 10) === date) &&
+        !window.confirm("A post already exists for this BOQ line on this date. Add another?")) return;
     if (!workDone.trim()) {
       showToast("Describe the work done today.", "error");
       return;
@@ -288,10 +330,13 @@ export default function ProjectDailyProgressTab({
       showToast("Completion must be between 0 and 100%.", "error");
       return;
     }
-    const teamPresent = team
-      .split(/[,\n]/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    if (canSetCompletion && completionPercent !== undefined && boqItemId) {
+      const prev = latestByBoq.find(([id]) => id === boqItemId)?.[1];
+      if (prev && prev.completionPercent != null && completionPercent < Number(prev.completionPercent) &&
+          !window.confirm(`Completion drops from ${prev.completionPercent}% to ${completionPercent}% for this BOQ line. Post anyway?`)) return;
+    }
+    // Team present is derived server-side from site attendance (slice07);
+    // no free-text names are sent from the web.
     const ok = await postFlow(
       "daily_progress_post",
       {
@@ -299,10 +344,10 @@ export default function ProjectDailyProgressTab({
         boqItemId: boqItemId || undefined,
         workDone: workDone.trim(),
         completionPercent: canSetCompletion ? completionPercent : undefined,
-        teamPresent: teamPresent.length > 0 ? teamPresent : undefined,
+        teamPresent: undefined,
         problems: problems.trim() || undefined,
         photos: photos.length > 0 ? photos : undefined,
-        requestWir: requestWir || undefined,
+        requestWir: (canRequestWir && requestWir) || undefined,
       },
       "Daily progress posted."
     );
@@ -317,12 +362,6 @@ export default function ProjectDailyProgressTab({
       setRequestWir(false);
       if (photoInputRef.current) photoInputRef.current.value = "";
     }
-  };
-
-  const boqLabel = (id?: string | null) => {
-    if (!id) return null;
-    const item = boqItems.find((b) => b.id === id);
-    return item ? `${item.itemCode || "BOQ"} — ${item.description || ""}`.trim() : null;
   };
 
   if (loading) {
@@ -411,7 +450,7 @@ export default function ProjectDailyProgressTab({
       )}
 
       {/* New post */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+      <div id="project-daily-progress-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
           <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
             <ClipboardList className="w-4 h-4 text-[#0D7A5F]" />
@@ -419,12 +458,12 @@ export default function ProjectDailyProgressTab({
           </h3>
           <p className="text-[11px] text-[#71717A] mt-0.5">
             Post the day&apos;s work against its BOQ line with photos, team present and any
-            problems. Completion % is set by the supervisor. Raise a WIR (Work Inspection
+            problems. Completion % is set by the supervisor in the app. Raise a WIR (Work Inspection
             Request) from a post when the work is ready for inspection.
           </p>
         </div>
         <div className="p-4">
-          {canPost || isSupervisor === undefined ? (
+          {canPost ? (
             <div className="space-y-2">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                 <DateField
@@ -478,12 +517,9 @@ export default function ProjectDailyProgressTab({
                 className={textareaCls}
               />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <input
-                  value={team}
-                  onChange={(e) => setTeam(e.target.value)}
-                  placeholder="Team present (names, comma separated)"
-                  className={inputCls}
-                />
+                <p className="text-[11px] text-[#71717A] self-center">
+                  Team present is taken from site attendance punches for this date (app check-ins linked to the project).
+                </p>
                 <input
                   value={problems}
                   onChange={(e) => setProblems(e.target.value)}
@@ -500,7 +536,7 @@ export default function ProjectDailyProgressTab({
                     <input
                       ref={photoInputRef}
                       type="file"
-                      accept="image/jpeg,image/png,image/webp"
+                      accept={PHOTO_ACCEPT}
                       multiple
                       className="hidden"
                       onChange={(e) => {
@@ -520,6 +556,10 @@ export default function ProjectDailyProgressTab({
                     className={btnGhost}
                     disabled={!photoUrl.trim() || photos.length >= MAX_PHOTOS}
                     onClick={() => {
+                      if (!isValidFileUrl(photoUrl.trim())) {
+                        showToast("Photo must be an http(s) URL.", "error");
+                        return;
+                      }
                       setPhotos((prev) => [...prev, photoUrl.trim()]);
                       setPhotoUrl("");
                     }}
@@ -551,6 +591,7 @@ export default function ProjectDailyProgressTab({
                 )}
               </div>
 
+              {canRequestWir ? (
               <label className="flex items-center gap-2 text-xs font-semibold text-[#52525B] cursor-pointer">
                 <input
                   type="checkbox"
@@ -558,15 +599,18 @@ export default function ProjectDailyProgressTab({
                   onChange={(e) => setRequestWir(e.target.checked)}
                   className="w-3.5 h-3.5 accent-[#0D7A5F]"
                 />
-                Also raise a WIR (Work Inspection Request) with this post
+                Hidden work — raise WIR (cannot close / mark 100% until approved)
               </label>
-              <button type="button" onClick={handlePost} disabled={busy} className={btnPrimary}>
+              ) : (
+                <p className="text-[11px] text-[#A1A1AA] italic">WIR requests are raised by the supervisor / PM.</p>
+              )}
+              <button type="button" onClick={handlePost} disabled={busy || Boolean(loadError)} className={btnPrimary}>
                 <Send className="w-3.5 h-3.5" /> Post Daily Progress
               </button>
             </div>
           ) : (
             <p className="text-[11px] text-[#A1A1AA] italic">
-              You need the project tasks permission (or be the supervisor) to post daily progress.
+              Supervisor/team post daily progress and work updates in the Field Companion app. This web view is for PM/AM review and WIR decisions.
             </p>
           )}
         </div>
@@ -576,22 +620,28 @@ export default function ProjectDailyProgressTab({
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-xs font-bold text-[#18181B]">Progress Timeline & WIR</h3>
+          <span className="flex flex-wrap items-center gap-2">
+          <input value={search} onChange={(e) => { setSearch(e.target.value); setVisibleCount(20); }} placeholder="Search posts…" className={cn(inputCls, "w-44 max-w-full")} aria-label="Search daily progress" />
           <button type="button" onClick={load} disabled={loading} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Refresh
           </button>
+          </span>
         </div>
         <div className="p-4 space-y-3">
-          {sorted.length === 0 ? (
+          {filtered.length === 0 ? (
             <p className="text-xs text-[#71717A] italic">
-              No daily progress posted yet. Post the first update above.
+              {search.trim() ? "No posts match your search." : canPost
+                ? "No daily progress posted yet. Post the first update above."
+                : "No daily progress posted yet. Supervisor/team post from the Field Companion app."}
             </p>
           ) : (
-            sorted.map((post) => {
+            filtered.slice(0, visibleCount).map((post) => {
               const wir = post.wirStatus || "none";
               const wirMeta = WIR_META[wir] || WIR_META.none;
+              const hasPct = post.completionPercent !== null && post.completionPercent !== undefined;
               const pct = Math.min(100, Math.max(0, num(post.completionPercent)));
               const names = teamNames(post.teamPresent);
-              const urls = photoUrls(post.photos);
+              const urls = photoUrls(post.photos).map((u) => safeHref(u)).filter(Boolean) as string[];
               const payload = { progressId: post.id, dailyProgressId: post.id };
               return (
                 <div key={post.id} className="border border-[#E4E4E7] rounded-lg overflow-hidden">
@@ -608,7 +658,7 @@ export default function ProjectDailyProgressTab({
                       {wirMeta.label}
                     </span>
                     <span className="ml-auto font-mono text-[11px] font-bold text-[#0D7A5F]">
-                      {pct}% complete
+                      {hasPct ? `${pct}% complete (daily %)` : "No % set"}
                     </span>
                   </div>
                   <div className="px-3">
@@ -618,6 +668,16 @@ export default function ProjectDailyProgressTab({
                   </div>
                   <div className="px-3 py-2.5 space-y-2">
                     <p className="text-xs text-[#18181B] whitespace-pre-wrap break-words">{post.workDone}</p>
+                    {Array.isArray(post.boqQuantities) && post.boqQuantities.length > 0 && (
+                      <ul className="text-[11px] text-[#3F3F46] space-y-0.5">
+                        {(post.boqQuantities as any[]).map((q: any, i: number) => (
+                          <li key={i} className="break-words">
+                            • {q?.description || boqLabel(q?.boqItemId) || "BOQ line"}:{" "}
+                            <span className="font-bold">{num(q?.qtyDone)} {q?.unit || ""} done</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                     {names.length > 0 && (
                       <p className="text-[11px] text-[#52525B] flex flex-wrap items-center gap-1.5">
                         <Users className="w-3.5 h-3.5 text-[#A1A1AA]" />
@@ -653,7 +713,109 @@ export default function ProjectDailyProgressTab({
                       {post.wirNotes ? ` · WIR note: ${post.wirNotes}` : ""}
                     </p>
                   </div>
+                  {editingId === post.id && (
+                    <div className="px-3 py-2.5 border-t border-[#F4F4F5] space-y-2">
+                      <textarea
+                        value={editWorkDone}
+                        onChange={(e) => setEditWorkDone(e.target.value)}
+                        rows={3}
+                        className={textareaCls}
+                        aria-label="Corrected work done"
+                      />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <input
+                          value={editProblems}
+                          onChange={(e) => setEditProblems(e.target.value)}
+                          placeholder="Problems faced (optional)"
+                          className={inputCls}
+                        />
+                        {canCorrectFigures && (
+                          <input
+                            type="number" min="0" max="100"
+                            value={editCompletion}
+                            onChange={(e) => setEditCompletion(e.target.value)}
+                            placeholder="Completion % (blank = none)"
+                            className={inputCls}
+                            aria-label="Corrected completion percent"
+                          />
+                        )}
+                      </div>
+                      {Array.isArray(post.boqQuantities) && post.boqQuantities.length > 0 && canCorrectFigures && (
+                        <div className="space-y-1">
+                          {(post.boqQuantities as any[]).map((q: any) => (
+                            <label key={q.boqItemId} className="flex items-center gap-2 text-[11px] text-[#3F3F46]">
+                              <span className="min-w-0 flex-1 break-words">{q?.description || boqLabel(q?.boqItemId) || "BOQ line"} qty done ({q?.unit || ""})</span>
+                              <input
+                                type="number" min="0" step="any"
+                                value={editQuantities[q.boqItemId] ?? String(num(q?.qtyDone))}
+                                onChange={(e) => setEditQuantities((prev) => ({ ...prev, [q.boqItemId]: e.target.value }))}
+                                className={cn(inputCls, "w-28 shrink-0")}
+                                aria-label="Corrected quantity done"
+                              />
+                            </label>
+                          ))}
+                          <p className="text-[10px] text-[#A1A1AA]">BOQ completed qty is adjusted by the difference — it is not double-counted.</p>
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button" disabled={busy || !editWorkDone.trim()} className={btnPrimary}
+                          onClick={async () => {
+                            const ok = await postFlow("daily_progress_update", {
+                              progressId: post.id,
+                              workDone: editWorkDone.trim(),
+                              problems: editProblems.trim(),
+                              ...(canCorrectFigures
+                                ? { completionPercent: editCompletion === "" ? null : Number(editCompletion) }
+                                : {}),
+                              ...(canCorrectFigures && Array.isArray(post.boqQuantities) && post.boqQuantities.length > 0
+                                ? { boqQuantities: (post.boqQuantities as any[]).map((q: any) => ({
+                                    boqItemId: q.boqItemId,
+                                    qtyDone: Number(editQuantities[q.boqItemId] ?? num(q?.qtyDone)),
+                                  })) }
+                                : {}),
+                            }, "Daily progress corrected.");
+                            if (ok) setEditingId(null);
+                          }}
+                        >
+                          <Check className="w-3.5 h-3.5" /> Save correction
+                        </button>
+                        <button type="button" disabled={busy} className={btnGhost} onClick={() => setEditingId(null)}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="px-3 py-2.5 border-t border-[#F4F4F5] bg-[#FAFAFA] flex flex-wrap items-center gap-2">
+                    {canCorrectPost(post) && editingId !== post.id && (
+                      <>
+                        <button
+                          type="button" disabled={busy} className={btnGhost}
+                          onClick={() => {
+                            setEditingId(post.id);
+                            setEditWorkDone(post.workDone || "");
+                            setEditProblems(post.problems || "");
+                            setEditCompletion(post.completionPercent == null ? "" : String(post.completionPercent));
+                            setEditQuantities(Object.fromEntries(
+                              (Array.isArray(post.boqQuantities) ? (post.boqQuantities as any[]) : [])
+                                .map((q: any) => [q.boqItemId, String(num(q?.qtyDone))])
+                            ));
+                          }}
+                        >
+                          <Pencil className="w-3.5 h-3.5" /> Edit
+                        </button>
+                        <button
+                          type="button" disabled={busy}
+                          className={cn(btnGhost, "text-rose-700 border-rose-200 hover:bg-rose-50")}
+                          onClick={() => {
+                            if (!window.confirm("Delete this daily progress post? Its BOQ quantities will be rolled back.")) return;
+                            postFlow("daily_progress_delete", { progressId: post.id }, "Daily progress deleted.");
+                          }}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Delete
+                        </button>
+                      </>
+                    )}
                     <input
                       value={wirNotes[post.id] || ""}
                       onChange={(e) => setWirNotes((prev) => ({ ...prev, [post.id]: e.target.value }))}
@@ -722,6 +884,11 @@ export default function ProjectDailyProgressTab({
                 </div>
               );
             })
+          )}
+          {filtered.length > visibleCount && (
+            <button type="button" className={btnGhost} onClick={() => setVisibleCount((c) => c + 20)}>
+              Show more ({filtered.length - visibleCount} older posts)
+            </button>
           )}
         </div>
       </div>

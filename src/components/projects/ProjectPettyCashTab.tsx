@@ -35,6 +35,7 @@ import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { pktDateString } from "@/lib/pktTime";
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
+import { safeHref, isValidFileUrl, readUploadAsDataUrl, UPLOAD_ACCEPT, printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
 
 export interface PettyCashEntry {
   id: string;
@@ -92,9 +93,7 @@ const btnPrimary =
 const btnGhost =
   "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
-/** Mirrors the receipt data-URL ceiling used by QuickExpenseDrawer. */
-const RECEIPT_DATA_URL_MAX_LENGTH = 2_700_000;
-const RECEIPT_TYPES = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
+// Receipt uploads (incl. HEIC + compression) go through projectUiUtils.
 
 const HEADS: Array<{ value: string; label: string }> = [
   { value: "petty_cash", label: "Petty Cash" },
@@ -147,7 +146,10 @@ export default function ProjectPettyCashTab({
   const canHisaab = can("projects.hisaab");
   const canManageOrPm = canManage || isProjectManager === true;
   // Server: entries/close/claim = petty_cash, PM/AM, or the supervisor.
-  const canSpend = canPetty || canManageOrPm || isSupervisor === true;
+  // App-only entry: supervisor/team enter petty + close day in Field
+  // Companion; ERP web keeps PM/AM/accounts review (approve/clear/pay)
+  // and accounts issue. Entry form in web is office-only.
+  const canEnterInWeb = canManageOrPm;
 
   const [days, setDays] = useState<PettyCashDay[]>([]);
   const [loading, setLoading] = useState(true);
@@ -172,7 +174,9 @@ export default function ProjectPettyCashTab({
   // Own-pocket day opener
   const [claimDate, setClaimDate] = useState(() => pktDateString());
 
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       setLoading(true);
       setLoadError(null);
@@ -183,13 +187,15 @@ export default function ProjectPettyCashTab({
       }
       const data = await res.json().catch(() => ({}));
       const root = data?.data || data?.flow || data || {};
+      if (seq !== loadSeq.current) return;
       const list = root.pettyDays || root.pettyCashDays || root.petty || [];
       setDays(Array.isArray(list) ? list : []);
     } catch (e: any) {
+      if (seq !== loadSeq.current) return;
       setLoadError(e.message || "Could not load petty cash.");
       setDays([]);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [projectId]);
 
@@ -220,11 +226,14 @@ export default function ProjectPettyCashTab({
   const unclearedDay = pettyDays.find((d) =>
     ["closed", "pm_approved"].includes(d.status || "")
   );
-  const totalIssued = pettyDays.reduce((s, d) => s + num(d.opening) + num(d.issued), 0);
+  // Opening is carry-forward float: counting it every day double-counts.
+  const totalIssued = pettyDays.reduce((s, d) => s + num(d.issued), 0);
   const totalSpent = pettyDays.reduce((s, d) => s + daySpent(d), 0);
   const remainingBalance = openPettyDay
     ? dayRemaining(openPettyDay)
-    : totalIssued - totalSpent;
+    : pettyDays.length > 0
+      ? dayRemaining(pettyDays[0])
+      : 0;
   const pendingClaims = claimDays.filter((d) => d.status === "claim_submitted");
   const pendingClaimTotal = pendingClaims.reduce((s, d) => s + daySpent(d), 0);
 
@@ -241,6 +250,7 @@ export default function ProjectPettyCashTab({
     extra: Record<string, any>,
     successMsg: string
   ): Promise<boolean> {
+    if (busy) return false;
     try {
       setBusy(true);
       const send = async (payload: Record<string, any>) => {
@@ -286,32 +296,18 @@ export default function ProjectPettyCashTab({
     }
   }
 
-  function readReceipt(
+  async function readReceipt(
     file: File | undefined | null,
     setUrl: (v: string) => void,
     setName: (v: string) => void
   ) {
     if (!file) return;
-    if (!RECEIPT_TYPES.includes(file.type)) {
-      showToast("Receipt must be a JPEG, PNG, WebP image or a PDF.", "error");
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : "";
-      if (!dataUrl) {
-        showToast("Could not read the selected receipt file.", "error");
-        return;
-      }
-      if (dataUrl.length > RECEIPT_DATA_URL_MAX_LENGTH) {
-        showToast("Receipt file is too large. Please choose a smaller photo (under ~2 MB).", "error");
-        return;
-      }
-      setUrl(dataUrl);
+    try {
+      setUrl(await readUploadAsDataUrl(file));
       setName(file.name);
-    };
-    reader.onerror = () => showToast("Could not read the selected receipt file.", "error");
-    reader.readAsDataURL(file);
+    } catch (e: any) {
+      showToast(e.message || "Could not read the selected receipt file.", "error");
+    }
   }
 
   const handleIssue = async () => {
@@ -323,6 +319,11 @@ export default function ProjectPettyCashTab({
       showToast("Pick the issue date (DD/MM/YYYY).", "error");
       return;
     }
+    if (issueDate > pktDateString()) {
+      showToast("Issue date cannot be in the future.", "error");
+      return;
+    }
+    if (issueDate < pktDateString() && !window.confirm("Issue date is in the past. Issue petty cash backdated?")) return;
     const ok = await postFlow(
       "petty_issue",
       {
@@ -353,6 +354,21 @@ export default function ProjectPettyCashTab({
       showToast("A receipt is required for every petty-cash entry — upload the photo or paste its URL.", "error");
       return;
     }
+    if (!isValidFileUrl(receiptUrl.trim())) {
+      showToast("Receipt must be an uploaded photo or an http(s) URL.", "error");
+      return;
+    }
+    const targetDay = openDays.find((d) => d.id === entryDayId);
+    if (targetDay && (targetDay.mode || "petty") !== "own_pocket") {
+      const remaining = dayRemaining(targetDay);
+      if (Number(entryAmount) > remaining) {
+        const ok = window.confirm(
+          `This entry (${formatCurrency(Number(entryAmount))}) exceeds the day's remaining float (${formatCurrency(remaining)}). ` +
+            "Record it anyway (day will close negative), or cancel and use an own-pocket claim for the excess?"
+        );
+        if (!ok) return;
+      }
+    }
     const ok = await postFlow(
       "petty_add_entry",
       {
@@ -377,9 +393,18 @@ export default function ProjectPettyCashTab({
   };
 
   const handleOpenOwnPocketDay = async () => {
+    const date = claimDate || pktDateString();
+    if (date > pktDateString()) {
+      showToast("Own-pocket date cannot be in the future.", "error");
+      return;
+    }
+    if (claimDays.some((d) => String(d.date || "").slice(0, 10) === date && (d.status || "open") === "open")) {
+      showToast("An open own-pocket day already exists for this date — add entries to that day.", "error");
+      return;
+    }
     const ok = await postFlow(
       "petty_issue",
-      { mode: "own_pocket", amount: 0, date: claimDate || pktDateString() },
+      { mode: "own_pocket", amount: 0, date },
       "Own-pocket day opened. Add your spends with receipts above, close the day, then submit the claim."
     );
     if (ok) setClaimDate(pktDateString());
@@ -405,7 +430,7 @@ export default function ProjectPettyCashTab({
           <input
             ref={inputRef}
             type="file"
-            accept="image/jpeg,image/png,image/webp,application/pdf"
+            accept={UPLOAD_ACCEPT}
             className="hidden"
             onChange={(e) => readReceipt(e.target.files?.[0], setUrl, setName)}
           />
@@ -446,11 +471,17 @@ export default function ProjectPettyCashTab({
     const payload = { dayId: day.id, pettyDayId: day.id };
     return (
       <div className="flex flex-wrap items-center gap-1.5">
-        {status === "open" && canSpend && (
+        {status === "open" && canEnterInWeb && (
           <button
             type="button"
             disabled={busy}
             onClick={() => {
+              const spent = daySpent(day);
+              const remaining = dayRemaining(day);
+              if ((day.entries || []).length === 0 &&
+                  !window.confirm("This day has no entries. Close it empty?")) return;
+              if (!isClaim && remaining < 0 &&
+                  !window.confirm(`This day is negative by ${formatCurrency(Math.abs(remaining))} (spent ${formatCurrency(spent)} against the float). Close it anyway for PM approval?`)) return;
               if (window.confirm("Close this day? Entries can no longer be added after closing."))
                 postFlow(
                   "petty_close_day",
@@ -465,7 +496,7 @@ export default function ProjectPettyCashTab({
             <CheckCircle2 className="w-3.5 h-3.5" /> Close Day
           </button>
         )}
-        {isClaim && ["closed", "pm_approved"].includes(status) && canSpend && (
+        {isClaim && status === "closed" && canEnterInWeb && (
           <button
             type="button"
             disabled={busy}
@@ -475,7 +506,7 @@ export default function ProjectPettyCashTab({
             <Send className="w-3.5 h-3.5" /> Submit Claim
           </button>
         )}
-        {status === "closed" && canManageOrPm && (
+        {status === "closed" && !isClaim && canManageOrPm && (
           <button
             type="button"
             disabled={busy}
@@ -499,7 +530,10 @@ export default function ProjectPettyCashTab({
           <button
             type="button"
             disabled={busy}
-            onClick={() => postFlow("petty_pay_claim", payload, "Own-pocket claim paid.")}
+            onClick={() => {
+              if (window.confirm(`Pay this own-pocket claim of ${formatCurrency(daySpent(day))}?`))
+                postFlow("petty_pay_claim", payload, "Own-pocket claim paid.");
+            }}
             className={btnPrimary}
           >
             <Banknote className="w-3.5 h-3.5" /> Pay Claim
@@ -538,7 +572,7 @@ export default function ProjectPettyCashTab({
               <>Claim <span className="font-bold text-[#18181B]">{formatCurrency(spent)}</span></>
             ) : (
               <>
-                Issued {formatCurrency(num(day.opening) + num(day.issued))} · Spent{" "}
+                {num(day.opening) > 0 ? `Opening ${formatCurrency(num(day.opening))} + Issued ${formatCurrency(num(day.issued))} · ` : `Issued ${formatCurrency(num(day.issued))} · `}Spent{" "}
                 {formatCurrency(spent)} ·{" "}
                 <span className={cn("font-bold", dayRemaining(day) < 0 ? "text-rose-700" : "text-[#0D7A5F]")}>
                   Remaining {formatCurrency(dayRemaining(day))}
@@ -561,9 +595,9 @@ export default function ProjectPettyCashTab({
                     {e.createdBy ? ` · ${e.createdBy}` : ""}
                   </p>
                 </div>
-                {e.receiptUrl ? (
+                {safeHref(e.receiptUrl) ? (
                   <a
-                    href={e.receiptUrl}
+                    href={safeHref(e.receiptUrl) as string}
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0D7A5F] hover:underline shrink-0"
@@ -606,16 +640,16 @@ export default function ProjectPettyCashTab({
       {/* Header figures */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         {[
-          { label: "Total Issued", value: formatCurrency(totalIssued), cls: "text-[#18181B]" },
-          { label: "Total Spent", value: formatCurrency(totalSpent), cls: "text-rose-700" },
+          { label: "Total Issued", value: loadError ? "Unavailable" : formatCurrency(totalIssued), cls: "text-[#18181B]" },
+          { label: "Total Spent", value: loadError ? "Unavailable" : formatCurrency(totalSpent), cls: "text-rose-700" },
           {
-            label: openPettyDay ? "Remaining (open day)" : "Remaining Balance",
-            value: formatCurrency(remainingBalance),
+            label: openPettyDay ? "Remaining (open day)" : "Remaining (latest day)",
+            value: loadError ? "Unavailable" : formatCurrency(remainingBalance),
             cls: remainingBalance < 0 ? "text-rose-700" : "text-[#0D7A5F]",
           },
           {
             label: "Claims Awaiting Payment",
-            value: formatCurrency(pendingClaimTotal),
+            value: loadError ? "Unavailable" : formatCurrency(pendingClaimTotal),
             cls: pendingClaimTotal > 0 ? "text-purple-700" : "text-[#18181B]",
           },
         ].map((f) => (
@@ -664,7 +698,7 @@ export default function ProjectPettyCashTab({
       )}
 
       {/* Issue + entry */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+      <div id="project-petty-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
           <h3 className="text-xs font-bold text-[#18181B] flex flex-wrap items-center gap-2">
             <Wallet className="w-4 h-4 text-[#0D7A5F] shrink-0" />
@@ -707,7 +741,7 @@ export default function ProjectPettyCashTab({
                 <button
                   type="button"
                   onClick={handleIssue}
-                  disabled={busy || Boolean(openPettyDay)}
+                  disabled={busy || Boolean(openPettyDay) || Boolean(loadError)}
                   className={btnPrimary}
                   title={openPettyDay ? "Close the open petty-cash day before issuing a top-up" : undefined}
                 >
@@ -726,7 +760,7 @@ export default function ProjectPettyCashTab({
             )}
           </div>
 
-          <div>
+          <div id="project-petty-entry" className="scroll-mt-24">
             <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
               Record Daily Entry (receipt required)
             </h4>
@@ -735,7 +769,7 @@ export default function ProjectPettyCashTab({
                 No open day right now. Issue petty cash above — or if you spent from your own
                 pocket, submit a claim below.
               </p>
-            ) : canSpend ? (
+            ) : canEnterInWeb ? (
               <div className="space-y-2">
                 <select
                   value={entryDayId}
@@ -745,9 +779,9 @@ export default function ProjectPettyCashTab({
                 >
                   {openDays.map((d) => (
                     <option key={d.id} value={d.id}>
-                      {(d.mode || "petty") === "own_pocket" ? "Own pocket" : "Petty"} —{" "}
-                      {d.date ? formatDate(d.date) : "open day"} (remaining{" "}
-                      {formatCurrency(dayRemaining(d))})
+                      {(d.mode || "petty") === "own_pocket"
+                        ? `Own pocket — ${d.date ? formatDate(d.date) : "open day"} (claim so far ${formatCurrency(daySpent(d))})`
+                        : `Petty — ${d.date ? formatDate(d.date) : "open day"} (remaining ${formatCurrency(dayRemaining(d))})`}
                     </option>
                   ))}
                 </select>
@@ -783,13 +817,13 @@ export default function ProjectPettyCashTab({
                   </select>
                 </div>
                 {receiptField(receiptUrl, setReceiptUrl, receiptName, setReceiptName, receiptInputRef)}
-                <button type="button" onClick={handleAddEntry} disabled={busy} className={btnPrimary}>
+                <button type="button" onClick={handleAddEntry} disabled={busy || Boolean(loadError)} className={btnPrimary}>
                   <Plus className="w-3.5 h-3.5" /> Add Entry
                 </button>
               </div>
             ) : (
               <p className="text-[11px] text-[#A1A1AA] italic">
-                You need the &quot;Manage Project Petty Cash&quot; permission to record entries.
+                Supervisor/team record petty entries with receipts in the Field Companion app. This web view is for PM/AM/accounts review.
               </p>
             )}
           </div>
@@ -810,7 +844,7 @@ export default function ProjectPettyCashTab({
           </p>
         </div>
         <div className="p-4">
-          {canPetty || canManageOrPm ? (
+          {canEnterInWeb ? (
             <div className="flex flex-wrap items-center gap-2">
               <div className="w-40 max-w-full">
                 <DateField
@@ -820,7 +854,7 @@ export default function ProjectPettyCashTab({
                   aria-label="Own-pocket day date"
                 />
               </div>
-              <button type="button" onClick={handleOpenOwnPocketDay} disabled={busy} className={btnPrimary}>
+              <button type="button" onClick={handleOpenOwnPocketDay} disabled={busy || Boolean(loadError)} className={btnPrimary}>
                 <Plus className="w-3.5 h-3.5" /> Open Own-Pocket Day
               </button>
               <span className="text-[11px] text-[#71717A]">
@@ -829,7 +863,7 @@ export default function ProjectPettyCashTab({
             </div>
           ) : (
             <p className="text-[11px] text-[#A1A1AA] italic">
-              You need the &quot;Manage Project Petty Cash&quot; permission to open an own-pocket day.
+              Supervisor/team: open own-pocket claims in the Field Companion app. This web view is for PM/AM/accounts review.
             </p>
           )}
         </div>
@@ -839,9 +873,27 @@ export default function ProjectPettyCashTab({
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-xs font-bold text-[#18181B]">Daily Statements & Claims</h3>
+          <span className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className={btnGhost}
+            onClick={() => {
+              const body = sortedDays.map((d) => {
+                const rows = (d.entries || []).map((e) => `<tr><td>${escapeHtml(e.title)}</td><td>${escapeHtml(e.head || "")}</td><td class="r">${escapeHtml(formatCurrency(num(e.amount)))}</td></tr>`).join("");
+                return `<h2>${escapeHtml(d.date ? formatDate(d.date) : "Petty day")} — ${escapeHtml((d.mode || "petty") === "own_pocket" ? "Own Pocket" : "Petty Cash")} (${escapeHtml(d.status || "open")})</h2>` +
+                  `<div class="sub">Issued ${escapeHtml(formatCurrency(num(d.opening) + num(d.issued)))} · Spent ${escapeHtml(formatCurrency(daySpent(d)))} · Remaining ${escapeHtml(formatCurrency(dayRemaining(d)))}</div>` +
+                  (rows ? `<table><tr><th>Entry</th><th>Head</th><th class="r">Amount</th></tr>${rows}</table>` : "<p>No entries.</p>");
+              }).join("");
+              if (!printDocument("Petty Cash Statement", `<h1>Petty Cash Statement</h1><div class="sub">Total issued ${escapeHtml(formatCurrency(totalIssued))} · Total spent ${escapeHtml(formatCurrency(totalSpent))} · Remaining ${escapeHtml(formatCurrency(remainingBalance))}</div>${body}`))
+                showToast("Allow pop-ups to print.", "error");
+            }}
+          >
+            Print Statement
+          </button>
           <button type="button" onClick={load} disabled={loading} className={btnGhost}>
             <RefreshCw className="w-3.5 h-3.5" /> Refresh
           </button>
+          </span>
         </div>
         <div className="p-4 space-y-3">
           {sortedDays.length === 0 ? (

@@ -98,6 +98,19 @@ export async function GET(
       return NextResponse.json({ error: "Job not found" }, { status: 404 });
     }
 
+    // Accountant completed-only by ID too (pass4 D-8): list/search/export
+    // were scoped, but detail returned a Created job with rates, customer
+    // phone and claims.
+    if (
+      (gate.actor.role || "").toLowerCase() === "accountant" &&
+      !["CompletedPendingVerification", "Finalized", "Verified"].includes(job.status)
+    ) {
+      return NextResponse.json(
+        { error: "Forbidden: accountant access covers completed jobs only.", code: "PERMISSION_DENIED" },
+        { status: 403 }
+      );
+    }
+
     if (resolved.viaMobileToken && gate.actor.role === "technician") {
       const assignedToCaller =
         job.assignedTechnicianId === gate.actor.id ||
@@ -122,6 +135,9 @@ export async function GET(
             where: {
               customerId: job.customerId,
               id: { not: params.id },
+              ...((gate.actor.role || "").toLowerCase() === "accountant"
+                ? { status: { in: ["CompletedPendingVerification", "Finalized", "Verified"] } }
+                : {}),
             },
             orderBy: { createdAt: "desc" },
             take: 8,
@@ -172,6 +188,16 @@ export async function GET(
       pendingDiscountRequests: job.discountRequests.filter((r) => r.status === "pending").length,
       receivable,
     };
+
+    // Module 10 (2026-12-24): stock-clearance block state, collected-payment
+    // total (FOC pre-disable) and misplaced reports/unpaid — the accountant
+    // detail page renders the hisaab block banner, disabled Receive Cash /
+    // FOC controls and the collect-misplaced-payment door from these.
+    const [stockClearance, collectedPayment, misplacedReports] = await Promise.all([
+      JobsService.getJobStockClearance(job.id),
+      JobsService.getJobCollectedPayment(job.id),
+      JobsService.getMisplacedReports(job.id),
+    ]);
 
     // Feedback finalize gate state (FIX-ALL #3): both the ERP job page and
     // the app present this block — satisfied via a decisive feedback call
@@ -249,6 +275,9 @@ export async function GET(
             receivable: null,
           },
       feedbackGate,
+      stockClearance: seeMoney ? stockClearance : null,
+      collectedPayment: seeMoney ? collectedPayment : null,
+      misplacedReports: seeMoney ? misplacedReports : null,
     });
   } catch (err: any) {
     return NextResponse.json({ error: err.message }, { status: 500 });
@@ -259,6 +288,16 @@ export async function GET(
  * Every PATCH action is gated server-side with a jobs.* permission (see DEFAULT_ROLE_PERMISSIONS).
  * Actor = verified mobile Bearer token (DB role) or ERP demo headers (x-actor-role ...).
  */
+/** Assign actions accept jobs.reassign_tech OR dispatch.assign_job
+ * (button sweep D-1: the dispatch permission existed but the API only
+ * honoured reassign_tech, so an assign_job-only grant was dead). */
+const ASSIGN_ACTIONS = new Set(["assign", "assign_technicians", "assign_multiple", "reassign"]);
+function permissionForAction(action: string): string | string[] | undefined {
+  if (action === "record_foc_payment") return ["jobs.approve_foc", "accounts.general_ledger"];
+  if (ASSIGN_ACTIONS.has(action)) return ["jobs.reassign_tech", "dispatch.assign_job"];
+  return ACTION_PERMISSION[action];
+}
+
 const ACTION_PERMISSION: Record<string, string> = {
   assign: "jobs.reassign_tech",
   assign_technicians: "jobs.reassign_tech",
@@ -283,7 +322,8 @@ const ACTION_PERMISSION: Record<string, string> = {
   approve_late_claim: "jobs.approve_late_claim",
   void_expense_claim: "jobs.void_expense_claim",
   set_billing: "jobs.edit_job",
-  // also allowed with accounts.general_ledger (checked in the handler)
+  // also allowed with accounts.post_entries (checked in the handler) — recording
+  // an FOC payment posts to the GL, so read-only ledger access is not enough
   record_foc_payment: "jobs.approve_foc",
   give_item_discount: "jobs.discount",
   reject_item_discount: "jobs.discount",
@@ -293,6 +333,7 @@ const ACTION_PERMISSION: Record<string, string> = {
   verify: "jobs.verify",
   send_back: "jobs.verify",
   send_back_verification: "jobs.verify",
+  disapprove_verification: "jobs.verify",
   reject_verification: "jobs.verify",
   clear_expense: "jobs.collect_payment",
   clear_job_expenses: "jobs.collect_payment",
@@ -303,6 +344,7 @@ const ACTION_PERMISSION: Record<string, string> = {
   remove_service: "jobs.remove_service",
   record_stock_return: "jobs.stock_return",
   record_misplaced_item: "jobs.misplaced_item",
+  record_misplaced_payment: "jobs.misplaced_item",
   generate_custom_invoice: "jobs.generate_invoice",
   cancel_job: "jobs.cancel_job",
   cancel: "jobs.cancel_job",
@@ -334,6 +376,7 @@ const TECH_OWNED_ACTIONS = new Set([
 // add / discount or rate request can never apply twice.
 const IDEMPOTENT_JOB_ACTIONS = new Set([
   ...TECH_OWNED_ACTIONS,
+  "record_misplaced_payment",
   "clear_expense",
   "clear_job_expenses",
   "record_technician_cash_handover",
@@ -356,14 +399,9 @@ export async function PATCH(
     // and ownership checks, so any authenticated caller who learned a
     // key received another actor's stored response. patchJob re-runs
     // the same gate before executing.
-    const permission = ACTION_PERMISSION[action];
+    const permission = permissionForAction(action);
     if (permission) {
-      const gate = await requireJobsPermission(
-        req,
-        action === "record_foc_payment"
-          ? ["jobs.approve_foc", "accounts.general_ledger"]
-          : permission
-      );
+      const gate = await requireJobsPermission(req, permission);
       if (gate.error) return gate.error;
       return withClientIdempotency(req, `PATCH /api/jobs/${id}:${action}`, gate.actor.id || null, () =>
         patchJob(req, context)
@@ -391,10 +429,7 @@ async function patchJob(
         { status: 400 }
       );
     }
-    const gate = await requireJobsPermission(
-      req,
-      action === "record_foc_payment" ? ["jobs.approve_foc", "accounts.general_ledger"] : permission
-    );
+    const gate = await requireJobsPermission(req, permissionForAction(action) || permission);
     if (gate.error) return gate.error;
 
     // History/audit actor is ALWAYS the authenticated gate actor
@@ -506,6 +541,9 @@ async function patchJob(
         break;
 
       case "update_item_usage":
+        if (payload.quantityActual === null || payload.quantityActual === undefined || payload.quantityActual === "" || typeof payload.quantityActual === "boolean") {
+          return NextResponse.json({ error: "quantityActual is required." }, { status: 400 });
+        }
         result = await JobsService.updateItemUsage(
           params.id,
           payload.itemId,
@@ -666,12 +704,13 @@ async function patchJob(
       case "set_billing": {
         const current = await prisma.job.findUnique({
           where: { id: params.id },
-          select: { isFoc: true },
+          select: { isFoc: true, focApprovedBy: true },
         });
         if (!current) return NextResponse.json({ error: "Job not found" }, { status: 404 });
         const nextIsFoc = payload.isFoc === undefined ? current.isFoc : Boolean(payload.isFoc);
         const focChanged = nextIsFoc !== current.isFoc;
-        if (focChanged && !actorHasPermission(gate.actor, "jobs.approve_foc")) {
+        const approvingPendingFoc = Boolean(current.isFoc && nextIsFoc && !current.focApprovedBy);
+        if ((focChanged || approvingPendingFoc) && !actorHasPermission(gate.actor, "jobs.approve_foc")) {
           return NextResponse.json(
             { error: "Forbidden: marking/unmarking FOC requires jobs.approve_foc.", code: "PERMISSION_DENIED" },
             { status: 403 }
@@ -911,7 +950,13 @@ async function patchJob(
                   Number(itm.quantity || 1),
                   actor,
                   itm.reason || payload.reason,
-                  i === 0 ? cashCollection : undefined // apply cash recovery to the batch
+                  // Cash is collected once for the batch (item 1 posts the
+                  // GL); items 2+ are stamped shared-batch so clearance
+                  // credits them as paid instead of blocking hisaab forever.
+                  i === 0 ? cashCollection : undefined,
+                  i > 0 && cashCollection
+                    ? { batchCashRecovery: { amount: cashCollection.amount, receivedBy: actor } }
+                    : undefined
                 )
               );
             }
@@ -928,6 +973,27 @@ async function patchJob(
             cashCollection
           );
         }
+        break;
+      }
+
+      case "record_misplaced_payment": {
+        // Collect-later door (module 10): payment for a misplaced item
+        // reported without cash. Same permission as the report itself.
+        result = await JobsService.collectMisplacedPayment(
+          params.id,
+          {
+            technicianId: payload.technicianId,
+            item: payload.item,
+            qtyCovered: Number(payload.quantity || payload.qtyCovered || 1),
+            amount: Number(payload.cashAmount ?? payload.amount),
+            notes: payload.cashNotes || payload.notes,
+            accountCode:
+              typeof payload.cashAccountCode === "string" && payload.cashAccountCode.trim()
+                ? payload.cashAccountCode.trim()
+                : undefined,
+          },
+          actor
+        );
         break;
       }
 
@@ -979,8 +1045,34 @@ async function patchJob(
           );
         }
 
+        // Partially-paid claims block cancel as a clean 400, not a 500
+        // from inside the transaction (pass5-02 P5-6). The in-tx check
+        // below remains the race guard.
+        const partialClaimsPre = await prisma.jobExpenseClaim.count({
+          where: { jobId: job.id, status: "partially_paid" },
+        });
+        if (partialClaimsPre > 0) {
+          return NextResponse.json(
+            {
+              error: `Job ${job.jobNumber} has ${partialClaimsPre} partially-paid expense claim(s). Clear the remaining balance (or void the claim) before cancelling, so the unpaid remainder is not stranded.`,
+              code: "PARTIALLY_PAID_CLAIMS",
+            },
+            { status: 400 }
+          );
+        }
         const previousTechnicianId = job.assignedTechnicianId;
         const cancelTx = await prisma.$transaction(async (tx) => {
+          // Partially-paid claims must not strand (pass4 D-14): cancelling
+          // left the remainder unpayable and unvoidable. Settle or void
+          // the remainder first, then cancel.
+          const partialClaims = await tx.jobExpenseClaim.count({
+            where: { jobId: job.id, status: "partially_paid" },
+          });
+          if (partialClaims > 0) {
+            throw new Error(
+              `Job ${job.jobNumber} has ${partialClaims} partially-paid expense claim(s). Clear the remaining balance (or void the claim) before cancelling, so the unpaid remainder is not stranded.`
+            );
+          }
           // Status-scoped claim: the guards above read the job outside the
           // transaction, so a concurrent finalize/complete could otherwise
           // be silently overwritten to Cancelled here.

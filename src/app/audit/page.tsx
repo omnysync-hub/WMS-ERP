@@ -26,6 +26,7 @@ import { realtimeSync, notifySync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
 import { formatPktDate, formatPktDateTime, pktDateString } from "@/lib/pktTime";
 import { useRole } from "@/contexts/RoleContext";
+import ConfirmDialog from "@/components/ui/ConfirmDialog";
 
 interface RollbackRecord {
   id: string;
@@ -380,7 +381,10 @@ function DifferencesBanner({ beforeObj, afterObj }: { beforeObj: any; afterObj: 
 }
 
 export default function AuditHubPage() {
-  const { currentPersona } = useRole();
+  const { currentPersona, hasPermission } = useRole();
+  const canViewAudit = hasPermission("audit.view_logs");
+  const canRollbackPerm = hasPermission("audit.rollback");
+  const canClearAudit = hasPermission("audit.clear");
 
   // Rollback state
   const [rollbacks, setRollbacks] = useState<RollbackRecord[]>([]);
@@ -447,6 +451,10 @@ export default function AuditHubPage() {
   const [rollbackReason, setRollbackReason] = useState("");
   const [isExecutingRollback, setIsExecutingRollback] = useState(false);
   const [rollbackSuccessMsg, setRollbackSuccessMsg] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [serverStats, setServerStats] = useState<any>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
   // Fetch Rollbacks
   const fetchRollbacks = useCallback(async () => {
@@ -456,12 +464,14 @@ export default function AuditHubPage() {
       if (rollbackSearch) params.set("search", rollbackSearch);
       if (rollbackEntityFilter !== "ALL") params.set("entityType", rollbackEntityFilter);
       const res = await fetch(`/api/audit?${params.toString()}`);
-      const data = await res.json();
-      if (data.rollbacks) {
-        setRollbacks(data.rollbacks);
-      }
-    } catch (e) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `Failed to load audit log (${res.status})`);
+      setRollbacks(Array.isArray(data.rollbacks) ? data.rollbacks : []);
+      setServerStats(data.stats || null);
+      setLoadError("");
+    } catch (e: any) {
       console.error("Failed to fetch rollbacks:", e);
+      setLoadError(e?.message || "Failed to load audit log.");
     } finally {
       setRollbackLoading(false);
     }
@@ -534,11 +544,14 @@ export default function AuditHubPage() {
 
   // Export CSV
   const handleExportCSV = () => {
+    // Exports the currently filtered, loaded rows (API returns at most 100).
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
     const headers = "ID,Timestamp,EntityType,EntityNumber,Action,ActorName,ActorRole,Status\n";
-    const rows = rollbacks
-      .map(
-        (r) =>
-          `"${r.id}","${r.timestamp}","${r.entityType}","${r.entityNumber}","${r.action}","${displayActorName(r.actorName)}","${r.actorRole}","${r.status}"`
+    const rows = filteredRollbacks
+      .map((r) =>
+        [r.id, r.timestamp, r.entityType, r.entityNumber, r.action, displayActorName(r.actorName), r.actorRole, r.status]
+          .map(esc)
+          .join(",")
       )
       .join("\n");
     const blob = new Blob([headers + rows], { type: "text/csv" });
@@ -547,6 +560,27 @@ export default function AuditHubPage() {
     a.href = url;
     a.download = `rollbacks_audit_${pktDateString()}.csv`;
     a.click();
+    window.URL.revokeObjectURL(url);
+  };
+
+  const handleClearActivities = async () => {
+    try {
+      setClearing(true);
+      const res = await fetch("/api/audit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "clear_activities" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || "Failed to clear the activity log.");
+      setRollbackSuccessMsg("Activity log cleared.");
+      fetchRollbacks();
+    } catch (err: any) {
+      notify.error(err.message);
+    } finally {
+      setClearing(false);
+      setConfirmClear(false);
+    }
   };
 
   // Filtered rollbacks
@@ -555,11 +589,32 @@ export default function AuditHubPage() {
     return true;
   });
 
-  const activeRollbacksCount = rollbacks.filter((r) => r.status === "ACTIVE").length;
-  const revertedRollbacksCount = rollbacks.filter((r) => r.status === "ROLLED_BACK").length;
+  const activeRollbacksCount =
+    serverStats?.availableForRollback ?? rollbacks.filter((r) => r.status === "ACTIVE" && r.canRollback).length;
+  const revertedRollbacksCount =
+    serverStats?.executedRollbacks ?? rollbacks.filter((r) => r.status === "ROLLED_BACK").length;
+
+  if (!canViewAudit) {
+    return (
+      <div className="space-y-6 pb-12">
+        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+          You do not have permission to view the audit log (needs audit.view_logs).
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6 pb-12">
+      <ConfirmDialog
+        open={confirmClear}
+        title="Clear the entire activity log?"
+        message="Every activity-log entry is permanently deleted. Rollback records are not touched. This cannot be undone."
+        confirmLabel={clearing ? "Clearing…" : "Clear activity log"}
+        danger
+        onCancel={() => setConfirmClear(false)}
+        onConfirm={() => void handleClearActivities()}
+      />
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
         <div>
@@ -580,8 +635,20 @@ export default function AuditHubPage() {
 
         {/* Global Hub Action Buttons */}
         <div className="flex items-center gap-2 self-start sm:self-auto">
+          {canClearAudit && (
+            <button
+              onClick={() => setConfirmClear(true)}
+              disabled={clearing}
+              title="Permanently delete the activity log (audit.clear)"
+              className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-xs font-semibold text-rose-700 hover:bg-rose-50 shadow-2xs flex items-center gap-1.5 transition disabled:opacity-50"
+            >
+              <span>Clear Activity Log</span>
+            </button>
+          )}
           <button
             onClick={handleExportCSV}
+            disabled={Boolean(loadError) || filteredRollbacks.length === 0}
+            title={loadError ? "Audit log did not load" : filteredRollbacks.length === 0 ? "No loaded records to export" : "Export the filtered loaded records (max 100)"}
             data-audit="Button: Export Audit CSV"
             className="px-3 py-1.5 rounded-lg bg-white border border-[#EDEDED] text-xs font-semibold text-[#18181B] hover:bg-[#F4F4F5] shadow-2xs flex items-center gap-1.5 transition"
           >
@@ -601,6 +668,15 @@ export default function AuditHubPage() {
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-center justify-between" role="alert">
+          <span className="font-medium">Audit log could not load: {loadError}</span>
+          <button onClick={() => fetchRollbacks()} className="px-3 py-1.5 rounded-lg bg-rose-700 text-white font-bold">
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Success Alert Banner */}
       {rollbackSuccessMsg && (
@@ -785,10 +861,16 @@ export default function AuditHubPage() {
                                 Reverted
                               </span>
                             ) : (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                Active (Reversible)
-                              </span>
+                              item.canRollback ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                  Active (Reversible)
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 border border-zinc-200" title="This mutation is marked non-reversible">
+                                  Active (Non-reversible)
+                                </span>
+                              )
                             )}
                           </td>
 
@@ -857,6 +939,14 @@ export default function AuditHubPage() {
                             {isRolledBack ? (
                               <span className="text-[11px] text-[#71717A] italic">
                                 Reverted on {formatPktDate(new Date(item.rolledBackAt || ""))}
+                              </span>
+                            ) : !item.canRollback ? (
+                              <span className="text-[11px] text-[#71717A] italic" title="This mutation is marked non-reversible">
+                                Non-reversible
+                              </span>
+                            ) : !canRollbackPerm ? (
+                              <span className="text-[11px] text-[#71717A] italic" title="Executing a rollback needs audit.rollback">
+                                Needs audit.rollback
                               </span>
                             ) : (
                               <button
@@ -1057,7 +1147,7 @@ export default function AuditHubPage() {
               )}
 
               {/* Rollback Reason Input (if active) */}
-              {selectedRollback.status === "ACTIVE" && (
+              {selectedRollback.status === "ACTIVE" && selectedRollback.canRollback && canRollbackPerm && (
                 <div className="space-y-1.5 pt-2">
                   <div className="p-3 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-[#52525B] flex items-center gap-2">
                     <RotateCcw className="w-4 h-4 text-[#0D7A5F] shrink-0" />
@@ -1092,7 +1182,7 @@ export default function AuditHubPage() {
                 Close
               </button>
 
-              {selectedRollback.status === "ACTIVE" ? (
+              {selectedRollback.status === "ACTIVE" && selectedRollback.canRollback && canRollbackPerm ? (
                 <button
                   onClick={handleExecuteRollback}
                   disabled={isExecutingRollback}
@@ -1108,7 +1198,11 @@ export default function AuditHubPage() {
                 </button>
               ) : (
                 <span className="text-xs font-medium text-[#71717A]">
-                  This mutation is already in a reverted state.
+                  {selectedRollback.status !== "ACTIVE"
+                    ? "This mutation is already in a reverted state."
+                    : !selectedRollback.canRollback
+                      ? "This mutation is marked non-reversible."
+                      : "Executing a rollback needs the audit.rollback permission."}
                 </span>
               )}
             </div>

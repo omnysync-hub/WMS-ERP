@@ -30,6 +30,7 @@ import AccountingPoliciesStep from "@/components/setup/AccountingPoliciesStep";
 import TreasuryAndCareOfStep from "@/components/setup/TreasuryAndCareOfStep";
 import PartyOpeningBalancesStep from "@/components/setup/PartyOpeningBalancesStep";
 import DateField from "@/components/ui/DateField";
+import { useRole } from "@/contexts/RoleContext";
 
 type MappingCompleteness = {
   total: number;
@@ -41,6 +42,9 @@ type MappingCompleteness = {
 };
 
 export default function SetupWizardPage() {
+  const { hasPermission } = useRole();
+  const canSetup = hasPermission("settings.accounting");
+  const [confirmAfterGoLive, setConfirmAfterGoLive] = useState(false);
   const [currentStep, setCurrentStep] = useState<number>(1);
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
@@ -85,7 +89,10 @@ export default function SetupWizardPage() {
     try {
       setIsLoading(true);
       const res = await fetch("/api/setup");
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || `Failed to load setup state (${res.status})`);
+      }
       if (data.success) {
         setSettings(data.settings);
         setPeriods(data.periods || []);
@@ -314,6 +321,10 @@ export default function SetupWizardPage() {
   }, [openingBalances, openingSetup, skipCodes]);
 
   const handlePostOpeningBalances = async () => {
+    if (settings?.isSetupCompleted && !confirmAfterGoLive) {
+      setErrorMsg("Go-live is complete: tick the confirmation below before re-posting opening balances, or post a dated adjusting journal instead.");
+      return;
+    }
     try {
       setIsSubmitting(true);
       setErrorMsg("");
@@ -331,7 +342,7 @@ export default function SetupWizardPage() {
       const res = await fetch("/api/setup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "post_opening_balances", balances: rows, goLiveDate }),
+        body: JSON.stringify({ action: "post_opening_balances", balances: rows, goLiveDate, confirmAfterGoLive }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to post opening balances");
@@ -401,10 +412,44 @@ export default function SetupWizardPage() {
   const mappingOk = !!mappingCompleteness?.isComplete;
   const canGoLive = mappingOk && !!tbStatus?.isInBalance && !!accountingConfig?.complete;
 
+  if (!canSetup) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-amber-200 rounded-2xl p-6 space-y-3">
+          <h1 className="text-base font-bold text-[#18181B]">Accounting Setup & Go-Live</h1>
+          <p className="text-sm text-amber-900">
+            You do not have permission to run the setup wizard (needs settings.accounting).
+          </p>
+          <Link href="/settings" className="inline-block px-4 py-2 rounded-xl bg-[#0D7A5F] text-white text-xs font-bold">
+            Back to Settings
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
   if (isLoading) {
     return (
       <div className="min-h-screen bg-[#F8F9FA] flex items-center justify-center text-xs text-[#71717A]">
         Loading setup wizard…
+      </div>
+    );
+  }
+
+  if (errorMsg && !settings) {
+    return (
+      <div className="min-h-screen bg-[#F8F9FA] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-rose-200 rounded-2xl p-6 space-y-3" role="alert">
+          <h1 className="text-base font-bold text-[#18181B]">Setup could not load</h1>
+          <p className="text-sm text-rose-800">{errorMsg}</p>
+          <button
+            type="button"
+            onClick={() => loadSetupStatus()}
+            className="px-4 py-2 rounded-xl bg-[#0D7A5F] text-white text-xs font-bold"
+          >
+            Retry
+          </button>
+        </div>
       </div>
     );
   }
@@ -441,6 +486,13 @@ export default function SetupWizardPage() {
       </header>
 
       <main className="max-w-6xl mx-auto px-6 py-8 space-y-6">
+        {settings?.isSetupCompleted && (
+          <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-semibold" role="alert">
+            Go-live is already complete. Editing setup steps changes live configuration; changing opening
+            balances rewrites posted history and needs the explicit confirmation on the balances steps —
+            a dated adjusting journal is preferred.
+          </div>
+        )}
         <div className="bg-white rounded-2xl border border-[#E4E4E7] p-4 shadow-xs">
           <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-2 text-center text-xs">
             {steps.map((s) => {
@@ -451,7 +503,15 @@ export default function SetupWizardPage() {
                 <button
                   key={s.num}
                   type="button"
-                  onClick={() => setCurrentStep(s.num)}
+                  onClick={() => {
+                    if (s.num > 3 && !mappingOk && !settings?.isSetupCompleted) {
+                      setErrorMsg("Map all required transaction types to active leaf accounts before continuing past Account Mapping (100% completeness).");
+                      setCurrentStep(3);
+                      return;
+                    }
+                    setCurrentStep(s.num);
+                  }}
+                  title={s.num > 3 && !mappingOk && !settings?.isSetupCompleted ? "Finish account mapping first" : undefined}
                   className={cn(
                     "p-2.5 rounded-xl border flex flex-col items-center gap-1 transition",
                     isActive
@@ -771,6 +831,9 @@ export default function SetupWizardPage() {
           <PartyOpeningBalancesStep
             config={accountingConfig}
             postingDate={goLiveDate}
+            confirmAfterGoLive={confirmAfterGoLive}
+            isSetupCompleted={Boolean(settings?.isSetupCompleted)}
+            onConfirmAfterGoLiveChange={setConfirmAfterGoLive}
             isSubmitting={isSubmitting}
             setIsSubmitting={setIsSubmitting}
             onBack={() => setCurrentStep(5)}
@@ -902,6 +965,20 @@ export default function SetupWizardPage() {
               </table>
             </div>
 
+            {settings?.isSetupCompleted && (
+              <label className="flex items-start gap-2 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={confirmAfterGoLive}
+                  onChange={(e) => setConfirmAfterGoLive(e.target.checked)}
+                />
+                <span>
+                  I understand go-live is complete and posting opening balances now rewrites posted
+                  history. (Prefer a dated adjusting journal instead.)
+                </span>
+              </label>
+            )}
             <div className="flex justify-between pt-2 border-t border-[#E4E4E7]">
               <button type="button" onClick={() => setCurrentStep(6)} className="px-4 py-2 border border-[#E4E4E7] rounded-xl text-xs font-bold text-[#71717A]">
                 Back
@@ -1102,6 +1179,7 @@ export default function SetupWizardPage() {
                       type="button"
                       onClick={handleCompleteGoLive}
                       disabled={isSubmitting || !canGoLive}
+                      title={!canGoLive ? "Finish account mapping, reconcile the trial balance and complete every onboarding stage first" : undefined}
                       className="px-6 py-3 bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-50 text-white font-black text-sm rounded-xl shadow-md inline-flex items-center gap-2"
                     >
                       <ShieldCheck className="w-5 h-5" />

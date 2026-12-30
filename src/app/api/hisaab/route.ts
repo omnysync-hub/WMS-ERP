@@ -20,10 +20,17 @@ export async function GET(req: NextRequest) {
     ]);
     if (gate.error) return gate.error;
 
-    // Jobs awaiting hisaab settlement: Paused or CompletedPendingVerification
+    // Jobs awaiting hisaab settlement. Accountant sees completed jobs
+    // only (notebook 2026-12-27) — no AwaitingFeedback/in-progress work;
+    // other hisaab roles keep the existing queue.
     const pendingJobs = await prisma.job.findMany({
       where: {
-        status: { in: ["CompletedPendingVerification", "AwaitingFeedback"] },
+        status: {
+          in:
+            (gate.actor.role || "").toLowerCase() === "accountant"
+              ? ["CompletedPendingVerification"]
+              : ["CompletedPendingVerification", "AwaitingFeedback"],
+        },
       },
       include: {
         customer: true,
@@ -51,6 +58,9 @@ export async function GET(req: NextRequest) {
       pendingJobs.map(async (j) => ({
         ...j,
         stockClearance: await JobsService.getJobStockClearance(j.id),
+        // So the hisaab screen's Report Misplaced Item drawer can also
+        // collect payment for items already reported misplaced unpaid.
+        misplacedReports: await JobsService.getMisplacedReports(j.id),
       }))
     );
 
@@ -186,6 +196,21 @@ async function postHisaab(req: NextRequest) {
     if (!jobBilling) {
       return NextResponse.json({ error: "Job not found" }, { status: 404 });
     }
+    // Accountant notebook scope is completed-only on POST too
+    // (pass5-02 P5-4: GET hid AwaitingFeedback but a direct POST
+    // settled it). Other hisaab roles keep the existing queue.
+    if (
+      (gate.actor.role || "").toLowerCase() === "accountant" &&
+      !["CompletedPendingVerification", "Finalized", "Verified"].includes(jobBilling.status)
+    ) {
+      return NextResponse.json(
+        {
+          error: `Job ${jobBilling.jobNumber} is ${jobBilling.status}. The accountant hisaab covers completed jobs only; this job appears once field work finishes and feedback is recorded.`,
+          code: "ACCOUNTANT_COMPLETED_ONLY",
+        },
+        { status: 403 }
+      );
+    }
     if (!isJobCompleted(jobBilling)) {
       return NextResponse.json(
         { error: `Job ${jobBilling.jobNumber} must be completed before expenses or collections can be settled.` },
@@ -245,20 +270,19 @@ async function postHisaab(req: NextRequest) {
       }
     }
 
-    // Client rule 2026-12-02: this job's claims cannot be cleared at
-    // hisaab (paid now OR carried forward as accrued) while the technician
-    // still holds unaccounted leftover stock from the job. A settlement
-    // that clears no claims (cash only) is unaffected.
-    // Adhoc verbal expenses are claims of this job too: the stock
-    // block applies to them exactly as to named claims (H5 — they
-    // used to bypass it because only named ids were inspected).
-    if (requestedClaimIds.length > 0 || adhocExpenses.length > 0) {
+    // Client rule 2026-12-02, widened 2026-12-24 (module 10): inventory
+    // not returned blocks the WHOLE hisaab — cash-only settlements and
+    // finalize-and-lock included, not just claim clearance — until the
+    // stock is returned or reported misplaced AND the misplaced payment
+    // is collected (clearance credits paid misplaced quantity only).
+    {
       const stockClearance = await JobsService.getJobStockClearance(jobId);
       if (stockClearance.blocked) {
         return NextResponse.json(
           {
             error: JobsService.stockClearanceBlockMessage(jobBilling.jobNumber, stockClearance.outstanding),
             code: "STOCK_NOT_RETURNED",
+            stockClearance,
           },
           { status: 400 }
         );

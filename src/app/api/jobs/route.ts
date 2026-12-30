@@ -1,6 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
-import { requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
+import { actorHasPermission, requireJobsPermission, resolveJobsActor } from "@/lib/auth/erpActor";
 import {
   canSeeCustomerContactBulk,
   canSeeJobFinancials,
@@ -36,6 +36,91 @@ export async function GET(req: NextRequest) {
     if (gate.error) return gate.error;
     const resolved = await resolveJobsActor(req);
     if (resolved.error) return resolved.error;
+
+    // Accountant notebook counts over the FULL completed-family set
+    // (pass5-02 P5-11): KPI/tab counts were computed client-side from
+    // the newest-500 window and silently truncated beyond it. Same
+    // definitions as jobs/page.tsx + JobsKpiDashboard.
+    if (searchParams.get("view") === "notebook_counts") {
+      if (!canSeeJobFinancials(gate.actor) && gate.actor.role !== "accountant") {
+        return NextResponse.json({ error: "Forbidden: notebook counts need financial access." }, { status: 403 });
+      }
+      const COMPLETED = ["CompletedPendingVerification", "Finalized", "Verified"];
+      const rows = await prisma.job.findMany({
+        where: { status: { in: COMPLETED } },
+        select: {
+          id: true, status: true, isFoc: true, careOfPartyId: true,
+          discountAmount: true, focAmountReceived: true,
+          items: { select: { description: true, quantityActual: true, quantityPlanned: true, unitRate: true } },
+          discountRequests: { select: { status: true } },
+          hisaabSettlements: { select: { status: true, amountCollected: true, amountReceivedByAccountant: true, balanceDue: true } },
+          expenseClaims: { select: { status: true, amount: true, paidAmount: true } },
+        },
+      });
+      const invRows = rows.length
+        ? await prisma.invoice.findMany({
+            where: { jobId: { in: rows.map((r) => r.id) }, status: { not: "cancelled" } },
+            select: { jobId: true, amount: true, amountPaid: true, balanceDue: true },
+            orderBy: { createdAt: "desc" },
+          })
+        : [];
+      const invByJob = new Map<string, any>();
+      for (const inv of invRows) if (inv.jobId && !invByJob.has(inv.jobId)) invByJob.set(inv.jobId, inv);
+      const r2 = (n: number) => Math.round(n * 100) / 100;
+      let discount = 0, uncollected = 0, uncollectedTotal = 0;
+      let receivables = 0, receivablesTotal = 0, collected = 0, collectedTotal = 0;
+      let pendingExp = 0, pendingExpTotal = 0, pendingExpTab = 0;
+      for (const j of rows as any[]) {
+        if (j.discountRequests?.some((r: any) => r.status === "pending") ||
+            j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))) discount++;
+        const itemsTotal = (j.items || []).reduce(
+          (sum: number, it: any) => sum + (it.quantityActual ?? it.quantityPlanned) * (Number(it.unitRate) || 0), 0);
+        const net = Math.max(0, itemsTotal - (Number(j.discountAmount) || 0));
+        let outstanding: number;
+        const inv = invByJob.get(j.id);
+        if (j.isFoc || j.careOfPartyId) outstanding = Math.max(0, r2(net - (Number(j.focAmountReceived) || 0)));
+        else if (inv) outstanding = Math.max(0, r2(inv.balanceDue ?? inv.amount - (inv.amountPaid || 0)));
+        else {
+          const st = (j.hisaabSettlements || []).filter((s: any) => s.status !== "superseded");
+          outstanding = st.length
+            ? Math.max(0, r2(st.reduce((sum: number, s: any) => sum + (Number(s.balanceDue) || 0), 0)))
+            : r2(net);
+        }
+        if (outstanding > 0.005) { uncollected++; uncollectedTotal = r2(uncollectedTotal + outstanding); }
+        const settlements = (j.hisaabSettlements || []).filter((s: any) => s.status !== "superseded");
+        const recv = settlements.reduce(
+          (sum: number, s: any) => sum + Math.max(0, (Number(s.amountCollected) || 0) - (Number(s.amountReceivedByAccountant) || 0)), 0);
+        if (settlements.some((s: any) => (Number(s.amountCollected) || 0) > (Number(s.amountReceivedByAccountant) || 0))) {
+          receivables++; receivablesTotal = r2(receivablesTotal + recv);
+        }
+        if (settlements.some((s: any) => (Number(s.amountReceivedByAccountant) || 0) > 0 || s.status === "posted")) {
+          collected++;
+          collectedTotal = r2(collectedTotal + settlements.reduce(
+            (sum: number, s: any) => sum + (Number(s.amountReceivedByAccountant) || (s.status === "posted" ? Number(s.amountCollected) || 0 : 0)), 0));
+        }
+        if (j.expenseClaims?.some((c: any) => c.status === "pending")) pendingExpTab++;
+        if (j.expenseClaims?.some((c: any) => c.status === "pending" || c.status === "partially_paid")) {
+          pendingExp++;
+          pendingExpTotal = r2(pendingExpTotal + (j.expenseClaims || []).reduce((sum: number, c: any) =>
+            c.status === "pending" ? sum + (Number(c.amount) || 0)
+            : c.status === "partially_paid" ? sum + Math.max(0, (Number(c.amount) || 0) - (Number(c.paidAmount) || 0))
+            : sum, 0));
+        }
+      }
+      return NextResponse.json({
+        completed: rows.length,
+        discountRequested: discount,
+        uncollectedPayments: uncollected,
+        uncollectedTotal,
+        receivablesFromTech: receivables,
+        receivablesTotal,
+        techPaymentsCollected: collected,
+        collectedTotal,
+        pendingExpenses: pendingExp,
+        pendingExpensesTotal: pendingExpTotal,
+        pendingExpensesTab: pendingExpTab,
+      });
+    }
     if (gate.actor.role === "technician") {
       // A field user can only list jobs assigned to their own account, even if
       // a different technicianId is supplied in the URL.
@@ -45,6 +130,16 @@ export async function GET(req: NextRequest) {
     const where: any = {};
     if (customerId) where.customerId = customerId;
     if (status && status !== "ALL") where.status = status;
+    // Accountant completed-only, server-side (QA 2026-12-25 P2-2): the
+    // jobs page filtered to completed-family statuses, but the API
+    // returned every status to an accountant login. Intersect any
+    // requested status with the accountant-visible set.
+    if ((gate.actor.role || "").toLowerCase() === "accountant") {
+      const ACCOUNTANT_VISIBLE_STATUSES = ["CompletedPendingVerification", "Finalized", "Verified"];
+      where.status = status && status !== "ALL"
+        ? (ACCOUNTANT_VISIBLE_STATUSES.includes(status) ? status : "__no_accountant_jobs__")
+        : { in: ACCOUNTANT_VISIBLE_STATUSES };
+    }
     if (technicianId) {
       // Include jobs where tech is primary assignee OR active JobAssignment member
       where.OR = [
@@ -503,7 +598,32 @@ export async function GET(req: NextRequest) {
       prisma.job.count({ where }),
     ]);
     const hasMore = page.length > limit;
-    const jobs = hasMore ? page.slice(0, limit) : page;
+    const jobsPage = hasMore ? page.slice(0, limit) : page;
+    // Invoice outstanding per job for the receivables KPI (pass4 D-14):
+    // the KPI previously guessed from items/remarks and ignored office
+    // receipts and invoice paid status.
+    const invoiceRows = jobsPage.length
+      ? await prisma.invoice.findMany({
+          where: { jobId: { in: jobsPage.map((j: any) => j.id) }, status: { not: "cancelled" } },
+          select: { jobId: true, amount: true, amountPaid: true, balanceDue: true, status: true },
+          orderBy: { createdAt: "desc" },
+        })
+      : [];
+    const invoiceByJob = new Map<string, any>();
+    for (const inv of invoiceRows) if (inv.jobId && !invoiceByJob.has(inv.jobId)) invoiceByJob.set(inv.jobId, inv);
+    const jobs = jobsPage.map((j: any) => {
+      const inv = invoiceByJob.get(j.id);
+      return {
+        ...j,
+        // Trust balanceDue over a stale "paid" status (pass5-02 P5-1:
+        // cross-job advance marked B paid with balanceDue 2,000 and the
+        // notebook showed 0 outstanding for the uncollected job).
+        invoiceOutstanding: inv
+          ? Math.max(0, Math.round(((inv.balanceDue ?? inv.amount - (inv.amountPaid || 0)) || 0) * 100) / 100)
+          : null,
+        invoiceStatus: inv?.status ?? null,
+      };
+    });
 
 
     // QA 2026-12-14 (P1 sibling sweep): the directory list shipped every
@@ -521,7 +641,7 @@ export async function GET(req: NextRequest) {
           ...j,
           ...(seeMoney
             ? {}
-            : { discountAmount: null, focAmountReceived: null, hisaabSettlements: [] }),
+            : { discountAmount: null, focAmountReceived: null, hisaabSettlements: [], invoiceOutstanding: null, invoiceStatus: null }),
           customer: seeContact ? j.customer : stripCustomerContact(j.customer),
           careOfParty:
             seeContact || !j.careOfParty ? j.careOfParty : { ...j.careOfParty, phone: null },
@@ -611,6 +731,8 @@ async function postJobs(req: NextRequest) {
       items,
       assignedTechnicianId,
       technicianIds,
+      assistantTechnicianIds,
+      assistantIds,
     } = body;
 
     if (!customerId || !jobType) {
@@ -815,16 +937,42 @@ async function postJobs(req: NextRequest) {
       effectiveCareOfId = existingParty.id;
     }
 
-    const jobNumber = await generateJobNumber();
+    // FOC self-approval (pass4 D-6): only a jobs.approve_foc holder
+    // creates an APPROVED FOC job; anyone else's FOC job is pending
+    // approval (focApprovedBy null) until an approver confirms it in
+    // the Billing panel — finalize/invoice refuse until then.
+    const focApproved = wantsFoc && actorHasPermission(createGate.actor, "jobs.approve_foc");
+
+    // Pass5-05 P3: assistantTechnicianIds on create was silently dropped
+    // (only the primary got a JobAssignment row; the assistant's accept
+    // then 403'd "not assigned"). Accept it (and the assistantIds alias
+    // the reassign door already honours) as assistant roster members.
+    const rawAssistants = assistantTechnicianIds ?? assistantIds;
+    if (
+      rawAssistants !== undefined &&
+      (!Array.isArray(rawAssistants) ||
+        rawAssistants.some((id: unknown) => typeof id !== "string" || !id.trim()))
+    ) {
+      return NextResponse.json(
+        { error: "assistantTechnicianIds must be a list of technician ids." },
+        { status: 400 }
+      );
+    }
+    const assistantIdList: string[] = Array.isArray(rawAssistants) ? rawAssistants : [];
+    if (technicianIds !== undefined && !Array.isArray(technicianIds)) {
+      return NextResponse.json({ error: "technicianIds must be a list of technician ids." }, { status: 400 });
+    }
 
     const effectivePrimaryId =
       assignedTechnicianId ||
-      (Array.isArray(technicianIds) && technicianIds.length > 0 ? technicianIds[0] : null);
+      (Array.isArray(technicianIds) && technicianIds.length > 0 ? technicianIds[0] : null) ||
+      (assistantIdList.length > 0 ? assistantIdList[0] : null);
 
     const allAssignees = Array.from(
       new Set(
         [
           ...(Array.isArray(technicianIds) ? technicianIds : []),
+          ...assistantIdList,
           effectivePrimaryId,
         ].filter(Boolean)
       )
@@ -838,7 +986,25 @@ async function postJobs(req: NextRequest) {
       }
     }
 
-    const job = await prisma.job.create({
+    const job = await prisma.$transaction(async (tx) => {
+      // Number + manual-number uniqueness under locks (pass4 D-16):
+      // concurrent creates previously raced count+1 into a 500.
+      if (typeof manualNumber === "string" && manualNumber) {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `job_manual:${manualNumber.toLowerCase()}`);
+        const dup = await tx.job.findFirst({
+          where: { manualJobNumber: { equals: manualNumber, mode: "insensitive" } },
+          select: { jobNumber: true },
+        });
+        if (dup) {
+          const err: any = new Error(
+            `Manual job number '${manualNumber}' is already used by Job ${dup.jobNumber}. Use a different manual number.`
+          );
+          err.code = "DUPLICATE_MANUAL_JOB_NUMBER";
+          throw err;
+        }
+      }
+      const jobNumber = await generateJobNumber(tx);
+      return tx.job.create({
       data: {
         jobNumber,
         customerId,
@@ -846,8 +1012,8 @@ async function postJobs(req: NextRequest) {
         manualJobNumber: manualNumber || null,
         isFoc: wantsFoc,
         focReason: wantsFoc ? focReasonText || null : null,
-        focApprovedBy: wantsFoc ? createGate.actor.name || null : null,
-        focApprovedAt: wantsFoc ? new Date() : null,
+        focApprovedBy: focApproved ? createGate.actor.name || null : null,
+        focApprovedAt: focApproved ? new Date() : null,
         paymentCollectionMode: collectionMode,
         jobType: canonicalJobType,
         remarks: remarks || "",
@@ -869,7 +1035,8 @@ async function postJobs(req: NextRequest) {
         customer: { select: { id: true, name: true } },
         items: true,
       },
-    });
+      });
+    }, { maxWait: 10000, timeout: 30000 });
 
     await JobsService.logStatusChange(
       job.id,
@@ -943,11 +1110,15 @@ async function postJobs(req: NextRequest) {
       }
     }
 
-    const multiIds: string[] = Array.isArray(technicianIds)
-      ? technicianIds.filter(Boolean)
-      : assignedTechnicianId
-        ? [assignedTechnicianId]
-        : [];
+    const multiIds: string[] = Array.from(
+      new Set(
+        [
+          ...(Array.isArray(technicianIds) ? technicianIds.filter(Boolean) : []),
+          ...assistantIdList,
+          ...(effectivePrimaryId ? [effectivePrimaryId] : []),
+        ].filter(Boolean)
+      )
+    ) as string[];
 
     if (multiIds.length > 0) {
       try {
@@ -955,7 +1126,7 @@ async function postJobs(req: NextRequest) {
           job.id,
           multiIds,
           "Dispatcher",
-          assignedTechnicianId || multiIds[0]
+          effectivePrimaryId || multiIds[0]
         );
       } catch (e) {
         console.error("Failed to sync JobAssignment on create:", e);
@@ -979,6 +1150,9 @@ async function postJobs(req: NextRequest) {
 
     return NextResponse.json(fresh || job, { status: 201 });
   } catch (err: any) {
+    if (err?.code === "DUPLICATE_MANUAL_JOB_NUMBER") {
+      return NextResponse.json({ error: err.message, code: err.code }, { status: 409 });
+    }
     console.error("POST /api/jobs:", err);
     const message = String(err?.message || "Request failed.");
     if (/prisma|invocation/i.test(message)) {

@@ -11,7 +11,7 @@
  * overrunIssues). All reads are defensive (optional chaining, alternate
  * key spellings) so a partial payload renders instead of crashing.
  */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertOctagon,
   AlertTriangle,
@@ -92,7 +92,7 @@ function StatusChip({ status }: { status: unknown }) {
 }
 
 /** Actual+committed usage against a base (quoted/budget), capped for display. */
-function UsageBar({ used, base, status }: { used: number; base: number; status: unknown }) {
+function UsageBar({ used, base, status, baseLabel }: { used: number; base: number; status: unknown; baseLabel?: string }) {
   const ratio = base > 0 ? used / base : used > 0 ? 1 : 0;
   const s = trackStatus(status);
   return (
@@ -106,7 +106,7 @@ function UsageBar({ used, base, status }: { used: number; base: number; status: 
           style={{ width: `${Math.min(100, Math.max(0, ratio * 100))}%` }}
         />
       </div>
-      <div className="mt-0.5 text-[10px] text-[#71717A]">{base > 0 ? pct(ratio * 100) : "—"} used</div>
+      <div className="mt-0.5 text-[10px] text-[#71717A]">{base > 0 ? `${pct(ratio * 100)} of ${baseLabel || "base"}` : "No base set"}</div>
     </div>
   );
 }
@@ -127,9 +127,13 @@ export default function ProjectTrackControlTab({
   onRefresh,
   showToast,
 }: ProjectTrackControlTabProps) {
-  const { hasPermission } = useRole();
+  const { hasPermission, activeRole } = useRole();
   const canDo = can ?? hasPermission;
   const canManage = canDo("projects.manage");
+  // Global overrun settings: server gate is admin/manager or
+  // settings.accounting — plain projects.manage must not edit them here.
+  const canEditSettings =
+    activeRole === "admin" || activeRole === "manager" || canDo("settings.accounting");
   const canDecideOverrun = canDo("projects.approve_overrun") || canManage;
 
   const toast = useCallback(
@@ -149,16 +153,19 @@ export default function ProjectTrackControlTab({
   const [filter, setFilter] = useState<"all" | "approaching" | "exceeding">("all");
   const [search, setSearch] = useState("");
   const [settingsForm, setSettingsForm] = useState({ warnPercent: "90", mode: "warn_approval" });
-  const [issueForm, setIssueForm] = useState({ title: "", reason: "", head: "material", quotedAmount: "", actualAmount: "" });
+  const [issueForm, setIssueForm] = useState({ title: "", reason: "", head: "material", quotedAmount: "", actualAmount: "", boqItemId: "" });
   const [showIssueForm, setShowIssueForm] = useState(false);
 
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       setLoading(true);
       setError(null);
       const res = await fetch(`/api/projects/flow?projectId=${encodeURIComponent(projectId)}`);
       const raw = await res.json().catch(() => null);
       if (!res.ok) throw new Error(raw?.error || raw?.message || "Failed to load Track & Control.");
+      if (seq !== loadSeq.current) return;
       const data: AnyRecord = raw?.flow ?? raw?.data ?? raw ?? {};
       setFlow(data);
       const s: AnyRecord = data?.settings ?? data?.trackControl?.settings ?? {};
@@ -167,9 +174,10 @@ export default function ProjectTrackControlTab({
         mode: str(s.mode ?? s.project_overrun_mode ?? s.overrunMode) === "block" ? "block" : "warn_approval",
       });
     } catch (e: any) {
+      if (seq !== loadSeq.current) return;
       setError(e?.message || "Failed to load Track & Control.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [projectId]);
 
@@ -179,6 +187,7 @@ export default function ProjectTrackControlTab({
 
   const post = useCallback(
     async (action: string, payload: AnyRecord, successMsg: string) => {
+      if (busy) return false;
       try {
         setBusy(action + str(payload.issueId ?? payload.overrunIssueId));
         const res = await fetch("/api/projects/flow", {
@@ -199,7 +208,7 @@ export default function ProjectTrackControlTab({
         setBusy(null);
       }
     },
-    [projectId, load, onRefresh, toast]
+    [projectId, load, onRefresh, toast, busy]
   );
 
   const tc: AnyRecord = flow?.trackControl ?? {};
@@ -211,11 +220,20 @@ export default function ProjectTrackControlTab({
 
   const quotedSale = num(totals.quotedSale) || num(project?.contractValue);
   const quotedCost = num(totals.quotedCost);
-  const marginQuoted = num(totals.marginQuoted) || quotedSale - quotedCost;
+  const marginQuoted =
+    totals.marginQuoted !== null && totals.marginQuoted !== undefined
+      ? num(totals.marginQuoted)
+      : quotedSale - quotedCost;
+  const hasForecast = totals.marginForecast !== null && totals.marginForecast !== undefined;
   const marginForecast = num(totals.marginForecast);
   const marginErosion = marginQuoted - marginForecast;
   const forecastCost = num(totals.forecastFinalCost ?? totals.forecast);
-  const warnPercent = num(settingsForm.warnPercent) || 90;
+  const warnPercentRaw = settingsForm.warnPercent.trim() === "" ? NaN : num(settingsForm.warnPercent);
+  const warnPercent = Number.isFinite(warnPercentRaw) ? warnPercentRaw : 90;
+  const signedPct = (v: unknown) => {
+    const n = num(v);
+    return `${n > 0 ? "+" : n < 0 ? "−" : ""}${pct(Math.abs(n))}`;
+  };
 
   const visibleItems = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -264,15 +282,17 @@ export default function ProjectTrackControlTab({
     {
       label: "Actual cost so far",
       value: formatCurrency(num(totals.actual)),
-      sub: `Variance ${signedCurrency(totals.variance)} (${pct(totals.variancePercent)})`,
+      sub: `Variance ${signedCurrency(totals.variance)} (${signedPct(totals.variancePercent)} of basis)`,
       subCls: cn("font-semibold", varianceCls(totals.variance)),
     },
     {
       label: "Forecast final cost",
       value: formatCurrency(forecastCost),
-      sub: forecastCost > quotedCost && quotedCost > 0
-        ? `${signedCurrency(forecastCost - quotedCost)} vs quoted cost`
-        : "Within quoted cost",
+      sub: quotedCost <= 0
+        ? "No quoted cost set"
+        : forecastCost > quotedCost
+          ? `${signedCurrency(forecastCost - quotedCost)} vs quoted cost`
+          : "Within quoted cost",
       cls:
         quotedCost > 0 && forecastCost > quotedCost
           ? "text-red-700"
@@ -314,6 +334,14 @@ export default function ProjectTrackControlTab({
         </div>
       </div>
 
+      {error && flow && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 flex flex-wrap items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <p className="text-xs text-amber-900 flex-1 min-w-0 break-words">Could not refresh — showing last loaded figures. {error}</p>
+          <button type="button" onClick={load} className={btnGhost}><RefreshCw className="w-3.5 h-3.5" /> Retry</button>
+        </div>
+      )}
+
       {perItem.length === 0 && perHead.length === 0 ? (
         <div className={cn(cardCls, "p-12 text-center space-y-2")}>
           <Gauge className="w-8 h-8 text-[#A1A1AA] mx-auto" />
@@ -351,24 +379,24 @@ export default function ProjectTrackControlTab({
               </div>
               <div>
                 <div className="text-[10px] uppercase font-bold text-[#71717A]">Forecast margin</div>
-                <div className={cn("text-base font-bold break-words", marginForecast > 0 ? "text-emerald-700" : marginForecast < 0 ? "text-red-700" : "text-[#18181B]")}>
-                  {formatCurrency(marginForecast)}
+                <div className={cn("text-base font-bold break-words", hasForecast && marginForecast > 0 ? "text-emerald-700" : hasForecast && marginForecast < 0 ? "text-red-700" : "text-[#18181B]")}>
+                  {hasForecast ? formatCurrency(marginForecast) : "Unavailable"}
                 </div>
                 <div className="text-[11px] text-[#71717A]">
-                  {quotedSale > 0 ? pct((marginForecast / quotedSale) * 100) : "—"} of contract sale
+                  {hasForecast && quotedSale > 0 ? `${pct((marginForecast / quotedSale) * 100)} of contract sale` : "Forecast not computed yet"}
                 </div>
               </div>
               <div>
                 <div className="text-[10px] uppercase font-bold text-[#71717A]">Margin erosion</div>
-                <div className={cn("text-base font-bold break-words", marginErosion > 0 ? "text-red-700" : marginErosion < 0 ? "text-emerald-700" : "text-[#18181B]")}>
-                  {marginErosion > 0 ? "−" : marginErosion < 0 ? "+" : ""}{formatCurrency(Math.abs(marginErosion))}
+                <div className={cn("text-base font-bold break-words", hasForecast && marginErosion > 0 ? "text-red-700" : hasForecast && marginErosion < 0 ? "text-emerald-700" : "text-[#18181B]")}>
+                  {hasForecast ? `${marginErosion > 0 ? "−" : marginErosion < 0 ? "+" : ""}${formatCurrency(Math.abs(marginErosion))}` : "Unavailable"}
                 </div>
                 <div className="text-[11px] text-[#71717A]">
-                  {marginErosion > 0 ? "Forecast cost is eating the quoted margin" : "Margin holding or improving"}
+                  {!hasForecast ? "Needs a forecast margin first" : marginErosion > 0 ? "Forecast cost is eating the quoted margin" : "Margin holding or improving"}
                 </div>
               </div>
             </div>
-            {marginQuoted > 0 && (
+            {marginQuoted > 0 && hasForecast && (
               <div className="space-y-1.5">
                 <div className="flex items-center gap-2 text-[10px] text-[#71717A]">
                   <span className="w-16 shrink-0 font-semibold">Quoted</span>
@@ -421,10 +449,10 @@ export default function ProjectTrackControlTab({
                       <td className="px-2 py-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(num(h?.actual))}</td>
                       <td className={cn("px-2 py-2.5 text-right whitespace-nowrap font-bold", varianceCls(h?.variance))}>
                         {signedCurrency(h?.variance)}
-                        <span className="block text-[10px] font-semibold">{pct(h?.variancePercent)}</span>
+                        <span className="block text-[10px] font-semibold">{signedPct(h?.variancePercent)}</span>
                       </td>
                       <td className="px-2 py-2.5">
-                        <UsageBar used={num(h?.actual) + num(h?.committed)} base={num(h?.budget) || num(h?.quoted)} status={h?.status} />
+                        <UsageBar used={num(h?.actual) + num(h?.committed)} base={num(h?.budget) || num(h?.quoted)} baseLabel={num(h?.budget) > 0 ? "budget" : "quoted"} status={h?.status} />
                       </td>
                       <td className="px-3 py-2.5"><StatusChip status={h?.status} /></td>
                     </tr>
@@ -437,10 +465,10 @@ export default function ProjectTrackControlTab({
                     <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.actual))}</td>
                     <td className={cn("px-2 py-2.5 text-right whitespace-nowrap", varianceCls(totals.variance))}>
                       {signedCurrency(totals.variance)}
-                      <span className="block text-[10px]">{pct(totals.variancePercent)}</span>
+                      <span className="block text-[10px]">{signedPct(totals.variancePercent)}</span>
                     </td>
                     <td className="px-2 py-2.5">
-                      <UsageBar used={num(totals.actual) + num(totals.committed)} base={num(totals.budget) || quotedCost} status={totals.status} />
+                      <UsageBar used={num(totals.actual) + num(totals.committed)} base={num(totals.budget) || quotedCost} baseLabel={num(totals.budget) > 0 ? "budget" : "quoted cost"} status={totals.status} />
                     </td>
                     <td className="px-3 py-2.5"><StatusChip status={totals.status} /></td>
                   </tr>
@@ -533,7 +561,7 @@ export default function ProjectTrackControlTab({
                           </span>
                         </td>
                         <td className="px-2 py-2.5">
-                          <UsageBar used={num(item?.actual) + num(item?.committed)} base={num(item?.costQuoted) || num(item?.quotedAmount)} status={item?.status} />
+                          <UsageBar used={num(item?.actual) + num(item?.committed)} base={num(item?.costQuoted) || num(item?.quotedAmount)} baseLabel="quoted cost" status={item?.status} />
                         </td>
                         <td className="px-3 py-2.5"><StatusChip status={item?.status} /></td>
                       </tr>
@@ -557,10 +585,14 @@ export default function ProjectTrackControlTab({
               </span>
             )}
           </h4>
-          {canManage && (
-            <button type="button" className={btnGhost} onClick={() => setShowIssueForm((v) => !v)}>
+          {canManage ? (
+            <button id="project-track-create" type="button" className={btnGhost} onClick={() => setShowIssueForm((v) => !v)}>
               <Plus className="w-3.5 h-3.5" /> Log overrun issue
             </button>
+          ) : (
+            <span className="text-[11px] text-[#71717A] italic">
+              View only — logging an overrun issue needs the projects.manage permission.
+            </span>
           )}
         </div>
 
@@ -578,6 +610,18 @@ export default function ProjectTrackControlTab({
                 onChange={(e) => setIssueForm({ ...issueForm, head: e.target.value })}>
                 {Object.entries(HEAD_LABELS).map(([value, label]) => (
                   <option key={value} value={value}>{label}</option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className={labelCls}>BOQ item (optional)</label>
+              <select className={inputCls} value={issueForm.boqItemId}
+                onChange={(e) => setIssueForm({ ...issueForm, boqItemId: e.target.value })}>
+                <option value="">— Whole project / head —</option>
+                {perItem.map((item, i) => (
+                  <option key={str(item?.boqItemId || item?.id) || i} value={str(item?.boqItemId || item?.id)}>
+                    {str(item?.itemCode) || "BOQ"} — {str(item?.description)}
+                  </option>
                 ))}
               </select>
             </div>
@@ -601,15 +645,24 @@ export default function ProjectTrackControlTab({
               <button type="button" disabled={busy !== null || !issueForm.title.trim() || !issueForm.reason.trim()}
                 className={btnPrimary}
                 onClick={async () => {
+                  if (num(issueForm.quotedAmount) < 0 || num(issueForm.actualAmount) < 0) {
+                    toast("Quoted/actual amounts cannot be negative.", "error");
+                    return;
+                  }
+                  if (num(issueForm.actualAmount) <= num(issueForm.quotedAmount)) {
+                    toast("Actual amount must exceed the quoted amount for an overrun issue.", "error");
+                    return;
+                  }
                   const ok = await post("overrun_issue_create", {
                     title: issueForm.title.trim(),
                     reason: issueForm.reason.trim(),
                     head: issueForm.head,
+                    boqItemId: issueForm.boqItemId || undefined,
                     quotedAmount: num(issueForm.quotedAmount),
                     actualAmount: num(issueForm.actualAmount),
                   }, "Overrun issue logged for approval.");
                   if (ok) {
-                    setIssueForm({ title: "", reason: "", head: "material", quotedAmount: "", actualAmount: "" });
+                    setIssueForm({ title: "", reason: "", head: "material", quotedAmount: "", actualAmount: "", boqItemId: "" });
                     setShowIssueForm(false);
                   }
                 }}>
@@ -624,6 +677,7 @@ export default function ProjectTrackControlTab({
           <p className="p-8 text-center text-xs text-[#71717A]">
             No overrun issues. When a material request or petty entry pushes an item/head over its
             quoted amount, an issue is raised here for PM/manager approval to proceed.
+            {!canManage && " Logging one manually needs the projects.manage permission."}
           </p>
         ) : (
           <div className="divide-y divide-[#F4F4F5]">
@@ -698,14 +752,14 @@ export default function ProjectTrackControlTab({
                 type="number" min="1" max="100" step="1"
                 className={cn(inputCls, "w-24 shrink-0")}
                 value={settingsForm.warnPercent}
-                disabled={!canManage}
+                disabled={!canEditSettings}
                 onChange={(e) => setSettingsForm({ ...settingsForm, warnPercent: e.target.value })}
               />
               <input
                 type="range" min="50" max="100" step="1"
                 className="flex-1 min-w-0 accent-[#0D7A5F]"
                 value={Math.min(100, Math.max(50, warnPercent))}
-                disabled={!canManage}
+                disabled={!canEditSettings}
                 onChange={(e) => setSettingsForm({ ...settingsForm, warnPercent: e.target.value })}
                 aria-label="Warning threshold percent"
               />
@@ -729,13 +783,13 @@ export default function ProjectTrackControlTab({
                   className={cn(
                     "flex items-start gap-2.5 rounded-lg border px-3 py-2 cursor-pointer transition",
                     settingsForm.mode === value ? "border-[#0D7A5F] bg-[#0D7A5F]/5" : "border-[#E4E4E7] hover:bg-[#FAFAFA]",
-                    !canManage && "cursor-not-allowed opacity-70"
+                    !canEditSettings && "cursor-not-allowed opacity-70"
                   )}
                 >
                   <input
                     type="radio" name="overrun-mode" className="mt-0.5 accent-[#0D7A5F]"
                     checked={settingsForm.mode === value}
-                    disabled={!canManage}
+                    disabled={!canEditSettings}
                     onChange={() => setSettingsForm({ ...settingsForm, mode: value })}
                   />
                   <span className="text-xs text-[#52525B]">
@@ -746,24 +800,27 @@ export default function ProjectTrackControlTab({
             </div>
           </div>
         </div>
-        {canManage ? (
+        {canEditSettings ? (
           <button
             type="button"
-            disabled={busy !== null || warnPercent < 1 || warnPercent > 100}
+            disabled={busy !== null || !Number.isFinite(warnPercentRaw) || warnPercentRaw < 1 || warnPercentRaw > 100}
             className={btnPrimary}
-            onClick={() =>
+            onClick={() => {
+              if (!window.confirm(
+                `Save overrun settings for ALL projects? Warning at ${warnPercentRaw}% of quoted, mode: ${settingsForm.mode === "block" ? "Block (requests stop)" : "Warn + approval"}.`
+              )) return;
               post("update_track_settings", {
-                warnPercent,
+                warnPercent: warnPercentRaw,
                 mode: settingsForm.mode,
-                project_overrun_warn_percent: warnPercent,
+                project_overrun_warn_percent: warnPercentRaw,
                 project_overrun_mode: settingsForm.mode,
-              }, "Track & Control settings saved.")
-            }
+              }, "Track & Control settings saved.");
+            }}
           >
-            Save settings
+            Save settings (all projects)
           </button>
         ) : (
-          <p className="text-[11px] text-[#71717A]">Only admin/manager can change these settings.</p>
+          <p className="text-[11px] text-[#71717A]">View only — these are global settings; changing them needs an admin/manager role or the settings.accounting permission.</p>
         )}
       </div>
     </div>

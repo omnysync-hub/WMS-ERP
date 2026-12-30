@@ -70,7 +70,13 @@ import {
 } from "lucide-react";
 
 export default function SurveillanceDashboardPage() {
-  const { activeRole, currentPersona } = useRole();
+  const { activeRole, currentPersona, hasPermission } = useRole();
+  const canSurveillance = hasPermission("dispatch.surveillance");
+  // Purge is destructive: admin, or a settings/data-management permission.
+  // settings.manage_data is not yet in the permission catalogue, so
+  // settings.accounting (held by manager, the surveillance audience) is
+  // accepted too — the cleanup API mirrors this list exactly.
+  const canPurge = activeRole === "admin" || hasPermission("settings.manage_data") || hasPermission("settings.accounting");
 
   const getAdminHeaders = () => ({
     "Content-Type": "application/json",
@@ -488,6 +494,23 @@ export default function SurveillanceDashboardPage() {
     }
   };
 
+  if (!canSurveillance) {
+    return (
+      <div className="p-8 max-w-xl mx-auto text-center space-y-3">
+        <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto border border-rose-200">
+          <ShieldCheck className="w-6 h-6" />
+        </div>
+        <h3 className="text-base font-bold text-[#18181B]">Surveillance Access Restricted</h3>
+        <p className="text-xs text-[#71717A]">
+          Location surveillance requires the <code className="font-mono text-rose-700 bg-rose-50 px-1 py-0.5 rounded">dispatch.surveillance</code> permission. Please contact your administrator.
+        </p>
+        <Link href="/dispatch" className="inline-block px-4 py-2 bg-[#0D7A5F] text-white rounded-lg text-xs font-bold hover:bg-emerald-700 transition">
+          Return to Dispatch Map
+        </Link>
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-12">
       {/* Top Header */}
@@ -509,16 +532,18 @@ export default function SurveillanceDashboardPage() {
             label: "Live Dispatch Board",
             href: "/dispatch",
           },
-          {
-            label: "Retention Policy",
-            icon: <Trash2 className="w-3.5 h-3.5" />,
-            onClick: () => {
-              setCleanupResult(null);
-              setCleanupError(null);
-              setConfirmPurgeStep(false);
-              setShowCleanupModal(true);
-            },
-          },
+          ...(canPurge
+            ? [{
+                label: "Retention Policy",
+                icon: <Trash2 className="w-3.5 h-3.5" />,
+                onClick: () => {
+                  setCleanupResult(null);
+                  setCleanupError(null);
+                  setConfirmPurgeStep(false);
+                  setShowCleanupModal(true);
+                },
+              }]
+            : []),
         ]}
       />
 
@@ -655,6 +680,7 @@ export default function SurveillanceDashboardPage() {
               <FileSpreadsheet className="w-4 h-4 text-[#0D7A5F]" />
             </button>
 
+            {canPurge && (
             <button
               type="button"
               onClick={() => {
@@ -668,6 +694,7 @@ export default function SurveillanceDashboardPage() {
             >
               <Trash2 className="w-4 h-4" />
             </button>
+            )}
           </div>
         </div>
 
@@ -1074,7 +1101,7 @@ export default function SurveillanceDashboardPage() {
       )}
 
       {/* Modern, Reliable Retention Policy Modal */}
-      {showCleanupModal && (
+      {canPurge && showCleanupModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4 animate-in fade-in">
           <div className="bg-white rounded-2xl max-w-md w-full p-6 space-y-5 shadow-2xl border border-zinc-200 text-xs">
             <div className="flex items-center gap-3">

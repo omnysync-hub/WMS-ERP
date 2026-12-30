@@ -179,8 +179,30 @@ export class AccountsPostingService {
         where: { idempotencyKey },
         include: { lines: { include: { account: true } } },
       });
-      if (existing) return existing;
+      if (existing) {
+        // A key reused for a DIFFERENT document/amount is a caller bug, not a
+        // retry: silently returning the first entry would make the second
+        // posting vanish while the caller believes it posted (module 17,
+        // idempotency). True retries carry the same refType/refId/total.
+        const existingDebitCents = existing.lines.reduce((sum, l) => sum + Math.round((l.debit || 0) * 100), 0);
+        if (
+          existing.refType !== refType ||
+          (existing.refId || null) !== (refId || null) ||
+          existingDebitCents !== totalDebitCents
+        ) {
+          throw new Error(
+            `Posting rejected: idempotency key '${idempotencyKey}' was already used for a different entry (${existing.refType}/${existing.refId || "-"}, PKR ${(existingDebitCents / 100).toLocaleString()}). Use a new key for a new posting.`
+          );
+        }
+        return existing;
+      }
     }
+
+    // 0b. Accounting guards (module 17 R1/R3/R5): double-recognition doors
+    // that a balanced journal alone cannot catch. Runs inside the caller's
+    // transaction when one is supplied, so a rejection rolls the source
+    // document back with the journal.
+    await AccountsPostingService.assertAccountingGuards(db, { refType, refId: refId || null, lines: normalizedLines });
 
     // 1. Validate Fiscal Period Lock
     let targetFiscalPeriodId: string | null = null;
@@ -338,6 +360,213 @@ export class AccountsPostingService {
         if (winner) return winner;
       }
       throw err;
+    }
+  }
+
+  /**
+   * Module 17 accounting guards — enforced at the single posting spine so
+   * every door (POS, estimates, projects, jobs, accounts) is covered without
+   * each caller re-implementing them:
+   *
+   * R1 POS installation double revenue: installation is recognised in the
+   *    POS sale (Cr 41101) and extras are supplementary-billed
+   *    (pos_installation_extra). The installation JOB must therefore never
+   *    post job_revenue/foc_payment — finalising it priced would recognise
+   *    the same installation (and any extra) a second time.
+   * R5 Delivery-challan / estimate caps: an invoice raised against a DC can
+   *    never exceed the DC total, and estimate/challan invoices together can
+   *    never exceed the estimate total (net of tax), however the amount was
+   *    supplied. Project/job invoices stamped with an origin estimate are
+   *    governed by contract/job totals, not the estimate cap.
+   * R3 Advance ring-fence: a customer_payment advance adjustment (Dr 21105)
+   *    may not consume money ring-fenced for an open POS booking or another
+   *    project's recorded advance. The POS sale / booking refund / own
+   *    project doors use their own refTypes and are unaffected.
+   */
+  private static async assertAccountingGuards(
+    db: DbClient,
+    params: {
+      refType: string;
+      refId: string | null;
+      lines: { accountId: string; debit: number; credit: number; partyType: string | null; partyId: string | null }[];
+    }
+  ) {
+    const { refType, refId, lines } = params;
+    const r2 = (n: number) => Math.round(n * 100) / 100;
+
+    // --- R1: POS installation job revenue ---------------------------------
+    if ((refType === "job_revenue" || refType === "foc_payment") && refId) {
+      // refId is the job (JobsService finalise) or an invoice for the job
+      // (estimates job door).
+      let jobId: string | null = refId;
+      const directSale = await db.posSale.findFirst({
+        where: { installationJobId: refId, status: "completed" },
+        select: { saleNumber: true, installationTotal: true },
+      });
+      let sale = directSale;
+      if (!sale) {
+        const inv = await db.invoice.findUnique({ where: { id: refId }, select: { jobId: true } });
+        jobId = inv?.jobId || null;
+        if (jobId) {
+          sale = await db.posSale.findFirst({
+            where: { installationJobId: jobId, status: "completed" },
+            select: { saleNumber: true, installationTotal: true },
+          });
+        }
+      }
+      if (!sale && jobId) {
+        // Later-delivery installation jobs are linked through the warranty
+        // register even when PosSale.installationJobId points at the first job.
+        const warranty = await db.posWarranty.findFirst({
+          where: { installationJobId: jobId, saleId: { not: null } },
+          select: { saleId: true },
+        });
+        if (warranty?.saleId) {
+          sale = await db.posSale.findFirst({
+            where: { id: warranty.saleId, status: "completed" },
+            select: { saleNumber: true, installationTotal: true },
+          });
+        }
+      }
+      if (sale) {
+        throw new Error(
+          `Posting rejected: this is the POS installation job for invoice ${sale.saleNumber}. Installation revenue (PKR ${r2(sale.installationTotal || 0).toLocaleString()}) was already recognised on that POS invoice, and any extra work must be billed as a POS installation extra — finalising this job priced would recognise the same revenue twice. Mark the job FOC (no care-of company) or zero its item rates, then finalise.`
+        );
+      }
+    }
+
+    // --- R5: delivery-challan and estimate caps ---------------------------
+    if (refId && (refType === "estimate_invoice" || refType === "project_revenue" || refType === "job_revenue")) {
+      const invoice = await db.invoice.findUnique({
+        where: { id: refId },
+        select: { id: true, invoiceNumber: true, amount: true, taxAmount: true, sourceType: true, estimateId: true, challanId: true, status: true },
+      });
+      if (invoice && invoice.status !== "cancelled") {
+        if (invoice.challanId) {
+          const challan = await db.deliveryChallan.findUnique({
+            where: { id: invoice.challanId },
+            select: { challanNumber: true, totalAmount: true, status: true },
+          });
+          if (challan) {
+            if (challan.status === "cancelled") {
+              throw new Error(`Posting rejected: delivery challan ${challan.challanNumber} is cancelled and cannot be invoiced.`);
+            }
+            // Cumulative live invoicing against the DC (this invoice is
+            // already created in the caller's transaction, so it is included).
+            const agg = await db.invoice.aggregate({
+              where: { challanId: invoice.challanId, status: { not: "cancelled" } },
+              _sum: { amount: true, taxAmount: true },
+            });
+            const invoicedNet = r2((agg._sum.amount || 0) - (agg._sum.taxAmount || 0));
+            if (invoicedNet > r2(challan.totalAmount) + 0.01) {
+              throw new Error(
+                `Posting rejected: invoicing PKR ${invoicedNet.toLocaleString()} against delivery challan ${challan.challanNumber} exceeds the challan total of PKR ${r2(challan.totalAmount).toLocaleString()}. A challan can never be invoiced for more than was delivered on it.`
+              );
+            }
+          }
+        }
+        if (invoice.estimateId && (invoice.sourceType === "estimate" || invoice.sourceType === "challan")) {
+          const estimate = await db.estimate.findUnique({
+            where: { id: invoice.estimateId },
+            select: { estimateNumber: true, totalAmount: true },
+          });
+          if (estimate && estimate.totalAmount > 0) {
+            const agg = await db.invoice.aggregate({
+              where: {
+                estimateId: invoice.estimateId,
+                sourceType: { in: ["estimate", "challan"] },
+                status: { not: "cancelled" },
+              },
+              _sum: { amount: true, taxAmount: true },
+            });
+            const invoicedNet = r2((agg._sum.amount || 0) - (agg._sum.taxAmount || 0));
+            if (invoicedNet > r2(estimate.totalAmount) + 0.01) {
+              throw new Error(
+                `Posting rejected: estimate/challan invoices now total PKR ${invoicedNet.toLocaleString()} against estimate ${estimate.estimateNumber} (PKR ${r2(estimate.totalAmount).toLocaleString()}). Direct and challan invoicing together can never exceed the estimate.`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // --- R3: customer-advance ring-fence ----------------------------------
+    if (refType === "customer_payment") {
+      const mappings = await db.accountMapping.findMany({
+        where: { transactionType: { in: ["customer_advance_liability", "pos_customer_advances"] } },
+        select: { accountId: true },
+      });
+      const advanceAccountIds = new Set(mappings.map((m) => m.accountId));
+      if (advanceAccountIds.size > 0) {
+        const byParty = new Map<string, { debit: number; credit: number }>();
+        for (const l of lines) {
+          if (!advanceAccountIds.has(l.accountId) || l.partyType !== "customer" || !l.partyId) continue;
+          const cur = byParty.get(l.partyId) || { debit: 0, credit: 0 };
+          cur.debit = r2(cur.debit + l.debit);
+          cur.credit = r2(cur.credit + l.credit);
+          byParty.set(l.partyId, cur);
+        }
+        for (const [customerId, movement] of Array.from(byParty.entries())) {
+          const netDebit = r2(movement.debit - movement.credit);
+          if (netDebit <= 0.005) continue;
+          const agg = await db.journalLine.aggregate({
+            where: {
+              accountId: { in: Array.from(advanceAccountIds) },
+              partyType: "customer",
+              partyId: customerId,
+              journalEntry: { status: { in: ["posted", "reversed", "reversal"] } },
+            },
+            _sum: { debit: true, credit: true },
+          });
+          const balanceBefore = r2((agg._sum.credit || 0) - (agg._sum.debit || 0));
+          // The invoice being settled may legitimately consume its own
+          // project's recorded advance; every other ring-fence stands.
+          let ownProjectId: string | null = null;
+          if (refId) {
+            const inv = await db.invoice.findUnique({ where: { id: refId }, select: { projectId: true } });
+            ownProjectId = inv?.projectId || null;
+          }
+          const bookings = await db.posBooking.findMany({
+            where: { customerId, status: { in: ["reserved", "partially_sold"] } },
+            select: { advancePaid: true, advanceAdjusted: true },
+          });
+          const bookingRingFence = r2(
+            bookings.reduce((sum, b) => sum + Math.max(0, r2((b.advancePaid || 0) - (b.advanceAdjusted || 0))), 0)
+          );
+          const projects = await db.project.findMany({
+            where: { customerId, ...(ownProjectId ? { id: { not: ownProjectId } } : {}) },
+            select: { id: true, advanceAmount: true, advanceAdjustedAmount: true },
+          });
+          // Only advances actually credited to 21105 ring-fence the pool: a
+          // legacy project whose recorded advance never reached the GL must
+          // not block adjustment of genuinely unrestricted money.
+          let projectRingFence = 0;
+          for (const pr of projects) {
+            const remainder = Math.max(0, r2((pr.advanceAmount || 0) - (pr.advanceAdjustedAmount || 0)));
+            if (remainder <= 0.005) continue;
+            const credited = await db.journalEntry.findFirst({
+              where: {
+                status: { in: ["posted", "reversed", "reversal"] },
+                OR: [
+                  { idempotencyKey: `project_advance:${pr.id}` },
+                  { refType: "customer_advance", refId: pr.id },
+                ],
+              },
+              select: { id: true },
+            });
+            if (credited) projectRingFence = r2(projectRingFence + remainder);
+          }
+          const ringFenced = r2(bookingRingFence + projectRingFence);
+          // Never consume below the ring-fence; if legacy data is already
+          // below it, this adjustment must at least not make the breach worse.
+          const floor = Math.min(ringFenced, Math.max(0, balanceBefore));
+          if (r2(balanceBefore - netDebit) < floor - 0.01) {
+            throw new Error(
+              `Posting rejected: adjusting PKR ${netDebit.toLocaleString()} of customer advance would consume money ring-fenced for open POS booking(s) (PKR ${bookingRingFence.toLocaleString()}) / other project advance(s) (PKR ${projectRingFence.toLocaleString()}). Only the unrestricted advance (PKR ${Math.max(0, r2(balanceBefore - ringFenced)).toLocaleString()}) can settle this invoice.`
+            );
+          }
+        }
+      }
     }
   }
 

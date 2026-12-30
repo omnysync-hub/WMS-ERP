@@ -8,7 +8,7 @@
  * locked contract BOQ. Consumes GET/POST /api/projects/flow; all reads are
  * defensive so partial payloads render instead of crashing.
  */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BadgeCheck,
@@ -25,12 +25,14 @@ import {
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import toastNotify from "@/lib/toast";
+import { printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
 
 export interface ProjectBoqRevisionsTabProps {
   projectId: string;
-  project?: { id: string; projectNumber?: string; name?: string; contractValue?: number | null } | null;
+  project?: { id: string; projectNumber?: string; name?: string; contractValue?: number | null; boqItems?: AnyRecord[] } | null;
   /** Optional permission override; defaults to useRole().hasPermission. */
   can?: (permissionKey: string) => boolean;
+  boqItemCount?: number;
   onRefresh?: () => void;
   showToast?: (msg: string, type: "success" | "error" | "info") => void;
 }
@@ -77,7 +79,8 @@ function revisionItems(rev: AnyRecord): AnyRecord[] {
 }
 
 function itemMarginPercent(item: AnyRecord): number {
-  if (item?.marginPercent !== null && item?.marginPercent !== undefined && num(item.marginPercent) !== 0) {
+  // Markup on cost. An explicit 0 is respected, not recomputed.
+  if (item?.marginPercent !== null && item?.marginPercent !== undefined && item?.marginPercent !== "") {
     return num(item.marginPercent);
   }
   const cost = num(item?.costRate);
@@ -90,13 +93,15 @@ export default function ProjectBoqRevisionsTab({
   projectId,
   project,
   can,
+  boqItemCount,
   onRefresh,
   showToast,
 }: ProjectBoqRevisionsTabProps) {
   const { hasPermission } = useRole();
   const canDo = can ?? hasPermission;
-  const canManage = canDo("projects.manage");
+  const canManage = canDo("projects.manage") || canDo("projects.boq_create"); // sales/estimator create+submit; approval separate
   const canApprove = canDo("projects.boq_approve");
+  const canLock = canDo("projects.manage") || canApprove; // server: manage/PM/boq_approve, not boq_create
 
   const toast = useCallback(
     (msg: string, type: "success" | "error" | "info" = "success") => {
@@ -115,8 +120,30 @@ export default function ProjectBoqRevisionsTab({
   const [expanded, setExpanded] = useState<string | null>(null);
   const [newNotes, setNewNotes] = useState("");
   const [showCreate, setShowCreate] = useState(false);
+  type DraftLine = { itemCode: string; description: string; unit: string; plannedQty: string; costRate: string; unitRate: string; marginPercent: string; category: string };
+  const blankLine = (): DraftLine => ({ itemCode: "", description: "", unit: "unit", plannedQty: "1", costRate: "", unitRate: "", marginPercent: "", category: "material" });
+  const [draftLines, setDraftLines] = useState<DraftLine[]>([blankLine()]);
+  const seedEditor = (source: AnyRecord | undefined) => {
+    // R0 seeds from the BOQ tab items (fix D, QA 01): with no earlier
+    // revision the editor opened blank despite BOQ lines existing.
+    const boqSeed = (project?.boqItems ?? []).filter(
+      (it) => !(Number(it?.version) === 0 && it?.changeOrderRef) && str(it?.description)
+    );
+    const items = source ? revisionItems(source) : boqSeed;
+    setDraftLines(
+      items.length
+        ? items.map((it) => ({
+            itemCode: str(it.itemCode), description: str(it.description), unit: str(it.unit) || "unit",
+            plannedQty: str(it.plannedQty ?? 1), costRate: str(it.costRate ?? ""), unitRate: str(it.unitRate ?? ""),
+            marginPercent: "", category: str(it.category) || "material",
+          }))
+        : [blankLine()]
+    );
+  };
 
+  const loadSeq = useRef(0);
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
     try {
       setLoading(true);
       setError(null);
@@ -124,12 +151,14 @@ export default function ProjectBoqRevisionsTab({
       const raw = await res.json().catch(() => null);
       if (!res.ok) throw new Error(raw?.error || raw?.message || "Failed to load BOQ revisions.");
       const data: AnyRecord = raw?.flow ?? raw?.data ?? raw ?? {};
+      if (seq !== loadSeq.current) return;
       const list: AnyRecord[] = Array.isArray(data?.revisions) ? data.revisions : [];
       setRevisions([...list].sort((a, b) => num(b?.revisionNo) - num(a?.revisionNo)));
     } catch (e: any) {
+      if (seq !== loadSeq.current) return;
       setError(e?.message || "Failed to load BOQ revisions.");
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [projectId]);
 
@@ -139,6 +168,7 @@ export default function ProjectBoqRevisionsTab({
 
   const post = useCallback(
     async (action: string, payload: AnyRecord, successMsg: string) => {
+      if (busy) return false;
       try {
         setBusy(action + str(payload.revisionId));
         const res = await fetch("/api/projects/flow", {
@@ -159,11 +189,15 @@ export default function ProjectBoqRevisionsTab({
         setBusy(null);
       }
     },
-    [projectId, load, onRefresh, toast]
+    [projectId, load, onRefresh, toast, busy]
   );
 
   const contractRevision = useMemo(
     () => (revisions ?? []).find((r) => str(r?.status).toLowerCase() === "contract"),
+    [revisions]
+  );
+  const openRevision = useMemo(
+    () => (revisions ?? []).find((r) => ["draft", "waiting_approval", "manager_approved"].includes(str(r?.status).toLowerCase())),
     [revisions]
   );
   const nextRevisionNo = useMemo(
@@ -219,13 +253,26 @@ export default function ProjectBoqRevisionsTab({
           <button type="button" onClick={load} disabled={loading} className={btnGhost} aria-label="Refresh revisions">
             <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
           </button>
+          {!canManage && (
+            <span className="text-[11px] text-[#71717A] italic">
+              View only — new revisions need the projects.manage permission.
+            </span>
+          )}
           {canManage && (
-            <button type="button" onClick={() => setShowCreate((v) => !v)} className={btnPrimary}>
+            <button id="project-revision-create" type="button" onClick={() => { if (!showCreate) seedEditor(contractRevision ?? list[0]); setShowCreate((v) => !v); }} className={btnPrimary}>
               <Plus className="w-3.5 h-3.5" /> New revision R{nextRevisionNo}
             </button>
           )}
         </div>
       </div>
+
+      {error && revisions !== null && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 flex flex-wrap items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <p className="text-xs text-amber-900 flex-1 min-w-0 break-words">Could not refresh — showing last loaded revisions. {error}</p>
+          <button type="button" onClick={load} className={btnGhost}><RefreshCw className="w-3.5 h-3.5" /> Retry</button>
+        </div>
+      )}
 
       {contractRevision && (
         <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-3 flex gap-2">
@@ -242,33 +289,110 @@ export default function ProjectBoqRevisionsTab({
       {showCreate && canManage && (
         <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-3">
           <div className="text-xs font-bold text-[#18181B]">
-            Create revision R{nextRevisionNo} from the current BOQ
+            Create revision R{nextRevisionNo} — edit the lines here
           </div>
           <p className="text-xs text-[#71717A]">
-            This snapshots the current BOQ items (qty, cost rate, sale rate, margin) into R{nextRevisionNo}.
-            Edit rates on the BOQ tab first if the client asked for a discount or change, then snapshot.
+            Lines are seeded from {contractRevision ? `contract R${num(contractRevision.revisionNo)}` : list.length ? "the latest revision" : "the BOQ tab items"}.
+            Change qty, cost or sale rate for the client discount/change — earlier revisions stay read-only.
+            Enter any two of cost / sale / markup % and the third is derived (markup on cost).
           </p>
+          {openRevision && (
+            <p className="text-xs font-semibold text-amber-700">
+              R{num(openRevision.revisionNo)} is still {str(openRevision.status).replace(/_/g, " ")} — finish, reject or discard it before creating a parallel revision.
+            </p>
+          )}
+          <div className="overflow-x-auto max-w-full">
+            <table className="w-full min-w-[820px] text-xs">
+              <thead>
+                <tr className="text-left text-[10px] uppercase tracking-wide text-[#71717A]">
+                  <th className="py-1 pr-2">Code</th><th className="py-1 pr-2">Description *</th>
+                  <th className="py-1 pr-2">Unit</th><th className="py-1 pr-2">Qty *</th>
+                  <th className="py-1 pr-2">Cost rate</th><th className="py-1 pr-2">Sale rate</th>
+                  <th className="py-1 pr-2">Markup %</th><th className="py-1 pr-2">Category</th><th className="py-1" />
+                </tr>
+              </thead>
+              <tbody>
+                {draftLines.map((line, i) => {
+                  const set = (patch: Partial<DraftLine>) =>
+                    setDraftLines((prev) => prev.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+                  const cost = num(line.costRate); const sale = num(line.unitRate);
+                  const derived = cost > 0 && line.unitRate !== "" ? ((sale - cost) / cost) * 100 : null;
+                  return (
+                    <tr key={i} className="align-top">
+                      <td className="py-1 pr-2 w-24"><input className={inputCls} value={line.itemCode} onChange={(e) => set({ itemCode: e.target.value })} placeholder={`BOQ-${String(i + 1).padStart(2, "0")}`} /></td>
+                      <td className="py-1 pr-2 min-w-[180px]"><input className={inputCls} value={line.description} onChange={(e) => set({ description: e.target.value })} placeholder="Description" /></td>
+                      <td className="py-1 pr-2 w-20"><input className={inputCls} value={line.unit} onChange={(e) => set({ unit: e.target.value })} /></td>
+                      <td className="py-1 pr-2 w-20"><input type="number" min="0" step="any" className={inputCls} value={line.plannedQty} onChange={(e) => set({ plannedQty: e.target.value })} /></td>
+                      <td className="py-1 pr-2 w-28"><input type="number" min="0" step="any" className={inputCls} value={line.costRate} onChange={(e) => set({ costRate: e.target.value, marginPercent: "" })} placeholder="800" /></td>
+                      <td className="py-1 pr-2 w-28"><input type="number" min="0" step="any" className={inputCls} value={line.unitRate} onChange={(e) => set({ unitRate: e.target.value })} placeholder="1000" /></td>
+                      <td className="py-1 pr-2 w-24">
+                        <input type="number" step="any" className={inputCls} value={line.marginPercent}
+                          onChange={(e) => set({ marginPercent: e.target.value, costRate: "" })}
+                          placeholder={derived !== null ? derived.toFixed(1) : "25"} />
+                      </td>
+                      <td className="py-1 pr-2 w-28">
+                        <select className={inputCls} value={line.category} onChange={(e) => set({ category: e.target.value })}>
+                          {["material", "labour", "subcontract", "equipment", "transport", "petty_cash", "other"].map((c) => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-1">
+                        <button type="button" className={btnGhost} disabled={draftLines.length === 1}
+                          onClick={() => setDraftLines((prev) => prev.filter((_, j) => j !== i))} aria-label="Remove line">
+                          <XCircle className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <button type="button" className={btnGhost} onClick={() => setDraftLines((prev) => [...prev, blankLine()])}>
+              <Plus className="w-3.5 h-3.5" /> Add line
+            </button>
+            <span className="text-[#71717A]">
+              Sale total <strong className="text-[#0D7A5F]">{formatCurrency(draftLines.reduce((sum, l) => sum + num(l.plannedQty) * num(l.unitRate), 0))}</strong>
+              {" · "}Cost total <strong className="text-[#18181B]">{formatCurrency(draftLines.reduce((sum, l) => sum + num(l.plannedQty) * num(l.costRate), 0))}</strong>
+            </span>
+          </div>
           <input
             className={inputCls}
             value={newNotes}
             onChange={(e) => setNewNotes(e.target.value)}
-            placeholder="Revision note — e.g. Client asked 5% discount on units"
+            placeholder={nextRevisionNo > 0 ? "Reason for revision (required) — e.g. Client asked 5% discount on units" : "Revision note (optional for R0)"}
           />
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              disabled={busy !== null}
+              disabled={busy !== null || Boolean(openRevision)}
               className={btnPrimary}
               onClick={async () => {
-                const ok = await post("create_boq_revision", { notes: newNotes || null },
-                  `Revision R${nextRevisionNo} created as a snapshot of the current BOQ.`);
+                const items = draftLines
+                  .filter((l) => l.description.trim())
+                  .map((l) => ({
+                    itemCode: l.itemCode.trim() || undefined,
+                    description: l.description.trim(),
+                    unit: l.unit.trim() || "unit",
+                    plannedQty: num(l.plannedQty) || 1,
+                    ...(l.costRate !== "" ? { costRate: num(l.costRate) } : {}),
+                    ...(l.unitRate !== "" ? { unitRate: num(l.unitRate) } : {}),
+                    ...(l.marginPercent !== "" ? { marginPercent: num(l.marginPercent) } : {}),
+                    category: l.category,
+                  }));
+                if (!items.length) { toast("Add at least one BOQ line with a description.", "error"); return; }
+                if (nextRevisionNo > 0 && !newNotes.trim()) { toast("A reason for this revision is required.", "error"); return; }
+                const ok = await post("create_boq_revision", { items, notes: newNotes.trim() || null },
+                  `Revision R${nextRevisionNo} created. Submit it for manager approval.`);
                 if (ok) {
                   setNewNotes("");
                   setShowCreate(false);
                 }
               }}
             >
-              Snapshot current BOQ as R{nextRevisionNo}
+              Create R{nextRevisionNo} draft
             </button>
             <button type="button" className={btnGhost} onClick={() => setShowCreate(false)}>
               Cancel
@@ -283,8 +407,9 @@ export default function ProjectBoqRevisionsTab({
           <ShieldCheck className="w-8 h-8 text-[#A1A1AA] mx-auto" />
           <div className="text-xs font-bold text-[#18181B]">No BOQ revision yet</div>
           <p className="text-xs text-[#71717A] max-w-sm mx-auto">
-            Add BOQ items with cost and sale rates on the BOQ tab, then snapshot them as R0 here and
-            send R0 for manager approval.
+            {canManage
+              ? "Add BOQ items with cost and sale rates on the BOQ tab, then snapshot them as R0 here and send R0 for manager approval."
+              : "No revision exists yet. Creating R0 needs the projects.manage permission."}
           </p>
         </div>
       ) : (
@@ -297,6 +422,9 @@ export default function ProjectBoqRevisionsTab({
             const totalSale = num(rev?.totalSale) || items.reduce((s, i) => s + num(i.plannedQty) * num(i.unitRate), 0);
             const marginAmount = totalSale - totalCost;
             const marginPct = totalCost > 0 ? (marginAmount / totalCost) * 100 : 0;
+            const lineCost = items.reduce((s, i) => s + num(i.plannedQty) * num(i.costRate), 0);
+            const lineSale = items.reduce((s, i) => s + num(i.plannedQty) * num(i.unitRate), 0);
+            const totalsDiffer = items.length > 0 && (Math.abs(lineCost - totalCost) > 0.01 || Math.abs(lineSale - totalSale) > 0.01);
             const isOpen = expanded === str(rev?.id);
             const immutable = status !== "draft";
             const revBusy = busy !== null && busy.endsWith(str(rev?.id));
@@ -327,9 +455,9 @@ export default function ProjectBoqRevisionsTab({
                           {status === "contract" && <Lock className="w-3 h-3" />}
                           {meta.label}
                         </span>
-                        {immutable && status !== "contract" && (
+                        {status !== "contract" && (
                           <span className="text-[10px] font-semibold text-[#71717A] inline-flex items-center gap-1">
-                            <Lock className="w-3 h-3" /> Read-only snapshot
+                            <Lock className="w-3 h-3" /> Read-only snapshot{status === "draft" ? " (discard to redo)" : ""}
                           </span>
                         )}
                       </span>
@@ -350,9 +478,9 @@ export default function ProjectBoqRevisionsTab({
                       Sale <strong className="block text-sm text-[#0D7A5F]">{formatCurrency(totalSale)}</strong>
                     </span>
                     <span className="text-[#71717A]">
-                      Margin{" "}
+                      Margin amount (markup on cost){" "}
                       <strong className={cn("block text-sm", marginAmount >= 0 ? "text-emerald-700" : "text-red-700")}>
-                        {formatCurrency(marginAmount)} ({marginPct.toFixed(1)}%)
+                        {formatCurrency(marginAmount)} ({marginPct.toFixed(1)}% on cost)
                       </strong>
                     </span>
                   </div>
@@ -377,11 +505,28 @@ export default function ProjectBoqRevisionsTab({
 
                   <div className="flex flex-wrap gap-2 pl-7 sm:pl-0">
                     {status === "draft" && canManage && (
-                      <button type="button" disabled={busy !== null} className={btnPrimary}
-                        onClick={() => post("submit_revision", { revisionId: rev.id }, `R${num(rev.revisionNo)} submitted for manager approval.`)}>
-                        <Send className="w-3.5 h-3.5" /> Submit for approval
-                      </button>
+                      <>
+                        <button type="button" disabled={busy !== null} className={btnPrimary}
+                          onClick={() => post("submit_revision", { revisionId: rev.id }, `R${num(rev.revisionNo)} submitted for manager approval.`)}>
+                          <Send className="w-3.5 h-3.5" /> Submit for approval
+                        </button>
+                        <button type="button" disabled={busy !== null} className={btnDanger}
+                          onClick={() => {
+                            if (!window.confirm(`Discard draft R${num(rev.revisionNo)}? It was never submitted, so the R number is freed.`)) return;
+                            post("discard_draft_revision", { revisionId: rev.id }, `Draft R${num(rev.revisionNo)} discarded.`);
+                          }}>
+                          <XCircle className="w-3.5 h-3.5" /> Discard draft
+                        </button>
+                      </>
                     )}
+                    <button type="button" className={btnGhost}
+                      onClick={() => {
+                        const rows = items.map((it) => `<tr><td>${escapeHtml(str(it.itemCode))}</td><td>${escapeHtml(str(it.description))}</td><td>${escapeHtml(str(it.unit))}</td><td class="r">${num(it.plannedQty).toLocaleString("en-PK")}</td><td class="r">${formatCurrency(num(it.unitRate))}</td><td class="r">${formatCurrency(num(it.plannedQty) * num(it.unitRate))}</td></tr>`).join("");
+                        if (!printDocument(`BOQ Quotation R${num(rev.revisionNo)}`, `<h1>BOQ / Quotation — Revision R${num(rev.revisionNo)}</h1><div class="sub">${escapeHtml(str(project?.projectNumber))} ${escapeHtml(str(project?.name))} · ${escapeHtml(meta.label)}</div><table><tr><th>Code</th><th>Description</th><th>Unit</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr>${rows}<tr><td colspan="5"><strong>Total</strong></td><td class="r"><strong>${formatCurrency(totalSale)}</strong></td></tr></table><p style="margin-top:24px">Terms as per contract. Client approval signature: ______________________</p>`))
+                          toast("Allow pop-ups to print the quotation.", "error");
+                      }}>
+                      Print quotation (sale only)
+                    </button>
                     {status === "waiting_approval" && canApprove && (
                       <>
                         <button type="button" disabled={busy !== null} className={btnPrimary}
@@ -389,24 +534,43 @@ export default function ProjectBoqRevisionsTab({
                           <BadgeCheck className="w-3.5 h-3.5" /> Manager approve
                         </button>
                         <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={() => post("reject_revision", { revisionId: rev.id }, `R${num(rev.revisionNo)} rejected.`)}>
+                          onClick={() => {
+                            const reason = window.prompt(`Reason for rejecting R${num(rev.revisionNo)} (required):`, "");
+                            if (reason === null) return;
+                            if (!reason.trim()) { toast("A reason is required to reject a revision.", "error"); return; }
+                            post("reject_revision", { revisionId: rev.id, notes: reason.trim() }, `R${num(rev.revisionNo)} rejected.`);
+                          }}>
                           <XCircle className="w-3.5 h-3.5" /> Reject
                         </button>
                       </>
                     )}
-                    {status === "manager_approved" && canManage && (
+                    {status === "manager_approved" && canLock && (
                       <>
                         <button type="button" disabled={busy !== null} className={btnPrimary}
                           onClick={() => {
+                            const approver = window.prompt(
+                              `Client representative who approved R${num(rev.revisionNo)} (name, required):`,
+                              ""
+                            );
+                            if (approver === null) return;
+                            if (!approver.trim()) {
+                              toast("Client approver name is required to lock the contract BOQ.", "error");
+                              return;
+                            }
                             if (!window.confirm(
-                              `Client approved R${num(rev.revisionNo)}? It becomes the locked contract BOQ and sets the contract value to ${formatCurrency(totalSale)}. Earlier revisions stay read-only.`
+                              `${approver.trim()} approved R${num(rev.revisionNo)}? It becomes the locked contract BOQ and sets the contract value to ${formatCurrency(totalSale)}. Earlier revisions stay read-only.`
                             )) return;
-                            post("client_approve_revision", { revisionId: rev.id }, `R${num(rev.revisionNo)} is now the locked contract BOQ.`);
+                            post("client_approve_revision", { revisionId: rev.id, clientApprovedBy: approver.trim() }, `R${num(rev.revisionNo)} is now the locked contract BOQ.`);
                           }}>
                           <Lock className="w-3.5 h-3.5" /> Client approved — lock as contract
                         </button>
                         <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={() => post("reject_revision", { revisionId: rev.id }, `R${num(rev.revisionNo)} rejected by client. Create a new revision for the changes.`)}>
+                          onClick={() => {
+                            const reason = window.prompt(`Client's reason for rejecting R${num(rev.revisionNo)} (required):`, "");
+                            if (reason === null) return;
+                            if (!reason.trim()) { toast("A reason is required.", "error"); return; }
+                            post("reject_revision", { revisionId: rev.id, notes: `Client rejected: ${reason.trim()}` }, `R${num(rev.revisionNo)} rejected by client. Create a new revision for the changes.`);
+                          }}>
                           <XCircle className="w-3.5 h-3.5" /> Client rejected
                         </button>
                       </>
@@ -430,7 +594,7 @@ export default function ProjectBoqRevisionsTab({
                             <th className="px-3 py-2 font-bold text-right">Qty</th>
                             <th className="px-3 py-2 font-bold text-right">Cost rate</th>
                             <th className="px-3 py-2 font-bold text-right">Sale rate</th>
-                            <th className="px-3 py-2 font-bold text-right">Margin %</th>
+                            <th className="px-3 py-2 font-bold text-right">Markup % (on cost)</th>
                             <th className="px-3 py-2 font-bold text-right">Line cost</th>
                             <th className="px-4 py-2 font-bold text-right">Line sale</th>
                           </tr>
@@ -458,7 +622,14 @@ export default function ProjectBoqRevisionsTab({
                         </tbody>
                         <tfoot>
                           <tr className="bg-[#FAFAFA] border-t border-[#E4E4E7] font-bold text-[#18181B]">
-                            <td className="px-4 py-2" colSpan={7}>R{num(rev?.revisionNo)} totals</td>
+                            <td className="px-4 py-2" colSpan={7}>
+                              R{num(rev?.revisionNo)} totals
+                              {totalsDiffer && (
+                                <span className="block text-[10px] font-semibold text-amber-700">
+                                  Lines sum to cost {formatCurrency(lineCost)} / sale {formatCurrency(lineSale)} — header totals include a discount/adjustment of {formatCurrency(totalSale - lineSale)}.
+                                </span>
+                              )}
+                            </td>
                             <td className="px-3 py-2 text-right whitespace-nowrap">{formatCurrency(totalCost)}</td>
                             <td className="px-4 py-2 text-right whitespace-nowrap text-[#0D7A5F]">{formatCurrency(totalSale)}</td>
                           </tr>

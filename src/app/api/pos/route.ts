@@ -1,5 +1,6 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { posCatalogGuard, posWriteGuard } from "@/lib/pos/posFlag";
 import { apiErrorResponse } from "@/lib/apiError";
 import { prisma } from "@/lib/prisma";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
@@ -13,7 +14,7 @@ import { canSeeCosts } from "@/lib/auth/exposure";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { withClientIdempotency, peekBodyAction } from "@/lib/idempotency";
 import { pktDateString } from "@/lib/pktTime";
-import { loadPosSettings } from "@/lib/pos/posFlow";
+import { loadPosSettings, posCreditExposure, posOverdueCount, pktDueDate, r2 } from "@/lib/pos/posFlow";
 import { actorHasPermission } from "@/lib/auth/erpActor";
 
 export async function GET(req: NextRequest) {
@@ -24,6 +25,10 @@ export async function GET(req: NextRequest) {
     const action = searchParams.get("action") || "catalog";
 
     if (action === "catalog") {
+      // POS hidden = catalog closed (P1-3): no products/costPrice or
+      // customer phones through the read door while the page is hidden.
+      const catalogGuard = await posCatalogGuard();
+      if (catalogGuard) return catalogGuard;
       // 1. Fetch live product inventory catalog
       const products = await prisma.product.findMany({
         orderBy: { name: "asc" },
@@ -106,8 +111,8 @@ export async function GET(req: NextRequest) {
       if (!["pos.sale", "pos.reports", "pos.recoveries", "pos.refund", "pos.approve"].some((x) => actorHasPermission(gate.actor, x))) {
         return NextResponse.json({ error: "Forbidden: sales history needs a POS sales/reports permission" }, { status: 403 });
       }
-      const page = parseInt(searchParams.get("page") || "1", 10);
-      const limit = parseInt(searchParams.get("limit") || "50", 10);
+      const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10) || 1);
+      const limit = Math.min(200, Math.max(1, parseInt(searchParams.get("limit") || "50", 10) || 50));
       const query = searchParams.get("q") || "";
 
       const where: any = {};
@@ -163,6 +168,8 @@ export async function POST(req: NextRequest) {
 
 async function postPos(req: NextRequest) {
   try {
+    const posGuard = await posWriteGuard();
+    if (posGuard) return posGuard;
     const body = await req.json();
     const { action } = body;
     // Refunds need their own permission (admin/manager by default); other actions need POS access.
@@ -216,7 +223,7 @@ async function postPos(req: NextRequest) {
           return NextResponse.json({ error: "Every cart item must reference a product" }, { status: 400 });
         }
         const quantity = Number(item.quantity);
-        if (!Number.isFinite(quantity) || quantity <= 0) {
+        if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 100000) {
           return NextResponse.json({ error: "Each item must have a valid quantity greater than zero" }, { status: 400 });
         }
         normalizedQuantities.set(item.productId, (normalizedQuantities.get(item.productId) || 0) + quantity);
@@ -336,12 +343,16 @@ async function postPos(req: NextRequest) {
       } else {
         numDiscount = saleLevelDiscount;
         if (numDiscount > 0 && calculatedSubtotal > 0) {
+          // Pro-rata with the remainder absorbed by the last line, capped
+          // at its gross so no line discount goes negative or over gross
+          // by rounding (audit L-33).
           let allocated = 0;
           normalizedItems.forEach((item, idx) => {
+            const gross = item.quantity * item.unitPrice;
             if (idx === normalizedItems.length - 1) {
-              item.discountAmount = Math.round((numDiscount - allocated) * 100) / 100;
+              item.discountAmount = Math.max(0, Math.min(gross, Math.round((numDiscount - allocated) * 100) / 100));
             } else {
-              item.discountAmount = Math.round(((item.quantity * item.unitPrice) / calculatedSubtotal) * numDiscount * 100) / 100;
+              item.discountAmount = Math.min(gross, Math.round(((gross / calculatedSubtotal) * numDiscount) * 100) / 100);
               allocated += item.discountAmount;
             }
           });
@@ -351,12 +362,13 @@ async function postPos(req: NextRequest) {
       // rules as the AC Hub. Discount above the salesman limit, or a net
       // price below minimum, needs a Manager (pos.approve) at the counter.
       const posSettings = await loadPosSettings();
-      const discountPercent = calculatedSubtotal > 0 ? Math.round((numDiscount / calculatedSubtotal) * 10000) / 100 : 0;
+      const discountPercentRaw = calculatedSubtotal > 0 ? (numDiscount / calculatedSubtotal) * 100 : 0;
+      const discountPercent = Math.round(discountPercentRaw * 100) / 100;
       const isManager = actorHasPermission(gate.actor, "pos.approve");
-      if (discountPercent > posSettings.salesmanDiscountLimitPercent && !isManager) {
+      if (discountPercentRaw > posSettings.salesmanDiscountLimitPercent && !isManager) {
         return NextResponse.json({ error: `Discount ${discountPercent}% is above the salesman limit ${posSettings.salesmanDiscountLimitPercent}% — Manager approval required (sell via AC Hub with a bound approval).` }, { status: 409 });
       }
-      if (discountPercent > posSettings.managerDiscountLimitPercent) {
+      if (discountPercentRaw > posSettings.managerDiscountLimitPercent) {
         return NextResponse.json({ error: `Discount ${discountPercent}% is above the manager limit ${posSettings.managerDiscountLimitPercent}% — raise it as an AC Hub quotation for approval.` }, { status: 409 });
       }
       for (const item of normalizedItems) {
@@ -364,6 +376,11 @@ async function postPos(req: NextRequest) {
         const netUnit = item.unitPrice - item.discountAmount / item.quantity;
         if (prod?.minPrice > 0 && netUnit < prod.minPrice - 0.001 && !isManager) {
           return NextResponse.json({ error: `"${prod.name}" net price PKR ${Math.round(netUnit * 100) / 100} is below its minimum price PKR ${prod.minPrice} — Manager approval required.` }, { status: 409 });
+        }
+        // Below COST needs a second approver via AC Hub quotation, even
+        // for a manager at the counter (audit H-8).
+        if ((Number(prod?.costPrice) || 0) > 0 && netUnit < Number(prod.costPrice) - 0.001) {
+          return NextResponse.json({ error: `"${prod.name}" net price PKR ${Math.round(netUnit * 100) / 100} is below cost PKR ${prod.costPrice} — raise it as an AC Hub quotation for approval.` }, { status: 409 });
         }
         // Reserved booking stock is not counter stock (audit D5).
         const reservedItems = await (prisma as any).posBookingItem.findMany({
@@ -431,6 +448,7 @@ async function postPos(req: NextRequest) {
 
       // Credit sales put the amount on a customer's account, so the customer must exist in the master.
       let creditCustomer: any = null;
+      let legacyCreditOverride = false;
       if (paymentMethod === "credit") {
         const phone = typeof customerPhone === "string" ? customerPhone.trim() : "";
         if (body.customerId) {
@@ -445,13 +463,15 @@ async function postPos(req: NextRequest) {
           );
         }
         // Credit-limit / overdue gates, same as AC Hub (audit C3).
-        const outstanding = await (prisma as any).posSale.aggregate({ where: { customerId: creditCustomer.id, balanceDue: { gt: 0 }, status: "completed" }, _sum: { balanceDue: true } });
-        const exposure = Math.round(((outstanding._sum.balanceDue || 0) + computedTotal) * 100) / 100;
+        const { exposureBase } = await posCreditExposure(prisma as any, creditCustomer.id);
+        const exposure = r2(exposureBase + computedTotal);
         const creditOk = creditCustomer.creditApproved && creditCustomer.creditLimit > 0 && exposure <= creditCustomer.creditLimit + 0.01;
-        const overdue = posSettings.blockOverdueCredit
-          ? await (prisma as any).posSale.count({ where: { customerId: creditCustomer.id, balanceDue: { gt: 0 }, status: "completed", dueDate: { lt: new Date(Date.now() - posSettings.overdueBlockDays * 86400000) } } })
-          : 0;
-        if ((!creditOk || overdue > 0) && !isManager) {
+        const overdue = await posOverdueCount(prisma as any, creditCustomer.id, posSettings);
+        // Manager self-override capped like AC Hub (audit H-8).
+        const overrideCap = Math.max(creditCustomer.creditApproved ? creditCustomer.creditLimit || 0 : 0, posSettings.managerCreditOverrideMaxAmount || 0);
+        const managerOverrideOk = isManager && exposure <= overrideCap + 0.01;
+        legacyCreditOverride = (!creditOk || overdue > 0) && managerOverrideOk;
+        if ((!creditOk || overdue > 0) && !managerOverrideOk) {
           return NextResponse.json(
             { error: !creditCustomer.creditApproved ? "Customer is not an approved credit customer — Manager approval required." : overdue > 0 ? "Customer has overdue credit invoices — blocked until paid or Manager approves." : `Credit exposure PKR ${exposure} exceeds limit PKR ${creditCustomer.creditLimit} — Manager approval required.` },
             { status: 409 }
@@ -481,7 +501,7 @@ async function postPos(req: NextRequest) {
       // random part provides uniqueness — so only the day basis changes.
       const datePart = pktDateString().replace(/-/g, "");
       const randomPart = crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase();
-      const saleNumber = `POS-${datePart}-${randomPart}`;
+      const saleNumber = `SALE-${datePart}-${randomPart}`; // one prefix for POS sales (M-29)
 
       const [cashAccount, bankAccount, arAccount, revenueAccount, cogsAccount, inventoryAccount] =
         await Promise.all([
@@ -519,6 +539,37 @@ async function postPos(req: NextRequest) {
         let costSum = 0;
         const costByStockAccount = new Map<string, number>();
 
+        // Reserved-booking check INSIDE the tx under product-row locks
+        // (audit H-9): the pre-transaction check alone let concurrent
+        // checkouts consume booking-reserved units.
+        for (const item of [...normalizedItems].sort((a, b) => a.productId.localeCompare(b.productId))) {
+          await (tx as any).$queryRawUnsafe(`SELECT id FROM "Product" WHERE id = $1 FOR UPDATE`, item.productId);
+          const reservedItems = await (tx as any).posBookingItem.findMany({
+            where: { productId: item.productId, booking: { status: { in: ["reserved", "partially_sold"] } } },
+            select: { reservedQty: true, soldQty: true },
+          });
+          const reserved = reservedItems.reduce((sum: number, i: any) => sum + Math.max(0, i.reservedQty - i.soldQty), 0);
+          if (reserved > 0) {
+            const bal = await InventoryService.ledgerBalance(tx, item.productId);
+            if (bal - reserved < item.quantity - 1e-9) {
+              throw new Error(`Only ${r2(bal - reserved)} of "${productById.get(item.productId)?.name}" is available at the counter (${reserved} reserved for bookings).`);
+            }
+          }
+        }
+        // Credit re-check under the Customer lock (audit C-6).
+        if (paymentMethod === "credit" && creditCustomer) {
+          await (tx as any).$queryRawUnsafe(`SELECT id FROM "Customer" WHERE id = $1 FOR UPDATE`, creditCustomer.id);
+          const freshCustomer = await tx.customer.findUnique({ where: { id: creditCustomer.id } });
+          const { exposureBase } = await posCreditExposure(tx as any, creditCustomer.id);
+          const exposureNow = r2(exposureBase + computedTotal);
+          const overdueNow = await posOverdueCount(tx as any, creditCustomer.id, posSettings);
+          const capNow = isManager
+            ? Math.max(freshCustomer?.creditApproved ? freshCustomer.creditLimit || 0 : 0, posSettings.managerCreditOverrideMaxAmount || 0)
+            : freshCustomer?.creditLimit || 0;
+          if (exposureNow > capNow + 0.01 || (!isManager && (!freshCustomer?.creditApproved || overdueNow > 0))) {
+            throw new Error(`Credit exposure PKR ${exposureNow} now exceeds the customer's approved limit PKR ${freshCustomer?.creditLimit || 0} — Manager approval required.`);
+          }
+        }
         // Claims run in productId order so concurrent checkouts lock
         // product rows in a deterministic order. Availability is decided
         // on the LEDGER balance (FIX-ALL #1) inside claimStockOut.
@@ -543,10 +594,10 @@ async function postPos(req: NextRequest) {
             subtotal: calculatedSubtotal,
             discountAmount: numDiscount,
             taxAmount: numTax,
-            amountTendered: Number(amountTendered) || computedTotal,
+            amountTendered: paymentMethod === "cash" ? Math.max(computedTotal, Number(amountTendered) || computedTotal) : paymentMethod === "credit" ? 0 : computedTotal,
             cashAmount: paymentMethod === "cash" ? computedTotal : paymentMethod === "split" ? Number(splitDetails?.cashAmount) || 0 : 0,
             cardAmount:
-              paymentMethod === "card" || paymentMethod === "transfer"
+              paymentMethod === "card"
                 ? computedTotal
                 : paymentMethod === "split"
                 ? Number(splitDetails?.cardAmount) || 0
@@ -562,7 +613,8 @@ async function postPos(req: NextRequest) {
             // legacy credit sales appear in recoveries ageing and exposure.
             amountPaid: paymentMethod === "credit" ? 0 : computedTotal,
             balanceDue: paymentMethod === "credit" ? computedTotal : 0,
-            dueDate: paymentMethod === "credit" ? new Date(Date.now() + (creditCustomer?.creditTermsDays || posSettings.defaultCreditTermsDays) * 86400000) : null,
+            dueDate: paymentMethod === "credit" ? pktDueDate(creditCustomer?.creditTermsDays || posSettings.defaultCreditTermsDays) : null,
+            taxInclusive: wantsTax && taxPolicy.pos.pricesIncludeTax, // M-23: returns must not double-count tax
             deliveryStatus: "not_required",
             fbrInvoiceNumber: null,
             fbrStatus: posSettings.fbrMode === "integration" ? "pending_integration" : posSettings.fbrMode === "manual" ? "manual_pending" : "local",
@@ -571,9 +623,11 @@ async function postPos(req: NextRequest) {
             items: {
               create: normalizedItems.map((it) => ({
                 productId: it.productId,
+                description: productById.get(it.productId)?.name || null,
                 quantity: it.quantity,
                 unitPrice: it.unitPrice,
                 discountAmount: it.discountAmount,
+                lineType: "product",
               })),
             },
           },
@@ -588,6 +642,9 @@ async function postPos(req: NextRequest) {
           },
         });
 
+        if (legacyCreditOverride) {
+          await (tx as any).posApproval.create({ data: { type: "credit", refType: "sale", refId: createdSale.id, refNumber: saleNumber, requestedBy: gate.actor.name, decidedBy: gate.actor.name, decidedAt: new Date(), status: "consumed", consumedAt: new Date(), customerId: creditCustomer?.id || null, amount: computedTotal, reason: `Manager self-override at legacy counter by ${gate.actor.name}` } });
+        }
         for (const item of normalizedItems) {
           await tx.stockLedger.create({
             data: {
@@ -681,7 +738,7 @@ async function postPos(req: NextRequest) {
           const head = `${posSettings.fbrPrefix || "FBR"}-${year}-`;
           const rows = await (tx as any).posSale.findMany({ where: { fbrInvoiceNumber: { startsWith: head } }, select: { fbrInvoiceNumber: true } });
           let max = 0;
-          for (const r of rows) { const n = parseInt(String(r.fbrInvoiceNumber).slice(head.length), 10); if (Number.isFinite(n) && n > max) max = n; }
+          for (const r of rows) { const suffix = String(r.fbrInvoiceNumber).slice(head.length); if (!/^\d{6}$/.test(suffix)) continue; const n = parseInt(suffix, 10); if (Number.isFinite(n) && n > max) max = n; }
           await (tx as any).posSale.update({ where: { id: createdSale.id }, data: { fbrInvoiceNumber: `${head}${String(max + 1).padStart(6, "0")}` } });
         }
         const activeSession = await (tx as any).posRegisterSession.findFirst({
@@ -693,7 +750,7 @@ async function postPos(req: NextRequest) {
           const splitCash = paymentMethod === "split" ? Number(splitDetails?.cashAmount) || 0 : 0;
           const splitCard = paymentMethod === "split" ? Number(splitDetails?.cardAmount) || 0 : 0;
           const cashAmount = paymentMethod === "cash" ? computedTotal : splitCash;
-          const cardAmount = paymentMethod === "card" || paymentMethod === "transfer" ? computedTotal : splitCard;
+          const cardAmount = paymentMethod === "card" ? computedTotal : splitCard;
           const sessionUpd = await (tx as any).posRegisterSession.updateMany({
             where: { id: activeSession.id, status: "open" },
             data: {
@@ -755,23 +812,42 @@ async function postPos(req: NextRequest) {
     }
 
     if (action === "refund") {
-      // Full refund of a POS sale: reverse the sale + COGS journals, put the goods back in stock,
-      // credit the customer's sub-ledger for credit sales, and mark the sale refunded.
+      // Full refund of a CLEAN counter sale only (audit C-1): reversing
+      // just the sale+COGS journals is correct only when nothing else
+      // has touched the invoice. Recoveries, advances, returns,
+      // delivery/installation, card settlement and cheques each leave
+      // journals this reversal cannot unwind — those go through the
+      // AC Hub return flow instead of silently corrupting AR/cash.
       const saleId = String(body.saleId || "");
       const reason = String(body.reason || "").trim() || "Customer refund";
       if (!saleId) return NextResponse.json({ error: "saleId is required" }, { status: 400 });
       const actor = gate.actor.name || "Counter Cashier";
       const result = await prisma.$transaction(async (tx) => {
+        await (tx as any).$queryRawUnsafe(`SELECT id FROM "PosSale" WHERE id = $1 FOR UPDATE`, saleId);
+        const sale = await (tx as any).posSale.findUnique({ where: { id: saleId }, include: { items: true, payments: true, returns: true, deliveryNotes: true } });
+        if (!sale || sale.status !== "completed") throw new Error("Sale not found or already refunded.");
+        const blockers: string[] = [];
+        if (sale.bookingId) blockers.push("it was sold against a booking/advance");
+        if (sale.installationJobId) blockers.push("an installation job is linked");
+        if ((sale.deliveryNotes || []).length) blockers.push("goods were already delivered (gate pass issued)");
+        if ((sale.returns || []).some((r: any) => r.status !== "rejected")) blockers.push("a return/credit note already exists");
+        if (sale.payments.some((x: any) => x.kind === "recovery")) blockers.push("recoveries were collected against it");
+        if (sale.payments.some((x: any) => x.kind === "advance" || x.method === "advance")) blockers.push("a booking advance was adjusted against it");
+        if (sale.payments.some((x: any) => x.method === "cheque")) blockers.push("it was paid by cheque (clearing/bounce must be settled first)");
+        if (sale.payments.some((x: any) => x.method === "card") || sale.paymentMethod === "card" || (sale.paymentMethod === "split" && (Number(sale.cardAmount) || 0) > 0)) blockers.push("it was paid by card (settlement/charges cannot be unwound here)");
+        const installedSerials = await (tx as any).posUnitSerial.count({ where: { saleId, status: "installed" } });
+        if (installedSerials > 0) blockers.push("units are already installed");
+        if (blockers.length) {
+          throw new Error(`This invoice cannot be refunded at the counter because ${blockers.join("; ")}. Use the AC Hub return flow (credit note) so every journal unwinds correctly.`);
+        }
         const claimed = await (tx as any).posSale.updateMany({
           where: { id: saleId, status: "completed" },
           data: { status: "refunded", balanceDue: 0, amountPaid: 0 },
         });
         if (claimed.count !== 1) throw new Error("Sale not found or already refunded.");
-        const sale = await (tx as any).posSale.findUnique({ where: { id: saleId }, include: { items: true } });
         const entries = await tx.journalEntry.findMany({
           where: { refId: saleId, refType: { in: ["pos_sale", "inventory_cogs"] }, status: "posted" },
         });
-        // Legacy split sales (no stored tender split): read the cash part from the sale journal.
         let splitCashFromJournal = 0;
         if (sale.paymentMethod === "split" && sale.cashAmount == null) {
           const cashAcc = await AccountMappingService.resolveAccountOptional({ transactionType: "pos_sale_cash", prismaClient: tx });
@@ -792,7 +868,6 @@ async function postPos(req: NextRequest) {
           reversalIds.push(rev.id);
         }
         for (const it of sale.items) {
-          // Service lines have no product/stock (audit H7 crash).
           if (!it.productId) continue;
           await tx.product.update({ where: { id: it.productId }, data: { stockQuantity: { increment: it.quantity } } });
           await tx.stockLedger.create({
@@ -806,33 +881,20 @@ async function postPos(req: NextRequest) {
             },
           });
         }
-        // Serialized units sold on this invoice go back to available and
-        // their warranties void (audit D5).
-        const saleSerials = await (tx as any).posUnitSerial.findMany({ where: { saleId, status: { in: ["sold", "delivered", "installed"] } } });
+        const saleSerials = await (tx as any).posUnitSerial.findMany({ where: { saleId, status: { in: ["sold", "delivered"] } } });
         for (const serial of saleSerials) {
           await (tx as any).posUnitSerial.update({ where: { id: serial.id }, data: { status: "available", saleId: null, customerId: null, customerName: null } });
           await (tx as any).posWarranty.updateMany({ where: { serialId: serial.id }, data: { status: "void" } });
         }
-        if (sale.paymentMethod === "credit") {
-          const inv = await tx.customerLedgerEntry.findFirst({ where: { documentNumber: sale.saleNumber, entryType: "invoice" } });
-          if (inv) {
-            await SubLedgerService.recordCustomerEntry({
-              customerId: inv.customerId,
-              entryType: "credit_note",
-              documentNumber: `${sale.saleNumber}-RF`,
-              journalEntryId: reversalIds[0],
-              debit: 0,
-              credit: sale.totalAmount,
-              notes: `POS refund ${sale.saleNumber}: ${reason}`,
-              tx,
-            });
-          }
-        }
+        // No manual sub-ledger credit note: reverseEntry already mirrors
+        // the customer-ledger invoice row (audit C-1 double credit).
+        // Tender rows are marked refunded so card-settlement caps and
+        // collection reports stop counting them (audit H-10/M-27).
+        await (tx as any).posPayment.updateMany({
+          where: { saleId, kind: "sale", status: { in: ["received", "cleared"] } },
+          data: { status: "refunded" },
+        });
 
-        // Register adjustment (audit H7): a CLOSED Z is never mutated. If
-        // the sale's session is still open, reverse its totals there; if
-        // it is closed, the cash refund leaves TODAY's open drawer and is
-        // recorded in its refundsTotal (open register required for cash).
         let session: any = null;
         let sessionIsSaleSession = false;
         if (sale.sessionId) {
@@ -843,22 +905,37 @@ async function postPos(req: NextRequest) {
         if (!session) {
           session = await (tx as any).posRegisterSession.findFirst({ where: { status: "open" }, orderBy: { openedAt: "desc" } });
         }
-        const refundCashPart = sale.cashAmount != null ? Number(sale.cashAmount) || 0 : sale.paymentMethod === "cash" ? Number(sale.totalAmount) || 0 : 0;
-        if (refundCashPart > 0 && !session) throw new Error("Cash refund needs an open register shift");
+        const refundAmount = Number(sale.totalAmount) || 0;
+        let cashPart = 0;
+        let cardPart = 0;
+        let bankPart = 0;
+        const tenderRows = sale.payments.filter((x: any) => x.kind === "sale");
+        if (tenderRows.length) {
+          cashPart = r2(tenderRows.filter((x: any) => x.method === "cash").reduce((a: number, x: any) => a + Number(x.amount || 0), 0));
+          cardPart = r2(tenderRows.filter((x: any) => x.method === "card").reduce((a: number, x: any) => a + Number(x.amount || 0), 0));
+          bankPart = r2(tenderRows.filter((x: any) => x.method === "bank" || x.method === "transfer").reduce((a: number, x: any) => a + Number(x.amount || 0), 0));
+        } else if (sale.cashAmount != null || sale.cardAmount != null) {
+          cashPart = Number(sale.cashAmount) || 0;
+          cardPart = Number(sale.cardAmount) || 0;
+          bankPart = sale.paymentMethod === "transfer" ? refundAmount : 0;
+        } else if (sale.paymentMethod === "cash") {
+          cashPart = refundAmount;
+        } else if (sale.paymentMethod === "transfer") {
+          bankPart = refundAmount;
+        } else if (sale.paymentMethod === "split") {
+          cashPart = splitCashFromJournal;
+          cardPart = Math.max(0, Math.round((refundAmount - cashPart) * 100) / 100);
+        }
+        if (cashPart > 0 && !session) throw new Error("Cash refund needs an open register shift");
         if (session) {
-          const refundAmount = Number(sale.totalAmount) || 0;
-          let cashPart = 0;
-          let cardPart = 0;
-          if (sale.cashAmount != null || sale.cardAmount != null) {
-            cashPart = Number(sale.cashAmount) || 0;
-            cardPart = Number(sale.cardAmount) || 0;
-          } else if (sale.paymentMethod === "cash") {
-            cashPart = refundAmount;
-          } else if (sale.paymentMethod === "card" || sale.paymentMethod === "transfer") {
-            cardPart = refundAmount;
-          } else if (sale.paymentMethod === "split") {
-            cashPart = splitCashFromJournal;
-            cardPart = Math.max(0, Math.round((refundAmount - cashPart) * 100) / 100);
+          await (tx as any).$queryRawUnsafe(`SELECT id FROM "PosRegisterSession" WHERE id = $1 FOR UPDATE`, session.id);
+          const freshSession = await (tx as any).posRegisterSession.findUnique({ where: { id: session.id } });
+          if (!freshSession || freshSession.status !== "open") throw new Error("Register was closed during the refund — reopen the shift and retry");
+          // Drawer sufficiency (audit C-1): cash cannot leave a drawer
+          // that does not hold it.
+          if (cashPart > 0) {
+            const drawer = r2(freshSession.openingFloat + freshSession.cashSalesAmount + freshSession.cashInTotal - freshSession.cashOutTotal - (freshSession.refundsTotal || 0));
+            if (cashPart > drawer + 0.01) throw new Error(`Cash refund PKR ${cashPart} exceeds drawer contents PKR ${drawer} — top up the drawer first`);
           }
           if (sessionIsSaleSession) {
             await (tx as any).posRegisterSession.update({
@@ -868,22 +945,37 @@ async function postPos(req: NextRequest) {
                 totalSalesAmount: { decrement: refundAmount },
                 cashSalesAmount: cashPart > 0 ? { decrement: cashPart } : undefined,
                 cardSalesAmount: cardPart > 0 ? { decrement: cardPart } : undefined,
+                cardTotal: cardPart > 0 ? { decrement: cardPart } : undefined,
+                bankTotal: bankPart > 0 ? { decrement: bankPart } : undefined,
+                creditTotal: sale.paymentMethod === "credit" ? { decrement: refundAmount } : undefined,
               },
             });
-          } else if (cashPart > 0) {
+          } else {
             await (tx as any).posRegisterSession.update({
               where: { id: session.id },
-              data: { refundsTotal: { increment: cashPart } },
+              data: {
+                refundsTotal: cashPart > 0 ? { increment: cashPart } : undefined,
+                cardTotal: cardPart > 0 ? { decrement: cardPart } : undefined,
+                bankTotal: bankPart > 0 ? { decrement: bankPart } : undefined,
+              },
             });
           }
-          await (tx as any).posPayment.create({
-            data: {
-              paymentNumber: `PAY-${pktDateString().replace(/-/g, "")}-${crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`,
-              saleId, sessionId: session.id, customerId: sale.customerId || null, customerName: sale.customerName,
-              kind: "refund", method: cashPart > 0 ? "cash" : "card", amount: refundAmount,
-              status: "refunded", receivedBy: actor, journalEntryId: reversalIds[0] || null,
-            },
-          });
+          const refundParts = [
+            { method: "cash", amount: cashPart },
+            { method: "card", amount: cardPart },
+            { method: "bank", amount: bankPart },
+          ].filter((x) => x.amount > 0);
+          if (!refundParts.length && refundAmount > 0) refundParts.push({ method: sale.paymentMethod === "credit" ? "credit" : "cash", amount: refundAmount });
+          for (const part of refundParts) {
+            await (tx as any).posPayment.create({
+              data: {
+                paymentNumber: `PAY-${pktDateString().replace(/-/g, "")}-${crypto.randomUUID().replace(/-/g, "").slice(0, 10).toUpperCase()}`,
+                saleId, sessionId: session.id, customerId: sale.customerId || null, customerName: sale.customerName,
+                kind: "refund", method: part.method, amount: part.amount,
+                status: "refunded", receivedBy: actor, journalEntryId: reversalIds[0] || null,
+              },
+            });
+          }
         }
         return { sale: { ...sale, status: "refunded" }, reversalIds };
       }, { maxWait: 10000, timeout: 30000 });

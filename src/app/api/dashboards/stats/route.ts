@@ -1,9 +1,10 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
-import { resolveErpActorFromRequest } from "@/lib/auth/erpActor";
+import { actorHasPermission, resolveErpActorFromRequest } from "@/lib/auth/erpActor";
 import { pktTodayStart, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
+import { actorEmployeeId } from "@/lib/hr/actorEmployee";
 
 // In-flight coalescing (scaling fix 2026-12-14): this endpoint runs ~25
 // parallel queries and contains money / attendance / job-state figures, so
@@ -23,7 +24,7 @@ const inFlightStats = new Map<string, Promise<NextResponse>>();
 export async function GET(req: NextRequest) {
   const actor = resolveErpActorFromRequest(req);
   const range = new URL(req.url).searchParams.get("range") || "this_month";
-  const key = `${actor.role}:${range}`;
+  const key = `${actor.role}:${(actor as any).id || ""}:${range}`;
   const existing = inFlightStats.get(key);
   if (existing) {
     const shared = await existing;
@@ -46,9 +47,25 @@ async function computeDashboardStats(req: NextRequest) {
     // PR/PO/payroll and holds financial_reports, but the dashboard was
     // admin-only. Manager = all operational rights (role spec), so the
     // dashboard opens to admin + manager; other roles stay out.
-    if (actor.role !== "admin" && actor.role !== "manager") {
+    // Module 22: permission-sectioned. Admin/manager/dashboards.view get
+    // every section; other roles get only sections their permissions
+    // cover (finance numbers absent server-side without finance perms).
+    const can = (k: string) => actorHasPermission(actor, k);
+    const fullAccess = actor.role === "admin" || actor.role === "manager" || can("dashboards.view");
+    const financePerm = fullAccess || can("accounts.financial_reports") || can("accounts.general_ledger") || can("jobs.view_financials");
+    const sections: string[] = fullAccess
+      ? ["overview", "workshops", "technicians", "finance", "inventory", "hrm", "feedback", "projects"]
+      : [
+          ...(financePerm ? ["overview", "finance"] : []),
+          ...(can("jobs.reports") || can("jobs.view_directory") ? ["workshops", "technicians"] : []),
+          ...(can("inventory.view_stock") ? ["inventory"] : []),
+          ...(can("hrm.manage_employees") || actor.role === "hr" ? ["hrm"] : []),
+          ...(can("jobs.feedback") ? ["feedback"] : []),
+          ...(can("projects.view") ? ["projects"] : []),
+        ];
+    if (sections.length === 0) {
       return NextResponse.json(
-        { error: "Forbidden: Dashboards are restricted to Administrators and Managers.", code: "FORBIDDEN" },
+        { error: "Forbidden: no dashboard sections for this role.", code: "FORBIDDEN", sections: [] },
         { status: 403 }
       );
     }
@@ -227,7 +244,7 @@ async function computeDashboardStats(req: NextRequest) {
         select: { employeeId: true, result: true, notes: true, timestamp: true },
       }),
       prisma.leaveRequest.count({
-        where: { status: "pending" },
+        where: { status: "Pending" },
       }),
       prisma.employeeAdvance.aggregate({
         where: { status: "approved" },
@@ -256,7 +273,13 @@ async function computeDashboardStats(req: NextRequest) {
           name: true,
           contractValue: true,
           status: true,
+          managerId: true,
+          assistantManagerId: true,
+          supervisorId: true,
+          engineerId: true,
           customer: { select: { name: true } },
+          tasks: { select: { progressPercent: true } },
+          teamMembers: { select: { employeeId: true } },
         },
       }),
       // Per-technician/type totals aggregated in the DB; the old findMany
@@ -483,7 +506,7 @@ async function computeDashboardStats(req: NextRequest) {
       ["InProgress", "Assigned", "Accepted"].includes(j.status)
     ).length;
     const unassignedJobs = jobs.filter(
-      (j: any) => !j.assignedTechnicianId || j.status === "Created"
+      (j: any) => !j.assignedTechnicianId && j.status === "Created"
     ).length;
     const disputedJobs = jobs.filter((j: any) => j.qualityFlag === "disputed").length;
     const completionRate = totalJobsCount > 0 ? (completedJobs / totalJobsCount) * 100 : 0;
@@ -674,13 +697,33 @@ async function computeDashboardStats(req: NextRequest) {
     const satisfiedCalls = feedbackCalls.filter((c: any) =>
       c.outcome === "approved" || c.outcome === "satisfied" || c.outcome === "RESOLVED_SATISFIED" || c.status === "satisfied"
     ).length;
-    const csatScore = totalCalls > 0 ? Math.round((satisfiedCalls / totalCalls) * 50) / 10 : 0;
-    const disputeResolutionPct = totalJobsCount > 0 ? ((totalJobsCount - disputedJobs) / totalJobsCount) * 100 : 100;
+    const csatScore = totalCalls > 0 ? Math.round((satisfiedCalls / totalCalls) * 50) / 10 : null;
+    const disputeResolutionPct = totalJobsCount > 0 ? ((totalJobsCount - disputedJobs) / totalJobsCount) * 100 : null;
 
     // 7. COMMERCIAL PROJECTS (BOQ) METRICS
-    const totalProjectsVal = projects.reduce((sum: number, p: any) => sum + (p.contractValue || 0), 0);
-    const activeProjectsCount = projects.filter((p: any) => p.status === "active").length;
-    const completedProjectsCount = projects.filter((p: any) => p.status === "completed").length;
+    // Pass4-14 P2: draftsman/salesman/storekeeper/site roles received
+    // totalContractValue + customer names for the whole portfolio.
+    // Contract money only for full/finance-project oversight; the list
+    // is scoped to assigned seats unless view_all/full access.
+    const canSeeContract =
+      fullAccess || can("projects.pnl_view") || can("projects.boq_approve") || can("projects.manage");
+    const canSeeAllProjects = fullAccess || can("projects.view_all") || canSeeContract;
+    let visibleProjects = projects;
+    if (!canSeeAllProjects) {
+      const myEmployeeId = await actorEmployeeId((actor as any).id);
+      visibleProjects = myEmployeeId
+        ? projects.filter(
+            (p: any) =>
+              [p.managerId, p.assistantManagerId, p.supervisorId, p.engineerId].includes(myEmployeeId) ||
+              (p.teamMembers || []).some((t: any) => t.employeeId === myEmployeeId)
+          )
+        : [];
+    }
+    const totalProjectsVal = visibleProjects.reduce((sum: number, p: any) => sum + (p.contractValue || 0), 0);
+    const activeProjectsCount = visibleProjects.filter((p: any) => p.status === "active").length;
+    const completedProjectsCount = visibleProjects.filter((p: any) => p.status === "completed").length;
+    const canSeeAdvances =
+      fullAccess || can("hrm.advances") || can("hrm.payroll") || can("accounts.financial_reports");
 
     // Monthly trend series for visual graphs — REAL monthly sums from
     // invoices and job creations over the last 6 PKT months. This series
@@ -715,7 +758,8 @@ async function computeDashboardStats(req: NextRequest) {
     const revenueMomPct =
       revLastMonth > 0 ? Math.round(((Math.max(0, revThisMonth) - revLastMonth) / revLastMonth) * 1000) / 10 : null;
 
-    return NextResponse.json({
+    const payload: any = {
+      sections,
       overview: {
         totalRevenue: Math.round(netRevenue),
         revenueMomPct,
@@ -730,7 +774,7 @@ async function computeDashboardStats(req: NextRequest) {
         csatScore,
         attendancePct: Math.round(attendancePct),
         totalStockValuation: Math.round(totalStockValuation),
-        totalProjectsVal: Math.round(totalProjectsVal),
+        totalProjectsVal: canSeeContract ? Math.round(totalProjectsVal) : null,
         disputedJobs,
         revenueTrend,
       },
@@ -772,36 +816,38 @@ async function computeDashboardStats(req: NextRequest) {
         presentToday: presentTodayCount,
         attendancePct: Math.round(attendancePct),
         pendingLeaves,
-        totalAdvancesAmount: Math.round(totalAdvancesAmount),
+        totalAdvancesAmount: canSeeAdvances ? Math.round(totalAdvancesAmount) : null,
         deptCounts,
       },
       feedback: {
         totalCalls,
         csatScore,
         disputeCount: disputedJobs,
-        resolutionPct: Math.round(disputeResolutionPct * 10) / 10,
+        resolutionPct: disputeResolutionPct === null ? null : Math.round(disputeResolutionPct * 10) / 10,
         recentCalls: feedbackCalls.slice(0, 6).map((c: any) => ({
           id: c.id,
           customerName: c.job?.customer?.name || "Customer",
           jobNumber: c.job?.jobNumber || "—",
           technicianName: c.job?.assignedTechnician?.name || "Unassigned",
-          status: c.status,
-          notes: c.notes,
+          status: c.outcome,
+          notes: c.remarks,
           calledAt: c.calledAt,
         })),
       },
       projects: {
-        totalProjects: projects.length,
+        totalProjects: visibleProjects.length,
         activeProjects: activeProjectsCount,
         completedProjects: completedProjectsCount,
-        totalContractValue: Math.round(totalProjectsVal),
-        list: projects.slice(0, 6).map((p: any) => ({
+        totalContractValue: canSeeContract ? Math.round(totalProjectsVal) : null,
+        list: visibleProjects.slice(0, 6).map((p: any) => ({
           id: p.id,
           name: p.name,
           customerName: p.customer?.name || "Commercial Client",
-          contractValue: p.contractValue,
+          contractValue: canSeeContract ? p.contractValue : null,
           status: p.status,
-          completionPct: p.completionPct || (p.status === "completed" ? 100 : 45),
+          completionPct: (p.tasks || []).length
+            ? Math.round((p.tasks.reduce((s: number, x: any) => s + (x.progressPercent || 0), 0) / p.tasks.length) * 10) / 10
+            : p.status === "completed" ? 100 : null,
         })),
       },
       workshops: {
@@ -828,9 +874,13 @@ async function computeDashboardStats(req: NextRequest) {
         toolsList: workshopTools || [],
         scrapList: workshopScrap || [],
       },
-    });
+    };
+    for (const k of ["overview", "workshops", "technicians", "finance", "inventory", "hrm", "feedback", "projects"]) {
+      if (!sections.includes(k)) delete payload[k];
+    }
+    return NextResponse.json(payload);
   } catch (err: any) {
     console.error("Dashboard stats aggregation failed", err);
-    return NextResponse.json({ error: err.message }, { status: 500 });
+    return NextResponse.json({ error: "Could not load dashboard statistics." }, { status: 500 });
   }
 }

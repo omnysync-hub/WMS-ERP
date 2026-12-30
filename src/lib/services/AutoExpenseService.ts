@@ -904,14 +904,34 @@ export const AutoExpenseService = {
     technicianId: string,
     dateStr: string,
     category: string
-  ): Promise<{ amount: number } | null> {
+  ): Promise<{ amount: number; manual?: boolean } | null> {
     if (category !== "Food" && category !== "Fuel") return null;
     const rows = await autoClaimsForTechDayCategory(technicianId, dateStr, category);
     const locked = rows.filter(isLockedClaim);
-    if (locked.length === 0) return null;
-    const amount =
-      Math.round(locked.reduce((sum, c) => sum + c.amount, 0) * 100) / 100;
-    return { amount };
+    if (locked.length > 0) {
+      const amount =
+        Math.round(locked.reduce((sum, c) => sum + c.amount, 0) * 100) / 100;
+      return { amount };
+    }
+    // Second manual claim same day (pass4 13 P2): Food/Fuel is a per-day
+    // amount, not per-filing — two manual claims stacked (350 + 400).
+    // Any live manual claim for the day (allocation rows sum to the
+    // filing) blocks another; voided claims free the day again.
+    const manualRows = await prisma.jobExpenseClaim.findMany({
+      where: {
+        technicianId,
+        source: null,
+        category: { in: [category, category.toUpperCase()] },
+        expenseDate: dateStr,
+        status: { in: ["pending", "partially_paid", "paid"] },
+      },
+      select: { amount: true },
+    });
+    if (manualRows.length > 0) {
+      const amount = Math.round(manualRows.reduce((sum, c) => sum + c.amount, 0) * 100) / 100;
+      return { amount, manual: true };
+    }
+    return null;
   },
 
   /**

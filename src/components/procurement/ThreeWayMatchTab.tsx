@@ -69,6 +69,8 @@ export default function ThreeWayMatchTab({
   const { currentRole, activeRole, hasPermission, currentPersona, activeUser } = useRole();
   const canCreateInvoice = hasPermission("procurement.invoice.create");
   const canApproveInvoice = hasPermission("procurement.invoice.approve");
+  const canMatchInvoice = hasPermission("procurement.invoice.match");
+  const canRecordPayment = hasPermission("procurement.payment.record");
   const isStorekeeper = currentRole === "storekeeper";
 
   const [search, setSearch] = useState("");
@@ -387,6 +389,33 @@ export default function ThreeWayMatchTab({
     }
   };
 
+  const handleRunMatch = async (invoiceId: string) => {
+    if (!canMatchInvoice) {
+      toast.warning("Missing permission: procurement.invoice.match", { title: "Permission Denied" });
+      return;
+    }
+    setIsSubmitting(true);
+    try {
+      const res = await fetch("/api/procurement", {
+        method: "POST",
+        headers: procurementActorHeaders(activeRole || currentRole, currentPersona?.name || activeUser?.name, activeUser?.id),
+        body: JSON.stringify({ action: "run_three_way_match", invoiceId }),
+      });
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Failed to run 3-way match");
+      }
+      const updated = await res.json();
+      toast.success(`3-way match re-run: ${updated.matchStatus}.`);
+      setActiveInvoice(null);
+      onRefresh();
+    } catch (err: any) {
+      toast.error(err.message || "Failed to run 3-way match", { title: "Match Failed" });
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
   const filteredInvoices = invoices.filter((inv) => {
     const matchStatus = statusFilter === "all" || inv.matchStatus === statusFilter;
     const q = search.toLowerCase();
@@ -432,6 +461,7 @@ export default function ThreeWayMatchTab({
           </div>
         </div>
 
+        {canCreateInvoice && (
         <button
           onClick={() => {
             const firstPo = pos.find((p) => p.goodsReceipts?.length > 0);
@@ -446,6 +476,7 @@ export default function ThreeWayMatchTab({
           <Plus className="w-3.5 h-3.5" />
           Enter Supplier Invoice (3-Way Match)
         </button>
+        )}
       </div>
 
       {/* Invoices Table */}
@@ -571,8 +602,23 @@ export default function ThreeWayMatchTab({
                           <Eye className="w-3.5 h-3.5" />
                         </button>
 
-                        {(inv.matchStatus === "matched" ||
-                          inv.matchStatus === "discrepancy") && (
+                        {canMatchInvoice &&
+                          ["pending_match", "matched", "discrepancy"].includes(inv.matchStatus) && (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleRunMatch(inv.id);
+                              }}
+                              disabled={isSubmitting}
+                              title="Re-run 3-way match against current PO/GRN quantities"
+                              className="text-[10px] bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 font-bold px-2 py-1 rounded shadow-2xs transition"
+                            >
+                              Run Match
+                            </button>
+                          )}
+                        {canApproveInvoice &&
+                          (inv.matchStatus === "matched" ||
+                            inv.matchStatus === "discrepancy") && (
                           <>
                           <button
                             onClick={(e) => {
@@ -599,6 +645,7 @@ export default function ThreeWayMatchTab({
                         )}
 
                         {inv.matchStatus === "approved_for_payment" &&
+                          canRecordPayment &&
                           onNavigateToPayment && (
                             <button
                               onClick={(e) => {
@@ -1079,6 +1126,16 @@ export default function ThreeWayMatchTab({
                 >
                   <Printer className="w-3.5 h-3.5" /> Print / PDF
                 </button>
+                {canMatchInvoice && ["pending_match", "matched", "discrepancy"].includes(activeInvoice.matchStatus) && (
+                  <button
+                    type="button"
+                    onClick={() => handleRunMatch(activeInvoice.id)}
+                    disabled={isSubmitting}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-xs font-bold text-blue-800 transition disabled:opacity-50"
+                  >
+                    Run 3-Way Match
+                  </button>
+                )}
                 {(activeInvoice.matchStatus === "matched" || activeInvoice.matchStatus === "discrepancy") && (
                   <button
                     type="button"
@@ -1090,7 +1147,7 @@ export default function ThreeWayMatchTab({
                     <CheckCircle2 className="w-3.5 h-3.5" /> Approve for Payment
                   </button>
                 )}
-                {activeInvoice.matchStatus === "approved_for_payment" && onNavigateToPayment && (
+                {activeInvoice.matchStatus === "approved_for_payment" && canRecordPayment && onNavigateToPayment && (
                   <button
                     type="button"
                     onClick={() => {

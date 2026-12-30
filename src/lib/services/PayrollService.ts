@@ -24,22 +24,30 @@ import { getPayrollSettings } from "@/lib/payrollSettingsServer";
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
-/** Employee fields the payroll screens + printed slip need. */
+/** Employee fields payroll list/preview/setup payloads need.
+ *  Pass4-12 P2: CNIC/bank/IBAN for every employee shipped in preview +
+ *  run lists. They now only leave via the single-payslip endpoint
+ *  (printed slip), never in bulk payloads. */
 export const PAYROLL_EMPLOYEE_SELECT = {
   id: true,
   name: true,
   role: true,
   designation: true,
   department: true,
-  cnic: true,
   joinDate: true,
-  bankName: true,
-  bankAccountNumber: true,
-  bankIban: true,
   salary: true,
   monthlyIncomeTax: true,
   eobiEmployeeShare: true,
   eobiEmployerShare: true,
+} as const;
+
+/** Single printed payslip only (payroll staff, audited). */
+export const PAYROLL_SLIP_EMPLOYEE_SELECT = {
+  ...PAYROLL_EMPLOYEE_SELECT,
+  cnic: true,
+  bankName: true,
+  bankAccountNumber: true,
+  bankIban: true,
 } as const;
 
 /** Disburse-only payload (cashier): name + approved net, no CNIC/bank/salary. */
@@ -355,7 +363,8 @@ export class PayrollService {
   static async createDraftRun(
     input: { year?: number; month?: number; period?: string } | string,
     overwrite = false,
-    options?: PayrollRunOptions | null
+    options?: PayrollRunOptions | null,
+    actor?: { id?: string; name?: string }
   ) {
     const period = this.resolvePeriod(
       typeof input === "string" ? { period: input } : input
@@ -389,6 +398,8 @@ export class PayrollService {
         // Effective options snapshot: this run stays explainable even if
         // Settings change later.
         options: settings as any,
+        createdById: actor?.id || null,
+        createdByName: actor?.name || null,
         status: "Draft",
         totalGross: totals.totalGross,
         totalDeductions: totals.totalDeductions,
@@ -485,7 +496,7 @@ export class PayrollService {
       // edit cannot leave edited lines under a posted accrual.
       const claimed = await tx.payrollRun.updateMany({
         where: { id: slip.payrollRunId, status: "Draft" },
-        data: {},
+        data: { status: "Draft" },
       });
       if (claimed.count === 0) {
         throw new Error("This payroll is no longer a Draft. Refresh and retry.");
@@ -573,7 +584,7 @@ export class PayrollService {
   /**
    * Approve payroll run
    */
-  static async approveRun(payrollRunId: string, approverName: string) {
+  static async approveRun(payrollRunId: string, approverName: string, approverId?: string) {
     const run = await prisma.payrollRun.findUnique({
       where: { id: payrollRunId },
       include: { payslips: { include: { employee: { select: { id: true, role: true } } } } },
@@ -582,13 +593,17 @@ export class PayrollService {
     if (run.status !== "Draft") {
       throw new Error(`Only Draft runs can be approved. Current status: ${run.status}`);
     }
+    // Pass4-12 P2: creator cannot approve their own run.
+    if (approverId && run.createdById && run.createdById === approverId) {
+      throw new Error("Segregation of duties: the person who created this payroll run cannot approve it. Another payroll approver must approve it.");
+    }
 
     // Step 1 (Payroll Run): the salary cost is booked and the net pay becomes a liability.
     const lines = await this.buildAccrualLines(run.payslips);
     return prisma.$transaction(async (tx) => {
       const claimed = await tx.payrollRun.updateMany({
         where: { id: payrollRunId, status: "Draft" },
-        data: { status: "Approved", approvedBy: approverName, approvedAt: new Date() },
+        data: { status: "Approved", approvedBy: approverName, approvedById: approverId || null, approvedAt: new Date() },
       });
       if (claimed.count === 0) throw new Error("Payroll run is no longer a Draft. Refresh and retry.");
       if (lines.length >= 2) {
@@ -709,7 +724,7 @@ export class PayrollService {
    * Debit Salary Expense, Debit Tech Payable (expenseAdj), Credit Cash/Bank, Credit Advance Recovery
    * Journal lines are balanced explicitly: debits == credits.
    */
-  static async disburseRun(payrollRunId: string, opts?: { paidFromAccountCode?: string | null; paidBy?: string }) {
+  static async disburseRun(payrollRunId: string, opts?: { paidFromAccountCode?: string | null; paidBy?: string; paidById?: string }) {
     const run = await prisma.payrollRun.findUnique({
       where: { id: payrollRunId },
       include: { payslips: { include: { employee: { select: { id: true, role: true } } } } },
@@ -717,6 +732,12 @@ export class PayrollService {
     if (!run) throw new Error("Payroll run not found");
     if (run.status !== "Approved") {
       throw new Error(`Payroll must be 'Approved' before disbursement. Current status: ${run.status}`);
+    }
+    // Pass4-12 P2: accountant/manager held both payroll + disburse, so
+    // SoD was nominal. Creator/approver cannot disburse their own run;
+    // cashier (disburse-only) is unaffected.
+    if (opts?.paidById && (run.createdById === opts.paidById || run.approvedById === opts.paidById)) {
+      throw new Error("Segregation of duties: the person who created or approved this payroll run cannot disburse it. The cashier or another disburser must pay it out.");
     }
 
     // Step 2 (Payroll Payment): Dr 21106 Salaries Payable / Cr Bank or Cash.

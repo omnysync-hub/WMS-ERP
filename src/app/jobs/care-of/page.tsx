@@ -41,6 +41,12 @@ interface CareOfPartyItem {
 
 export default function CareOfSettingsPage() {
   const { activeRole, hasPermission } = useRole();
+  // Mirror the API gates: create-party = jobs.create_job | jobs.manage |
+  // accounts.post_entries; edit/delete = jobs.manage; subcontracted job
+  // intake = jobs.create_job. View-only users see none of these.
+  const canManageParties = hasPermission("jobs.manage");
+  const canCreateParty = canManageParties || hasPermission("jobs.create_job") || hasPermission("accounts.post_entries");
+  const canCreateJob = hasPermission("jobs.create_job");
   const [parties, setParties] = useState<CareOfPartyItem[]>([]);
   const [jobs, setJobs] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -433,7 +439,7 @@ export default function CareOfSettingsPage() {
                 className="pl-8 pr-3 py-1.5 bg-[#F4F4F5] border border-transparent focus:border-[#0D7A5F] focus:bg-white rounded-lg text-xs text-[#18181B] focus:outline-hidden w-64 sm:w-72 transition"
               />
             </div>
-            {activeTab === "directory" && (
+            {activeTab === "directory" && canCreateParty && (
               <button
                 type="button"
                 onClick={openAddDrawer}
@@ -469,6 +475,7 @@ export default function CareOfSettingsPage() {
                 <p className="text-xs text-[#A1A1AA] mt-1 max-w-sm mx-auto">
                   When creating work orders with the Care-Of toggle enabled, they will be automatically aggregated and reported here.
                 </p>
+                {canCreateJob && (
                 <Link
                   href="/jobs/new"
                   className="mt-3.5 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A614B] text-white text-xs font-semibold transition"
@@ -476,6 +483,7 @@ export default function CareOfSettingsPage() {
                   <Plus className="w-3.5 h-3.5" />
                   <span>Create Subcontracted Job</span>
                 </Link>
+                )}
               </div>
             ) : (
               <div className="space-y-4">
@@ -676,7 +684,7 @@ export default function CareOfSettingsPage() {
                             ? "Try clearing your search query or check spelling."
                             : "Add your subcontracted or 3rd-party organizations here to auto-fill them during job intake."}
                         </p>
-                        {!searchQuery && (
+                        {!searchQuery && canCreateParty && (
                           <button
                             type="button"
                             onClick={openAddDrawer}
@@ -754,6 +762,7 @@ export default function CareOfSettingsPage() {
 
                         <td className="py-3 px-4 text-right">
                           <div className="flex items-center justify-end gap-1.5">
+                            {canManageParties && (<>
                             <button
                               type="button"
                               onClick={() => openEditDrawer(party)}
@@ -770,6 +779,7 @@ export default function CareOfSettingsPage() {
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
+                            </>)}
                           </div>
                         </td>
                       </tr>

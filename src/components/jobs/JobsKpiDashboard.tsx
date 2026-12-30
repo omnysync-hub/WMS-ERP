@@ -39,6 +39,9 @@ export interface JobsKpiDashboardProps {
    * but every KPI filter stays available in the Filter-by-KPI dropdown.
    */
   pipelineOnly?: boolean;
+  /** Server notebook counts over the full completed set (accountant);
+   *  when present they replace window-computed KPI numbers. */
+  notebookCounts?: any;
 }
 
 export default function JobsKpiDashboard({
@@ -50,6 +53,7 @@ export default function JobsKpiDashboard({
   isAccountantStrict = false,
   isDispatcher = false,
   pipelineOnly = false,
+  notebookCounts = null,
 }: JobsKpiDashboardProps) {
   // Pipeline stage mapping (B8, 2026-12-01): every Job status maps to
   // EXACTLY ONE stage, so the stage counts sum to the number of live jobs:
@@ -82,7 +86,7 @@ export default function JobsKpiDashboard({
   const awaitingFeedbackCount = jobs.filter((j) => j.status === "AwaitingFeedback").length;
 
   // 7. Completed
-  const completedCount = jobs.filter((j) =>
+  const completedCount = notebookCounts?.completed ?? jobs.filter((j) =>
     ["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status)
   ).length;
 
@@ -111,7 +115,7 @@ export default function JobsKpiDashboard({
   // 9. Pending Discount Requests — real JobDiscountRequest rows (the current
   // workflow) OR the legacy "[Discount Requested:]" item marker. Counting
   // only the marker showed 0 for every whole-job request (A2).
-  const pendingDiscountReqsCount = jobs.filter(
+  const pendingDiscountReqsCount = notebookCounts?.discountRequested ?? jobs.filter(
     (j) =>
       j.discountRequests?.some((r: any) => r.status === "pending") ||
       j.items?.some((it: any) => it.description?.includes("[Discount Requested:"))
@@ -174,41 +178,38 @@ export default function JobsKpiDashboard({
     return sum + jobPending;
   }, 0);
 
-  // Helper: detect "mahinay baad", monthly credit, deferred customer payments
-  const isMahinayBaadPayment = (j: any) => {
-    const text = `${j.remarks || ""} ${j.notes || ""} ${j.manualJobNumber || ""}`.toLowerCase();
-    return (
-      text.includes("mahinay baad") ||
-      text.includes("mahine baad") ||
-      text.includes("credit") ||
-      text.includes("deferred") ||
-      text.includes("udhar") ||
-      text.includes("monthly") ||
-      text.includes("30 day") ||
-      text.includes("postdated")
+  // 13. Accounts Receivable / Customer Balance Due (pass4 D-14): only
+  // completed-family jobs, and the amount is what is actually still
+  // outstanding — invoice balance when invoiced (office receipts and
+  // paid status included via invoiceOutstanding from the list API),
+  // company due minus focAmountReceived for FOC/care-of, settlement
+  // balanceDue for field collection, else items-discount minus what
+  // the technician already collected. Remarks keywords ("credit",
+  // "monthly"...) no longer create a receivable on their own.
+  const receivableOutstanding = (j: any): number => {
+    if (!["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status)) return 0;
+    const itemsTotal = (j.items || []).reduce(
+      (sum: number, it: any) => sum + ((it.quantityActual ?? it.quantityPlanned) * (Number(it.unitRate) || 0)),
+      0
     );
+    const net = Math.max(0, itemsTotal - (Number(j.discountAmount) || 0));
+    if (j.isFoc || j.careOfPartyId) {
+      return Math.max(0, Math.round((net - (Number(j.focAmountReceived) || 0)) * 100) / 100);
+    }
+    if (j.invoiceOutstanding !== null && j.invoiceOutstanding !== undefined) {
+      return Math.max(0, Number(j.invoiceOutstanding) || 0);
+    }
+    const settlements = (j.hisaabSettlements || []).filter((st: any) => st.status !== "superseded");
+    if (settlements.length > 0) {
+      return Math.max(
+        0,
+        Math.round(settlements.reduce((sum: number, st: any) => sum + (Number(st.balanceDue) || 0), 0) * 100) / 100
+      );
+    }
+    return Math.round(net * 100) / 100;
   };
-
-  // 13. Accounts Receivable (Credit / 30-Day Deferred / "Mahinay Baad" Payments)
-  const jobsWithReceivables = jobs.filter((j) => {
-    const hasBalanceDue = j.hisaabSettlements?.some((s: any) => s.status !== "superseded" && Number(s.balanceDue) > 0);
-    const isCareOfReceivable = Boolean(j.careOfPartyId);
-    const isDeferredCredit = isMahinayBaadPayment(j);
-    const isUnsettledCompleted =
-      ["CompletedPendingVerification", "Finalized", "Verified"].includes(j.status) &&
-      (!j.hisaabSettlements || j.hisaabSettlements.length === 0 || j.hisaabSettlements.every((s: any) => Number(s.amountCollected) === 0));
-    return hasBalanceDue || isCareOfReceivable || isDeferredCredit || isUnsettledCompleted;
-  });
-  const totalReceivables = jobsWithReceivables.reduce((sum, j) => {
-    const settlementBalance = (j.hisaabSettlements || [])
-      .filter((s: any) => s.status !== "superseded")
-      .reduce((s: number, st: any) => s + (Number(st.balanceDue) || 0), 0);
-    if (settlementBalance > 0) return sum + settlementBalance;
-    // Per-line canonical rule (actual ?? planned) — planned-only understated
-    // receivables for every job whose quantities were reported in the field.
-    const itemsTotal = (j.items || []).reduce((s: number, it: any) => s + ((it.quantityActual ?? it.quantityPlanned) * it.unitRate), 0);
-    return sum + Math.max(0, itemsTotal - (j.discountAmount || 0));
-  }, 0);
+  const jobsWithReceivables = jobs.filter((j) => receivableOutstanding(j) > 0.005);
+  const totalReceivables = jobsWithReceivables.reduce((sum, j) => sum + receivableOutstanding(j), 0);
 
   // 14. Partially Cleared Technician Expenses — since the instalment
   // model (2026-12-02) a partially paid claim carries status
@@ -469,9 +470,9 @@ export default function JobsKpiDashboard({
     },
     {
       key: "pending_cash_handover",
-      label: "Tech Cash Left / Pending",
-      count: jobsWithPendingCashHandover.length,
-      sublabel: `${formatCurrency(totalPendingCashWithTechs)} with field techs`,
+      label: isAccountantStrict ? "Receivables from Tech" : "Tech Cash Left / Pending",
+      count: notebookCounts?.receivablesFromTech ?? jobsWithPendingCashHandover.length,
+      sublabel: `${formatCurrency(notebookCounts?.receivablesTotal ?? totalPendingCashWithTechs)} with field techs`,
       icon: ArrowDownLeft,
       color: "text-amber-700",
       bg: "bg-amber-50",
@@ -506,8 +507,8 @@ export default function JobsKpiDashboard({
     {
       key: "cash_collected",
       label: "Tech Payments Collected",
-      count: jobsWithCollectedHandover.length,
-      sublabel: `${formatCurrency(totalCashReceivedByAccountant)} received in safe`,
+      count: notebookCounts?.techPaymentsCollected ?? jobsWithCollectedHandover.length,
+      sublabel: `${formatCurrency(notebookCounts?.collectedTotal ?? totalCashReceivedByAccountant)} received in safe`,
       icon: Banknote,
       color: "text-teal-700",
       bg: "bg-teal-50",
@@ -516,9 +517,9 @@ export default function JobsKpiDashboard({
     },
     {
       key: "receivables",
-      label: "Receivables (Mahinay Baad / Credit)",
-      count: jobsWithReceivables.length,
-      sublabel: `${formatCurrency(totalReceivables)} in customer AR`,
+      label: isAccountantStrict ? "Uncollected Payments" : "Receivables (Mahinay Baad / Credit)",
+      count: notebookCounts?.uncollectedPayments ?? jobsWithReceivables.length,
+      sublabel: `${formatCurrency(notebookCounts?.uncollectedTotal ?? totalReceivables)} in customer AR`,
       icon: DollarSign,
       color: "text-blue-700",
       bg: "bg-blue-50",
@@ -540,8 +541,8 @@ export default function JobsKpiDashboard({
     {
       key: "pending_expenses",
       label: "Expenses Left / Pending",
-      count: jobsWithPendingExpenses.length,
-      sublabel: `${formatCurrency(pendingExpensesTotal)} awaiting payout`,
+      count: notebookCounts?.pendingExpenses ?? jobsWithPendingExpenses.length,
+      sublabel: `${formatCurrency(notebookCounts?.pendingExpensesTotal ?? pendingExpensesTotal)} awaiting payout`,
       icon: Receipt,
       color: "text-rose-700",
       bg: "bg-rose-50",
@@ -555,8 +556,22 @@ export default function JobsKpiDashboard({
   // strip (owner, 2026-11-28); every other role keeps the full strip. The
   // matching filters stay available in the Filter-by-KPI dropdown, as with
   // every other card row on this dashboard.
+  // Accountant notebook queues (2026-12-27), in notebook order: Completed
+  // Jobs, Discount Requested, Uncollected Payments, Receivables from
+  // Tech, Tech Payments Collected (then Pending Expenses). No partially-
+  // cleared / waiting-auditor cards for the strict accountant.
+  const ACCOUNTANT_CARD_ORDER = [
+    "completed",
+    "pending_discount",
+    "receivables",
+    "pending_cash_handover",
+    "cash_collected",
+    "pending_expenses",
+  ];
   const visibleFinancialCards = isAccountantStrict
-    ? financialCards.filter((c) => c.key !== "expenses_cleared" && c.key !== "pending_expenses")
+    ? ACCOUNTANT_CARD_ORDER.map((key) => financialCards.find((c) => c.key === key)).filter(
+        (c): c is (typeof financialCards)[number] => Boolean(c)
+      )
     : financialCards;
 
   const requestCards = [
@@ -639,7 +654,7 @@ export default function JobsKpiDashboard({
         <div
           onClick={() => toggleFilter(card.key)}
           className={cn(
-            "h-full min-h-[56px] px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-lg border text-left transition-all duration-150 flex items-center justify-between gap-1.5 cursor-pointer select-none relative overflow-hidden",
+            "h-full min-h-[48px] px-2 py-1 sm:px-2.5 sm:py-1.5 rounded-lg border text-left transition-all duration-150 flex items-center justify-between gap-1.5 cursor-pointer select-none relative overflow-hidden",
             card.border,
             isSelected
               ? "bg-emerald-50/60 border-[#0D7A5F] ring-1.5 ring-[#0D7A5F] shadow-2xs"
@@ -674,7 +689,7 @@ export default function JobsKpiDashboard({
 
           {/* Right: Count & Jobs Dropdown trigger */}
           <div className="flex flex-col items-end shrink-0 pl-1">
-            <span className="font-mono text-base font-bold text-[#18181B] leading-none">
+            <span className="font-mono text-sm font-bold text-[#18181B] leading-none">
               {card.count}
             </span>
             {card.count > 0 ? (
@@ -824,19 +839,19 @@ export default function JobsKpiDashboard({
     return (
     <div
       className={cn(
-        "bg-white rounded-xl border border-[#EDEDED] p-3 sm:p-3.5 shadow-2xs space-y-2.5",
+        "bg-white rounded-xl border border-[#EDEDED] p-2 sm:p-2.5 shadow-2xs space-y-1.5",
         className
       )}
     >
       {/* Header with Active Filter Indicator, Section Switcher & Collapse Toggle */}
-      <div className="flex items-center justify-between flex-wrap gap-2 pb-2 border-b border-[#F4F4F5]">
+      <div className="flex items-center justify-between flex-wrap gap-2 pb-1.5 border-b border-[#F4F4F5]">
         <div className="flex items-center gap-2 flex-wrap">
           <div className="w-5 h-5 rounded-md bg-emerald-50 border border-emerald-200 flex items-center justify-center text-[#0D7A5F]">
             <Activity className="w-3 h-3" />
           </div>
           <h2 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
             {isAccountantStrict
-              ? "Financial Clearance & Cash Recovery"
+              ? "Completed Jobs — Financial Clearance"
               : isDispatcher
               ? "Dispatcher Operations Overview"
               : isAccountant
@@ -844,9 +859,9 @@ export default function JobsKpiDashboard({
               : "Dispatch Operations & Request Overview"}
           </h2>
           <span className="text-[10px] text-[#71717A] bg-[#F4F4F5] px-2 py-0.5 rounded-full font-medium">
-            {jobs.length} Total Jobs
+            {notebookCounts?.completed ?? jobs.length} Total Jobs
           </span>
-          {!isDispatcher && isAccountant && (jobsWithPendingExpenses.length > 0 || jobsWithPendingCashHandover.length > 0) && (
+          {!isDispatcher && isAccountant && !isAccountantStrict && (jobsWithPendingExpenses.length > 0 || jobsWithPendingCashHandover.length > 0) && (
             <span className="text-[10px] font-semibold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
               {jobsWithPendingExpenses.length} Exp & {jobsWithPendingCashHandover.length} Cash Handover Pending
@@ -935,8 +950,8 @@ export default function JobsKpiDashboard({
               {/* All KPI filters stay available to every role (incl. dispatcher),
                   even where the matching card rows are not rendered. */}
               <>
-                <optgroup label="Cash Recovery & Financials">
-                  {financialCards.map((c) => (
+                <optgroup label={isAccountantStrict ? "Financial Clearance" : "Cash Recovery & Financials"}>
+                  {(isAccountantStrict ? visibleFinancialCards : financialCards).map((c) => (
                     <option key={c.key} value={c.key}>
                       {c.label} ({c.count})
                     </option>
@@ -998,7 +1013,7 @@ export default function JobsKpiDashboard({
 
       {/* KPI Cards Content (Collapsible) */}
       {!isCollapsed && (
-        <div className="space-y-2 pt-0.5">
+        <div className="space-y-1.5 pt-0.5">
           {/* Row 1: Job Lifecycle Pipeline (6 cards) — VISIBLE TO ALL ROLES INCLUDING DISPATCHER */}
           {!isAccountantStrict && (pipelineOnly || activeSection === "all" || activeSection === "pipeline") && (
             <div className="space-y-1">
@@ -1010,7 +1025,7 @@ export default function JobsKpiDashboard({
               {/* 7 stage cards: the grid must fit ALL of them on xl screens —
                   with grid-cols-6 the 7th card wrapped under the fold and
                   the pipeline looked "half visible" (B8). */}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-7 gap-1.5">
                 {lifecycleCards.map((c, idx) => renderKpiCard(c, idx))}
               </div>
             </div>
@@ -1024,14 +1039,14 @@ export default function JobsKpiDashboard({
                 <div className="flex items-center justify-between">
                   <span className="text-[10px] uppercase font-bold text-[#0D7A5F] tracking-wider flex items-center gap-1.5">
                     <Banknote className="w-3 h-3 text-[#0D7A5F]" />
-                    Technician Financial Clearance & Cash Recovery
+                    {isAccountantStrict ? "Financial Clearance" : "Technician Financial Clearance & Cash Recovery"}
                   </span>
                   <span className="text-[9.5px] text-[#71717A]">
                     Click card to filter jobs list • Click Jobs ▾ for list
                   </span>
                 </div>
               )}
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-3 xl:grid-cols-6 gap-2">
+              <div className={cn("grid grid-cols-2 sm:grid-cols-3 gap-1.5", isAccountantStrict ? "lg:grid-cols-3 xl:grid-cols-6" : "lg:grid-cols-3 xl:grid-cols-6")}>
                 {visibleFinancialCards.map((c, idx) => renderKpiCard(c, idx))}
               </div>
             </div>
