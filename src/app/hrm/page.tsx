@@ -138,12 +138,12 @@ function HrmPayrollContent() {
   //       requester's reporting manager — checked per row at render time)
   //   assets / recruitment : reads hrm.view_employees, writes hrm.manage_employees
   //   attendance           : /api/attendance requires hrm.attendance
-  //   device-punches       : /api/integrations/zkbio is role-gated (admin / HR)
+  //   device-punches       : /api/integrations/zkbio requires hrm.attendance
   //   payroll  : reads hrm.payroll OR hrm.payroll_disburse; calculate/approve
   //       require hrm.payroll; disburse requires hrm.payroll_disburse
   //   advances : /api/hrm/advances requires hrm.advances
   // ---------------------------------------------------------------------------
-  const { activeRole, activeUser, hasPermission } = useRole();
+  const { activeUser, hasPermission } = useRole();
   const canViewEmployees =
     hasPermission("hrm.view_employees") || hasPermission("hrm.manage_employees");
   const canManageEmployees = hasPermission("hrm.manage_employees");
@@ -151,7 +151,7 @@ function HrmPayrollContent() {
   const canDisbursePayroll = hasPermission("hrm.payroll_disburse");
   const canAdvances = hasPermission("hrm.advances");
   const canAttendance = hasPermission("hrm.attendance");
-  const canDevicePunches = ["admin", "hr", "management", "superadmin"].includes(activeRole);
+  const canDevicePunches = canAttendance; // hrm.attendance (manager + custom roles), not role names
 
   type HrmTabKey =
     | "analytics"
@@ -217,7 +217,7 @@ function HrmPayrollContent() {
       } catch {
         // fall through to the cashbook view
       }
-      if (list.length === 0) {
+      if (list.length === 0 && hasPermission("accounts.financial_reports")) {
         try {
           const res = await fetch("/api/accounts?view=cashbook");
           if (res.ok) {
@@ -235,6 +235,7 @@ function HrmPayrollContent() {
       // (payroll_net_disbursing) becomes the picker's pre-selection. The
       // mappings view needs accounts access, so failure just leaves the
       // picker's explicit "mapped account" default in place.
+      if (!hasPermission("accounts.financial_reports")) return;
       try {
         const res = await fetch("/api/accounts?view=account_mappings");
         if (!res.ok) return;
@@ -327,9 +328,6 @@ function HrmPayrollContent() {
   const [showAdvanceModal, setShowAdvanceModal] = useState(false);
   const [advances, setAdvances] = useState<any[]>([]);
   const [advanceEmpId, setAdvanceEmpId] = useState("");
-  const [advanceAmount, setAdvanceAmount] = useState("");
-  const [advanceReason, setAdvanceReason] = useState("");
-  const [isSubmittingAdvance, setIsSubmittingAdvance] = useState(false);
 
   async function loadData() {
     if (!tabAccess[activeTab as HrmTabKey]) return;
@@ -416,6 +414,9 @@ function HrmPayrollContent() {
         setNotification("Leave request approved and balance deducted.");
         notify.success("Leave request approved and balance deducted.");
         loadData();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        notify.error(data.error || "Failed to approve leave request");
       }
     } catch (e: any) {
       notify.error(e.message);
@@ -448,6 +449,9 @@ function HrmPayrollContent() {
         setNotification("Leave request rejected.");
         notify.success("Leave request rejected.");
         loadData();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        notify.error(data.error || "Failed to reject leave request");
       }
     } catch (e: any) {
       notify.error(e.message);
@@ -486,6 +490,9 @@ function HrmPayrollContent() {
         setNotification("Asset returned to store inventory.");
         notify.success("Asset returned to store inventory.");
         loadData();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        notify.error(data.error || "Failed to record asset return");
       }
     } catch (e: any) {
       notify.error(e.message);
@@ -512,6 +519,9 @@ function HrmPayrollContent() {
         setNotification("Requisition approved and opened for hiring.");
         notify.success("Requisition approved and opened for hiring.");
         loadData();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        notify.error(data.error || "Failed to approve requisition");
       }
     } catch (e: any) {
       notify.error(e.message);
@@ -541,6 +551,9 @@ function HrmPayrollContent() {
         );
         setNotification(`Candidate advanced to ${newStage}.`);
         notify.success(`Candidate advanced to ${newStage}.`);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        notify.error(data.error || "Failed to update candidate stage");
       }
     } catch (e: any) {
       notify.error(e.message || "Failed to update candidate stage");
@@ -575,31 +588,6 @@ function HrmPayrollContent() {
       notify.error(e.message);
     } finally {
       setIsResolving(false);
-    }
-  };
-
-  // Handle Payroll Calculation
-  const handleCalculatePayroll = async () => {
-    if (!canPayroll) {
-      setNotification("You don't have permission to calculate payroll (hrm.payroll required).");
-      notify.error("You don't have permission to calculate payroll (hrm.payroll required).");
-      return;
-    }
-    try {
-      const res = await fetch("/api/hrm/payroll", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "calculate_draft",
-          period: new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "Asia/Karachi" }).format(new Date()),
-        }),
-      });
-      if (!res.ok) throw new Error((await res.json()).error);
-      setNotification("Draft payroll run generated successfully!");
-      notify.success("Draft payroll run generated successfully!");
-      loadData();
-    } catch (e: any) {
-      notify.error(e.message);
     }
   };
 
@@ -714,35 +702,6 @@ function HrmPayrollContent() {
       loadData();
     } catch (e: any) {
       notify.error(e.message || "Failed to delete draft");
-    }
-  };
-
-  // Issue Staff Advance
-  const handleIssueAdvance = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!advanceAmount || Number(advanceAmount) <= 0) return;
-    try {
-      setIsSubmittingAdvance(true);
-      const res = await fetch("/api/hrm/advances", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          employeeId: advanceEmpId || employees[0]?.id,
-          amount: Number(advanceAmount),
-          reason: advanceReason.trim() || undefined,
-        }),
-      });
-      if (!res.ok) throw new Error((await res.json()).error);
-      setShowAdvanceModal(false);
-      setAdvanceAmount("");
-      setAdvanceReason("");
-      setNotification("Salary advance issued! Advance ledger debited.");
-      notify.success("Salary advance issued! Advance ledger debited.");
-      loadData();
-    } catch (e: any) {
-      notify.error(e.message);
-    } finally {
-      setIsSubmittingAdvance(false);
     }
   };
 
@@ -936,6 +895,7 @@ function HrmPayrollContent() {
             </button>
           ) : activeTab === "recruitment" && canManageEmployees ? (
             <div className="flex items-center gap-2">
+              {canManageEmployees && (
               <button
                 onClick={() => {
                   setCandidateDefaultStage("Applied");
@@ -946,6 +906,7 @@ function HrmPayrollContent() {
                 <UserPlus className="w-3.5 h-3.5" />
                 Add Candidate
               </button>
+              )}
               <button
                 onClick={() => setShowNewRequisitionDrawer(true)}
                 className="h-8 px-3.5 rounded-lg bg-white border border-[#E4E4E7] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
@@ -1084,17 +1045,17 @@ function HrmPayrollContent() {
                 </div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-2xl font-bold font-mono text-[#18181B]">
-                    {analytics?.headcount?.total || 0}
+                    {analytics ? analytics?.headcount?.total || 0 : "…"}
                   </span>
                   <span className="text-xs font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                    {analytics?.headcount?.active || 0} Currently Active (excl. On Leave)
+                    {analytics ? `${analytics?.headcount?.active || 0} Currently Active (excl. On Leave)` : "Loading…"}
                   </span>
                 </div>
               </div>
               <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
-                <span>{analytics?.headcount?.onLeave || 0} on leave today</span>
+                <span>{analytics ? `${analytics?.headcount?.onLeave || 0} on leave today` : "Loading…"}</span>
                 <span className="font-semibold text-emerald-700 font-mono">
-                  Turnover: {analytics?.turnoverRate || 0}%
+                  Turnover: {analytics ? `${analytics?.turnoverRate || 0}%` : "…"}
                 </span>
               </div>
             </div>
@@ -1115,17 +1076,17 @@ function HrmPayrollContent() {
                 </div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-2xl font-bold font-mono text-[#18181B]">
-                    {analytics?.attendance?.present || 0} Present
+                    {analytics ? `${analytics?.attendance?.present || 0} Present` : "…"}
                   </span>
                   <span className="text-xs font-semibold text-sky-800 bg-sky-50 px-2 py-0.5 rounded-full border border-sky-200">
-                    {analytics?.attendance?.rate || 0}% Attendance
+                    {analytics ? `${analytics?.attendance?.rate || 0}% Attendance` : "Loading…"}
                   </span>
                 </div>
               </div>
               <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
-                <span>{analytics?.attendance?.absent || 0} absent / pending</span>
+                <span>{analytics ? `${analytics?.attendance?.absent || 0} absent / pending` : "Loading…"}</span>
                 <span className="font-semibold text-sky-700 font-mono">
-                  {analytics?.attendance?.geofenceVerifiedCount || 0} GPS punches
+                  {analytics ? `${analytics?.attendance?.geofenceVerifiedCount || 0} GPS punches` : "…"}
                 </span>
               </div>
             </div>
@@ -1144,9 +1105,9 @@ function HrmPayrollContent() {
                     <DollarSign className="w-4 h-4" />
                   </div>
                 </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-xl sm:text-2xl font-bold font-mono text-[#18181B] truncate">
-                    {formatCurrency(analytics?.payroll?.monthlyWageLiability || 0)}
+                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
+                  <span className="text-lg xl:text-2xl font-bold font-mono text-[#18181B] break-all" title={analytics ? formatCurrency(analytics?.payroll?.monthlyWageLiability || 0) : undefined}>
+                    {analytics ? formatCurrency(analytics?.payroll?.monthlyWageLiability || 0) : "…"}
                   </span>
                   <span className="text-[10px] font-bold text-purple-800 bg-purple-50 px-2 py-0.5 rounded border border-purple-200 shrink-0">
                     {analytics?.payroll?.latest?.period || "Current Month"}
@@ -1156,7 +1117,7 @@ function HrmPayrollContent() {
               <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
                 <span>Active Advances:</span>
                 <span className="font-semibold text-amber-700 font-mono">
-                  {formatCurrency(analytics?.payroll?.activeAdvancesTotal || 0)}
+                  {analytics ? formatCurrency(analytics?.payroll?.activeAdvancesTotal || 0) : "…"}
                 </span>
               </div>
             </div>
@@ -1177,20 +1138,20 @@ function HrmPayrollContent() {
                 </div>
                 <div className="flex items-baseline justify-between">
                   <span className="text-2xl font-bold font-mono text-[#18181B]">
-                    {analytics?.assets?.assigned || 0}
+                    {analytics ? analytics?.assets?.assigned || 0 : "…"}
                     <span className="text-sm text-[#71717A] font-normal font-sans">
-                      /{analytics?.assets?.total || 0} Assets
+                      /{analytics ? analytics?.assets?.total || 0 : "…"} Assets
                     </span>
                   </span>
                   <span className="text-xs font-semibold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                    {analytics?.openRequisitions || 0} ATS Roles
+                    {analytics ? `${analytics?.openRequisitions || 0} ATS Roles` : "Loading…"}
                   </span>
                 </div>
               </div>
               <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
-                <span>{analytics?.assets?.inStorage || 0} assets in store</span>
+                <span>{analytics ? `${analytics?.assets?.inStorage || 0} assets in store` : "Loading…"}</span>
                 <span className="font-semibold text-purple-700 font-mono">
-                  {analytics?.pendingGrievances || 0} tickets
+                  {analytics ? `${analytics?.pendingGrievances || 0} tickets` : "…"}
                 </span>
               </div>
             </div>
@@ -1511,6 +1472,7 @@ function HrmPayrollContent() {
                     <span className="text-[10px] text-[#71717A] font-semibold uppercase">In Storage Store</span>
                   </div>
                 </div>
+                {canManageEmployees && (
                 <button
                   type="button"
                   onClick={() => setShowAddAssetDrawer(true)}
@@ -1519,6 +1481,7 @@ function HrmPayrollContent() {
                   <Plus className="w-3.5 h-3.5 text-[#0D7A5F]" />
                   <span>+ Register New Asset</span>
                 </button>
+                )}
               </div>
             </div>
 
@@ -1879,6 +1842,11 @@ function HrmPayrollContent() {
                         <td className="p-3 text-[#52525B] max-w-xs truncate">{req.reason}</td>
                         <td className="p-3">
                           <StatusBadge status={req.status} />
+                          {Number(req.unpaidDays || req.overEntitlementDays || 0) > 0 && (
+                            <span className="ml-1.5 inline-flex px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200" title="Days beyond leave entitlement (unpaid)">
+                              {Number(req.unpaidDays || req.overEntitlementDays)}d over entitlement · unpaid
+                            </span>
+                          )}
                         </td>
                         <td className="p-3 text-right">
                           {req.status === "Pending" &&
@@ -2805,6 +2773,7 @@ function HrmPayrollContent() {
               <CreditCard className="w-3.5 h-3.5" />
               Payroll Cycles
             </button>
+            {canPayroll && (
             <button
               type="button"
               onClick={() => setPayrollSubTab("setup")}
@@ -2817,9 +2786,10 @@ function HrmPayrollContent() {
               <DollarSign className="w-3.5 h-3.5" />
               Payroll Setup (Salary, Tax &amp; EOBI)
             </button>
+            )}
           </div>
 
-          {payrollSubTab === "setup" ? (
+          {payrollSubTab === "setup" && canPayroll ? (
             <PayrollSetupPanel
               employees={employees}
               onSaved={(updated) => setEmployees(updated)}

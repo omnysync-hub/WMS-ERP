@@ -148,6 +148,36 @@ model Invoice {
   /// Per-rate tax lines when services and goods are taxed separately
   /// ([{part, code, name, ratePercent, accountRole, base, tax}]); null = one rate (taxCode / taxRate).
   taxBreakdown   Json?
+  /// Estimates flow (2026-12-18): origin of this invoice in the single
+  /// invoice series: job | project | estimate | challan | direct.
+  /// NULL on legacy rows until the migration backfills job/project.
+  sourceType     String?
+  estimateId     String?
+  estimate       Estimate? @relation(fields: [estimateId], references: [id], onDelete: SetNull)
+  challanId      String?
+  challan        DeliveryChallan? @relation(fields: [challanId], references: [id], onDelete: SetNull)
+  /// Receipts allocated against this invoice (CustomerPayment allocations;
+  /// legacy paid invoices are backfilled to amount by the migration).
+  amountPaid     Float     @default(0)
+  /// amount - amountPaid, maintained on every receipt. NULL only on
+  /// legacy rows the migration has not backfilled yet.
+  balanceDue     Float?
+  dueDate        DateTime?
+  issuedAt       DateTime?
+  description    String?
+  createdByName  String?
+  /// Sales flow (2026-12-24): creator id for Mine/All toggle (legacy rows null),
+  /// sale-order origin, and the one-time stock-deduction stamp. Deduction
+  /// happens only in createInvoiceInTx for estimate|challan|direct|sale_order
+  /// invoices; job/project invoices never deduct here (already consumed).
+  createdById    String?
+  saleOrderId    String?
+  saleOrder      SaleOrder? @relation(fields: [saleOrderId], references: [id], onDelete: SetNull)
+  stockDeductedAt DateTime?
+  items          InvoiceItem[]
+  allocations    PaymentAllocation[]
+  sourceChallans DeliveryChallan[] @relation("ChallanFromInvoice")
+  salesReturns   SalesReturn[]
 
   // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
   // already in production (or fixes/indexes.sql for the new ones), so
@@ -155,6 +185,15 @@ model Invoice {
   @@index([createdAt(sort: Desc)], map: "idx_invoice_created")
   @@index([jobId], map: "idx_invoice_job")
   @@index([status, createdAt], map: "idx_invoice_status_created")
+  @@index([estimateId])
+  @@index([challanId])
+  @@index([sourceType, createdAt(sort: Desc)])
+  @@index([projectId])
+  @@index([customerId])
+  @@index([saleOrderId])
+  @@index([createdById, createdAt(sort: Desc)])
+  recurringRun RecurringInvoiceRun?
+  deliveryNoteReturns DeliveryNoteReturn[]
 }
 
 model Quotation {
@@ -183,6 +222,10 @@ model Customer {
   projects              Project[]
   customerLedgerEntries CustomerLedgerEntry[]
   workshopJobCards      WorkshopJobCard[]
+  estimates             Estimate[]
+  saleOrders            SaleOrder[]
+  deliveryChallans      DeliveryChallan[]
+  customerPayments      CustomerPayment[]
   createdAt             DateTime              @default(now())
   /// Tax registration (Settings > Taxes). Exempt customers are never charged sales tax.
   taxExempt             Boolean               @default(false)
@@ -201,6 +244,8 @@ model Customer {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([createdAt(sort: Desc)], map: "idx_customer_created_at")
+  recurringTemplates RecurringInvoiceTemplate[]
+  deliveryNoteReturns DeliveryNoteReturn[]
 }
 
 model CareOfParty {
@@ -285,6 +330,12 @@ model Job {
   // Projects module (2026-12-16): warranty/complain jobs link back to their project
   projectId             String?
   project               Project?                 @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  /// Estimates flow (2026-12-18): job created by converting this estimate.
+  /// Unique so an estimate can convert to at most one job.
+  estimateId            String?                  @unique
+  estimate              Estimate?                @relation(fields: [estimateId], references: [id], onDelete: SetNull)
+  /// Estimates raised FROM this visit/job (2026-12-24, opposite direction).
+  sourceEstimates       Estimate[]               @relation("EstimateFromJob")
 
   // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
   // already in production (or fixes/indexes.sql for the new ones), so
@@ -618,6 +669,11 @@ model Product {
   rfqItems             RfqItem[]
   supplierInvoiceItems SupplierInvoiceItem[]
   workshopRequisitions WorkshopMaterialRequisition[]
+  estimateItems        EstimateItem[]
+  saleOrderItems       SaleOrderItem[]
+  challanItems         DeliveryChallanItem[]
+  invoiceItems         InvoiceItem[]
+  salesReturnItems     SalesReturnItem[]
   createdAt            DateTime                  @default(now())
 }
 
@@ -725,6 +781,7 @@ model PurchaseRequisition {
   id              String                    @id @default(uuid())
   prNumber        String                    @unique
   requestedBy     String
+  requestedById   String? // Pass4 fix-C: PR ownership (ERP user id)
   department      String?                   @default("HVAC Operations")
   site            String?
   dateRequired    DateTime?
@@ -771,6 +828,7 @@ model PurchaseRequisitionItem {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([prId], map: "idx_pritem_pr")
+  materialRequestId String?
 }
 
 model RequestForQuotation {
@@ -1855,6 +1913,7 @@ model Employee {
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([role, active], map: "idx_employee_role_active")
+  projectTaskAssignments ProjectTaskAssignment[]
 }
 
 model GeofenceZone {
@@ -1868,6 +1927,7 @@ model GeofenceZone {
   notes        String?
   logs         AttendanceLog[]
   assignments  EmployeeGeofenceAssignment[]
+  projects     Project[] // site zone for stage-7 project attendance (slice07)
   createdAt    DateTime                     @default(now())
 }
 
@@ -1924,12 +1984,17 @@ model AttendanceLog {
   correctionRequests  AttendanceCorrectionRequest[] @relation("CorrectionOriginalLog")
   correctionOfRequest AttendanceCorrectionRequest?  @relation("CorrectionCreatedLog", fields: [correctionOfRequestId], references: [id])
   correctionOfRequestId String? @unique
+  /// Project site this punch belongs to (slice07, PDF stage 7). Null =
+  /// office/job/general punch; legacy rows stay null (no backfill).
+  projectId           String?
+  project             Project?      @relation(fields: [projectId], references: [id])
 
   // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@unique([employeeId, punchDay, punchType], map: "uq_attendance_emp_day_type")
   @@index([employeeId, timestamp(sort: Desc)], map: "idx_attendance_emp_ts")
+  @@index([projectId, punchDay], map: "idx_attendance_project_day")
   @@index([timestamp], map: "idx_attendance_timestamp")
 }
 
@@ -2070,7 +2135,10 @@ model PayrollRun {
   /// generation-time overrides) so every slip stays explainable.
   options         Json?
   status          String    @default("Draft") // Draft, Approved (accrued: Dr salary exp / Cr 21106 Salaries Payable), Paid
+  createdById     String? // Pass4 fix-C: payroll SoD (creator != approver != disburser)
+  createdByName   String?
   approvedBy      String?
+  approvedById    String?
   approvedAt      DateTime?
   totalGross      Float     @default(0)
   totalDeductions Float     @default(0)
@@ -2164,11 +2232,13 @@ model Project {
   stage            String             @default("inquiry") // inquiry, boq, drawings, assigned, in_execution, work_completed, audit, billed, closed, warranty
   siteAddress      String?
   scope            String?
+  description      String? // fix3-A: update_project description persists (was silently dropped)
   contactName      String?
   contactPhone     String?
   surveyDate       DateTime?
   surveyNotes      String?
   drawingsRequired Boolean            @default(false)
+  requiredDrawingTypes String? // JSON array of shop types required before award (slice03)
   clientPoNumber   String?
   workOrderRef     String?
   advanceAmount    Float              @default(0)
@@ -2185,6 +2255,27 @@ model Project {
   feedbackRating   Int?
   feedbackNotes    String?
   feedbackAt       DateTime?
+  // Projects PDF gaps (2026-12-24): engineer assignment + final-bill
+  // maker/checker (accountant creates, Head of Accounts approves).
+  engineerId       String? // Employee id of the Project Engineer / draughtsman
+  finalBillStatus  String    @default("none") // none, pending_approval, approved, billed
+  finalBillRequestedBy String?
+  finalBillRequestedAt DateTime?
+  finalBillApprovedBy  String?
+  finalBillApprovedAt  DateTime?
+  finalBillAmount      Float? // frozen at create_final_bill; approve posts exactly this (slice17)
+  // Batch2b (2026-12-24): site attendance zone, completion report state,
+  // completion-document applicability (default ON, PM/manage can switch
+  // off with a logged reason — slice15 P1-9).
+  geofenceZoneId       String?
+  geofenceZone         GeofenceZone? @relation(fields: [geofenceZoneId], references: [id])
+  completionReportedBy String?
+  completionReportedAt DateTime?
+  completionTestsRequired    Boolean @default(true)
+  completionSnagRequired     Boolean @default(true)
+  completionWarrantyRequired Boolean @default(true)
+  completionFeedbackRequired Boolean @default(true)
+  attendanceLogs       AttendanceLog[]
   boqItems         BOQItem[]
   jobs             Job[]
   boqRevisions     ProjectBoqRevision[]
@@ -2204,12 +2295,20 @@ model Project {
   documents        ProjectDocument[]
   expenses         ProjectExpense[]
   deliveryOrders   ProjectDeliveryOrder[]
+  /// Estimates flow (2026-12-18): project created by converting this
+  /// estimate/BOQ. Unique so an estimate converts to at most one project.
+  estimateId       String?            @unique
+  estimate         Estimate?          @relation(fields: [estimateId], references: [id], onDelete: SetNull)
   createdAt        DateTime           @default(now())
 
   // Scaling indexes 2026-12-14: map: names match the manual idx_* indexes
   // already in production (or fixes/indexes.sql for the new ones), so
   // `prisma migrate`/`db push` recognises them instead of duplicating.
   @@index([customerId], map: "idx_project_customer")
+  materialIssues ProjectMaterialIssue[]
+  materialUsage ProjectMaterialUsage[]
+  materialReturns ProjectMaterialReturn[]
+  assetRequests ProjectAssetRequest[]
 }
 
 model ProjectTeamMember {
@@ -2240,7 +2339,22 @@ model ProjectDocument {
   // Projects module (2026-12-16): BOQ revision / flow stage this document belongs to
   revisionNo   Int       @default(0)
   stage        String?
+  // Drawings (2026-12-24): type + client approval; revisionNo is the
+  // drawing revision (R0/R1...) for kind=drawing.
+  drawingType      String? // layout, piping, ducting, drain, electrical, other
+  drawingNo        String? // sheet identity e.g. LAY-GF-01; revisions run per sheet (slice03)
+  source           String? // shop | client | consultant
+  clientApprovedBy String?
+  clientApprovedAt DateTime?
+  // Completion documents (slice15): subtype distinguishes pressure/
+  // vacuum/gas vs T&C test reports, snag list vs closure, warranty
+  // certificate vs O&M manual; result is pass/fail/closed.
+  subtype          String? // pressure_vacuum_gas | tc | snag_list | snag_closure | warranty_cert | om_manual
+  result           String? // pass | fail | closed
+  signedRecordedBy String? // staff member who recorded the client signature
   createdAt    DateTime  @default(now())
+
+  @@unique([projectId, kind, drawingType, drawingNo, revisionNo], map: "ProjectDocument_projectId_kind_drawingType_drawingNo_revisionNo")
 }
 
 model ProjectExpense {
@@ -2296,6 +2410,7 @@ model BOQItem {
   status         String        @default("pending") // pending, procuring, in_progress, completed
   tasks          ProjectTask[]
   createdAt      DateTime      @default(now())
+  taskBoqLines ProjectTaskBoqItem[]
 }
 
 model ProjectTask {
@@ -2317,6 +2432,16 @@ model ProjectTask {
   priority             String    @default("normal") // low, normal, high, critical
   dependencies         String? // JSON string array of task IDs
   createdAt            DateTime  @default(now())
+  groupTitle String?
+  dispatchedAt DateTime?
+  dispatchedBy String?
+  acceptedAt DateTime?
+  startedAt DateTime?
+  completedAt DateTime?
+  verifiedAt DateTime?
+  verifiedBy String?
+  boqLines ProjectTaskBoqItem[]
+  assignments ProjectTaskAssignment[]
 }
 
 model BOQChangeOrder {
@@ -2452,17 +2577,42 @@ model ProjectMaterialRequest {
   status        String   @default("pending_pm") // pending_pm, pm_approved, rejected, issued, purchased, delivered, installed, returned
   requestedBy   String?
   approvedBy    String?
+  // PM decision (2026-12-24): note is mandatory on reject, kept on approve.
+  decisionNote  String?
+  decidedAt     DateTime?
   dcNumber      String?
   signedDcUrl   String?
   mirStatus     String   @default("pending") // pending, approved, rejected
   mirSignedUrl  String?
   returnNote    String?
   prId          String? // linked PurchaseRequisition id, when raised through procurement
+  // Stock movement (2026-12-24): set only when DC issue decremented
+  // warehouse stock for a named product; return restocks the same qty.
+  productId     String?
+  stockQty      Float    @default(0)
+  stockLedgerId String?
+  returnLedgerId String?
+  stockUnitCost Float? // product costPrice at DC issue; return GL values at this (slice11 B7)
+  signedDcBy    String?
+  signedDcAt    DateTime?
+  mirSignedBy   String?
+  mirSignedAt   DateTime?
+  signedByName  String? // client representative who signed DC/MIR, when recorded
   createdAt     DateTime @default(now())
   updatedAt     DateTime @default(now()) @updatedAt
 
   @@index([projectId, status])
   @@index([boqItemId])
+  qtyIssued Float @default(0)
+  qtyDelivered Float @default(0)
+  qtyUsed Float @default(0)
+  qtyReturned Float @default(0)
+  varianceNote String?
+  varianceApprovedBy String?
+  varianceApprovedAt DateTime?
+  issues ProjectMaterialIssue[]
+  usageRows ProjectMaterialUsage[]
+  returnRows ProjectMaterialReturn[]
 }
 
 model ProjectDailyProgress {
@@ -2472,12 +2622,17 @@ model ProjectDailyProgress {
   date              DateTime
   boqItemId         String?
   workDone          String
-  completionPercent Float    @default(0)
+  completionPercent Float? // null = no % set on this post (team/photo-only); supervisor-only
+  boqQuantities     Json? // [{ boqItemId, description, unit, qtyDone }] qty done today per BOQ line (slice13)
   teamPresent       Json? // [{ employeeId, name }] or free-form team snapshot
   problems          String?
   photos            Json? // [url, ...]
   wirStatus         String   @default("none") // none, requested, approved, rejected
   wirNotes          String?
+  wirRequestedBy    String?
+  wirDecidedBy      String?
+  wirDecidedAt      DateTime?
+  hiddenWork        Boolean  @default(false) // hidden work: cannot close/complete without approved WIR
   postedBy          String?
   createdAt         DateTime @default(now())
 
@@ -2495,9 +2650,25 @@ model ProjectAssetCustody {
   issuedAt       DateTime  @default(now())
   returnedAt     DateTime?
   conditionNotes String?
-  status         String    @default("issued") // issued, returned
+  status         String    @default("issued") // issued, acknowledged, return_requested, returned, lost, damaged
+  // Register link + custody chain (slice06): assetId is the HR Asset
+  // register row when a tagged asset is issued; free-text rows are
+  // unregistered tools/PPE and are labelled as such.
+  assetId          String?
+  asset            Asset?    @relation(fields: [assetId], references: [id])
+  assetTag         String?
+  category         String?
+  qty              Int       @default(1)
+  acknowledgedAt   DateTime?
+  returnRequestedAt DateTime?
+  returnedBy       String? // Store/Admin who confirmed take-back
+  returnCondition  String? // ok | damaged | lost
+  issuePhotoUrls   Json?
+  returnPhotoUrls  Json?
+  expectedReturnAt DateTime?
 
   @@index([projectId, status])
+  @@index([assetId, status])
 }
 
 model ProjectOverrunIssue {
@@ -2735,6 +2906,7 @@ model Asset {
   purchaseDate      DateTime?
   currentEmployeeId String?
   assignments       AssetAssignment[]
+  projectCustody    ProjectAssetCustody[]
   createdAt         DateTime          @default(now())
 }
 
@@ -3220,4 +3392,654 @@ model BikeMeterReading {
   @@unique([bikeRegNo, readingDate, period])
   @@index([readingDate])
   @@index([employeeId, readingDate])
+}
+
+// ==========================================
+// ESTIMATES / BOQ / QUOTATIONS, DELIVERY CHALLANS,
+// CUSTOMER RECEIPTS (2026-12-18, additive)
+// One invoice series (Invoice + DocumentSequenceService) is fed by
+// jobs, projects, estimates, challans and direct invoices; receipts
+// (CustomerPayment) allocate against invoices in that same series.
+// ==========================================
+
+model Estimate {
+  id             String   @id @default(uuid())
+  estimateNumber String   @unique // EST-YYYY-NNNN (PKT year, DocumentSequence)
+  kind           String   @default("estimate") // estimate | boq | quotation
+  status         String   @default("draft") // draft | sent | approved | rejected | cancelled | converted
+  customerId     String?
+  customer       Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName   String
+  siteAddress    String?
+  validUntil     DateTime?
+  notes          String?
+  /// Server-recomputed from items on every write; client totals ignored.
+  subtotal       Float    @default(0)
+  costTotal      Float    @default(0)
+  totalAmount    Float    @default(0)
+  createdById    String?
+  createdByName  String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @default(now()) @updatedAt
+  /// Visit/job this estimate was raised from (2026-12-24); converting it
+  /// back to a job is refused so the same work is never duplicated.
+  sourceJobId    String?
+  sourceJob      Job?     @relation("EstimateFromJob", fields: [sourceJobId], references: [id], onDelete: SetNull)
+  items          EstimateItem[]
+  conversions    EstimateConversion[]
+  invoices       Invoice[]
+  saleOrders     SaleOrder[]
+  challans       DeliveryChallan[]
+  projects       Project[]
+  jobs           Job[]
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([kind, createdAt(sort: Desc)])
+  @@index([customerId])
+  @@index([createdById, createdAt(sort: Desc)])
+  @@index([sourceJobId])
+}
+
+model EstimateItem {
+  id          String   @id @default(uuid())
+  estimateId  String
+  estimate    Estimate @relation(fields: [estimateId], references: [id], onDelete: Cascade)
+  /// Optional warehouse product link (2026-12-24). Quotation/estimate never
+  /// deducts; the invoice raised from it deducts product lines once.
+  productId   String?
+  product     Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  qtyInvoiced Float    @default(0)
+  qtyDelivered Float   @default(0)
+  description String
+  unit        String   @default("job")
+  quantity    Float    @default(1)
+  unitRate    Float    @default(0)
+  costRate    Float    @default(0)
+  amount      Float    @default(0) // quantity * unitRate, server-computed
+  costAmount  Float    @default(0) // quantity * costRate, server-computed
+  category    String? // material | labor | subcontract | equipment | other
+  section     String?
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  @@index([estimateId, sortOrder])
+  @@index([productId])
+}
+
+/// Idempotency / audit guard row for every estimate conversion.
+/// project/job conversions are additionally unique via
+/// Project.estimateId / Job.estimateId; invoice conversions are capped
+/// by the estimate total in the service (partial invoicing allowed).
+model EstimateConversion {
+  id           String   @id @default(uuid())
+  estimateId   String
+  estimate     Estimate @relation(fields: [estimateId], references: [id], onDelete: Cascade)
+  targetType   String // project | job | invoice | challan
+  targetId     String
+  targetNumber String?
+  amount       Float?
+  createdById  String?
+  createdByName String?
+  createdAt    DateTime @default(now())
+
+  @@unique([estimateId, targetType, targetId])
+  @@index([estimateId, targetType])
+  @@index([targetType, targetId])
+}
+
+model DeliveryChallan {
+  id            String   @id @default(uuid())
+  challanNumber String   @unique // DC-YYYY-NNNN (PKT year, DocumentSequence)
+  estimateId    String?
+  estimate      Estimate? @relation(fields: [estimateId], references: [id], onDelete: SetNull)
+  customerId    String?
+  customer      Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName  String
+  siteAddress   String?
+  status        String   @default("issued") // issued | invoiced | cancelled
+  notes         String?
+  totalAmount   Float    @default(0)
+  /// Set once challan_to_invoice runs; that invoice is the only one
+  /// this challan may produce (service guard + Invoice.challanId).
+  invoiceId     String?  @unique
+  /// Sales flow (2026-12-24): challan raised AFTER invoicing. Distinct from
+  /// invoiceId (the invoice a challan produced). Such challans never deduct
+  /// stock (the invoice already did) and can never be invoiced again.
+  sourceInvoiceId String?
+  sourceInvoice   Invoice? @relation("ChallanFromInvoice", fields: [sourceInvoiceId], references: [id], onDelete: SetNull)
+  saleOrderId     String?
+  saleOrder       SaleOrder? @relation(fields: [saleOrderId], references: [id], onDelete: SetNull)
+  stockDeducted   Boolean  @default(false)
+  deliveryDate    DateTime?
+  createdById   String?
+  createdByName String?
+  issuedAt      DateTime @default(now())
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+  items         DeliveryChallanItem[]
+  invoices      Invoice[]
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([customerId])
+  @@index([estimateId])
+  @@index([sourceInvoiceId])
+  @@index([saleOrderId])
+  @@index([createdById, createdAt(sort: Desc)])
+  deliveryNoteReturns DeliveryNoteReturn[]
+}
+
+model DeliveryChallanItem {
+  id          String          @id @default(uuid())
+  challanId   String
+  challan     DeliveryChallan @relation(fields: [challanId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
+  /// Immediate source line (estimate/sale-order/invoice item id) for caps.
+  sourceItemId String?
+  qtyInvoiced Float           @default(0)
+  description String
+  unit        String          @default("job")
+  quantity    Float           @default(1)
+  unitRate    Float           @default(0)
+  amount      Float           @default(0)
+  category    String?
+  section     String?
+  sortOrder   Int             @default(0)
+  createdAt   DateTime        @default(now())
+
+  @@index([challanId, sortOrder])
+  @@index([productId])
+}
+
+/// Customer receipt (REC-YYYY-NNNN). Allocations settle invoices;
+/// the GL leg is a customer_payment journal (Dr cash/bank/wallet,
+/// Cr AR) so CustomerReceiptService.paidToDate counts it too.
+model CustomerPayment {
+  id            String   @id @default(uuid())
+  receiptNumber String   @unique // REC-YYYY-NNNN (PKT year, DocumentSequence)
+  customerId    String?
+  customer      Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName  String
+  amount        Float
+  method        String   @default("cash") // cash | bank | cheque | card | wallet | ...
+  reference     String?
+  notes         String?
+  receivedAt    DateTime @default(now())
+  journalEntryId String?
+  createdById   String?
+  createdByName String?
+  createdAt     DateTime @default(now())
+  allocations   PaymentAllocation[]
+
+  @@index([customerId, createdAt(sort: Desc)])
+  @@index([createdAt(sort: Desc)])
+}
+
+model PaymentAllocation {
+  id        String          @id @default(uuid())
+  paymentId String
+  payment   CustomerPayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  invoiceId String
+  invoice   Invoice         @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  amount    Float
+  createdAt DateTime        @default(now())
+
+  @@unique([paymentId, invoiceId])
+  @@index([invoiceId])
+}
+
+/// Line snapshot on an invoice raised from an estimate / challan /
+/// direct entry, so the printed invoice survives later edits upstream.
+model InvoiceItem {
+  id          String   @id @default(uuid())
+  invoiceId   String
+  invoice     Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  productId   String?
+  product     Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  sourceItemId String?
+  /// Stock actually deducted for this line at invoice creation (0 = service/
+  /// free-text/legacy/job/project line). Returns may restock at most
+  /// qtyDeducted - qtyReturned; DCs after invoice at most quantity - qtyDelivered.
+  qtyDeducted Float    @default(0)
+  qtyReturned Float    @default(0)
+  qtyDelivered Float   @default(0)
+  description String
+  unit        String   @default("job")
+  quantity    Float    @default(1)
+  unitRate    Float    @default(0)
+  amount      Float    @default(0)
+  category    String?
+  section     String?
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  @@index([invoiceId, sortOrder])
+  @@index([productId])
+}
+
+/// Sale order (2026-12-24 client meeting): approved estimate/quotation ->
+/// sale order -> partial/full delivery challan and/or invoice. A sale order
+/// never deducts stock and never takes payment; the invoice deducts once.
+model SaleOrder {
+  id            String   @id @default(uuid())
+  orderNumber   String   @unique // SO-YYYY-NNNN (PKT year, DocumentSequence)
+  estimateId    String?
+  estimate      Estimate? @relation(fields: [estimateId], references: [id], onDelete: SetNull)
+  customerId    String?
+  customer      Customer? @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName  String
+  siteAddress   String?
+  status        String   @default("confirmed") // confirmed | partially_invoiced | invoiced | partially_delivered | delivered | cancelled
+  notes         String?
+  subtotal      Float    @default(0)
+  costTotal     Float    @default(0)
+  totalAmount   Float    @default(0)
+  createdById   String?
+  createdByName String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @default(now()) @updatedAt
+  items         SaleOrderItem[]
+  invoices      Invoice[]
+  challans      DeliveryChallan[]
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([customerId])
+  @@index([estimateId])
+  @@index([createdById, createdAt(sort: Desc)])
+}
+
+model SaleOrderItem {
+  id           String    @id @default(uuid())
+  saleOrderId  String
+  saleOrder    SaleOrder @relation(fields: [saleOrderId], references: [id], onDelete: Cascade)
+  productId    String?
+  product      Product?  @relation(fields: [productId], references: [id], onDelete: SetNull)
+  sourceItemId String?
+  description  String
+  unit         String    @default("job")
+  quantity     Float     @default(1)
+  unitRate     Float     @default(0)
+  costRate     Float     @default(0)
+  amount       Float     @default(0)
+  costAmount   Float     @default(0)
+  category     String?
+  section      String?
+  qtyInvoiced  Float     @default(0)
+  qtyDelivered Float     @default(0)
+  sortOrder    Int       @default(0)
+  createdAt    DateTime  @default(now())
+
+  @@index([saleOrderId, sortOrder])
+  @@index([productId])
+}
+
+/// Sales return / credit-note document raised from an invoice (2026-12-24).
+/// Money/stock posting stays in ReturnsService; this row makes the return
+/// listable against the invoice and records per-line returned quantities.
+model SalesReturn {
+  id               String   @id @default(uuid())
+  returnNumber     String   @unique // SR-YYYY-NNNN (PKT year, DocumentSequence)
+  invoiceId        String
+  invoice          Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  customerId       String?
+  customerName     String
+  status           String   @default("posted")
+  reason           String
+  creditNoteNumber String?
+  journalEntryId   String?
+  netAmount        Float    @default(0)
+  taxAmount        Float    @default(0)
+  totalAmount      Float    @default(0)
+  createdById      String?
+  createdByName    String?
+  createdAt        DateTime @default(now())
+  items            SalesReturnItem[]
+
+  @@index([invoiceId, createdAt(sort: Desc)])
+  @@index([customerId])
+}
+
+model SalesReturnItem {
+  id            String      @id @default(uuid())
+  salesReturnId String
+  salesReturn   SalesReturn @relation(fields: [salesReturnId], references: [id], onDelete: Cascade)
+  invoiceItemId String?
+  productId     String?
+  product       Product?    @relation(fields: [productId], references: [id], onDelete: SetNull)
+  description   String
+  quantity      Float       @default(1)
+  unitPrice     Float       @default(0)
+  amount        Float       @default(0)
+  restocked     Boolean     @default(false)
+  createdAt     DateTime    @default(now())
+
+  @@index([salesReturnId])
+  @@index([productId])
+  @@index([invoiceItemId])
+}
+
+// ---- Client-meeting build 2026-12-24 (modules 05/06/07/15/23) ----
+// SQL in prisma/manual-migrations/2026-12-24-*.sql is the applied truth;
+// these models mirror it so prisma generate / future migrations keep them.
+
+model ProjectTaskBoqItem {
+  id        String      @id @default(uuid())
+  taskId    String
+  task      ProjectTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  boqItemId String
+  boqItem   BOQItem     @relation(fields: [boqItemId], references: [id], onDelete: Cascade)
+  qtySlice  Float       @default(0)
+  createdAt DateTime    @default(now())
+  @@unique([taskId, boqItemId])
+  @@index([boqItemId])
+}
+
+model ProjectTaskAssignment {
+  id         String      @id @default(uuid())
+  taskId     String
+  task       ProjectTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  employeeId String
+  employee   Employee    @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  role       String      @default("team") // supervisor | team
+  status     String      @default("Assigned") // Assigned | Accepted
+  assignedAt DateTime    @default(now())
+  acceptedAt DateTime?
+  issueNote  String?
+  issueAt    DateTime?
+  @@unique([taskId, employeeId])
+  @@index([employeeId, status])
+  @@index([taskId])
+}
+
+model ProjectMaterialIssue {
+  id                String                 @id @default(uuid())
+  projectId         String
+  project           Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  materialRequestId String
+  materialRequest   ProjectMaterialRequest @relation(fields: [materialRequestId], references: [id], onDelete: Cascade)
+  dcNumber          String
+  qtyIssued         Float
+  productId         String?
+  stockLedgerId     String?
+  stockUnitCost     Float?
+  purchased         Boolean                @default(false)
+  prId              String?
+  issuedBy          String?
+  createdAt         DateTime               @default(now())
+  @@unique([projectId, dcNumber])
+  @@index([materialRequestId])
+}
+
+model ProjectMaterialUsage {
+  id                String                 @id @default(uuid())
+  projectId         String
+  project           Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  materialRequestId String
+  materialRequest   ProjectMaterialRequest @relation(fields: [materialRequestId], references: [id], onDelete: Cascade)
+  boqItemId         String?
+  date              DateTime
+  qtyUsed           Float                  @default(0)
+  wastageQty        Float                  @default(0)
+  note              String?
+  photoUrl          String?
+  postedBy          String?
+  idempotencyKey    String?                @unique
+  createdAt         DateTime               @default(now())
+  @@index([materialRequestId, date])
+  @@index([projectId, date])
+}
+
+model ProjectMaterialReturn {
+  id                String                 @id @default(uuid())
+  projectId         String
+  project           Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  materialRequestId String
+  materialRequest   ProjectMaterialRequest @relation(fields: [materialRequestId], references: [id], onDelete: Cascade)
+  qty               Float
+  status            String                 @default("requested") // requested | confirmed | rejected
+  note              String?
+  photoUrl          String?
+  requestedBy       String?
+  confirmedBy       String?
+  confirmedAt       DateTime?
+  rejectReason      String?
+  returnLedgerId    String?
+  restockedQty      Float                  @default(0)
+  idempotencyKey    String?                @unique
+  createdAt         DateTime               @default(now())
+  updatedAt         DateTime               @default(now()) @updatedAt
+  @@index([materialRequestId, status])
+}
+
+model ProjectAssetRequest {
+  id              String    @id @default(uuid())
+  projectId       String
+  project         Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  assetName       String
+  quantity        Float     @default(1)
+  purpose         String?
+  neededByDate    DateTime?
+  status          String    @default("requested") // requested | approved | rejected | issued | cancelled
+  requestedById   String?
+  requestedByName String?
+  decidedBy       String?
+  decidedAt       DateTime?
+  decisionNote    String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @default(now()) @updatedAt
+  @@index([projectId, status, createdAt(sort: Desc)])
+}
+
+model PettyCashSequence {
+  kind    String
+  year    Int
+  nextSeq Int    @default(1)
+  @@id([kind, year])
+}
+
+model PettyCashRequest {
+  id                   String           @id @default(uuid())
+  slipNumber           String           @unique
+  projectId            String?
+  requesterKey         String
+  requesterEmployeeId  String?
+  requesterName        String
+  purpose              String
+  requestedAmount      Decimal          @db.Decimal(14, 2)
+  approvedAmount       Decimal?         @db.Decimal(14, 2)
+  releasedAmount       Decimal          @default(0) @db.Decimal(14, 2)
+  spentAmount          Decimal          @default(0) @db.Decimal(14, 2)
+  returnedAmount       Decimal          @default(0) @db.Decimal(14, 2)
+  shortfallAmount      Decimal          @default(0) @db.Decimal(14, 2)
+  excessAmount         Decimal          @default(0) @db.Decimal(14, 2)
+  status               String           @default("requested")
+  businessDate         String
+  approvedBy           String?
+  approvedByRole       String?
+  approvedAt           DateTime?
+  rejectedBy           String?
+  rejectedAt           DateTime?
+  rejectReason         String?
+  releasedBy           String?
+  releasedAt           DateTime?
+  releaseJournalId     String?
+  statementSubmittedAt DateTime?
+  statementApprovedBy  String?
+  statementApprovedAt  DateTime?
+  clearedBy            String?
+  clearedAt            DateTime?
+  clearJournalId       String?
+  settleJournalId      String?
+  payJournalId         String?
+  notes                String?
+  idempotencyKey       String?          @unique
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @default(now()) @updatedAt
+  entries              PettyCashEntry[]
+  events               PettyCashEvent[]
+  @@index([status, createdAt(sort: Desc)])
+  @@index([projectId, createdAt(sort: Desc)])
+  @@index([businessDate])
+}
+
+model PettyCashEntry {
+  id          String           @id @default(uuid())
+  requestId   String
+  request     PettyCashRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  projectId   String?
+  title       String
+  head        String           @default("petty_cash")
+  category    String?
+  amount      Decimal          @db.Decimal(14, 2)
+  expenseDate String
+  receiptUrl  String
+  receiptHash String
+  fingerprint String
+  status      String           @default("active")
+  voidReason  String?
+  createdBy   String
+  createdAt   DateTime         @default(now())
+  @@index([requestId, createdAt])
+}
+
+model PettyCashEvent {
+  id             String            @id @default(uuid())
+  requestId      String?
+  request        PettyCashRequest? @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  action         String
+  actorId        String
+  actorName      String
+  actorRole      String
+  amount         Decimal?          @db.Decimal(14, 2)
+  journalId      String?
+  notes          String?
+  idempotencyKey String?           @unique
+  createdAt      DateTime          @default(now())
+  @@index([requestId, createdAt])
+}
+
+model PettyCashDailyClose {
+  date         String   @id
+  opening      Decimal  @db.Decimal(14, 2)
+  topups       Decimal  @default(0) @db.Decimal(14, 2)
+  releases     Decimal  @default(0) @db.Decimal(14, 2)
+  returns      Decimal  @default(0) @db.Decimal(14, 2)
+  excessPaid   Decimal  @default(0) @db.Decimal(14, 2)
+  otherNet     Decimal  @default(0) @db.Decimal(14, 2)
+  closingBook  Decimal  @db.Decimal(14, 2)
+  countedCash  Decimal  @db.Decimal(14, 2)
+  variance     Decimal  @db.Decimal(14, 2)
+  closedBy     String
+  closedAt     DateTime @default(now())
+  notes        String?
+}
+
+model RecurringInvoiceTemplate {
+  id             String                 @id @default(uuid())
+  templateNumber String                 @unique
+  customerId     String?
+  customer       Customer?              @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName   String
+  title          String
+  status         String                 @default("active")
+  frequency      String                 @default("monthly")
+  intervalCount  Int                    @default(1)
+  startDate      DateTime
+  endDate        DateTime?
+  nextRunDate    DateTime
+  lastRunDate    DateTime?
+  dueDays        Int                    @default(0)
+  totalAmount    Float                  @default(0)
+  notes          String?
+  createdById    String?
+  createdByName  String?
+  createdAt      DateTime               @default(now())
+  updatedAt      DateTime               @default(now()) @updatedAt
+  items          RecurringInvoiceItem[]
+  runs           RecurringInvoiceRun[]
+  @@index([status, nextRunDate])
+  @@index([customerId])
+}
+
+model RecurringInvoiceItem {
+  id          String                   @id @default(uuid())
+  templateId  String
+  template    RecurringInvoiceTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  productId   String?
+  description String
+  unit        String                   @default("job")
+  quantity    Float                    @default(1)
+  unitRate    Float                    @default(0)
+  amount      Float                    @default(0)
+  category    String?
+  section     String?
+  sortOrder   Int                      @default(0)
+  createdAt   DateTime                 @default(now())
+  @@index([templateId, sortOrder])
+}
+
+model RecurringInvoiceRun {
+  id              String                   @id @default(uuid())
+  templateId      String
+  template        RecurringInvoiceTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  periodKey       String
+  scheduledFor    DateTime
+  status          String                   @default("generating")
+  invoiceId       String?                  @unique
+  invoice         Invoice?                 @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+  invoiceNumber   String?
+  amount          Float                    @default(0)
+  error           String?
+  generatedByName String?
+  createdAt       DateTime                 @default(now())
+  updatedAt       DateTime                 @default(now()) @updatedAt
+  @@unique([templateId, periodKey])
+  @@index([templateId, scheduledFor(sort: Desc)])
+}
+
+model DeliveryNoteReturn {
+  id             String                   @id @default(uuid())
+  returnNumber   String                   @unique
+  customerId     String?
+  customer       Customer?                @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  customerName   String
+  challanId      String?
+  challan        DeliveryChallan?         @relation(fields: [challanId], references: [id], onDelete: SetNull)
+  invoiceId      String?
+  invoice        Invoice?                 @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+  siteAddress    String?
+  status         String                   @default("draft")
+  reason         String
+  notes          String?
+  totalAmount    Float                    @default(0)
+  receivedAt     DateTime?
+  receivedByName String?
+  createdById    String?
+  createdByName  String?
+  createdAt      DateTime                 @default(now())
+  updatedAt      DateTime                 @default(now()) @updatedAt
+  items          DeliveryNoteReturnItem[]
+  @@index([status, createdAt(sort: Desc)])
+  @@index([customerId])
+  @@index([challanId])
+  @@index([invoiceId])
+}
+
+model DeliveryNoteReturnItem {
+  id             String             @id @default(uuid())
+  returnId       String
+  return         DeliveryNoteReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  productId      String?
+  description    String
+  unit           String             @default("job")
+  quantity       Float              @default(1)
+  unitRate       Float              @default(0)
+  amount         Float              @default(0)
+  condition      String             @default("restockable")
+  restockedQty   Float              @default(0)
+  stockTrailNote String?
+  sortOrder      Int                @default(0)
+  createdAt      DateTime           @default(now())
+  @@index([returnId, sortOrder])
+  @@index([productId])
 }

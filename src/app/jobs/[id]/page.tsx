@@ -74,6 +74,14 @@ export default function JobDetailPage() {
     currentPersona?.role === "accountant" ||
     (activeRole || "").toLowerCase().includes("account");
   const isAdmin = activeRole === "admin";
+  // Exact-role accountant for the notebook button rules (2026-12-27) —
+  // the substring isAccountant above also matches e.g. head_accounts, who
+  // keep the full top bar. Admin exempt. For the accountant the top bar
+  // drops Tax Invoice / Create Estimate / Print Work Order / Sync & Lock
+  // (finalize) / auditor actions; Add Service in Services REMAINs.
+  const isAccountantExact =
+    activeRole === "accountant" || currentPersona?.role === "accountant";
+  const hideAccountantActions = isAccountantExact && !isAdmin;
   const isDispatcher = activeRole === "dispatcher";
   const isCallCenter = activeRole === "call_center";
   const isRestrictedRole = isDispatcher || isCallCenter;
@@ -97,6 +105,9 @@ export default function JobDetailPage() {
   const canApproveRateChange = hasPermission("jobs.approve_rate_change");
   const canApproveLateClaim = hasPermission("jobs.approve_late_claim");
   const canVoidExpenseClaim = hasPermission("jobs.void_expense_claim");
+  const canFinalize = hasPermission("jobs.finalize");
+  const canCancelJob = hasPermission("jobs.cancel_job");
+  const canApproveFoc = hasPermission("jobs.approve_foc");
 
   const [job, setJob] = useState<any>(null);
   const [pendingConfirm, setPendingConfirm] = useState<{ title: string; message: string; confirmLabel: string; danger?: boolean; action: () => void } | null>(null);
@@ -144,6 +155,13 @@ export default function JobDetailPage() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [feedbackOverrideReason, setFeedbackOverrideReason] = useState("");
   const [rateDecisionNotes, setRateDecisionNotes] = useState<Record<string, string>>({});
+  // Edit Job (billing options via set_billing, jobs.edit_job) — button sweep J-10
+  const [editJobOpen, setEditJobOpen] = useState(false);
+  const [editPaymentMode, setEditPaymentMode] = useState("technician");
+  const [editCareOfId, setEditCareOfId] = useState("");
+  const [editIsFoc, setEditIsFoc] = useState(false);
+  const [editFocReason, setEditFocReason] = useState("");
+  const [careOfOptions, setCareOfOptions] = useState<any[]>([]);
 
 
   // Open Issue Inventory drawer
@@ -220,18 +238,45 @@ export default function JobDetailPage() {
     if (jobId) fetchJob();
   }, [jobId]);
 
+  // Module 10: discount deep-link — /jobs/{id}#discount (jobs-list badge /
+  // amount chip, notification queue) or #discount-request-{id} lands with
+  // the discount beside the job: scroll it into view and ring it briefly.
   useEffect(() => {
-    async function loadTechs() {
+    if (!job?.id || typeof window === "undefined") return;
+    const hash = window.location.hash.replace("#", "");
+    if (hash !== "discount" && !hash.startsWith("discount-request-")) return;
+    const t = setTimeout(() => {
+      const el = document.getElementById(hash) || document.getElementById("discount");
+      if (!el) return;
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      const prev = el.style.boxShadow;
+      el.style.boxShadow = "0 0 0 3px rgba(217,119,6,0.65)";
+      setTimeout(() => {
+        el.style.boxShadow = prev;
+      }, 3000);
+    }, 350);
+    return () => clearTimeout(t);
+  }, [job?.id]);
+
+  const canLoadTechnicians = ["jobs.create_job", "jobs.reassign_tech", "jobs.manage", "jobs.verify", "dispatch.view_map", "dispatch.assign_job", "dispatch.surveillance", "hrm.view_employees", "inventory.storekeeper_queue", "projects.assign_team", "projects.tasks"].some((k) => hasPermission(k));
+  useEffect(() => {
+    // Fetch gate + silent best-effort (pass2-07 P3-2): the roster only
+    // feeds reassign selects; roles without a roster key must not fire
+    // a 403 fetch (console spam) on every job-row click.
+    if (!canLoadTechnicians) return;
+    let cancelled = false;
+    (async () => {
       try {
         const res = await fetch("/api/technicians");
-        const data = await res.json();
-        if (data?.technicians) setTechnicians(data.technicians);
-      } catch (e) {
-        console.error("Failed loading technicians", e);
+        const data = await res.json().catch(() => null);
+        if (!cancelled && data?.technicians) setTechnicians(data.technicians);
+      } catch {
+        /* best-effort roster; reassign select stays empty */
       }
-    }
-    loadTechs();
-  }, []);
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canLoadTechnicians]);
 
   // Real-time synchronization for active job
   useEffect(() => {
@@ -282,6 +327,14 @@ export default function JobDetailPage() {
     : Math.max(0, actualTotal - (job.discountAmount || 0));
 
   const isJobCompleted = checkJobCompleted(job);
+  // Module 10: hisaab stock block + collected-payment (FOC) state from API.
+  const stockClearance = job.stockClearance || null;
+  const stockBlocked = Boolean(stockClearance?.blocked);
+  const collectedPayment = job.collectedPayment || { total: 0, fieldCollected: 0, officeCollected: 0 };
+  const focBlockedByCollection = !job.isFoc && Number(collectedPayment.total) > 0;
+  // Notebook: once the technician has collected payment, the billing
+  // option cannot be changed (server enforces the same lock).
+  const billingLockedByTechCollection = Number(collectedPayment.fieldCollected) > 0;
   // Client feedback 2026-12-02: "+ Issue Warehouse Stock" must not appear
   // on finished/completed/cancelled jobs — previously it was gated ONLY by
   // the jobs.issue_stock permission and rendered at every job status.
@@ -334,7 +387,8 @@ export default function JobDetailPage() {
     let label = st;
     if (st === "Paused") label = "Paused";
     if (st === "AwaitingFeedback") label = "Awaiting Feedback (call center)";
-    if (st === "CompletedPendingVerification") label = "Completed (Pending Verification)";
+    if (st === "CompletedPendingVerification")
+      label = hideAccountantActions ? "Completed" : "Completed (Pending Verification)";
 
     return {
       status: st,
@@ -452,6 +506,46 @@ export default function JobDetailPage() {
     });
   };
 
+  const openEditJob = async () => {
+    setEditPaymentMode(job.paymentCollectionMode || "technician");
+    setEditCareOfId(job.careOfPartyId || job.careOfParty?.id || "");
+    setEditIsFoc(Boolean(job.isFoc));
+    setEditFocReason("");
+    setEditJobOpen(true);
+    try {
+      const res = await fetch("/api/care-of-parties");
+      const data = await res.json().catch(() => null);
+      if (Array.isArray(data?.careOfParties)) setCareOfOptions(data.careOfParties);
+    } catch { /* care-of select stays with current value only */ }
+  };
+
+  const handleSaveEditJob = async () => {
+    if (editIsFoc && !editCareOfId) { notify.warning("An FOC job must be linked to a Care-Of party."); return; }
+    if (editIsFoc && !job.isFoc && editFocReason.trim().length < 3) { notify.warning("A reason is required to mark a job as FOC."); return; }
+    const ok = await patchJobAction(
+      {
+        action: "set_billing",
+        paymentCollectionMode: editPaymentMode,
+        careOfPartyId: editCareOfId || null,
+        // Only send isFoc when it changes (changing it needs jobs.approve_foc;
+        // the checkbox is hidden without that permission).
+        ...(editIsFoc !== Boolean(job.isFoc) ? { isFoc: editIsFoc, focReason: editFocReason.trim() || undefined } : {}),
+      },
+      "Job billing options updated."
+    );
+    if (ok) setEditJobOpen(false);
+  };
+
+  const handleCancelJob = () => {
+    setPendingConfirm({
+      title: "Cancel this job?",
+      message: "The job is cancelled, the technician is unassigned, pending material requests/discounts are closed and pending expense claims are voided. This cannot be undone from here.",
+      confirmLabel: "Cancel job",
+      danger: true,
+      action: () => patchJobAction({ action: "cancel_job" }, "Job cancelled."),
+    });
+  };
+
   // Item 11: remove a service line that was added through Add Service.
   // The confirmation is deliberate (client rule: no accidental removals) —
   // the server independently enforces the permission, the finalization
@@ -563,6 +657,671 @@ export default function JobDetailPage() {
     }
   };
 
+  // Services & Inventory deliverables (extracted module 10 so the
+  // accountant sees Services first; other roles keep original order).
+  const deliverablesSection = (() => {
+            const allItems = job.items || [];
+            const serviceItems = allItems.filter((it: any) => isServiceItem(it));
+            const inventoryItems = allItems.filter((it: any) => !isServiceItem(it));
+            const storeIssuedItems = inventoryItems.filter(
+              (it: any) =>
+                it.description?.includes("[Issued by Storekeeper]") ||
+                it.description?.toLowerCase().includes("issued by storekeeper")
+            );
+            const visibleInventoryItems = isStorekeeper ? storeIssuedItems : inventoryItems;
+
+            const servicesPlannedTotal = serviceItems.reduce((s: number, it: any) => s + (it.quantityPlanned || 0) * (it.unitRate || 0), 0);
+            const servicesActualTotal = serviceItems.reduce((s: number, it: any) => {
+              const qty = it.quantityActual !== null && it.quantityActual !== undefined ? it.quantityActual : it.quantityPlanned;
+              return s + (qty || 0) * (it.unitRate || 0);
+            }, 0);
+
+            const inventoryPlannedTotal = inventoryItems.reduce((s: number, it: any) => s + (it.quantityPlanned || 0) * (it.unitRate || 0), 0);
+            const inventoryActualTotal = inventoryItems.reduce((s: number, it: any) => {
+              const qty = it.quantityActual !== null && it.quantityActual !== undefined ? it.quantityActual : it.quantityPlanned;
+              return s + (qty || 0) * (it.unitRate || 0);
+            }, 0);
+
+            const hasPendingItemDiscount = (allItems || []).some((it: any) =>
+              Boolean(it.description?.match(/\[Discount Requested:\s*\$?([0-9.]+)/i))
+            );
+            const showDiscountColumn = !job.finalizedAt;            const parseItemPricing = (item: any) => {
+              const desc = item.description || "";
+              const matchApproved = desc.match(/\[Discount Approved:\s*-?\$?([0-9.]+),\s*Rate:\s*\$?([0-9.]+)\s*->\s*\$?([0-9.]+)\]/i);
+              const matchRequested = desc.match(/\[Discount Requested:\s*\$?([0-9.]+)/i);
+              const isIssuedByStore = desc.includes("[Issued by Storekeeper]") || desc.toLowerCase().includes("issued by storekeeper");
+
+              const actualQty = item.quantityActual !== null && item.quantityActual !== undefined ? Number(item.quantityActual) : Number(item.quantityPlanned || 1);
+              const issuedQty = Number(item.quantityPlanned !== null && item.quantityPlanned !== undefined ? item.quantityPlanned : actualQty);
+              const currentRate = Number(item.unitRate || 0);
+
+              if (matchApproved) {
+                const discountAmt = parseFloat(matchApproved[1]);
+                const originalRate = parseFloat(matchApproved[2]) || (currentRate + discountAmt);
+                const discountedRate = parseFloat(matchApproved[3]) || currentRate;
+                return {
+                  originalRate,
+                  discountAmt,
+                  discountedRate,
+                  hasDiscount: true,
+                  isPendingDiscount: false,
+                  issuedQty,
+                  actualQty,
+                  lineTotal: actualQty * discountedRate,
+                  isIssuedByStore,
+                };
+              }
+
+              if (matchRequested) {
+                const requestedAmt = parseFloat(matchRequested[1]);
+                return {
+                  originalRate: currentRate,
+                  discountAmt: requestedAmt,
+                  discountedRate: currentRate,
+                  hasDiscount: false,
+                  isPendingDiscount: true,
+                  issuedQty,
+                  actualQty,
+                  lineTotal: actualQty * currentRate,
+                  isIssuedByStore,
+                };
+              }
+
+              return {
+                originalRate: currentRate,
+                discountAmt: 0,
+                discountedRate: currentRate,
+                hasDiscount: false,
+                isPendingDiscount: false,
+                issuedQty,
+                actualQty,
+                lineTotal: actualQty * currentRate,
+                isIssuedByStore,
+              };
+            };
+
+            // Audit visibility for later-added lines (client feedback
+            // 2026-12-02): JobsService.addJobServiceOrItem stamps the line
+            // "[Service Added by <name>]" and logs a `service_added` history
+            // entry (itemId, actor, timestamp). Surface both here: an
+            // "Added by" chip on the line, flagged "after completion" when
+            // the addition postdates the job's first completion transition
+            // (the accountant's post-completion correction window).
+            const serviceAddedByItemId = new Map<string, { by: string; at: number }>();
+            let firstCompletionAt: number | null = null;
+            for (const h of Array.isArray(job.statusHistory) ? job.statusHistory : []) {
+              const at = h?.changedAt ? new Date(h.changedAt).getTime() : NaN;
+              if (
+                firstCompletionAt === null &&
+                Number.isFinite(at) &&
+                ["Completed", "AwaitingFeedback", "CompletedPendingVerification"].includes(String(h?.toStatus || ""))
+              ) {
+                firstCompletionAt = at;
+              }
+              if (!h?.metaJson || !String(h.metaJson).includes("service_added")) continue;
+              try {
+                const meta = JSON.parse(h.metaJson);
+                if (meta.action === "service_added" && meta.itemId) {
+                  serviceAddedByItemId.set(String(meta.itemId), {
+                    by: String(h.changedBy || meta.addedBy || ""),
+                    at: Number.isFinite(at) ? at : 0,
+                  });
+                }
+              } catch { /* unparseable legacy meta — the description stamp still renders */ }
+            }
+
+            const renderItemRow = (item: any) => {
+              const isService = isServiceItem(item);
+              const pricing = parseItemPricing(item);
+              const addedStamp = String(item.description || "").match(/\[Service Added by\s+([^\]]+)\]/i);
+              const addedMeta = serviceAddedByItemId.get(String(item.id));
+              const addedByName = addedMeta?.by || (addedStamp ? addedStamp[1].trim() : "");
+              // Only the timestamped history entry can prove an addition
+              // happened after completion; the description stamp alone
+              // (older lines) renders the plain "Added by" chip.
+              const addedAfterCompletion = Boolean(
+                addedMeta && firstCompletionAt !== null && addedMeta.at >= firstCompletionAt
+              );
+
+              const cleanTitle = (item.description || "")
+                .replace(/^\s*\[Service\]\s*/gi, "")
+                .replace(/\s*\[Service\]/gi, "")
+                .replace(/^\s*\[Product\]\s*/gi, "")
+                .replace(/\s*\[Product\]/gi, "")
+                .replace(/\s*\[Service Added by.*?\]/gi, "")
+                .replace(/\s*\[Issued by Storekeeper\]/gi, "")
+                .replace(/\s*Issued by Storekeeper/gi, "")
+                .replace(/\s*\[Issued by.*?\]/gi, "")
+                .replace(/\s*\[Discount.*?\]/gi, "")
+                .replace(/\[\s*([^\]]+?)\s*\]/g, "$1")
+                .replace(/\(\s*([^\)]+?)\s*\)/g, " - $1")
+                .replace(/\s+-\s+-\s+/g, " - ")
+                .replace(/\s{2,}/g, " ")
+                .trim();
+
+              const brandMatch = (job.remarks || "").match(/Brand:\s*([^|\]]+)/i);
+              const extractedBrand = brandMatch ? brandMatch[1].trim() : null;
+
+              return (
+                <tr key={item.id} className="hover:bg-[#FAFAFA] transition">
+                  {/* 1. Name */}
+                  <td className="py-2.5 px-4 font-medium text-[#18181B]">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-zinc-900">{cleanTitle}</span>
+                      {isService && (
+                        <span className="text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                          Service Task
+                        </span>
+                      )}
+                      {addedByName && (
+                        <span
+                          className="text-[10px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.2 rounded"
+                          title={
+                            addedAfterCompletion
+                              ? "Added after the job was completed (office correction). The addition is audit-logged in the job history."
+                              : "Added after the job was created. The addition is audit-logged in the job history."
+                          }
+                        >
+                          Added by {addedByName}
+                          {addedAfterCompletion ? " · after completion" : ""}
+                        </span>
+                      )}
+                      {extractedBrand && !isService && (
+                        <span className="text-[10px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.2 rounded">
+                          Brand: {extractedBrand}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+
+                  {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
+                    <>
+                      {/* 2. Unit Price */}
+                      <td className="py-2.5 px-4 text-right font-mono text-[#52525B]">
+                        {formatCurrency(pricing.originalRate)}
+                      </td>
+
+                      {/* 3. Issued Qty */}
+                      <td className="py-2.5 px-4 text-center">
+                        <span className="px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 font-bold font-mono text-[11px]">
+                          {pricing.issuedQty}
+                        </span>
+                      </td>
+
+                      {/* 4. Used Qty */}
+                      <td className="py-2.5 px-4 text-center">
+                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-900 font-bold font-mono text-xs shadow-2xs">
+                          {pricing.actualQty}
+                        </span>
+                      </td>
+
+                      {/* 5. Discounted Price (if any) */}
+                      <td className="py-2.5 px-4 text-right font-mono">
+                        {pricing.hasDiscount ? (
+                          <div className="inline-flex flex-col items-end">
+                            <span className="font-bold text-emerald-700">
+                              {formatCurrency(pricing.discountedRate)}
+                            </span>
+                            <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded mt-0.5">
+                              -{formatCurrency(pricing.discountAmt)} off
+                            </span>
+                          </div>
+                        ) : pricing.isPendingDiscount ? (
+                          <div className="inline-flex flex-col items-end">
+                            <span className="text-zinc-600 font-mono">{formatCurrency(pricing.originalRate)}</span>
+                            <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded mt-0.5">
+                              Pending -{formatCurrency(pricing.discountAmt)}
+                            </span>
+                          </div>
+                        ) : (
+                          <span className="text-[#A1A1AA] font-mono">—</span>
+                        )}
+                      </td>
+
+                      {/* 6. Total */}
+                      <td className="py-2.5 px-4 text-right font-mono font-bold text-[#18181B]">
+                        {formatCurrency(pricing.lineTotal)}
+                      </td>
+
+                      {/* 7. Discount Action (+ Remove for added service lines) */}
+                      {showDiscountColumn && (
+                        <td className="py-2.5 px-4 text-right">
+                          <div className="flex flex-col items-end gap-1">
+                            {pricing.isPendingDiscount ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedItemToDiscount(item);
+                                  const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
+                                  setApprovedDiscountAmount(match ? match[1] : "");
+                                  setItemDiscountModalOpen(true);
+                                }}
+                                className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-amber-600 hover:bg-amber-700 text-white"
+                              >
+                                Authorize Discount
+                              </button>
+                            ) : !job.finalizedAt && !hideAccountantActions ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedItemToDiscount(item);
+                                  const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
+                                  setApprovedDiscountAmount(match ? match[1] : "");
+                                  setItemDiscountModalOpen(true);
+                                }}
+                                className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#18181B]"
+                              >
+                                Give Discount
+                              </button>
+                            ) : (
+                              <span className="text-[#A1A1AA] text-xs font-mono">—</span>
+                            )}
+                            {canRemoveService &&
+                              !isRestrictedRole &&
+                              canAddServiceOrItem(job) &&
+                              (addedMeta || addedStamp) && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleRemoveServiceItem(item, cleanTitle, pricing.lineTotal)
+                                  }
+                                  className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-white border border-rose-300 text-rose-700 hover:bg-rose-50"
+                                  title="Remove this added service line (office correction). You will be asked to confirm."
+                                >
+                                  Remove
+                                </button>
+                              )}
+                          </div>
+                        </td>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <td className="py-2.5 px-4 text-center font-mono font-bold text-zinc-800">
+                        {pricing.issuedQty}
+                      </td>
+                      <td className="py-2.5 px-4 text-center font-mono font-bold text-emerald-800">
+                        {pricing.actualQty}
+                      </td>
+                      <td className="py-2.5 px-4 text-center">
+                        {isService ? (
+                          <span className="text-[10px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                            Service Line
+                          </span>
+                        ) : pricing.isIssuedByStore ? (
+                          <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                            ✓ Warehouse Issued
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-medium text-[#71717A] bg-[#F4F4F5] px-2 py-0.5 rounded-full">
+                            Scope Item
+                          </span>
+                        )}
+                      </td>
+                    </>
+                  )}
+                </tr>
+              );
+            };
+
+            return (
+              <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden space-y-0">
+                {/* Master Header with Tab Navigation */}
+                <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <h2 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
+                      {isStorekeeper
+                        ? "Warehouse Stock Issued"
+                        : "Planned vs Actual Deliverables · Services & Inventory"}
+                    </h2>
+                    <p className="text-[11px] text-[#71717A] mt-0.5">
+                      {isStorekeeper
+                        ? "Materials and spare parts dispatched from warehouse for this work order."
+                        : "Services and warehouse inventory are tracked separately with dedicated subtotals and verification."}
+                    </p>
+                  </div>
+
+                  {/* Section View Tabs & Actions */}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {!isStorekeeper && (
+                      <div className="inline-flex rounded-lg bg-[#E4E4E7]/70 p-0.5 text-xs font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => setDeliverableActiveTab("all")}
+                          className={cn(
+                            "px-2.5 py-1 rounded-md transition text-[11px]",
+                            deliverableActiveTab === "all"
+                              ? "bg-white text-zinc-900 shadow-2xs font-bold"
+                              : "text-zinc-600 hover:text-zinc-900"
+                          )}
+                        >
+                          All ({allItems.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeliverableActiveTab("services")}
+                          className={cn(
+                            "px-2.5 py-1 rounded-md transition text-[11px] inline-flex items-center gap-1",
+                            deliverableActiveTab === "services"
+                              ? "bg-white text-emerald-800 shadow-2xs font-bold"
+                              : "text-zinc-600 hover:text-zinc-900"
+                          )}
+                        >
+                          <Wrench className="w-3 h-3 text-emerald-600" />
+                          Services ({serviceItems.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeliverableActiveTab("inventory")}
+                          className={cn(
+                            "px-2.5 py-1 rounded-md transition text-[11px] inline-flex items-center gap-1",
+                            deliverableActiveTab === "inventory"
+                              ? "bg-white text-blue-800 shadow-2xs font-bold"
+                              : "text-zinc-600 hover:text-zinc-900"
+                          )}
+                        >
+                          <Package className="w-3 h-3 text-blue-600" />
+                          Inventory ({inventoryItems.length})
+                        </button>
+                      </div>
+                    )}
+
+
+                  </div>
+                </div>
+
+                {/* 1. SECTION: SERVICES & TECHNICAL LABOR */}
+                {!isStorekeeper && (deliverableActiveTab === "all" || deliverableActiveTab === "services") && (
+                  <div className="border-b border-[#E4E4E7]">
+                    <div className="px-5 py-2.5 bg-emerald-50/50 border-b border-emerald-100/80 flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-2">
+                        <Wrench className="w-4 h-4 text-[#0D7A5F]" />
+                        <span className="text-xs font-bold text-emerald-950 uppercase tracking-wider">
+                          1. Services & Technical Labor ({serviceItems.length})
+                        </span>
+                        <span className="text-[10px] text-emerald-700 hidden sm:inline">
+                          • Diagnostic inspections, maintenance tasks & service fees
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {!isStorekeeper && canViewFinancials && !isRestrictedRole && (
+                          <span className="text-xs font-mono font-bold text-emerald-900 bg-emerald-100/70 border border-emerald-200 px-2 py-0.5 rounded">
+                            Subtotal: {formatCurrency(servicesActualTotal)}
+                          </span>
+                        )}
+                        {canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
+                          <button
+                            type="button"
+                            onClick={() => setAddServiceDrawerOpen(true)}
+                            className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition shadow-2xs"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Add Service</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
+                            <th className="py-2 px-4">Service Description</th>
+                            {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
+                              <>
+                                <th className="py-2 px-4 text-right">Unit Price</th>
+                                <th className="py-2 px-4 text-center">Issued Qty</th>
+                                <th className="py-2 px-4 text-center">Used Qty</th>
+                                <th className="py-2 px-4 text-right">Discounted Price</th>
+                                <th className="py-2 px-4 text-right">Total</th>
+                                {showDiscountColumn && (
+                                  <th className="py-2 px-4 text-right">Discount Action</th>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <th className="py-2 px-4 text-center">Issued Qty</th>
+                                <th className="py-2 px-4 text-center">Used Qty</th>
+                                <th className="py-2 px-4 text-center">Service Status</th>
+                              </>
+                            )}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E4E4E7]">
+                          {serviceItems.length > 0 ? (
+                            serviceItems.map(renderItemRow)
+                          ) : (
+                            <tr>
+                              <td
+                                colSpan={!isStorekeeper && canViewFinancials && !isRestrictedRole ? (showDiscountColumn ? 7 : 6) : 4}
+                                className="py-8 text-center text-[#71717A] text-xs bg-white"
+                              >
+                                <p className="italic">No technical service or labor items recorded.</p>
+                                {canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setAddServiceDrawerOpen(true)}
+                                    className="mt-2.5 h-8 px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-bold text-emerald-900 inline-flex items-center gap-1.5 transition shadow-xs"
+                                  >
+                                    <Plus className="w-3.5 h-3.5 text-emerald-700" />
+                                    Add Service
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* 2. SECTION: INVENTORY, SPARE PARTS & MATERIALS */}
+                {(isStorekeeper || deliverableActiveTab === "all" || deliverableActiveTab === "inventory") && (
+                  <div>
+                    <div className="px-5 py-2.5 bg-blue-50/50 border-b border-blue-100/80 flex items-center justify-between flex-wrap gap-2">
+                      <div className="flex items-center gap-2">
+                        <Package className="w-4 h-4 text-blue-700" />
+                        <span className="text-xs font-bold text-blue-950 uppercase tracking-wider">
+                          {isStorekeeper
+                            ? `Warehouse Stock Dispatched (${visibleInventoryItems.length})`
+                            : `2. Inventory, Spare Parts & Warehouse Materials (${inventoryItems.length})`}
+                        </span>
+                        <span className="text-[10px] text-blue-700 hidden sm:inline">
+                          {isStorekeeper
+                            ? "• Physical spare parts and items issued by the storekeeper"
+                            : "• Physical parts, consumables & appliances deducted from warehouse"}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {!isStorekeeper && canViewFinancials && !isRestrictedRole && (
+                          <span className="text-xs font-mono font-bold text-blue-900 bg-blue-100/70 border border-blue-200 px-2 py-0.5 rounded">
+                            Subtotal: {formatCurrency(inventoryActualTotal)}
+                          </span>
+                        )}
+                        {canIssueStockForJob && (
+                          <button
+                            type="button"
+                            onClick={() => openIssueInventoryModal()}
+                            className="h-8 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-bold text-amber-900 inline-flex items-center gap-1.5 transition shadow-xs"
+                          >
+                            <Package className="w-3.5 h-3.5 text-amber-700" />
+                            + Issue Warehouse Stock
+                          </button>
+                        )}
+                        {canStockReturn && (!isAccountant || isStorekeeper) && (
+                          <button
+                            type="button"
+                            onClick={() => setStockReturnDrawerOpen(true)}
+                            className="h-8 px-3 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-xs font-bold text-blue-900 inline-flex items-center gap-1.5 transition shadow-xs"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5 text-blue-700" />
+                            Record Store Return
+                          </button>
+                        )}
+                        {canMisplacedItem && (
+                          <button
+                            type="button"
+                            onClick={() => setMisplacedDrawerOpen(true)}
+                            className="h-8 px-3 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-900 inline-flex items-center gap-1.5 transition shadow-xs"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5 text-rose-700" />
+                            Report Misplaced Item
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs border-collapse">
+                        <thead>
+                          <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
+                            <th className="py-2 px-4">Item Description & Brand</th>
+                            {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
+                              <>
+                                <th className="py-2 px-4 text-right">Unit Price</th>
+                                <th className="py-2 px-4 text-center">Issued Qty</th>
+                                <th className="py-2 px-4 text-center">Used Qty</th>
+                                <th className="py-2 px-4 text-right">Discounted Price</th>
+                                <th className="py-2 px-4 text-right">Total</th>
+                                {showDiscountColumn && (
+                                  <th className="py-2 px-4 text-right">Discount Action</th>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                <th className="py-2 px-4 text-center">Qty Issued</th>
+                                <th className="py-2 px-4 text-center">Qty (Used)</th>
+                                <th className="py-2 px-4 text-center">Warehouse Status</th>
+                              </>
+                            )}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E4E4E7]">
+                          {visibleInventoryItems.length > 0 ? (
+                            visibleInventoryItems.map(renderItemRow)
+                          ) : (
+                            <tr>
+                              <td
+                                colSpan={!isStorekeeper && canViewFinancials && !isRestrictedRole ? (showDiscountColumn ? 7 : 6) : 4}
+                                className="py-8 text-center text-[#71717A] text-xs bg-white"
+                              >
+                                <p className="italic">
+                                  {isStorekeeper
+                                    ? "No warehouse materials have been issued by the storekeeper yet."
+                                    : "No physical spare parts or inventory items assigned to this work order."}
+                                </p>
+                                {canIssueStockForJob && (
+                                  <button
+                                    type="button"
+                                    onClick={() => openIssueInventoryModal()}
+                                    className="mt-2.5 h-8 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-bold text-amber-900 inline-flex items-center gap-1.5 transition shadow-xs"
+                                  >
+                                    <Package className="w-3.5 h-3.5 text-amber-700" />
+                                    + Issue Warehouse Stock
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* Module 10: misplaced-item history beside the job — what was
+                    reported, what was recovered, what still blocks hisaab. */}
+                {!isStorekeeper && canViewFinancials && !isRestrictedRole &&
+                  ((job.misplacedReports?.reports || []).length > 0 ||
+                    (job.misplacedReports?.payments || []).length > 0) && (
+                  <div className="px-5 py-3 bg-rose-50/50 border-t border-rose-100 space-y-1.5">
+                    <p className="text-[11px] font-bold uppercase tracking-wider text-rose-900">
+                      Misplaced items & recovery
+                    </p>
+                    {(job.misplacedReports.reports || []).map((r: any, i: number) => (
+                      <div key={`mr-${i}`} className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                        <span className="font-semibold text-[#18181B]">
+                          {r.qty}x {r.item}
+                          {r.reason ? <span className="text-[#71717A] font-normal"> — {r.reason}</span> : null}
+                        </span>
+                        {r.paidAtReport ? (
+                          <span className="text-emerald-800 font-semibold">
+                            Payment collected{r.cashAmount > 0 ? ` (${formatCurrency(r.cashAmount)})` : " (batch)"}
+                          </span>
+                        ) : (
+                          <span className="text-rose-800 font-bold">Payment pending — hisaab blocked</span>
+                        )}
+                      </div>
+                    ))}
+                    {(job.misplacedReports.payments || []).map((pay: any, i: number) => (
+                      <div key={`mp-${i}`} className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                        <span className="font-semibold text-[#18181B]">{pay.qtyPaid}x {pay.item}</span>
+                        <span className="text-emerald-800 font-semibold">
+                          Misplaced payment collected ({formatCurrency(pay.amount)})
+                        </span>
+                      </div>
+                    ))}
+                    {(job.misplacedReports.unpaid || []).length > 0 && canMisplacedItem && (
+                      <button
+                        type="button"
+                        onClick={() => setMisplacedDrawerOpen(true)}
+                        className="mt-1 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition shadow-2xs inline-flex items-center gap-1.5"
+                      >
+                        <Banknote className="w-3.5 h-3.5" />
+                        Collect misplaced payment
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Combined Financial Reconciliation Footer */}
+                {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
+                  <div className="p-5 bg-[#FAFAFA] border-t border-[#E4E4E7] space-y-2 text-xs">
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pb-3 border-b border-[#E4E4E7]/80">
+                      <div className="p-2.5 bg-emerald-50/70 rounded-lg border border-emerald-200">
+                        <span className="text-[10px] text-emerald-800 uppercase font-bold block">Services Subtotal</span>
+                        <span className="font-mono font-bold text-emerald-950 text-sm mt-0.5 block">
+                          {formatCurrency(servicesActualTotal)}
+                        </span>
+                      </div>
+                      <div className="p-2.5 bg-blue-50/70 rounded-lg border border-blue-200">
+                        <span className="text-[10px] text-blue-800 uppercase font-bold block">Inventory & Parts Subtotal</span>
+                        <span className="font-mono font-bold text-blue-950 text-sm mt-0.5 block">
+                          {formatCurrency(inventoryActualTotal)}
+                        </span>
+                      </div>
+                      <div className="p-2.5 bg-zinc-50 rounded-lg border border-zinc-200">
+                        <span className="text-[10px] text-zinc-600 uppercase font-bold block">Gross Deliverables Subtotal</span>
+                        <span className="font-mono font-bold text-zinc-900 text-sm mt-0.5 block">
+                          {formatCurrency(effectiveBillAmount)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {job.discountAmount > 0 && (
+                      <div className="flex items-center justify-between text-[#D97706] font-medium pt-1">
+                        <span>
+                          Approved Mid-Job Discount
+                          {job.discountReason && ` (${job.discountReason})`}:
+                        </span>
+                        <span className="font-mono font-bold">
+                          -{formatCurrency(job.discountAmount)}
+                        </span>
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-sm font-bold text-[#18181B] pt-2 border-t border-[#E4E4E7]">
+                      <span>Final Invoiced Amount:</span>
+                      <span className="font-mono text-[#0D7A5F] text-base font-black">
+                        {formatCurrency(netPayable)}
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })();
+
   return (
     <div className="space-y-6 w-full max-w-[1600px] mx-auto">
       <ConfirmDialog
@@ -574,6 +1333,64 @@ export default function JobDetailPage() {
         onCancel={() => setPendingConfirm(null)}
         onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); void a?.(); }}
       />
+      {editJobOpen && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setEditJobOpen(false)}>
+          <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-5 space-y-4" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-sm font-bold text-[#18181B]">Edit Job — Billing Options</h3>
+            {billingLockedByTechCollection && (
+              <p className="text-[11px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                Technician has already collected {formatCurrency(collectedPayment.fieldCollected)} for
+                this job — the billing option can no longer be changed.
+              </p>
+            )}
+            <div>
+              <label className="block text-xs font-semibold text-[#3F3F46] mb-1">Payment collection</label>
+              <select value={editPaymentMode} disabled={billingLockedByTechCollection} onChange={(e) => setEditPaymentMode(e.target.value)} className="w-full border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs bg-white disabled:opacity-60">
+                <option value="technician">Technician collects in field</option>
+                <option value="office">Office collects</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#3F3F46] mb-1">Care-Of party</label>
+              <select value={editCareOfId} disabled={billingLockedByTechCollection} onChange={(e) => setEditCareOfId(e.target.value)} className="w-full border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs bg-white disabled:opacity-60">
+                <option value="">Direct customer (no Care-Of)</option>
+                {job.careOfParty?.id && !careOfOptions.some((c: any) => c.id === job.careOfParty.id) && (
+                  <option value={job.careOfParty.id}>{job.careOfParty.companyName || job.careOfParty.personName}</option>
+                )}
+                {careOfOptions.map((c: any) => (
+                  <option key={c.id} value={c.id}>{c.companyName || c.personName}</option>
+                ))}
+              </select>
+            </div>
+            {canApproveFoc && (
+              <div className="space-y-2">
+                <label className="flex items-center gap-2 text-xs font-semibold text-[#3F3F46]">
+                  <input
+                    type="checkbox"
+                    checked={editIsFoc}
+                    disabled={focBlockedByCollection || billingLockedByTechCollection}
+                    onChange={(e) => setEditIsFoc(e.target.checked)}
+                  />
+                  FOC (company billed)
+                </label>
+                {focBlockedByCollection && (
+                  <p className="text-[11px] font-semibold text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
+                    {formatCurrency(collectedPayment.total)} already collected for this job — a job
+                    whose payment is collected cannot be marked FOC.
+                  </p>
+                )}
+                {editIsFoc && !job.isFoc && (
+                  <input type="text" value={editFocReason} onChange={(e) => setEditFocReason(e.target.value)} placeholder="FOC reason (required)" className="w-full border border-[#D4D4D8] rounded-lg px-3 py-2 text-xs" />
+                )}
+              </div>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#E4E4E7]">
+              <button type="button" onClick={() => setEditJobOpen(false)} className="px-3.5 py-1.5 text-xs font-semibold text-[#71717A] hover:bg-[#F4F4F5] rounded-lg">Cancel</button>
+              <button type="button" onClick={handleSaveEditJob} disabled={isProcessing || billingLockedByTechCollection} className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-50 text-white rounded-lg text-xs font-bold">Save changes</button>
+            </div>
+          </div>
+        </div>
+      )}
       {/* Enterprise Page Header */}
       <PageHeader
         breadcrumbs={[
@@ -597,23 +1414,59 @@ export default function JobDetailPage() {
                   Locked / Read-Only
                 </span>
               )}
-              <StatusBadge status={job.status} />
+              {/* Accountant notebook: completed-family jobs read "Completed"
+                  (no pending-verification wording), as in the jobs list. */}
+              <StatusBadge
+                status={
+                  hideAccountantActions && job.status === "CompletedPendingVerification"
+                    ? "Completed"
+                    : job.status
+                }
+              />
             </div>
           ) : null
         }
         actions={
           <div className="flex items-center gap-2 flex-wrap">
-            {canViewFinancials && (isJobCompleted || job.invoice) && (canGenerateInvoice || job.invoice) && !isRestrictedRole && (
+            {!hideAccountantActions && canViewFinancials && (isJobCompleted || job.invoice) && (canGenerateInvoice || job.invoice) && !isRestrictedRole && (
                   <button
                     type="button"
                     onClick={() => setTaxInvoiceDrawerOpen(true)}
                     className="h-8 px-3 rounded-lg border border-purple-300 bg-purple-50 hover:bg-purple-100 text-xs font-bold text-purple-900 inline-flex items-center gap-1.5 transition shadow-xs"
                   >
                     <Receipt className="w-3.5 h-3.5 text-purple-700" />
-                    {job.invoice ? `Tax Invoice (${job.invoice.invoiceNumber})` : "Tax Invoice"}
+                    {job.invoice ? `Tax Invoice (${job.invoice.invoiceNumber})` : "Create Invoice"}
                   </button>
                 )}
 
+                {!hideAccountantActions && !isRestrictedRole && (
+                  <a
+                    href={`/estimates/estimates?create=estimate&jobId=${job.id}`}
+                    className="h-8 px-3 rounded-lg border border-[#0D7A5F]/40 bg-emerald-50 hover:bg-emerald-100 text-xs font-bold text-[#0D7A5F] inline-flex items-center gap-1.5 transition shadow-xs"
+                  >
+                    Create Estimate
+                  </a>
+                )}
+                {!hideAccountantActions && canEditJob && !job.finalizedAt && !["Finalized", "Verified", "Cancelled", "TechnicianReassigned"].includes(job.status) && (
+                  <button
+                    type="button"
+                    onClick={openEditJob}
+                    className="h-8 px-3 rounded-lg border border-zinc-300 bg-white hover:bg-zinc-100 text-xs font-bold text-zinc-800 inline-flex items-center gap-1.5 transition shadow-xs"
+                  >
+                    Edit Job
+                  </button>
+                )}
+                {canCancelJob && !job.finalizedAt && !["Finalized", "Verified", "Cancelled", "Closed", "TechnicianReassigned", "CompletedPendingVerification"].includes(job.status) && (
+                  <button
+                    type="button"
+                    onClick={handleCancelJob}
+                    disabled={isProcessing}
+                    className="h-8 px-3 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-900 inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50"
+                  >
+                    Cancel Job
+                  </button>
+                )}
+                {!hideAccountantActions && (
                 <button
                   type="button"
                   onClick={() => setWorkOrderDrawerOpen(true)}
@@ -622,8 +1475,9 @@ export default function JobDetailPage() {
                   <Printer className="w-3.5 h-3.5 text-[#0D7A5F]" />
                   Print Work Order
                 </button>
+                )}
 
-                {job.status === "CompletedPendingVerification" && !job.finalizedAt && job.feedbackGate && !job.feedbackGate.satisfied && (
+                {!hideAccountantActions && job.status === "CompletedPendingVerification" && !job.finalizedAt && job.feedbackGate && !job.feedbackGate.satisfied && (
                   <div className="basis-full p-3 rounded-lg border border-amber-300 bg-amber-50 text-xs text-amber-950 space-y-2">
                     <div className="flex items-start gap-1.5">
                       <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
@@ -660,7 +1514,7 @@ export default function JobDetailPage() {
                   </div>
                 )}
 
-                {(canGenerateInvoice || canCollectPayment) && job.status === "CompletedPendingVerification" && !job.finalizedAt && (
+                {!hideAccountantActions && canFinalize && job.status === "CompletedPendingVerification" && !job.finalizedAt && (
                   <button
                     type="button"
                     onClick={handleFinalizeJob}
@@ -672,7 +1526,7 @@ export default function JobDetailPage() {
                   </button>
                 )}
 
-                {canVerify && (job.status === "Finalized" || job.status === "CompletedPendingVerification") && (
+                {!hideAccountantActions && canVerify && (job.status === "Finalized" || job.status === "CompletedPendingVerification") && (
                   <>
                     <button
                       type="button"
@@ -751,6 +1605,46 @@ export default function JobDetailPage() {
         </div>
       )}
 
+      {/* Module 10: unreturned inventory blocks hisaab */}
+      {canViewFinancials && !isRestrictedRole && stockBlocked && (
+        <div className="p-4 bg-rose-50 border border-rose-300 rounded-lg flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="text-xs font-bold text-rose-950">Hisaab blocked — inventory not returned</p>
+            <p className="text-xs text-rose-800">
+              Outstanding:{" "}
+              {(stockClearance.outstanding || [])
+                .map((o: any) => `${o.description} (${o.qty})`)
+                .join(", ")}
+              . Return the stock to the warehouse, or report it misplaced and collect the
+              misplaced payment, before hisaab / cash handover / expense clearance.
+            </p>
+            {(stockClearance.misplacedUnpaid || []).length > 0 && (
+              <p className="text-xs text-rose-800">
+                Misplaced payment pending:{" "}
+                {stockClearance.misplacedUnpaid.map((u: any) => `${u.qty}x ${u.item}`).join(", ")}.
+              </p>
+            )}
+            {canMisplacedItem && (
+              <button
+                type="button"
+                onClick={() => setMisplacedDrawerOpen(true)}
+                className="mt-1 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition shadow-2xs inline-flex items-center gap-1.5"
+              >
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Report Misplaced Item
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Module 10 services placement: for the accountant, Services &
+          Inventory deliverables come first, directly under the header —
+          customer/technician details follow. Other roles keep the
+          original order (deliverables in the full-width sections below). */}
+      {isAccountantExact && deliverablesSection}
+
       {/* TWO-COLUMN ENTERPRISE LAYOUT */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* LEFT COLUMN: Customer, Line Items, Financials */}
@@ -824,14 +1718,34 @@ export default function JobDetailPage() {
                 </div>
               )}
 
-              {job.remarks && (
+              {(job.remarks || isAccountantExact) && (
                 <div className="sm:col-span-2 pt-2">
                   <JobRemarksCard
                     remarks={job.remarks}
-                    showCustomerPayment={canViewFinancials && !isRestrictedRole && !isAccountant}
-                    showUnusedStockReason={!isRestrictedRole && !isAccountant}
-                    showFieldExecution={!isStorekeeper && !isAccountant}
-                    showPhotosCard={!isStorekeeper && !isAccountant}
+                    showCustomerPayment={canViewFinancials && !isRestrictedRole}
+                    showUnusedStockReason={!isRestrictedRole}
+                    showFieldExecution={!isStorekeeper}
+                    showPhotosCard={!isStorekeeper}
+                    showWhenEmpty={isAccountantExact}
+                    meta={
+                      isAccountantExact
+                        ? [
+                            { label: "Technician", value: job.assignedTechnician?.name },
+                            { label: "Created", value: job.createdAt ? formatDateTime(job.createdAt) : null },
+                            {
+                              label: "Completed",
+                              value: (() => {
+                                const done = (job.statusHistory || []).find(
+                                  (h: any) => h.toStatus === "CompletedPendingVerification"
+                                );
+                                return done?.changedAt ? formatDateTime(done.changedAt) : null;
+                              })(),
+                            },
+                            { label: "Finalized", value: job.finalizedAt ? formatDateTime(job.finalizedAt) : null },
+                            { label: "Verified", value: job.verifiedAt ? formatDateTime(job.verifiedAt) : null },
+                          ]
+                        : undefined
+                    }
                   />
                 </div>
               )}
@@ -1083,673 +1997,11 @@ export default function JobDetailPage() {
         )}
 
 
-        {/* ACCOUNTANT SUPER-VIEW FINANCIAL & STOCK RECONCILIATION SUMMARY */}
-          {(isAccountant || isAdmin) && (
-            <div className="bg-white rounded-xl p-5 border border-[#E4E4E7] shadow-xs space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#F4F4F5]">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-emerald-50 text-[#0D7A5F] border border-emerald-200 flex items-center justify-center shrink-0">
-                    <Briefcase className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <h3 className="text-xs font-bold uppercase tracking-wider text-[#18181B]">
-                      Accountant End-to-End Job Reconciliation
-                    </h3>
-                    <p className="text-[11px] text-[#71717A]">
-                      Material lifecycle: Used, Left, Returned & Financial Settlements
-                    </p>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {/* Client rule 2026-12-02: the accountant (jobs.add_service)
-                      may add services AFTER completion too — the office
-                      correction window runs until finalization. The old
-                      `!isJobCompleted` condition hid the button exactly
-                      then; canAddServiceOrItem is now the only status gate
-                      (not finalized, not terminal — the service layer
-                      enforces the same rule). */}
-                  {canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
-                  <button
-                    type="button"
-                    onClick={() => setAddServiceDrawerOpen(true)}
-                    className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition shadow-2xs"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Service</span>
-                  </button>
-                  )}
-                  {(isJobCompleted || job.invoice) && (
-                    <button
-                      type="button"
-                      onClick={() => setTaxInvoiceDrawerOpen(true)}
-                      className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition shadow-2xs"
-                    >
-                      <Receipt className="w-3.5 h-3.5" />
-                      <span>{job.invoice ? `Print Invoice (${job.invoice.invoiceNumber})` : "Tax Invoice"}</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setWorkOrderDrawerOpen(true)}
-                    className="px-3 py-1.5 bg-zinc-800 hover:bg-zinc-900 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition shadow-2xs"
-                  >
-                    <Printer className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Print Work Order</span>
-                  </button>
-                </div>
-              </div>
+        {/* Accountant end-to-end job: Services & Inventory (with Add
+            Service in the Services header) already rendered above for the
+            accountant; other roles keep it here. */}
+          {!isAccountantExact && deliverablesSection}
 
-
-            </div>
-          )}          {/* SEPARATE SERVICES & INVENTORY DELIVERABLES SECTION */}
-          {(() => {
-            const allItems = job.items || [];
-            const serviceItems = allItems.filter((it: any) => isServiceItem(it));
-            const inventoryItems = allItems.filter((it: any) => !isServiceItem(it));
-            const storeIssuedItems = inventoryItems.filter(
-              (it: any) =>
-                it.description?.includes("[Issued by Storekeeper]") ||
-                it.description?.toLowerCase().includes("issued by storekeeper")
-            );
-            const visibleInventoryItems = isStorekeeper ? storeIssuedItems : inventoryItems;
-
-            const servicesPlannedTotal = serviceItems.reduce((s: number, it: any) => s + (it.quantityPlanned || 0) * (it.unitRate || 0), 0);
-            const servicesActualTotal = serviceItems.reduce((s: number, it: any) => {
-              const qty = it.quantityActual !== null && it.quantityActual !== undefined ? it.quantityActual : it.quantityPlanned;
-              return s + (qty || 0) * (it.unitRate || 0);
-            }, 0);
-
-            const inventoryPlannedTotal = inventoryItems.reduce((s: number, it: any) => s + (it.quantityPlanned || 0) * (it.unitRate || 0), 0);
-            const inventoryActualTotal = inventoryItems.reduce((s: number, it: any) => {
-              const qty = it.quantityActual !== null && it.quantityActual !== undefined ? it.quantityActual : it.quantityPlanned;
-              return s + (qty || 0) * (it.unitRate || 0);
-            }, 0);
-
-            const hasPendingItemDiscount = (allItems || []).some((it: any) =>
-              Boolean(it.description?.match(/\[Discount Requested:\s*\$?([0-9.]+)/i))
-            );
-            const showDiscountColumn = !job.finalizedAt;            const parseItemPricing = (item: any) => {
-              const desc = item.description || "";
-              const matchApproved = desc.match(/\[Discount Approved:\s*-?\$?([0-9.]+),\s*Rate:\s*\$?([0-9.]+)\s*->\s*\$?([0-9.]+)\]/i);
-              const matchRequested = desc.match(/\[Discount Requested:\s*\$?([0-9.]+)/i);
-              const isIssuedByStore = desc.includes("[Issued by Storekeeper]") || desc.toLowerCase().includes("issued by storekeeper");
-
-              const actualQty = item.quantityActual !== null && item.quantityActual !== undefined ? Number(item.quantityActual) : Number(item.quantityPlanned || 1);
-              const issuedQty = Number(item.quantityPlanned !== null && item.quantityPlanned !== undefined ? item.quantityPlanned : actualQty);
-              const currentRate = Number(item.unitRate || 0);
-
-              if (matchApproved) {
-                const discountAmt = parseFloat(matchApproved[1]);
-                const originalRate = parseFloat(matchApproved[2]) || (currentRate + discountAmt);
-                const discountedRate = parseFloat(matchApproved[3]) || currentRate;
-                return {
-                  originalRate,
-                  discountAmt,
-                  discountedRate,
-                  hasDiscount: true,
-                  isPendingDiscount: false,
-                  issuedQty,
-                  actualQty,
-                  lineTotal: actualQty * discountedRate,
-                  isIssuedByStore,
-                };
-              }
-
-              if (matchRequested) {
-                const requestedAmt = parseFloat(matchRequested[1]);
-                return {
-                  originalRate: currentRate,
-                  discountAmt: requestedAmt,
-                  discountedRate: currentRate,
-                  hasDiscount: false,
-                  isPendingDiscount: true,
-                  issuedQty,
-                  actualQty,
-                  lineTotal: actualQty * currentRate,
-                  isIssuedByStore,
-                };
-              }
-
-              return {
-                originalRate: currentRate,
-                discountAmt: 0,
-                discountedRate: currentRate,
-                hasDiscount: false,
-                isPendingDiscount: false,
-                issuedQty,
-                actualQty,
-                lineTotal: actualQty * currentRate,
-                isIssuedByStore,
-              };
-            };
-
-            // Audit visibility for later-added lines (client feedback
-            // 2026-12-02): JobsService.addJobServiceOrItem stamps the line
-            // "[Service Added by <name>]" and logs a `service_added` history
-            // entry (itemId, actor, timestamp). Surface both here: an
-            // "Added by" chip on the line, flagged "after completion" when
-            // the addition postdates the job's first completion transition
-            // (the accountant's post-completion correction window).
-            const serviceAddedByItemId = new Map<string, { by: string; at: number }>();
-            let firstCompletionAt: number | null = null;
-            for (const h of Array.isArray(job.statusHistory) ? job.statusHistory : []) {
-              const at = h?.changedAt ? new Date(h.changedAt).getTime() : NaN;
-              if (
-                firstCompletionAt === null &&
-                Number.isFinite(at) &&
-                ["Completed", "AwaitingFeedback", "CompletedPendingVerification"].includes(String(h?.toStatus || ""))
-              ) {
-                firstCompletionAt = at;
-              }
-              if (!h?.metaJson || !String(h.metaJson).includes("service_added")) continue;
-              try {
-                const meta = JSON.parse(h.metaJson);
-                if (meta.action === "service_added" && meta.itemId) {
-                  serviceAddedByItemId.set(String(meta.itemId), {
-                    by: String(h.changedBy || meta.addedBy || ""),
-                    at: Number.isFinite(at) ? at : 0,
-                  });
-                }
-              } catch { /* unparseable legacy meta — the description stamp still renders */ }
-            }
-
-            const renderItemRow = (item: any) => {
-              const isService = isServiceItem(item);
-              const pricing = parseItemPricing(item);
-              const addedStamp = String(item.description || "").match(/\[Service Added by\s+([^\]]+)\]/i);
-              const addedMeta = serviceAddedByItemId.get(String(item.id));
-              const addedByName = addedMeta?.by || (addedStamp ? addedStamp[1].trim() : "");
-              // Only the timestamped history entry can prove an addition
-              // happened after completion; the description stamp alone
-              // (older lines) renders the plain "Added by" chip.
-              const addedAfterCompletion = Boolean(
-                addedMeta && firstCompletionAt !== null && addedMeta.at >= firstCompletionAt
-              );
-
-              const cleanTitle = (item.description || "")
-                .replace(/^\s*\[Service\]\s*/gi, "")
-                .replace(/\s*\[Service\]/gi, "")
-                .replace(/^\s*\[Product\]\s*/gi, "")
-                .replace(/\s*\[Product\]/gi, "")
-                .replace(/\s*\[Service Added by.*?\]/gi, "")
-                .replace(/\s*\[Issued by Storekeeper\]/gi, "")
-                .replace(/\s*Issued by Storekeeper/gi, "")
-                .replace(/\s*\[Issued by.*?\]/gi, "")
-                .replace(/\s*\[Discount.*?\]/gi, "")
-                .replace(/\[\s*([^\]]+?)\s*\]/g, "$1")
-                .replace(/\(\s*([^\)]+?)\s*\)/g, " - $1")
-                .replace(/\s+-\s+-\s+/g, " - ")
-                .replace(/\s{2,}/g, " ")
-                .trim();
-
-              const brandMatch = (job.remarks || "").match(/Brand:\s*([^|\]]+)/i);
-              const extractedBrand = brandMatch ? brandMatch[1].trim() : null;
-
-              return (
-                <tr key={item.id} className="hover:bg-[#FAFAFA] transition">
-                  {/* 1. Name */}
-                  <td className="py-2.5 px-4 font-medium text-[#18181B]">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-semibold text-zinc-900">{cleanTitle}</span>
-                      {isService && (
-                        <span className="text-[10px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
-                          Service Task
-                        </span>
-                      )}
-                      {addedByName && (
-                        <span
-                          className="text-[10px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 px-1.5 py-0.2 rounded"
-                          title={
-                            addedAfterCompletion
-                              ? "Added after the job was completed (office correction). The addition is audit-logged in the job history."
-                              : "Added after the job was created. The addition is audit-logged in the job history."
-                          }
-                        >
-                          Added by {addedByName}
-                          {addedAfterCompletion ? " · after completion" : ""}
-                        </span>
-                      )}
-                      {extractedBrand && !isService && (
-                        <span className="text-[10px] font-semibold text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.2 rounded">
-                          Brand: {extractedBrand}
-                        </span>
-                      )}
-                    </div>
-                  </td>
-
-                  {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
-                    <>
-                      {/* 2. Unit Price */}
-                      <td className="py-2.5 px-4 text-right font-mono text-[#52525B]">
-                        {formatCurrency(pricing.originalRate)}
-                      </td>
-
-                      {/* 3. Issued Qty */}
-                      <td className="py-2.5 px-4 text-center">
-                        <span className="px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 font-bold font-mono text-[11px]">
-                          {pricing.issuedQty}
-                        </span>
-                      </td>
-
-                      {/* 4. Used Qty */}
-                      <td className="py-2.5 px-4 text-center">
-                        <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-900 font-bold font-mono text-xs shadow-2xs">
-                          {pricing.actualQty}
-                        </span>
-                      </td>
-
-                      {/* 5. Discounted Price (if any) */}
-                      <td className="py-2.5 px-4 text-right font-mono">
-                        {pricing.hasDiscount ? (
-                          <div className="inline-flex flex-col items-end">
-                            <span className="font-bold text-emerald-700">
-                              {formatCurrency(pricing.discountedRate)}
-                            </span>
-                            <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded mt-0.5">
-                              -{formatCurrency(pricing.discountAmt)} off
-                            </span>
-                          </div>
-                        ) : pricing.isPendingDiscount ? (
-                          <div className="inline-flex flex-col items-end">
-                            <span className="text-zinc-600 font-mono">{formatCurrency(pricing.originalRate)}</span>
-                            <span className="text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.2 rounded mt-0.5">
-                              Pending -{formatCurrency(pricing.discountAmt)}
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-[#A1A1AA] font-mono">—</span>
-                        )}
-                      </td>
-
-                      {/* 6. Total */}
-                      <td className="py-2.5 px-4 text-right font-mono font-bold text-[#18181B]">
-                        {formatCurrency(pricing.lineTotal)}
-                      </td>
-
-                      {/* 7. Discount Action (+ Remove for added service lines) */}
-                      {showDiscountColumn && (
-                        <td className="py-2.5 px-4 text-right">
-                          <div className="flex flex-col items-end gap-1">
-                            {pricing.isPendingDiscount ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedItemToDiscount(item);
-                                  const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
-                                  setApprovedDiscountAmount(match ? match[1] : "");
-                                  setItemDiscountModalOpen(true);
-                                }}
-                                className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-amber-600 hover:bg-amber-700 text-white"
-                              >
-                                Authorize Discount
-                              </button>
-                            ) : !job.finalizedAt ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedItemToDiscount(item);
-                                  const match = item.description?.match(/\[Discount Requested: \$?([0-9.]+)/i);
-                                  setApprovedDiscountAmount(match ? match[1] : "");
-                                  setItemDiscountModalOpen(true);
-                                }}
-                                className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-[#F4F4F5] hover:bg-[#E4E4E7] text-[#18181B]"
-                              >
-                                Give Discount
-                              </button>
-                            ) : (
-                              <span className="text-[#A1A1AA] text-xs font-mono">—</span>
-                            )}
-                            {canRemoveService &&
-                              !isRestrictedRole &&
-                              canAddServiceOrItem(job) &&
-                              (addedMeta || addedStamp) && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleRemoveServiceItem(item, cleanTitle, pricing.lineTotal)
-                                  }
-                                  className="px-2.5 py-1 text-[11px] font-bold rounded-lg transition shadow-2xs bg-white border border-rose-300 text-rose-700 hover:bg-rose-50"
-                                  title="Remove this added service line (office correction). You will be asked to confirm."
-                                >
-                                  Remove
-                                </button>
-                              )}
-                          </div>
-                        </td>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <td className="py-2.5 px-4 text-center font-mono font-bold text-zinc-800">
-                        {pricing.issuedQty}
-                      </td>
-                      <td className="py-2.5 px-4 text-center font-mono font-bold text-emerald-800">
-                        {pricing.actualQty}
-                      </td>
-                      <td className="py-2.5 px-4 text-center">
-                        {isService ? (
-                          <span className="text-[10px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                            Service Line
-                          </span>
-                        ) : pricing.isIssuedByStore ? (
-                          <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                            ✓ Warehouse Issued
-                          </span>
-                        ) : (
-                          <span className="text-[10px] font-medium text-[#71717A] bg-[#F4F4F5] px-2 py-0.5 rounded-full">
-                            Scope Item
-                          </span>
-                        )}
-                      </td>
-                    </>
-                  )}
-                </tr>
-              );
-            };
-
-            return (
-              <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden space-y-0">
-                {/* Master Header with Tab Navigation */}
-                <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                      {isStorekeeper
-                        ? "Warehouse Stock Issued"
-                        : "Planned vs Actual Deliverables · Services & Inventory"}
-                    </h2>
-                    <p className="text-[11px] text-[#71717A] mt-0.5">
-                      {isStorekeeper
-                        ? "Materials and spare parts dispatched from warehouse for this work order."
-                        : "Services and warehouse inventory are tracked separately with dedicated subtotals and verification."}
-                    </p>
-                  </div>
-
-                  {/* Section View Tabs & Actions */}
-                  <div className="flex items-center gap-2 flex-wrap">
-                    {!isStorekeeper && (
-                      <div className="inline-flex rounded-lg bg-[#E4E4E7]/70 p-0.5 text-xs font-semibold">
-                        <button
-                          type="button"
-                          onClick={() => setDeliverableActiveTab("all")}
-                          className={cn(
-                            "px-2.5 py-1 rounded-md transition text-[11px]",
-                            deliverableActiveTab === "all"
-                              ? "bg-white text-zinc-900 shadow-2xs font-bold"
-                              : "text-zinc-600 hover:text-zinc-900"
-                          )}
-                        >
-                          All ({allItems.length})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeliverableActiveTab("services")}
-                          className={cn(
-                            "px-2.5 py-1 rounded-md transition text-[11px] inline-flex items-center gap-1",
-                            deliverableActiveTab === "services"
-                              ? "bg-white text-emerald-800 shadow-2xs font-bold"
-                              : "text-zinc-600 hover:text-zinc-900"
-                          )}
-                        >
-                          <Wrench className="w-3 h-3 text-emerald-600" />
-                          Services ({serviceItems.length})
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeliverableActiveTab("inventory")}
-                          className={cn(
-                            "px-2.5 py-1 rounded-md transition text-[11px] inline-flex items-center gap-1",
-                            deliverableActiveTab === "inventory"
-                              ? "bg-white text-blue-800 shadow-2xs font-bold"
-                              : "text-zinc-600 hover:text-zinc-900"
-                          )}
-                        >
-                          <Package className="w-3 h-3 text-blue-600" />
-                          Inventory ({inventoryItems.length})
-                        </button>
-                      </div>
-                    )}
-
-
-                  </div>
-                </div>
-
-                {/* 1. SECTION: SERVICES & TECHNICAL LABOR */}
-                {!isStorekeeper && (deliverableActiveTab === "all" || deliverableActiveTab === "services") && (
-                  <div className="border-b border-[#E4E4E7]">
-                    <div className="px-5 py-2.5 bg-emerald-50/50 border-b border-emerald-100/80 flex items-center justify-between flex-wrap gap-2">
-                      <div className="flex items-center gap-2">
-                        <Wrench className="w-4 h-4 text-[#0D7A5F]" />
-                        <span className="text-xs font-bold text-emerald-950 uppercase tracking-wider">
-                          1. Services & Technical Labor ({serviceItems.length})
-                        </span>
-                        <span className="text-[10px] text-emerald-700 hidden sm:inline">
-                          • Diagnostic inspections, maintenance tasks & service fees
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        {!isStorekeeper && canViewFinancials && !isRestrictedRole && (
-                          <span className="text-xs font-mono font-bold text-emerald-900 bg-emerald-100/70 border border-emerald-200 px-2 py-0.5 rounded">
-                            Subtotal: {formatCurrency(servicesActualTotal)}
-                          </span>
-                        )}
-
-                      </div>
-                    </div>
-
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs border-collapse">
-                        <thead>
-                          <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
-                            <th className="py-2 px-4">Service Description</th>
-                            {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
-                              <>
-                                <th className="py-2 px-4 text-right">Unit Price</th>
-                                <th className="py-2 px-4 text-center">Issued Qty</th>
-                                <th className="py-2 px-4 text-center">Used Qty</th>
-                                <th className="py-2 px-4 text-right">Discounted Price</th>
-                                <th className="py-2 px-4 text-right">Total</th>
-                                {showDiscountColumn && (
-                                  <th className="py-2 px-4 text-right">Discount Action</th>
-                                )}
-                              </>
-                            ) : (
-                              <>
-                                <th className="py-2 px-4 text-center">Issued Qty</th>
-                                <th className="py-2 px-4 text-center">Used Qty</th>
-                                <th className="py-2 px-4 text-center">Service Status</th>
-                              </>
-                            )}
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#E4E4E7]">
-                          {serviceItems.length > 0 ? (
-                            serviceItems.map(renderItemRow)
-                          ) : (
-                            <tr>
-                              <td
-                                colSpan={!isStorekeeper && canViewFinancials && !isRestrictedRole ? (showDiscountColumn ? 7 : 6) : 4}
-                                className="py-8 text-center text-[#71717A] text-xs bg-white"
-                              >
-                                <p className="italic">No technical service or labor items recorded.</p>
-                                {canAddService && !isRestrictedRole && canAddServiceOrItem(job) && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setAddServiceDrawerOpen(true)}
-                                    className="mt-2.5 h-8 px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-xs font-bold text-emerald-900 inline-flex items-center gap-1.5 transition shadow-xs"
-                                  >
-                                    <Plus className="w-3.5 h-3.5 text-emerald-700" />
-                                    Add Service
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {/* 2. SECTION: INVENTORY, SPARE PARTS & MATERIALS */}
-                {(isStorekeeper || deliverableActiveTab === "all" || deliverableActiveTab === "inventory") && (
-                  <div>
-                    <div className="px-5 py-2.5 bg-blue-50/50 border-b border-blue-100/80 flex items-center justify-between flex-wrap gap-2">
-                      <div className="flex items-center gap-2">
-                        <Package className="w-4 h-4 text-blue-700" />
-                        <span className="text-xs font-bold text-blue-950 uppercase tracking-wider">
-                          {isStorekeeper
-                            ? `Warehouse Stock Dispatched (${visibleInventoryItems.length})`
-                            : `2. Inventory, Spare Parts & Warehouse Materials (${inventoryItems.length})`}
-                        </span>
-                        <span className="text-[10px] text-blue-700 hidden sm:inline">
-                          {isStorekeeper
-                            ? "• Physical spare parts and items issued by the storekeeper"
-                            : "• Physical parts, consumables & appliances deducted from warehouse"}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        {!isStorekeeper && canViewFinancials && !isRestrictedRole && (
-                          <span className="text-xs font-mono font-bold text-blue-900 bg-blue-100/70 border border-blue-200 px-2 py-0.5 rounded">
-                            Subtotal: {formatCurrency(inventoryActualTotal)}
-                          </span>
-                        )}
-                        {canIssueStockForJob && (
-                          <button
-                            type="button"
-                            onClick={() => openIssueInventoryModal()}
-                            className="h-8 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-bold text-amber-900 inline-flex items-center gap-1.5 transition shadow-xs"
-                          >
-                            <Package className="w-3.5 h-3.5 text-amber-700" />
-                            + Issue Warehouse Stock
-                          </button>
-                        )}
-                        {canStockReturn && (!isAccountant || isStorekeeper) && (
-                          <button
-                            type="button"
-                            onClick={() => setStockReturnDrawerOpen(true)}
-                            className="h-8 px-3 rounded-lg border border-blue-300 bg-blue-50 hover:bg-blue-100 text-xs font-bold text-blue-900 inline-flex items-center gap-1.5 transition shadow-xs"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5 text-blue-700" />
-                            Record Store Return
-                          </button>
-                        )}
-                        {canMisplacedItem && (
-                          <button
-                            type="button"
-                            onClick={() => setMisplacedDrawerOpen(true)}
-                            className="h-8 px-3 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-rose-900 inline-flex items-center gap-1.5 transition shadow-xs"
-                          >
-                            <AlertTriangle className="w-3.5 h-3.5 text-rose-700" />
-                            Report Misplaced Item
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs border-collapse">
-                        <thead>
-                          <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F9FAFB]">
-                            <th className="py-2 px-4">Item Description & Brand</th>
-                            {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
-                              <>
-                                <th className="py-2 px-4 text-right">Unit Price</th>
-                                <th className="py-2 px-4 text-center">Issued Qty</th>
-                                <th className="py-2 px-4 text-center">Used Qty</th>
-                                <th className="py-2 px-4 text-right">Discounted Price</th>
-                                <th className="py-2 px-4 text-right">Total</th>
-                                {showDiscountColumn && (
-                                  <th className="py-2 px-4 text-right">Discount Action</th>
-                                )}
-                              </>
-                            ) : (
-                              <>
-                                <th className="py-2 px-4 text-center">Qty Issued</th>
-                                <th className="py-2 px-4 text-center">Qty (Used)</th>
-                                <th className="py-2 px-4 text-center">Warehouse Status</th>
-                              </>
-                            )}
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-[#E4E4E7]">
-                          {visibleInventoryItems.length > 0 ? (
-                            visibleInventoryItems.map(renderItemRow)
-                          ) : (
-                            <tr>
-                              <td
-                                colSpan={!isStorekeeper && canViewFinancials && !isRestrictedRole ? (showDiscountColumn ? 7 : 6) : 4}
-                                className="py-8 text-center text-[#71717A] text-xs bg-white"
-                              >
-                                <p className="italic">
-                                  {isStorekeeper
-                                    ? "No warehouse materials have been issued by the storekeeper yet."
-                                    : "No physical spare parts or inventory items assigned to this work order."}
-                                </p>
-                                {canIssueStockForJob && (
-                                  <button
-                                    type="button"
-                                    onClick={() => openIssueInventoryModal()}
-                                    className="mt-2.5 h-8 px-3 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-bold text-amber-900 inline-flex items-center gap-1.5 transition shadow-xs"
-                                  >
-                                    <Package className="w-3.5 h-3.5 text-amber-700" />
-                                    + Issue Warehouse Stock
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {/* Combined Financial Reconciliation Footer */}
-                {!isStorekeeper && canViewFinancials && !isRestrictedRole ? (
-                  <div className="p-5 bg-[#FAFAFA] border-t border-[#E4E4E7] space-y-2 text-xs">
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pb-3 border-b border-[#E4E4E7]/80">
-                      <div className="p-2.5 bg-emerald-50/70 rounded-lg border border-emerald-200">
-                        <span className="text-[10px] text-emerald-800 uppercase font-bold block">Services Subtotal</span>
-                        <span className="font-mono font-bold text-emerald-950 text-sm mt-0.5 block">
-                          {formatCurrency(servicesActualTotal)}
-                        </span>
-                      </div>
-                      <div className="p-2.5 bg-blue-50/70 rounded-lg border border-blue-200">
-                        <span className="text-[10px] text-blue-800 uppercase font-bold block">Inventory & Parts Subtotal</span>
-                        <span className="font-mono font-bold text-blue-950 text-sm mt-0.5 block">
-                          {formatCurrency(inventoryActualTotal)}
-                        </span>
-                      </div>
-                      <div className="p-2.5 bg-zinc-50 rounded-lg border border-zinc-200">
-                        <span className="text-[10px] text-zinc-600 uppercase font-bold block">Gross Deliverables Subtotal</span>
-                        <span className="font-mono font-bold text-zinc-900 text-sm mt-0.5 block">
-                          {formatCurrency(effectiveBillAmount)}
-                        </span>
-                      </div>
-                    </div>
-
-                    {job.discountAmount > 0 && (
-                      <div className="flex items-center justify-between text-[#D97706] font-medium pt-1">
-                        <span>
-                          Approved Mid-Job Discount
-                          {job.discountReason && ` (${job.discountReason})`}:
-                        </span>
-                        <span className="font-mono font-bold">
-                          -{formatCurrency(job.discountAmount)}
-                        </span>
-                      </div>
-                    )}
-                    <div className="flex items-center justify-between text-sm font-bold text-[#18181B] pt-2 border-t border-[#E4E4E7]">
-                      <span>Final Invoiced Amount:</span>
-                      <span className="font-mono text-[#0D7A5F] text-base font-black">
-                        {formatCurrency(netPayable)}
-                      </span>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-            );
-          })()}
 
           {canViewFinancials && !isRestrictedRole && (
             <JobBillingDiscountPanel job={job} onChanged={fetchJob} />
@@ -1949,7 +2201,7 @@ export default function JobDetailPage() {
           )}
 
           {/* Field Settlements & Customer Collections (Hidden if Office Collection, FOC, lacks permission, or restricted role) */}
-          {canViewFinancials && !isRestrictedRole && !job.isFoc && job.paymentCollectionMode !== "office" && (
+          {(canViewFinancials || canCollectPayment) && !isRestrictedRole && !job.isFoc && job.paymentCollectionMode !== "office" && (
             <div className="space-y-6">
               {/* 3. SECTION: FIELD SETTLEMENT & CUSTOMER COLLECTIONS */}
               {(() => {
@@ -1974,14 +2226,16 @@ export default function JobDetailPage() {
                             Collected: {formatCurrency(totalSettled)}
                           </span>
                         )}
-                        {(isAccountant || isAdmin || canViewFinancials) && (
+                        {canCollectPayment && (
                           <button
                             type="button"
+                            disabled={stockBlocked}
+                            title={stockBlocked ? "Hisaab is blocked: inventory not returned (see banner above)" : undefined}
                             onClick={() => {
                               setSelectedSettlementForHandover(null);
                               setReceiveCashDrawerOpen(true);
                             }}
-                            className="px-2.5 py-1 text-xs font-bold text-[#0D7A5F] bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition flex items-center gap-1 shadow-2xs"
+                            className="px-2.5 py-1 text-xs font-bold text-[#0D7A5F] bg-emerald-50 hover:bg-emerald-100 disabled:opacity-40 disabled:cursor-not-allowed rounded-lg border border-emerald-200 transition flex items-center gap-1 shadow-2xs"
                           >
                             <Plus className="w-3 h-3" />
                             <span>Receive Cash</span>
@@ -1990,6 +2244,26 @@ export default function JobDetailPage() {
                       </div>
                     </div>
 
+                    {stockBlocked && (
+                      <div className="px-5 py-2.5 bg-rose-50 border-b border-rose-200 text-xs text-rose-900">
+                        <strong>Hisaab blocked:</strong> inventory not returned —{" "}
+                        {(stockClearance.outstanding || [])
+                          .map((o: any) => `${o.description} (${o.qty})`)
+                          .join(", ")}
+                        . Cash handover opens once the stock is returned or the misplaced payment
+                        is collected.
+                        {canMisplacedItem && (
+                          <button
+                            type="button"
+                            onClick={() => setMisplacedDrawerOpen(true)}
+                            className="ml-2 px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[11px] font-bold transition shadow-2xs inline-flex items-center gap-1"
+                          >
+                            <AlertTriangle className="w-3 h-3" />
+                            Report Misplaced Item
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <div className="overflow-x-auto">
                       <table className="w-full text-left text-xs border-collapse">
                         <thead>
@@ -2082,26 +2356,30 @@ export default function JobDetailPage() {
                                     )}
                                   </td>
                                   <td className="py-3 px-4 text-right whitespace-nowrap">
-                                    {(isAccountant || isAdmin || canViewFinancials) && (
+                                    {canCollectPayment && (
                                       hasHandover ? (
                                         <button
                                           type="button"
+                                          disabled={stockBlocked}
+                                          title={stockBlocked ? "Hisaab is blocked: inventory not returned" : undefined}
                                           onClick={() => {
                                             setSelectedSettlementForHandover(s);
                                             setReceiveCashDrawerOpen(true);
                                           }}
-                                          className="text-[11px] font-semibold text-[#0D7A5F] hover:underline"
+                                          className="text-[11px] font-semibold text-[#0D7A5F] hover:underline disabled:opacity-40 disabled:cursor-not-allowed"
                                         >
                                           Update Received →
                                         </button>
                                       ) : (
                                         <button
                                           type="button"
+                                          disabled={stockBlocked}
+                                          title={stockBlocked ? "Hisaab is blocked: inventory not returned" : undefined}
                                           onClick={() => {
                                             setSelectedSettlementForHandover(s);
                                             setReceiveCashDrawerOpen(true);
                                           }}
-                                          className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-bold transition shadow-xs inline-flex items-center gap-1"
+                                          className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-40 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold transition shadow-xs inline-flex items-center gap-1"
                                         >
                                           <Banknote className="w-3 h-3" />
                                           <span>Receive from Tech</span>
@@ -2119,14 +2397,16 @@ export default function JobDetailPage() {
                                 className="py-8 text-center text-[#71717A] text-xs bg-white space-y-2"
                               >
                                 <p className="italic">No customer cash settlement recorded yet.</p>
-                                {(isAccountant || isAdmin || canViewFinancials) && (
+                                {canCollectPayment && (
                                   <button
                                     type="button"
+                                    disabled={stockBlocked}
+                                    title={stockBlocked ? "Hisaab is blocked: inventory not returned" : undefined}
                                     onClick={() => {
                                       setSelectedSettlementForHandover(null);
                                       setReceiveCashDrawerOpen(true);
                                     }}
-                                    className="text-xs font-semibold text-[#0D7A5F] hover:underline inline-flex items-center gap-1"
+                                    className="text-xs font-semibold text-[#0D7A5F] hover:underline disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1"
                                   >
                                     <Plus className="w-3.5 h-3.5" />
                                     <span>Record Cash Received from Technician</span>

@@ -26,6 +26,7 @@ import { isJobCompleted } from "@/lib/jobStatus";
 import { pktDayFromString, pktEndOfDay, pktParts, pktStartOfDay } from "@/lib/pktTime";
 import { parseMoneyAmount, parseMoneySide, parseVoucherDate, parsePktDay } from "@/lib/voucherValidation";
 import { generateCustomerReceiptNumber } from "@/lib/sequenceUtils";
+import { posWriteGuard } from "@/lib/pos/posFlag";
 
 /** Views that expose company financial position. accounts.financial_reports
  *  gates them — it previously gated NOTHING, so a cashier (financial_reports
@@ -45,6 +46,13 @@ const FINANCIAL_REPORT_VIEWS = new Set([
   "cashbook",
   "account_drilldown",
   "party_options",
+  // Pass4-11 D1: cashier read account mappings + fixed assets through
+  // general_ledger while the accountant is explicitly blocked from
+  // both. Config/asset disclosure needs financial_reports (manager/
+  // head/auditor keep it; accountant stays role-blocked below).
+  "account_mappings",
+  "mapping_suggestions",
+  "fixed_assets",
 ]);
 
 /** General-voucher actions protected by client idempotency (header or
@@ -90,6 +98,20 @@ const CONTROL_ACCOUNT_ROLES = [
  *  in this list or it surfaces as the sanitized 500. */
 function accountsErrorResponse(err: any, context: string) {
   const msg = String(err?.message || "Request failed.");
+  // Pass4-11 D3: concurrent same-code COA create loser got a sanitized
+  // 500; a unique-constraint race is a clean 409.
+  if (err?.code === "P2002") {
+    return NextResponse.json(
+      { error: "This record already exists (duplicate code or name). Refresh and retry." },
+      { status: 409 }
+    );
+  }
+  if (typeof err?.code === "string" && /^P20\d\d$/.test(err.code)) {
+    return NextResponse.json(
+      { error: "The request could not be completed. Check the entries and try again." },
+      { status: 400 }
+    );
+  }
   const isBusiness =
     /^(Posting|Reversal|Payment|Vendor|Supplier|Customer|Bank|Statement|Journal|Account|Expense|Commission|Technician|Invalid|Missing|Choose|The |This |That |A |An |No |Cannot |cannot |must |Insufficient|already|exceeds|not found|rejected|duplicate|already exists|Receiving|Parent|COA|Suggestion|Unable|CSV|Amounts|Advance|Fiscal|Period|Permanently|Gross|WHT|Bill|Job|Item|Discount|Amount|Settlement|Receipt|Recording|Invoice)/i.test(
       msg
@@ -270,6 +292,22 @@ export async function GET(req: NextRequest) {
     // needs chart_of_accounts OR financial_reports: the auditor/manager
     // read the chart through financial_reports while chart maintenance
     // stays chart_of_accounts; a cashier holds neither (D2).
+    // Pass5 fix-C: POS register is closed while POS is hidden, cashier
+    // included (was 200 empty); same POS_DISABLED shape as POS APIs.
+    if (view === "pos_sales") {
+      const posGuard = await posWriteGuard();
+      if (posGuard) return posGuard;
+    }
+    if (view === "pos_sales" && !actorHasPermission(resolved.actor, "accounts.pos")) {
+      return NextResponse.json(
+        {
+          error: "You do not have permission to view the POS sales register.",
+          permission: "accounts.pos",
+          code: "PERMISSION_DENIED",
+        },
+        { status: 403 }
+      );
+    }
     if (
       (view === "chart" || view === null) &&
       !actorHasPermission(resolved.actor, "accounts.chart_of_accounts") &&
@@ -336,11 +374,14 @@ export async function GET(req: NextRequest) {
       // ?search= filters by name; `truncated` says when the cap bit.
       const partySearch = searchParams.get("search")?.trim();
       const nameFilter = partySearch ? { contains: partySearch, mode: "insensitive" as const } : undefined;
-      const [customers, vendors, technicians, careOf] = await Promise.all([
+      const [customers, vendors, technicians, careOf, employees] = await Promise.all([
         prisma.customer.findMany({ where: nameFilter ? { name: nameFilter } : undefined, select: { id: true, name: true }, orderBy: { name: "asc" }, take: 501 }),
         prisma.vendor.findMany({ where: nameFilter ? { name: nameFilter } : undefined, select: { id: true, name: true }, orderBy: { name: "asc" }, take: 501 }),
+        // Pass4-11 D7: "technicians" was every active employee. The
+        // picker party type is technician/employee; ship both lists
+        // honestly labelled.
         prisma.employee.findMany({
-          where: { active: true, ...(nameFilter ? { name: nameFilter } : {}) },
+          where: { active: true, role: "technician", ...(nameFilter ? { name: nameFilter } : {}) },
           select: { id: true, name: true },
           orderBy: { name: "asc" },
           take: 501,
@@ -348,14 +389,21 @@ export async function GET(req: NextRequest) {
         prisma.careOfParty
           .findMany({ where: nameFilter ? { companyName: nameFilter } : undefined, select: { id: true, companyName: true }, orderBy: { companyName: "asc" }, take: 501 })
           .then((rows) => rows.map((r) => ({ id: r.id, name: r.companyName }))),
+        prisma.employee.findMany({
+          where: { active: true, ...(nameFilter ? { name: nameFilter } : {}) },
+          select: { id: true, name: true },
+          orderBy: { name: "asc" },
+          take: 501,
+        }),
       ]);
       const truncated =
-        customers.length > 500 || vendors.length > 500 || technicians.length > 500 || careOf.length > 500;
+        customers.length > 500 || vendors.length > 500 || technicians.length > 500 || careOf.length > 500 || employees.length > 500;
       return NextResponse.json({
         success: true,
         customers: customers.slice(0, 500),
         vendors: vendors.slice(0, 500),
         technicians: technicians.slice(0, 500),
+        employees: employees.slice(0, 500),
         careOf: careOf.slice(0, 500),
         truncated,
       });
@@ -364,6 +412,9 @@ export async function GET(req: NextRequest) {
     // 0.1 FINANCIAL STATEMENTS (Trial Balance, Balance Sheet, Income Statement, Cash Flow)
     if (view === "financial_statements") {
       const statement = searchParams.get("statement") || "all";
+      if (!["all", "trial_balance", "balance_sheet", "income_statement", "cash_flow"].includes(statement)) {
+        return NextResponse.json({ error: `Unknown statement '${statement}'.` }, { status: 400 });
+      }
       const asOfStr = searchParams.get("asOfDate");
       const startStr = searchParams.get("startDate");
       const endStr = searchParams.get("endDate");
@@ -1826,6 +1877,9 @@ export async function GET(req: NextRequest) {
       if ((fromParam && !fromParts) || (toParam && !toParts)) {
         return NextResponse.json({ error: "Invalid journal date filter. Use YYYY-MM-DD." }, { status: 400 });
       }
+      if (fromParts && toParts && pktStartOfDay(fromParts.year, fromParts.month, fromParts.day) > pktStartOfDay(toParts.year, toParts.month, toParts.day)) {
+        return NextResponse.json({ error: "Journal 'from' date must be on or before 'to' date." }, { status: 400 });
+      }
       const statusParam = searchParams.get("status");
       if (statusParam && !["posted", "reversed", "reversal", "pending_approval", "draft", "rejected"].includes(statusParam)) {
         return NextResponse.json({ error: `Unknown journal status '${statusParam}'.` }, { status: 400 });
@@ -2143,15 +2197,35 @@ export async function GET(req: NextRequest) {
     // silently ignored. Unfiltered requests keep the exact old shape.
     const chartSearch = searchParams.get("search")?.trim().toLowerCase();
     const chartType = searchParams.get("type")?.trim().toLowerCase();
-    const chartLevel = searchParams.get("level") ? parseInt(searchParams.get("level")!, 10) : null;
+    if (chartType && !(ACCOUNT_TYPES as readonly string[]).includes(chartType)) {
+      return NextResponse.json({ error: `Unknown account type '${chartType}'.` }, { status: 400 });
+    }
+    const chartLevelRaw = searchParams.get("level");
+    const chartLevel = chartLevelRaw ? Number(chartLevelRaw) : null;
+    if (chartLevel !== null && (!Number.isInteger(chartLevel) || chartLevel < 1 || chartLevel > 4)) {
+      return NextResponse.json({ error: "Chart level filter must be a whole number from 1 to 4." }, { status: 400 });
+    }
     const filteredAccounts = accountsWithBalance.filter(
       (a) =>
         (!chartSearch || a.code.toLowerCase().includes(chartSearch) || a.name.toLowerCase().includes(chartSearch)) &&
         (!chartType || a.type.toLowerCase() === chartType) &&
         (chartLevel === null || a.level === chartLevel)
     );
-    const tree = buildChartOfAccountsTree(filteredAccounts);
-    const flat = flattenChartOfAccounts(tree);
+    const fullTree = buildChartOfAccountsTree(filteredAccounts);
+    // Pass4-11 D4: the tree builder always seeds the standard chart, so
+    // filtered requests still returned the full flat/tree. When any
+    // filter is present, prune to matching codes (ancestors kept in the
+    // tree for context; flat carries matching rows only).
+    const chartFiltered = Boolean(chartSearch || chartType || chartLevel !== null);
+    const matchingCodes = new Set(filteredAccounts.map((a) => a.code));
+    const pruneTree = (nodes: any[]): any[] =>
+      nodes
+        .map((n) => ({ ...n, children: pruneTree(n.children || []) }))
+        .filter((n) => matchingCodes.has(n.code) || n.children.length > 0);
+    const tree = chartFiltered ? pruneTree(fullTree) : fullTree;
+    const flat = chartFiltered
+      ? flattenChartOfAccounts(tree).filter((n: any) => matchingCodes.has(n.code))
+      : flattenChartOfAccounts(tree);
 
     if (view === "chart") {
       return NextResponse.json({
@@ -2226,6 +2300,15 @@ async function resolveJournalLines(
       if (partyType === "supplier") partyType = "vendor";
     }
     resolvedLines.push({ accountId: acc.id, debit: dr, credit: cr, partyType, partyId });
+  }
+  // Duplicate same-account same-side lines hide the real line total.
+  const seenSideByAccount = new Set<string>();
+  for (const l of resolvedLines) {
+    const key = `${l.accountId}:${l.debit > 0 ? "debit" : "credit"}`;
+    if (seenSideByAccount.has(key)) {
+      return { error: "The same account appears twice on the same side of one voucher. Combine it into a single line." };
+    }
+    seenSideByAccount.add(key);
   }
   // Same account on both sides is a net-zero wash that hides movement.
   const sidesByAccount = new Map<string, Set<string>>();
@@ -2376,7 +2459,9 @@ const ACCOUNTS_ACTION_PERMISSION: Record<string, string> = {
   review_suggestion: "settings.accounting",
   accept_high_confidence: "settings.accounting",
   create_and_map_account: "settings.accounting",
-  scan_suggestions: "accounts.general_ledger",
+  scan_suggestions: "settings.accounting",
+  add_fixed_asset: "settings.accounting",
+  run_depreciation: "settings.accounting",
   // Period control
   lock_fiscal_period: "settings.accounting",
   year_end_close: "settings.accounting",
@@ -2801,6 +2886,7 @@ async function postAccounts(req: NextRequest) {
               postedByRole: payload.actorRole,
               date: vDate.date,
               documentNumber: await generateCustomerReceiptNumber(tx, vDate.date || new Date()),
+              idempotencyKey: voucherIdempotencyKey("record_customer_payment", payload, gate.actor.id),
             });
           }
           const arAcc = await AccountMappingService.resolveAccount({
@@ -3139,8 +3225,27 @@ async function postAccounts(req: NextRequest) {
       // approval-threshold rule below.
       case "manual_journal_entry": {
         const { memo, lines, actorName = "Finance & Accounts" } = payload;
-        if (!lines || lines.length < 2) {
+        // Pass4-11 D2/D5: malformed types were sanitized 500s; validate
+        // shape up front. Memo is required (UI already requires it).
+        if (!Array.isArray(lines) || lines.length < 2) {
           return NextResponse.json({ error: "At least two lines required for double-entry" }, { status: 400 });
+        }
+        if (typeof memo !== "string" || !memo.trim()) {
+          return NextResponse.json({ error: "A voucher memo is required." }, { status: 400 });
+        }
+        if (memo.trim().length > 1000) {
+          return NextResponse.json({ error: "Voucher memo is too long (max 1000 characters)." }, { status: 400 });
+        }
+        for (const [i, l] of lines.entries()) {
+          if (!l || typeof l !== "object" || Array.isArray(l)) {
+            return NextResponse.json({ error: `Line ${i + 1}: each voucher line must be an object.` }, { status: 400 });
+          }
+          for (const side of ["debit", "credit"] as const) {
+            const v = (l as any)[side];
+            if (v !== undefined && v !== null && v !== "" && typeof v !== "number") {
+              return NextResponse.json({ error: `Line ${i + 1} ${side} must be a number.` }, { status: 400 });
+            }
+          }
         }
 
         // Optional voucher date ("YYYY-MM-DD", read as a Pakistan calendar

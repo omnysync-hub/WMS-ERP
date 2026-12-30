@@ -17,7 +17,7 @@ import {
   generateSupplierInvoiceNumber,
   generateSupplierPaymentNumber,
 } from "@/lib/sequenceUtils";
-import { formatPktDate } from "@/lib/pktTime";
+import { formatPktDate, pktDateString } from "@/lib/pktTime";
 import {
   canDuplicatePr,
   canEditPr,
@@ -39,6 +39,27 @@ export class ProcurementError extends Error {
 export const badRequest = (m: string) => new ProcurementError(m, 400);
 export const notFound = (m: string) => new ProcurementError(m, 404);
 export const conflict = (m: string) => new ProcurementError(m, 409);
+export const forbidden = (m: string) => new ProcurementError(m, 403);
+
+/**
+ * Pass4-10 D2: PR ownership. requestedById (new column) is authoritative;
+ * legacy rows without it fall back to the requestedBy name the create
+ * path stamped from the signed actor. Admin may act on any PR (break-
+ * glass); approvers do NOT get edit/submit/void rights over others' PRs.
+ */
+function assertPrOwner(
+  pr: { requestedBy: string; requestedById?: string | null; prNumber: string },
+  actor: { name?: string; role?: string; id?: string }
+) {
+  if ((actor.role || "").toLowerCase() === "admin") return;
+  const byId = Boolean(pr.requestedById && actor.id && pr.requestedById === actor.id);
+  const byName = !pr.requestedById && Boolean(actor.name && pr.requestedBy === actor.name);
+  if (!byId && !byName) {
+    throw forbidden(
+      `Purchase requisition ${pr.prNumber} belongs to ${pr.requestedBy}. Only its requester can edit, submit or void it.`
+    );
+  }
+}
 
 export interface ProcActor { name?: string; role?: string; id?: string }
 
@@ -47,6 +68,8 @@ const MAX_MONEY = 1_000_000_000;
 const round2 = (n: number) => Math.round(n * 100) / 100;
 
 function reqNum(value: unknown, label: string, opts: { min?: number; max?: number; exclusiveMin?: boolean } = {}): number {
+  if (typeof value === "boolean" || Array.isArray(value) || (value !== null && typeof value === "object"))
+    throw badRequest(`${label} must be a valid number.`);
   const n = typeof value === "string" && value.trim() !== "" ? Number(value) : (value as number);
   if (typeof n !== "number" || !Number.isFinite(n)) throw badRequest(`${label} must be a valid number.`);
   const min = opts.min ?? 0;
@@ -316,6 +339,9 @@ export interface CreateGrnItemInput {
   rejectionReason?: string;
   batchNumber?: string;
   serialNumber?: string;
+  /** Serialized products: one indoor+outdoor pair per accepted unit. */
+  serials?: Array<{ indoorSerial?: string; outdoorSerial?: string } | string>;
+  serialPairs?: Array<{ indoorSerial?: string; outdoorSerial?: string }>;
   expiryDate?: string | Date;
 }
 
@@ -621,7 +647,7 @@ export class ProcurementService {
       const prNumber = await generatePrNumber(tx);
       return tx.purchaseRequisition.create({
         data: {
-          prNumber, requestedBy,
+          prNumber, requestedBy, requestedById: data.actorId || null,
           department: data.department || "HVAC Operations",
           site: data.site || (data.targetName || "Central Store / General"),
           dateRequired,
@@ -652,6 +678,7 @@ export class ProcurementService {
   static async updatePurchaseRequisition(id: string, data: Partial<CreatePrInput>) {
     const existingPr = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { items: true } });
     if (!existingPr) throw notFound("Purchase requisition not found.");
+    assertPrOwner(existingPr, { name: data.actorName, role: data.actorRole, id: data.actorId });
     if (!canEditPr(existingPr.status)) {
       throw badRequest(`PR in '${existingPr.status}' status cannot be edited. Only Draft or Rejected PRs can be edited.`);
     }
@@ -700,8 +727,12 @@ export class ProcurementService {
       });
       const updated = await prisma.$transaction(async (tx) => {
         // CAS on the status we validated, so a concurrent submit/approve wins.
+        // Pass4-10 D3: items-only edit built an EMPTY updateData and the
+        // CAS matched 0 -> spurious 409. Touch updatedAt so the claim
+        // always has a write to make.
         const claimed = await tx.purchaseRequisition.updateMany({
-          where: { id, status: existingPr.status }, data: updateData,
+          where: { id, status: existingPr.status },
+          data: Object.keys(updateData).length ? updateData : { updatedAt: new Date() },
         });
         if (claimed.count === 0) throw conflict("This requisition changed while you were editing it. Refresh and retry.");
         await tx.purchaseRequisitionItem.deleteMany({ where: { prId: id } });
@@ -711,7 +742,10 @@ export class ProcurementService {
       await logPrUpdateActivity(updated, data);
       return updated;
     }
-    const claimed = await prisma.purchaseRequisition.updateMany({ where: { id, status: existingPr.status }, data: updateData });
+    const claimed = await prisma.purchaseRequisition.updateMany({
+      where: { id, status: existingPr.status },
+      data: Object.keys(updateData).length ? updateData : { updatedAt: new Date() },
+    });
     if (claimed.count === 0) throw conflict("This requisition changed while you were editing it. Refresh and retry.");
     const updated = await prisma.purchaseRequisition.findUniqueOrThrow({ where: { id }, include: { items: { include: { product: true } } } });
     await logPrUpdateActivity(updated, data);
@@ -728,6 +762,13 @@ export class ProcurementService {
   ) {
     const pr = await prisma.purchaseRequisition.findUnique({ where: { id }, include: { items: { select: { id: true } } } });
     if (!pr) throw notFound("Purchase requisition not found.");
+    // Pass4-10 D2: submit/void are the requester's own actions.
+    if (status === "submitted" || status === "void") {
+      assertPrOwner(pr, { name: actorName, role: actor?.role, id: actor?.id });
+    }
+    if (status === "rejected" && !String(reason || "").trim()) {
+      throw badRequest("A rejection reason is required so the requester knows why the requisition was not approved.");
+    }
     if (!canTransitionPr(pr.status, status)) throw badRequest(prTransitionError(pr.status, status));
     if (status === "submitted" && pr.items.length === 0) {
       throw badRequest("A requisition with no line items cannot be submitted. Add at least one item.");
@@ -774,7 +815,7 @@ export class ProcurementService {
       const prNumber = await generatePrNumber(tx);
       return tx.purchaseRequisition.create({
         data: {
-          prNumber, requestedBy: actor.name,
+          prNumber, requestedBy: actor.name, requestedById: actor.id || null,
           department: source.department, site: source.site,
           dateRequired: source.dateRequired, costCenter: source.costCenter,
           projectCode: source.projectCode, projectId: source.projectId,
@@ -817,6 +858,11 @@ export class ProcurementService {
   ) {
     const pr = await prisma.purchaseRequisition.findUnique({ where: { id } });
     if (!pr) throw notFound("Purchase requisition not found.");
+    // Pass4-10 D2 sibling: attachment edits by the requester, or by the
+    // approving manager/admin reviewing it — not any storekeeper.
+    if (!["admin", "manager"].includes((actor.role || "").toLowerCase())) {
+      assertPrOwner(pr, actor);
+    }
     // Once approved (or converted/void) the requisition is a controlled
     // document: its evidence set must not change underneath the approval.
     if (!["draft", "rejected", "submitted"].includes(pr.status)) {
@@ -888,6 +934,9 @@ export class ProcurementService {
     if (!title) throw badRequest("RFQ title is required.");
     const dueDate = validDate(data.dueDate, "RFQ due date");
     if (!dueDate) throw badRequest("RFQ due date is required.");
+    if (pktDateString(dueDate) < pktDateString(new Date())) {
+      throw badRequest("RFQ due date cannot be in the past. Choose today or a future date.");
+    }
     if (!Array.isArray(data.items) || data.items.length === 0) throw badRequest("At least one RFQ line item is required ('items').");
     if (data.items.length > 200) throw badRequest("An RFQ cannot have more than 200 line items.");
     const invited = Array.isArray(data.invitedVendorIds) ? data.invitedVendorIds.filter(Boolean) : [];
@@ -1411,6 +1460,9 @@ export class ProcurementService {
     if (po.status !== "draft") {
       throw badRequest(`Purchase order in '${po.status}' status cannot be rejected. Only Draft POs await approval.`);
     }
+    if (!String(reason || "").trim()) {
+      throw badRequest("A rejection reason is required so the purchaser knows why the PO was not approved.");
+    }
     const rejectionNote = `[REJECTED by ${actorName} on ${formatPktDate(new Date())}: ${reason || "Purchase order rejected"}]`;
     const updatedTerms = po.termsAndConditions ? `${rejectionNote}\n\n${po.termsAndConditions}` : rejectionNote;
     // Deep-audit 2026-12-16 procurement #6: rejection used to leave the
@@ -1752,6 +1804,90 @@ export class ProcurementService {
       });
     }
 
+
+    // Pass4-10 D4: serialized stock must be tracked at GRN. A serialized
+    // product accepted with no serials created counter stock with zero
+    // PosUnitSerial rows, duplicate serialNumber GRNs were accepted, and
+    // the only register path (POS register_serials) is 403 while POS is
+    // hidden. Now: pairs are required per accepted unit here, duplicates
+    // (within the GRN, against PosUnitSerial, against prior GRN lines)
+    // are refused, rows are created in the GRN transaction below, and
+    // registerGrnSerials (procurement action) covers already-received
+    // lines without unhiding POS.
+    const serialNorm = (v: unknown) => String(v || "").trim().toUpperCase();
+    const serialPairsByIndex: Array<Array<{ indoor: string; outdoor: string }>> =
+      grnItemsData.map(() => []);
+    {
+      const seenSerials = new Set<string>();
+      const productRows = await prisma.product.findMany({
+        where: { id: { in: grnItemsData.map((g) => g.productId).filter((x): x is string => !!x) } },
+        select: { id: true, name: true, isSerialized: true },
+      });
+      const productById = new Map(productRows.map((p) => [p.id, p]));
+      for (let i = 0; i < data.items.length; i++) {
+        const item = data.items[i];
+        const gi = grnItemsData[i];
+        const product = gi.productId ? productById.get(gi.productId) : null;
+        const rawPairs = (item.serialPairs || item.serials || []) as any[];
+        if (!Array.isArray(rawPairs)) throw badRequest("Serials must be a list of indoor/outdoor pairs.");
+        const pairs = rawPairs.map((p: any) => ({
+          indoor: String(p?.indoorSerial || p?.indoor || "").trim(),
+          outdoor: String(p?.outdoorSerial || p?.outdoor || "").trim(),
+        }));
+        if (product?.isSerialized && gi.quantityAccepted > 0 && po.poType !== "service") {
+          if (!Number.isInteger(gi.quantityAccepted)) {
+            throw badRequest(`Serialized product '${product.name}' must be received in whole units.`);
+          }
+          if (pairs.length !== gi.quantityAccepted) {
+            throw badRequest(
+              `'${product.name}' is a serialized product: enter one indoor + outdoor serial pair for each of the ${gi.quantityAccepted} accepted unit(s) (got ${pairs.length}).`
+            );
+          }
+        } else if (pairs.length > 0 && !product?.isSerialized) {
+          throw badRequest(`'${product?.name || gi.description}' is not a serialized product; serial pairs cannot be registered for it.`);
+        } else if (pairs.length > 0 && (gi.quantityAccepted <= 0 || po.poType === "service")) {
+          throw badRequest("Serial pairs can only be registered for accepted units on a goods GRN.");
+        }
+        for (const pair of pairs) {
+          if (!pair.indoor || !pair.outdoor) throw badRequest("Every serialized unit needs BOTH indoor and outdoor serials.");
+          if (serialNorm(pair.indoor) === serialNorm(pair.outdoor)) {
+            throw badRequest("Indoor and outdoor serials of a unit cannot be identical.");
+          }
+          for (const v of [pair.indoor, pair.outdoor]) {
+            const n = serialNorm(v);
+            if (seenSerials.has(n)) throw conflict(`Serial ${v} appears twice in this GRN.`);
+            seenSerials.add(n);
+          }
+        }
+        serialPairsByIndex[i] = pairs;
+        if (gi.serialNumber) {
+          const n = serialNorm(gi.serialNumber);
+          if (seenSerials.has(n) && pairs.length === 0) throw conflict(`Serial ${gi.serialNumber} appears twice in this GRN.`);
+          seenSerials.add(n);
+        }
+      }
+      if (seenSerials.size > 0) {
+        const norms = [...seenSerials];
+        const dupUnit = await prisma.posUnitSerial.findFirst({
+          where: { OR: [{ indoorNorm: { in: norms } }, { outdoorNorm: { in: norms } }] },
+          select: { indoorSerial: true, outdoorSerial: true },
+        });
+        if (dupUnit) throw conflict(`Serial already registered: ${dupUnit.indoorSerial} / ${dupUnit.outdoorSerial}.`);
+        const priorGrnSerials = await prisma.goodsReceiptItem.findMany({
+          where: { serialNumber: { not: null } },
+          select: { serialNumber: true },
+        });
+        const dupGrn = priorGrnSerials.find((r) => r.serialNumber && seenSerials.has(serialNorm(r.serialNumber)));
+        // A serialNumber repeated from an earlier GRN line is a duplicate
+        // receipt of the same physical unit.
+        const thisGrnSerialNumbers = new Set(
+          grnItemsData.map((g) => (g.serialNumber ? serialNorm(g.serialNumber) : "")).filter(Boolean)
+        );
+        if (dupGrn && thisGrnSerialNumbers.has(serialNorm(dupGrn.serialNumber))) {
+          throw conflict(`Serial ${dupGrn.serialNumber} was already received on an earlier GRN.`);
+        }
+      }
+    }
     await assertProductsExist(prisma, grnItemsData.map((g) => g.productId));
     // Service PO (#9): a GRN against it is a service-acceptance record
     // only — no stock movement and no inventory GL. Bills then match
@@ -1820,6 +1956,34 @@ export class ProcurementService {
             items: { create: grnItemsData },
           },
         });
+
+        // Serialized units land in the register in the same transaction.
+        if (serialPairsByIndex.some((pairs) => pairs.length > 0)) {
+          await advisoryLock(tx, "pos_serial_register");
+          const grnItemRows = await tx.goodsReceiptItem.findMany({ where: { grnId: grn.id } });
+          for (let sIdx = 0; sIdx < serialPairsByIndex.length; sIdx++) {
+            const pairs = serialPairsByIndex[sIdx];
+            if (!pairs.length) continue;
+            const gi = grnItemsData[sIdx];
+            const grnItemRow = grnItemRows.find((r) => r.poItemId === gi.poItemId);
+            for (const pair of pairs) {
+              await tx.posUnitSerial.create({
+                data: {
+                  productId: gi.productId!,
+                  indoorSerial: pair.indoor,
+                  outdoorSerial: pair.outdoor,
+                  indoorNorm: pair.indoor.trim().toUpperCase(),
+                  outdoorNorm: pair.outdoor.trim().toUpperCase(),
+                  status: "available",
+                  location: data.warehouseLocation || "Central Warehouse",
+                  grnId: grn.id,
+                  grnItemId: grnItemRow?.id || null,
+                  costPrice: unitCostByIndex[sIdx] || 0,
+                },
+              });
+            }
+          }
+        }
 
         for (let gIdx = 0; gIdx < grnItemsData.length; gIdx++) {
           const gi = grnItemsData[gIdx];
@@ -1913,6 +2077,99 @@ export class ProcurementService {
   }
 
   static processGrn = this.createGoodsReceipt;
+
+  /**
+   * Register serial pairs against an already-received GRN line — the
+   * non-POS path (Pass4-10 D4). Stock/GL already moved at GRN; this
+   * only creates the unit register rows, capped at accepted qty.
+   */
+  static async registerGrnSerials(data: {
+    grnItemId?: string;
+    grnId?: string;
+    productId?: string;
+    pairs?: Array<{ indoorSerial?: string; outdoorSerial?: string; indoor?: string; outdoor?: string }>;
+    location?: string;
+    actor?: ProcActor;
+  }) {
+    const pairs = (Array.isArray(data.pairs) ? data.pairs : []).map((p) => ({
+      indoor: String(p?.indoorSerial || p?.indoor || "").trim(),
+      outdoor: String(p?.outdoorSerial || p?.outdoor || "").trim(),
+    }));
+    if (!pairs.length) throw badRequest("Enter at least one indoor + outdoor serial pair.");
+    const norm = (v: string) => v.trim().toUpperCase();
+    const seen = new Set<string>();
+    for (const pair of pairs) {
+      if (!pair.indoor || !pair.outdoor) throw badRequest("Every serialized unit needs BOTH indoor and outdoor serials.");
+      if (norm(pair.indoor) === norm(pair.outdoor)) throw badRequest("Indoor and outdoor serials of a unit cannot be identical.");
+      for (const v of [pair.indoor, pair.outdoor]) {
+        if (seen.has(norm(v))) throw conflict(`Serial ${v} appears twice in this batch.`);
+        seen.add(norm(v));
+      }
+    }
+    const grnItem = data.grnItemId
+      ? await prisma.goodsReceiptItem.findUnique({
+          where: { id: String(data.grnItemId) },
+          include: { grn: true, poItem: true },
+        })
+      : data.grnId && data.productId
+        ? await prisma.goodsReceiptItem.findFirst({
+            where: { grnId: String(data.grnId), productId: String(data.productId) },
+            include: { grn: true, poItem: true },
+          })
+        : null;
+    if (!grnItem) throw notFound("GRN line not found. Select the GRN line these units arrived on.");
+    if (!grnItem.productId) throw badRequest("This GRN line has no linked product; serials cannot be registered against it.");
+    const product = await prisma.product.findUnique({ where: { id: grnItem.productId } });
+    if (!product) throw notFound("Product not found.");
+    const created = await prisma.$transaction(async (tx) => {
+      await advisoryLock(tx, "pos_serial_register");
+      const norms = [...seen];
+      const dup = await tx.posUnitSerial.findFirst({
+        where: { OR: [{ indoorNorm: { in: norms } }, { outdoorNorm: { in: norms } }] },
+        select: { indoorSerial: true, outdoorSerial: true },
+      });
+      if (dup) throw conflict(`Serial already registered: ${dup.indoorSerial} / ${dup.outdoorSerial}.`);
+      const already = await tx.posUnitSerial.count({ where: { grnItemId: grnItem.id } });
+      const accepted = Number(grnItem.quantityAccepted || 0);
+      if (already + pairs.length > accepted + 1e-9) {
+        throw conflict(
+          `GRN line accepted ${accepted} unit(s), ${already} serial(s) already registered — cannot register ${pairs.length} more against it.`
+        );
+      }
+      const unitCost = round2((grnItem.poItem?.unitCost || 0) * (1 - (Number(grnItem.poItem?.discountPercent) || 0) / 100));
+      const rows = [];
+      for (const pair of pairs) {
+        rows.push(
+          await tx.posUnitSerial.create({
+            data: {
+              productId: product.id,
+              indoorSerial: pair.indoor,
+              outdoorSerial: pair.outdoor,
+              indoorNorm: norm(pair.indoor),
+              outdoorNorm: norm(pair.outdoor),
+              status: "available",
+              location: data.location || grnItem.grn?.warehouseLocation || "Central Warehouse",
+              grnId: grnItem.grnId,
+              grnItemId: grnItem.id,
+              costPrice: unitCost,
+            },
+          })
+        );
+      }
+      if (!product.isSerialized) {
+        await tx.product.update({ where: { id: product.id }, data: { isSerialized: true } });
+      }
+      return rows;
+    });
+    await logProcurementActivity({
+      entityType: "GoodsReceipt",
+      entityId: grnItem.grnId,
+      entityNumber: grnItem.grn?.grnNumber || grnItem.grnId,
+      action: `Registered ${created.length} serial unit(s) for ${product.name} against GRN ${grnItem.grn?.grnNumber || grnItem.grnId} by ${data.actor?.name || "warehouse"}`,
+      actorName: data.actor?.name || "warehouse", actorRole: data.actor?.role || "", actorId: data.actor?.id || "",
+    });
+    return { success: true, serials: created.map(({ costPrice, ...rest }: any) => rest) };
+  }
 
   // ==========================================
   // 6. INVOICE VERIFICATION (3-WAY MATCHING)
@@ -2201,6 +2458,86 @@ export class ProcurementService {
     return created;
   }
 
+  /**
+   * Re-run the 3-way match on an unapproved bill (button sweep P-3:
+   * procurement.invoice.match had no action — match was only computed
+   * at creation, so a bill that discrepated because the GRN had not
+   * landed yet could never be re-matched). Recomputes quantity/price
+   * variance against CURRENT PO received quantities and other bills,
+   * excluding this bill itself. Approved/paid/cancelled bills are
+   * locked. Tax variance is not recomputed (creation-time check).
+   */
+  static async rerunThreeWayMatch(invoiceId: string, actor: { name?: string; role?: string; id?: string } = {}) {
+    const invoice = await prisma.supplierInvoice.findUnique({
+      where: { id: invoiceId },
+      include: { items: true, po: { include: { items: true } } },
+    });
+    if (!invoice) throw notFound("Supplier invoice not found.");
+    if (!["pending_match", "matched", "discrepancy"].includes(invoice.matchStatus)) {
+      throw badRequest(`Bill in '${invoice.matchStatus}' status cannot be re-matched. Only unapproved bills can.`);
+    }
+    const isDirectBill = !invoice.poId || !invoice.po;
+    let totalQuantityVariance = 0;
+    let totalPriceVariance = 0;
+    let hasDiscrepancy = isDirectBill;
+    // subtotal = sum(net lines) - discountAmount, so the factor that
+    // maps a net line total to its after-bill-discount cost is:
+    const billDiscountFactor =
+      invoice.discountAmount > 0 && invoice.subtotal + invoice.discountAmount > 0
+        ? Math.max(0, invoice.subtotal / (invoice.subtotal + invoice.discountAmount))
+        : 1;
+    const cumulativeByPoItem = new Map<string, number>();
+    for (const item of invoice.items) {
+      const billedQty = Number(item.billedQuantity) || 0;
+      const poItem = invoice.po?.items.find((pi: any) => pi.id === item.poItemId) || null;
+      let expectedQty = billedQty;
+      if (poItem) {
+        const others = await prisma.supplierInvoiceItem.aggregate({
+          where: {
+            poItemId: poItem.id,
+            invoiceId: { not: invoice.id },
+            invoice: { matchStatus: { not: "cancelled" } },
+          },
+          _sum: { billedQuantity: true },
+        });
+        const alreadyBilled = (others._sum.billedQuantity || 0) + (cumulativeByPoItem.get(poItem.id) || 0);
+        expectedQty = Math.max(0, (Number(poItem.quantityReceived) || 0) - alreadyBilled);
+        cumulativeByPoItem.set(poItem.id, (cumulativeByPoItem.get(poItem.id) || 0) + billedQty);
+      }
+      const qtyVar = round2(billedQty - expectedQty);
+      const expectedPoPrice = poItem
+        ? round2(poItem.unitCost * (1 - (Number(poItem.discountPercent) || 0) / 100))
+        : Number(item.billedUnitPrice) || 0;
+      const priceVar = poItem
+        ? round2((Number(item.lineTotal) || 0) * billDiscountFactor - expectedPoPrice * billedQty)
+        : 0;
+      totalQuantityVariance = round2(totalQuantityVariance + qtyVar);
+      totalPriceVariance = round2(totalPriceVariance + priceVar);
+      if (qtyVar > 0.001 || priceVar > 0.01) hasDiscrepancy = true;
+      await prisma.supplierInvoiceItem.update({
+        where: { id: item.id },
+        data: { grnQuantity: expectedQty, poUnitPrice: expectedPoPrice, variance: priceVar },
+      });
+    }
+    const matchStatus = hasDiscrepancy ? "discrepancy" : "matched";
+    const updated = await prisma.supplierInvoice.update({
+      where: { id: invoice.id },
+      data: {
+        matchStatus,
+        quantityVariance: totalQuantityVariance,
+        priceVariance: totalPriceVariance,
+        matchNotes: `${invoice.matchNotes || ""} [3-way match re-run by ${actor.name || "procurement"}: ${matchStatus}]`.trim(),
+      },
+      include: { items: true, vendor: true, po: true, grn: true },
+    });
+    await logProcurementActivity({
+      entityType: "SupplierInvoice", entityId: updated.id, entityNumber: updated.invoiceNumber,
+      action: `3-way match re-run on bill ${updated.invoiceNumber} by ${actor.name || "procurement"} — ${matchStatus}`,
+      actorName: actor.name || "procurement", actorRole: actor.role, actorId: actor.id,
+    });
+    return updated;
+  }
+
     // Approve invoice for payment & post to General Ledger & Vendor Sub-Ledger
   static async approveSupplierInvoice(invoiceId: string, actorName = "Chief Financial Accountant", actorId?: string, actorRole?: string, varianceApproved = false) {
     const invoice = await prisma.supplierInvoice.findUnique({
@@ -2479,12 +2816,18 @@ export class ProcurementService {
     if (!allowedMethods.has(paymentMethod)) {
       throw badRequest(`Invalid payment method '${paymentMethod}'. Choose a configured payment method.`);
     }
-    const amountPaid = Math.round(Number(data.amount) * 100) / 100;
+    if (typeof data.amount !== "number" || !Number.isFinite(data.amount)) {
+      throw badRequest("Payment amount must be a number.");
+    }
+    const amountPaid = Math.round(data.amount * 100) / 100;
     if (!Number.isFinite(amountPaid) || amountPaid <= 0) {
       throw badRequest("Payment amount must be greater than zero.");
     }
     // WHT not given by the caller: apply the vendor's own WHT rate (Vendor master, Sec 153) when
     // Settings > Taxes says WHT is deducted on supplier payments and the vendor is not exempt.
+    if (data.whtAmount != null && (data.whtAmount as any) !== "" && typeof data.whtAmount !== "number") {
+      throw badRequest("Withholding tax amount must be a number.");
+    }
     let whtAmount = data.whtAmount == null || (data.whtAmount as any) === "" ? NaN : Math.round(Number(data.whtAmount) * 100) / 100;
     if (Number.isNaN(whtAmount)) {
       whtAmount = 0;
