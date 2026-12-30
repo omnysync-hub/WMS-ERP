@@ -117,7 +117,37 @@ export function isFieldReportedSettlement(s: {
   );
 }
 
+/** Actual-qty sanity cap (pass5-02 P5-9): 99 vs planned 2 inflated the
+ *  bill 49.5x with no approval. Genuine over-consumption stays allowed
+ *  up to max(10x planned, planned + 50); beyond that the line is almost
+ *  certainly a typing error or extra work that must be added as its
+ *  own service line / approved, not silently billed. */
+function actualQtyCapError(
+  item: { description?: string | null; quantityPlanned?: number | null },
+  quantity: number
+): string | null {
+  const planned = Number(item.quantityPlanned) || 0;
+  if (planned <= 0) return null;
+  const cap = Math.max(planned * 10, planned + 50);
+  if (quantity > cap) {
+    return `Actual quantity ${quantity} for '${item.description || "item"}' is far above the planned ${planned} (max ${cap} without approval). Correct the quantity, or add the extra work as a separate service line.`;
+  }
+  return null;
+}
+
 export class JobsService {
+  /**
+   * Per-job mutation lock (pass4 fix-B): serialises the money/status
+   * doors that read-then-write a job (finalize, add/remove service,
+   * discount apply/decide, rate decide, set-billing, FOC payment,
+   * send-back, custom invoice) so two concurrent doors cannot both
+   * pass their status checks on a stale read. Lock order everywhere:
+   * job_mutation first, then job_billing / foc_payment.
+   */
+  private static async lockJobMutation(tx: Prisma.TransactionClient, jobId: string) {
+    await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `job_mutation:${jobId}`);
+  }
+
   /**
    * Log transition immutably to JobStatusHistory and persist an audit rollback snapshot.
    */
@@ -909,9 +939,15 @@ export class JobsService {
     const item = job.items.find((row) => row.id === itemId);
     if (!item) throw new Error("Item not found on this job.");
 
+    // null/undefined/boolean must not coerce to 0 (pass4 D-15: Number(null)===0 stored).
+    if (quantityActual === null || quantityActual === undefined || typeof quantityActual === "boolean" || (quantityActual as any) === "") {
+      throw new Error("Used quantity is required.");
+    }
     const quantity = Number(quantityActual);
     const qtyError = jobQuantityError(quantity, "Used quantity", { allowZero: true });
     if (qtyError) throw new Error(qtyError);
+    const capError = actualQtyCapError(item, quantity);
+    if (capError) throw new Error(capError);
 
     const updated = await prisma.jobItem.update({
       where: { id: itemId },
@@ -951,10 +987,17 @@ export class JobsService {
     for (const entry of items) {
       const targetId = entry.id || entry.itemId;
       if (!targetId) continue;
+      if (entry.quantityActual === null || entry.quantityActual === undefined || typeof entry.quantityActual === "boolean" || (entry.quantityActual as any) === "") {
+        throw new Error("Used quantity is required for every item.");
+      }
       const quantity = Number(entry.quantityActual);
       const qtyError = jobQuantityError(quantity, "Used quantity", { allowZero: true });
       if (qtyError) throw new Error(qtyError);
       const existing = job.items.find((row) => row.id === targetId);
+      if (existing) {
+        const capError = actualQtyCapError(existing, quantity);
+        if (capError) throw new Error(capError);
+      }
       if (existing) {
         const updated = await prisma.jobItem.update({
           where: { id: targetId },
@@ -996,10 +1039,16 @@ export class JobsService {
       throw new Error(`Cannot pause job with status '${job.status}'.`);
     }
 
-    const updated = await prisma.job.update({
-      where: { id: jobId },
+    // Status-scoped claim (pass4 D-1): a concurrent completeJob must win;
+    // the old unconditional update resurrected completed jobs to Paused.
+    const claimed = await prisma.job.updateMany({
+      where: { id: jobId, status: "InProgress" },
       data: { status: "Paused" },
     });
+    if (claimed.count === 0) {
+      throw new Error("Job changed while it was being paused (already completed or changed). Refresh and retry.");
+    }
+    const updated = (await prisma.job.findUnique({ where: { id: jobId } })) as any;
 
     await this.logStatusChange(jobId, "InProgress", "Paused", technicianId, { note });
     return updated;
@@ -1105,6 +1154,8 @@ export class JobsService {
       if (actualQtyError) {
         throw new Error(`Cannot complete: ${actualQtyError}`);
       }
+      const capError = actualQtyCapError(item, quantity);
+      if (capError) throw new Error(`Cannot complete: ${capError}`);
       effectiveActuals.set(item.id, quantity);
     }
 
@@ -1484,13 +1535,30 @@ export class JobsService {
       .trim();
     const updatedDesc = `${cleanDesc} [Discount Approved: -$${discountAmount}, Rate: $${oldRate} -> $${newRate}]`;
 
-    await prisma.jobItem.update({
-      where: { id: itemId },
-      data: {
-        unitRate: newRate,
-        description: updatedDesc,
-      },
-    });
+    await prisma.$transaction(async (tx) => {
+      await JobsService.lockJobMutation(tx, jobId);
+      const fresh = await tx.job.findUnique({ where: { id: jobId }, select: { status: true, finalizedAt: true } });
+      if (!fresh || fresh.finalizedAt) throw new Error("Job is finalized and locked.");
+      this.assertDiscountWindowOpen(fresh);
+      const freshItem = await tx.jobItem.findUnique({ where: { id: itemId }, select: { unitRate: true, description: true } });
+      if (!freshItem || Math.abs(freshItem.unitRate - oldRate) > 0.005) {
+        throw new Error("This item's rate changed concurrently. Refresh and retry.");
+      }
+      await tx.jobItem.update({
+        where: { id: itemId },
+        data: { unitRate: newRate, description: updatedDesc },
+      });
+      await tx.jobDiscountRequest.updateMany({
+        where: { jobId, itemId, status: "pending" },
+        data: {
+          status: "approved",
+          approvedAmount: Math.round(discount * (item.quantityActual ?? item.quantityPlanned) * 100) / 100,
+          decidedBy: accountantName,
+          decidedAt: new Date(),
+          decisionNote: "Granted directly as a line-rate reduction (give_item_discount); not added to the job-level discount.",
+        },
+      });
+    }, TX_OPTS);
 
     // DOUBLE-COUNT GUARD: this discount is applied by reducing the line's
     // unitRate, so it is already inside the gross total. If a JobDiscountRequest
@@ -1499,20 +1567,6 @@ export class JobsService {
     // otherwise approving that request later through decideDiscountRequest
     // would add the same discount a second time and the whole-job total
     // would be discounted twice (client defect 2026-12-01).
-    await prisma.jobDiscountRequest.updateMany({
-      where: { jobId, itemId, status: "pending" },
-      data: {
-        status: "approved",
-        // The request workflow's approvedAmount is a LINE TOTAL (see
-        // decideDiscountRequest / discountBase); this grant's input is a
-        // PER-UNIT rate cut, so record its total effect (per-unit × qty),
-        // otherwise the same figure means two different amounts by path.
-        approvedAmount: Math.round(discount * (item.quantityActual ?? item.quantityPlanned) * 100) / 100,
-        decidedBy: accountantName,
-        decidedAt: new Date(),
-        decisionNote: "Granted directly as a line-rate reduction (give_item_discount); not added to the job-level discount.",
-      },
-    });
 
     await this.logStatusChange(jobId, job.status, job.status, accountantName, {
       action: "item_discount_approved",
@@ -1623,35 +1677,43 @@ export class JobsService {
     reason: string,
     accountantName: string
   ) {
-    const job = await prisma.job.findUnique({
-      where: { id: jobId },
-      include: { items: true },
-    });
-    if (!job) throw new Error("Job not found");
-    if (job.finalizedAt) {
-      throw new Error("Job is finalized and locked. Cannot apply discount.");
-    }
-    this.assertDiscountWindowOpen(job);
-
     const discount = Number(discountAmount);
-    if (!Number.isFinite(discount) || discount < 0) {
-      throw new Error("Discount amount must be a non-negative number.");
+    if (!Number.isFinite(discount) || discount <= 0) {
+      throw new Error("Discount amount must be a positive number.");
     }
-    const { gross } = this.computeJobTotals(job);
-    if (discount > gross) {
-      throw new Error(`Discount amount ($${discount}) cannot exceed the gross total ($${gross}) of this job.`);
-    }
-
-    const updated = await prisma.job.update({
-      where: { id: jobId },
-      data: {
-        discountAmount: discount,
-        discountReason: reason,
-      },
-    });
+    // Additive + locked (pass4 D-9/D-2 class): a direct discount is an
+    // ADDITIONAL amount on top of any already-approved discount — the old
+    // code overwrote Job.discountAmount, silently erasing an approved
+    // request's grant. The job_mutation lock serialises against finalize
+    // and discount-request decisions, and totals are read fresh inside it.
+    const { updated, job, newDiscount } = await prisma.$transaction(async (tx) => {
+      await JobsService.lockJobMutation(tx, jobId);
+      const fresh = await tx.job.findUnique({ where: { id: jobId }, include: { items: true } });
+      if (!fresh) throw new Error("Job not found");
+      if (fresh.finalizedAt) throw new Error("Job is finalized and locked. Cannot apply discount.");
+      this.assertDiscountWindowOpen(fresh);
+      const { gross } = this.computeJobTotals(fresh);
+      const existing = Math.round((fresh.discountAmount || 0) * 100) / 100;
+      const total = Math.round((existing + discount) * 100) / 100;
+      if (total > gross + 0.005) {
+        throw new Error(
+          `Discount of PKR ${discount.toLocaleString()} on top of the existing PKR ${existing.toLocaleString()} exceeds the gross total (PKR ${gross.toLocaleString()}) of this job.`
+        );
+      }
+      const reasonText = reason?.trim() || "Customer requested discount";
+      const row = await tx.job.update({
+        where: { id: jobId },
+        data: {
+          discountAmount: total,
+          discountReason: fresh.discountReason ? `${fresh.discountReason}; ${reasonText}` : reasonText,
+        },
+      });
+      return { updated: row, job: fresh, newDiscount: total };
+    }, TX_OPTS);
 
     await this.logStatusChange(jobId, job.status, job.status, accountantName, {
-      discountAmount,
+      discountAmount: discount,
+      totalDiscountAmount: newDiscount,
       reason,
       action: "discount_applied",
     });
@@ -1672,6 +1734,58 @@ export class JobsService {
     return updated;
   }
 
+
+  /**
+   * Every door through which money was already collected for this job
+   * (client rule 2026-12-24 module 10: a job whose payment is collected can
+   * never be marked FOC). Field collection = hisaab settlements (any status,
+   * incl. superseded/field-reported — conservative, the technician's word
+   * already counts). Office money = office-receipt / customer-advance metas
+   * (recordOfficeJobReceipt) + CustomerPayment allocations against the
+   * job's invoices (Accounts receipt door).
+   */
+  static async getJobCollectedPayment(jobId: string) {
+    const [settlements, invoices, history] = await Promise.all([
+      prisma.hisaabSettlement.findMany({ where: { jobId }, select: { amountCollected: true } }),
+      prisma.invoice.findMany({ where: { jobId }, select: { id: true } }),
+      prisma.jobStatusHistory.findMany({
+        where: { jobId, metaJson: { contains: "receipt_recorded" } },
+        select: { metaJson: true },
+      }),
+    ]);
+    const fieldCollected =
+      Math.round(settlements.reduce((s, h) => s + (Number(h.amountCollected) || 0), 0) * 100) / 100;
+    let officeCollected = 0;
+    for (const h of history) {
+      try {
+        const meta = JSON.parse(h.metaJson || "{}");
+        if (meta.action === "office_receipt_recorded" || meta.action === "customer_advance_recorded") {
+          officeCollected += Number(meta.amount) || 0;
+        }
+      } catch { /* unparseable legacy meta — ignore */ }
+    }
+    // customer_advance_recorded does not contain "receipt_recorded" — read it too.
+    const advances = await prisma.jobStatusHistory.findMany({
+      where: { jobId, metaJson: { contains: "customer_advance_recorded" } },
+      select: { metaJson: true },
+    });
+    for (const h of advances) {
+      try {
+        const meta = JSON.parse(h.metaJson || "{}");
+        if (meta.action === "customer_advance_recorded") officeCollected += Number(meta.amount) || 0;
+      } catch { /* ignore */ }
+    }
+    if (invoices.length > 0) {
+      const allocations = await prisma.paymentAllocation.findMany({
+        where: { invoiceId: { in: invoices.map((i) => i.id) } },
+        select: { amount: true },
+      });
+      officeCollected += allocations.reduce((s, a) => s + (Number(a.amount) || 0), 0);
+    }
+    officeCollected = Math.round(officeCollected * 100) / 100;
+    const total = Math.round((fieldCollected + officeCollected) * 100) / 100;
+    return { total, fieldCollected, officeCollected, collected: total > 0 };
+  }
 
   /** Technician collects from the customer only for normal (non-FOC) technician-collection jobs. */
   static technicianCollectsPayment(job: { isFoc?: boolean | null; paymentCollectionMode?: string | null }) {
@@ -1720,27 +1834,96 @@ export class JobsService {
       throw new Error("A company payment is already recorded on this FOC job; it cannot be un-marked.");
     }
 
-    // Technician already reported collecting cash: can't switch to a no-collection mode silently.
+    // Client rule 2026-12-24 (module 10): once payment is collected for a
+    // job — field collection by the technician OR office/customer receipt —
+    // the job can NEVER be marked FOC. The block is permanent (settling the
+    // hisaab does not undo the collection), so the message says so.
     const techCollectsNext = !nextIsFoc && nextMode !== "office";
-    if (!techCollectsNext) {
-      const reported = job.hisaabSettlements.filter((h) => (h.amountCollected || 0) > 0);
-      if (reported.length > 0) {
-        throw new Error(
-          "The technician has already reported a field collection for this job. Settle/clear it in hisaab before switching to FOC or office collection."
-        );
-      }
+    const collectedPayment = await this.getJobCollectedPayment(jobId);
+    if (focChanged && nextIsFoc && collectedPayment.collected) {
+      const err: any = new Error(
+        `Payment of PKR ${collectedPayment.total.toLocaleString()} has already been collected for Job ${job.jobNumber}` +
+          `${collectedPayment.fieldCollected > 0 ? ` (field collection PKR ${collectedPayment.fieldCollected.toLocaleString()})` : ""}` +
+          `${collectedPayment.officeCollected > 0 ? ` (office receipt PKR ${collectedPayment.officeCollected.toLocaleString()})` : ""}` +
+          `. A job whose payment is collected cannot be marked FOC.`
+      );
+      err.code = "FOC_AFTER_COLLECTION";
+      throw err;
+    }
+    // Notebook rule (2026-12-27): once the technician has collected
+    // payment, the billing option cannot be changed at all — collection
+    // mode, FOC flag and Care-Of party are all locked. (This subsumes the
+    // earlier technician->office-only block; the cash is with the tech and
+    // must come through hisaab under the original billing option.)
+    const billingChanged =
+      focChanged ||
+      nextMode !== (job.paymentCollectionMode ?? "technician") ||
+      nextCareOf !== (job.careOfPartyId ?? null);
+    if (billingChanged && collectedPayment.fieldCollected > 0) {
+      const err: any = new Error(
+        `Technician has already collected PKR ${collectedPayment.fieldCollected.toLocaleString()} for Job ${job.jobNumber}. ` +
+          `The billing option can no longer be changed; the collected cash must come through hisaab.`
+      );
+      err.code = "BILLING_LOCKED_AFTER_TECH_COLLECTION";
+      throw err;
     }
 
     const now = new Date();
-    const updated = await prisma.job.update({
-      where: { id: jobId },
-      data: {
-        isFoc: nextIsFoc,
-        careOfPartyId: nextCareOf,
-        paymentCollectionMode: nextMode,
-        ...(focChanged ? { focReason: reason || null, focApprovedBy: actorName, focApprovedAt: now } : {}),
-      },
-    });
+    // Serialise against collection doors taking the same advisory lock
+    // (cash handover / office receipt) and re-check FOC inside the lock, so
+    // a collection landing concurrently cannot slip past the check above.
+    const updated = await prisma.$transaction(async (tx) => {
+      await JobsService.lockJobMutation(tx, jobId);
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `job_billing:${jobId}`);
+      const freshJob = await tx.job.findUnique({ where: { id: jobId }, select: { status: true, finalizedAt: true, isFoc: true, paymentCollectionMode: true, careOfPartyId: true } });
+      if (!freshJob || freshJob.finalizedAt || ["Finalized", "Verified", "Cancelled", "TechnicianReassigned"].includes(freshJob.status)) {
+        throw new Error("Job is finalized/closed. Billing options can no longer be changed.");
+      }
+      // Re-check the tech-collection billing lock inside the lock, against
+      // the fresh row, so a collection landing concurrently cannot slip a
+      // billing change past the pre-check above.
+      {
+        const freshBillingChanged =
+          nextIsFoc !== freshJob.isFoc ||
+          nextMode !== (freshJob.paymentCollectionMode ?? "technician") ||
+          nextCareOf !== (freshJob.careOfPartyId ?? null);
+        if (freshBillingChanged) {
+          const freshCollected = await this.getJobCollectedPayment(jobId);
+          if (freshCollected.fieldCollected > 0) {
+            const err: any = new Error(
+              `Technician has already collected PKR ${freshCollected.fieldCollected.toLocaleString()} for this job. The billing option can no longer be changed.`
+            );
+            err.code = "BILLING_LOCKED_AFTER_TECH_COLLECTION";
+            throw err;
+          }
+        }
+      }
+      if (focChanged && nextIsFoc) {
+        const fresh = await this.getJobCollectedPayment(jobId);
+        if (fresh.collected) {
+          const err: any = new Error(
+            `Payment of PKR ${fresh.total.toLocaleString()} has already been collected for Job ${job.jobNumber}. A job whose payment is collected cannot be marked FOC.`
+          );
+          err.code = "FOC_AFTER_COLLECTION";
+          throw err;
+        }
+      }
+      // Approving a pending FOC created by a non-approver (pass4 D-6):
+      // isFoc already true, focApprovedBy still null; the route required
+      // jobs.approve_foc for this call.
+      const approvingPendingFoc = Boolean(job.isFoc && nextIsFoc && !job.focApprovedBy);
+      return tx.job.update({
+        where: { id: jobId },
+        data: {
+          isFoc: nextIsFoc,
+          careOfPartyId: nextCareOf,
+          paymentCollectionMode: nextMode,
+          ...(focChanged || approvingPendingFoc
+            ? { focReason: reason || job.focReason || null, focApprovedBy: actorName, focApprovedAt: now }
+            : {}),
+        },
+      });
+    }, TX_OPTS);
 
     await this.logStatusChange(jobId, job.status, job.status, actorName, {
       action: "billing_options_changed",
@@ -1800,13 +1983,24 @@ export class JobsService {
     if (["Cancelled", "TechnicianReassigned"].includes(job.status)) {
       throw new Error(`Job is ${job.status}; FOC payment cannot be recorded on it.`);
     }
-    if (!isJobCompleted(job)) {
-      throw new Error(`Job ${job.jobNumber} must be completed before an FOC payment can be recorded.`);
+    // Finalize first (pass4 D-5): recording before finalize credited
+    // revenue directly and finalize then skipped booking the remaining
+    // company receivable — the unpaid balance existed nowhere. After
+    // finalize the AR is booked and this payment clears it.
+    if (!job.finalizedAt || !["Finalized", "Verified"].includes(job.status)) {
+      throw new Error(
+        `Job ${job.jobNumber} must be finalized before an FOC payment can be recorded, so the company receivable is booked first. Finalize the job, then record the payment.`
+      );
     }
     const receivedAt = input.receivedDate ? new Date(input.receivedDate) : new Date();
     if (Number.isNaN(receivedAt.getTime())) throw new Error("Invalid payment date.");
     if (receivedAt.getTime() > Date.now() + 24 * 3600 * 1000) throw new Error("Payment date cannot be in the future.");
     const reference = (input.reference || "").trim();
+    // Reference is the idempotency key (pass4 D-5): a no-reference
+    // double-submit posted twice. Bank reference / receipt number required.
+    if (reference.length < 3) {
+      throw new Error("A payment reference (bank reference or receipt number) is required for an FOC payment, so the same payment cannot be recorded twice.");
+    }
     const company = job.careOfParty?.companyName || "Referring company";
     const method = (input.paymentMethod || "bank_transfer").toString();
 
@@ -1824,14 +2018,29 @@ export class JobsService {
       // Serialise payments per job (the commission action's advisory-lock
       // pattern): the totals below are read inside this transaction, and two
       // concurrent payments must not both read the same pre-payment state.
+      await JobsService.lockJobMutation(tx, job.id);
       await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `foc_payment:${job.id}`);
       // Re-read the job INSIDE the transaction — the outer read is stale by
       // the time we post, which is how a replayed payment used to post the
       // full GL a second time and overwrite (not accumulate) the total.
       const freshJob = await tx.job.findUnique({
         where: { id: job.id },
-        select: { focAmountReceived: true },
+        select: { focAmountReceived: true, isFoc: true, status: true, finalizedAt: true, discountAmount: true, items: true },
       });
+      if (!freshJob?.isFoc || !freshJob.finalizedAt || !["Finalized", "Verified"].includes(freshJob.status)) {
+        throw new Error(`Job ${job.jobNumber} must be finalized before an FOC payment can be recorded.`);
+      }
+      // Bound by the billable due (pass4 D-5: PKR 999,999 on a 5,000 job
+      // was booked as extra revenue). Total received can never exceed
+      // lines minus discount; genuine excess goes through Accounts.
+      const dueTotals = JobsService.computeJobTotals(freshJob as any);
+      const amountDue = dueTotals.net;
+      const alreadyReceived = Math.round((freshJob.focAmountReceived || 0) * 100) / 100;
+      if (alreadyReceived + amount > amountDue + 0.005) {
+        throw new Error(
+          `FOC payment of PKR ${amount.toLocaleString()} exceeds the amount due from the company on Job ${job.jobNumber} (due PKR ${amountDue.toLocaleString()}, already received PKR ${alreadyReceived.toLocaleString()}, remaining PKR ${Math.max(0, amountDue - alreadyReceived).toLocaleString()}). Record any excess separately through Accounts.`
+        );
+      }
       if (reference) {
         const dup = await tx.jobStatusHistory.findFirst({
           where: { jobId: job.id, metaJson: { contains: `"reference":"${reference.replace(/["\\]/g, "")}"` } },
@@ -1858,6 +2067,11 @@ export class JobsService {
         select: { debit: true, credit: true },
       });
       const outstanding = Math.max(0, Math.round(arLines.reduce((a, l) => a + l.debit - l.credit, 0) * 100) / 100);
+      if (outstanding > 0.005 && amount > outstanding + 0.005) {
+        throw new Error(
+          `FOC payment of PKR ${amount.toLocaleString()} exceeds the company receivable outstanding on Job ${job.jobNumber} (PKR ${outstanding.toLocaleString()}).`
+        );
+      }
       const toAr = Math.min(amount, outstanding);
       const extra = Math.round((amount - toAr) * 100) / 100;
       const extraTax = extra > 0 && focTaxAccount && focRate
@@ -1874,7 +2088,7 @@ export class JobsService {
         refType: "foc_payment",
         refId: job.id,
         postedBy: actorName,
-        ...(reference ? { idempotencyKey: `foc_payment:${job.id}:${reference}` } : {}),
+        idempotencyKey: `foc_payment:${job.id}:${reference}`,
         lines: [
           { accountId: cashAcc.id, debit: amount, credit: 0 },
           ...(toAr > 0 ? [{ accountId: arAcc.id, debit: 0, credit: toAr, ...party }] : []),
@@ -2077,6 +2291,7 @@ export class JobsService {
   ) {
     const now = new Date();
     const result = await prisma.$transaction(async (tx) => {
+      await JobsService.lockJobMutation(tx, jobId);
       const request = await tx.jobDiscountRequest.findUnique({ where: { id: requestId } });
       if (!request || request.jobId !== jobId) throw new Error("Discount request not found for this job.");
       if (request.status !== "pending") throw new Error(`Discount request is already ${request.status}.`);
@@ -2267,6 +2482,7 @@ export class JobsService {
   ) {
     const now = new Date();
     const result = await prisma.$transaction(async (tx) => {
+      await JobsService.lockJobMutation(tx, jobId);
       const request = await tx.jobRateChangeRequest.findUnique({ where: { id: requestId } });
       if (!request || request.jobId !== jobId) throw new Error("Rate change request not found for this job.");
       if (request.status !== "pending") throw new Error(`Rate change request is already ${request.status}.`);
@@ -2522,7 +2738,12 @@ export class JobsService {
     accountantName: string,
     opts?: { date?: Date }
   ) {
-    const { trueFoc, finalAmount, arAccount, taxLines, taxAccountIds, discountAccount, revenueCredits, postingLines, hasAmount } = prep;
+    const { trueFoc, finalAmount, arAccount, taxAccountIds, discountAccount } = prep;
+    let taxLines = prep.taxLines.map((t) => ({ ...t }));
+    let revenueCredits = prep.revenueCredits.map((r) => ({ ...r }));
+    let postingLines = prep.postingLines.map((l) => ({ ...l }));
+    let hasAmount = prep.hasAmount;
+    let expectedArNet = finalAmount;
     const r2 = (n: number) => Math.round(n * 100) / 100;
     // Active (non-reversed) revenue entries for this job
     const activeRevenue = await tx.journalEntry.findMany({
@@ -2553,28 +2774,93 @@ export class JobsService {
     for (const rc of revenueCredits) {
       expectedByRevenueAccount.set(rc.accountId, r2((expectedByRevenueAccount.get(rc.accountId) || 0) + rc.credit));
     }
-    const revenueUnchanged = Array.from(new Set([...bookedByRevenueAccount.keys(), ...expectedByRevenueAccount.keys()])).every(
+    let revenueUnchanged = Array.from(new Set([...bookedByRevenueAccount.keys(), ...expectedByRevenueAccount.keys()])).every(
       (id) => Math.abs((bookedByRevenueAccount.get(id) || 0) - (expectedByRevenueAccount.get(id) || 0)) < 0.005
     );
     // Tax is compared account by account too (services tax vs goods tax).
-    const taxUnchanged = taxLines.every((t) => {
+    let taxUnchanged = taxLines.every((t) => {
       const booked = activeRevenue.reduce(
         (sum, je) => sum + je.lines.filter((l) => l.accountId === t.accountId).reduce((a, l) => a + (l.credit - l.debit), 0),
         0
       );
       return Math.abs(Math.round(booked * 100) / 100 - t.amount) < 0.005;
     });
-    // FOC jobs that already received company payments under the old flow (payment credited revenue
-    // directly) must not get revenue booked again.
-    const priorFocPayments = trueFoc
-      ? await tx.journalEntry.count({ where: { refType: "foc_payment", refId: job.id, status: "posted" } })
-      : 0;
-    const glUnchanged = trueFoc && priorFocPayments > 0 && activeRevenue.length === 0
-      ? true
-      : (activeRevenue.length > 0 || !hasAmount) &&
-        Math.abs(bookedNet - finalAmount) < 0.005 &&
-        revenueUnchanged &&
-        taxUnchanged;
+    // Legacy FOC pre-finalize payments (pass4 D-5): a payment recorded
+    // before finalize credited revenue directly, and finalize used to
+    // skip booking entirely — the unpaid balance had no AR. Now book
+    // only the REMAINING receivable/revenue/tax: cash already received
+    // (Dr cash in the foc_payment journals) is netted off, revenue/tax
+    // already credited there is not credited again. Payments that
+    // cleared AR (revenueCredited = 0) need no adjustment: re-finalize
+    // re-books the full AR and the earlier AR credit nets against it.
+    if (trueFoc && activeRevenue.length === 0) {
+      const focJournals = await tx.journalEntry.findMany({
+        where: { refType: "foc_payment", refId: job.id, status: "posted" },
+        include: { lines: true },
+      });
+      let focCash = 0;
+      let revenueCredited = 0;
+      const taxCreditedByAccount = new Map<string, number>();
+      for (const je of focJournals) {
+        for (const l of je.lines) {
+          if (l.debit > 0 && l.accountId !== arAccount.id && l.accountId !== discountAccount?.id) focCash += l.debit;
+          if (l.credit > 0 && l.accountId !== arAccount.id) {
+            if (taxAccountIds.has(l.accountId)) {
+              taxCreditedByAccount.set(l.accountId, r2((taxCreditedByAccount.get(l.accountId) || 0) + l.credit));
+            } else {
+              revenueCredited += l.credit;
+            }
+          }
+        }
+      }
+      focCash = r2(focCash);
+      revenueCredited = r2(revenueCredited);
+      if (revenueCredited > 0.005) {
+        expectedArNet = Math.max(0, r2(finalAmount - focCash));
+        const revenueTotal = revenueCredits.reduce((a, r) => a + r.credit, 0);
+        const remainingRevenue = Math.max(0, r2(revenueTotal - revenueCredited));
+        revenueCredits = revenueCredits
+          .map((r) => ({ ...r, credit: revenueTotal > 0 ? r2((r.credit / revenueTotal) * remainingRevenue) : 0 }))
+          .filter((r) => r.credit > 0.005);
+        // Rounding: force the split to sum to remainingRevenue exactly.
+        const splitSum = revenueCredits.reduce((a, r) => a + r.credit, 0);
+        if (revenueCredits.length && Math.abs(splitSum - remainingRevenue) >= 0.005) {
+          revenueCredits[0].credit = r2(revenueCredits[0].credit + (remainingRevenue - splitSum));
+        }
+        taxLines = taxLines
+          .map((t) => ({ ...t, amount: Math.max(0, r2(t.amount - (taxCreditedByAccount.get(t.accountId) || 0))) }))
+          .filter((t) => t.amount > 0.005);
+        const discountDebit = postingLines.find((l) => discountAccount && l.accountId === discountAccount.id)?.debit || 0;
+        const arPartyLine = postingLines.find((l) => l.accountId === arAccount.id);
+        postingLines = [
+          ...(expectedArNet > 0.005 && arPartyLine ? [{ ...arPartyLine, debit: expectedArNet }] : []),
+          ...(discountDebit > 0 && remainingRevenue > 0.005 && discountAccount
+            ? [{ accountId: discountAccount.id, debit: discountDebit, credit: 0 }]
+            : []),
+          ...revenueCredits.map((r) => ({ accountId: r.accountId, debit: 0, credit: r.credit })),
+          ...taxLines.map((t) => ({ accountId: t.accountId, debit: 0, credit: t.amount })),
+        ];
+        hasAmount = postingLines.some((l) => l.debit > 0.005 || l.credit > 0.005);
+        if (!hasAmount) postingLines = [];
+        const adjExpected = new Map<string, number>();
+        for (const rc of revenueCredits) adjExpected.set(rc.accountId, r2((adjExpected.get(rc.accountId) || 0) + rc.credit));
+        revenueUnchanged = Array.from(new Set([...bookedByRevenueAccount.keys(), ...adjExpected.keys()])).every(
+          (id) => Math.abs((bookedByRevenueAccount.get(id) || 0) - (adjExpected.get(id) || 0)) < 0.005
+        );
+        taxUnchanged = taxLines.every((t) => {
+          const booked = activeRevenue.reduce(
+            (sum, je) => sum + je.lines.filter((l) => l.accountId === t.accountId).reduce((a, l) => a + (l.credit - l.debit), 0),
+            0
+          );
+          return Math.abs(Math.round(booked * 100) / 100 - t.amount) < 0.005;
+        });
+      }
+    }
+    const glUnchanged =
+      (activeRevenue.length > 0 || !hasAmount) &&
+      Math.abs(bookedNet - expectedArNet) < 0.005 &&
+      revenueUnchanged &&
+      taxUnchanged;
 
     let reversedEntryIds: string[] = [];
     let revenueEntryId: string | null = activeRevenue[0]?.id ?? null;
@@ -2676,50 +2962,145 @@ export class JobsService {
     return updated;
   }
 
+  /**
+   * Material-return gate for job final (module 08, client meeting
+   * 2026-12-24): a job cannot be finalized — or verified — while material
+   * issued to it is still unaccounted for. Three checks, most actionable
+   * first, all coded STOCK_NOT_RETURNED (apiError maps it to HTTP 400):
+   *   1. a filed stock return still awaiting storekeeper acknowledgement
+   *      (finalizing first used to deadlock the job: acknowledgement was
+   *      refused on a finalized job, verification was refused while the
+   *      return stayed unacknowledged, and only an auditor send-back that
+   *      reverses revenue/invoice could escape);
+   *   2. an inventory request still pending / partially issued (it can
+   *      never be fulfilled once the job leaves InProgress/Paused, so it
+   *      would strand in the storekeeper queue forever — the storekeeper
+   *      closes it with the reject_request action, note mandatory);
+   *   3. leftover stock per getJobStockClearance (planned/issued − used
+   *      − acknowledged-returned − misplaced > 0 on a physical line),
+   *      the same math expense clearance/hisaab already enforce.
+   * The gate sits at finalize, not completeJob: the technician completes
+   * at the customer site and physically returns unused material to the
+   * warehouse afterwards, so an acknowledged return cannot exist yet at
+   * completion time. Between completion and finalize every escape stays
+   * open (file + acknowledge a return, record_stock_return, report
+   * misplaced, reject an open request, correct actuals).
+   */
+  static async assertMaterialReturnsClearForFinal(job: { id: string; jobNumber: string }) {
+    const unacked = await prisma.stockReturn.findMany({
+      where: { jobId: job.id, acknowledgedAt: null },
+      select: { item: true, qtyReturned: true },
+      orderBy: { createdAt: "asc" },
+    });
+    if (unacked.length > 0) {
+      const list = unacked.map((r) => `${r.item} (${r.qtyReturned})`).join(", ");
+      const err: any = new Error(
+        `Job ${job.jobNumber} cannot be finalized: ${unacked.length} stock return(s) are still ` +
+          `unacknowledged by the storekeeper — ${list}. The storekeeper must acknowledge the ` +
+          `return(s) in the Storekeeper Queue before this job can be finalized.`
+      );
+      err.code = "STOCK_NOT_RETURNED";
+      throw err;
+    }
+    const openRequests = await prisma.inventoryRequest.findMany({
+      where: { jobId: job.id, status: { in: ["pending", "partially_issued"] } },
+      select: { item: true, qtyRequested: true, qtyIssued: true, status: true },
+      orderBy: { createdAt: "asc" },
+    });
+    if (openRequests.length > 0) {
+      const list = openRequests
+        .map((r) => `${r.item} (${r.qtyIssued}/${r.qtyRequested} issued, ${r.status})`)
+        .join(", ");
+      const err: any = new Error(
+        `Job ${job.jobNumber} cannot be finalized: ${openRequests.length} inventory request(s) are ` +
+          `still open — ${list}. Stock can no longer be issued to a completed job, so the ` +
+          `storekeeper must reject/close the open request(s) with a note before finalizing.`
+      );
+      err.code = "STOCK_NOT_RETURNED";
+      throw err;
+    }
+    const clearance = await this.getJobStockClearance(job.id);
+    if (clearance.blocked) {
+      const list = clearance.outstanding
+        .map((o) => `${o.description} (${o.qty % 1 === 0 ? o.qty.toFixed(0) : o.qty})`)
+        .join(", ");
+      const err: any = new Error(
+        `Job ${job.jobNumber} cannot be finalized: leftover material has not been returned to ` +
+          `the warehouse — ${list}. Return the material and have the storekeeper acknowledge ` +
+          `the return (or report it misplaced) before finalizing.`
+      );
+      err.code = "STOCK_NOT_RETURNED";
+      throw err;
+    }
+  }
+
   static async finalizeJob(jobId: string, accountantName: string) {
-    const job = await prisma.job.findUnique({
+    const pre = await prisma.job.findUnique({
       where: { id: jobId },
       include: { items: true, customer: true },
     });
-    if (!job) throw new Error("Job not found");
-    if (job.status === "Finalized" && job.finalizedAt) {
-      return job; // idempotent (double-click / hisaab finalizeAndLock replay)
+    if (!pre) throw new Error("Job not found");
+    if (pre.status === "Finalized" && pre.finalizedAt) {
+      return pre; // idempotent (double-click / hisaab finalizeAndLock replay)
     }
-    if (job.status !== "CompletedPendingVerification") {
+    if (pre.status !== "CompletedPendingVerification") {
       throw new Error(`Job must be 'CompletedPendingVerification' to finalize.`);
     }
-    const pendingDiscountRequests = await prisma.jobDiscountRequest.count({
-      where: { jobId, status: "pending" },
-    });
-    if (pendingDiscountRequests > 0) {
-      throw new Error(
-        `Job ${job.jobNumber} has ${pendingDiscountRequests} pending discount request(s). Approve or reject them before finalizing.`
-      );
-    }
 
-    // Feedback gate (FIX-ALL #3): customer feedback must be recorded for
-    // the job before it can be finalized — a decisive feedback call
-    // (approved / disapproved) satisfies the gate; a manager/admin override
-    // with a recorded reason is the only bypass. no_answer / rescheduled
-    // calls do NOT satisfy it (the customer was never actually reached).
-    const gateState = await JobsService.feedbackGateState(job);
-    if (!gateState.satisfied) {
-      const err: any = new Error(
-        `Job ${job.jobNumber} cannot be finalized: customer feedback has not been recorded for this job. ` +
-          `Record the feedback call, or have a manager record a feedback-gate override with a reason.`
-      );
-      err.code = "FEEDBACK_REQUIRED";
-      throw err;
-    }
-
-    const prep = await this.prepareJobRevenuePosting(job);
-    const { gross, discount, taxRes, taxAmount, finalAmount } = prep;
-
-    const wasSentBack = job.qualityFlag === "sent_back";
-
+    // Everything that decides the invoice total runs INSIDE the
+    // job_mutation lock on a fresh read (pass4 D-2): previously the
+    // totals were prepared before the transaction, so a concurrent
+    // add_service committed a line the invoice excluded. Add/remove
+    // service, discount and billing doors take the same lock.
     let finalizedInvoiceNumber: string | null = null;
+    let finalAmount = 0;
+    let alreadyFinalized = false;
     const result = await prisma.$transaction(async (tx) => {
-      // Status guard: only one finalize wins (concurrency / replay)
+      await JobsService.lockJobMutation(tx, jobId);
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `job_billing:${jobId}`);
+      const job = await tx.job.findUnique({
+        where: { id: jobId },
+        include: { items: true, customer: true },
+      });
+      if (!job) throw new Error("Job not found");
+      if (job.status === "Finalized" && job.finalizedAt) {
+        alreadyFinalized = true;
+        return job;
+      }
+      if (job.status !== "CompletedPendingVerification") {
+        throw new Error("Job status changed while finalizing (already finalized?). Refresh and retry.");
+      }
+      const pendingDiscountRequests = await tx.jobDiscountRequest.count({
+        where: { jobId, status: "pending" },
+      });
+      if (pendingDiscountRequests > 0) {
+        throw new Error(
+          `Job ${job.jobNumber} has ${pendingDiscountRequests} pending discount request(s). Approve or reject them before finalizing.`
+        );
+      }
+      // Feedback gate (FIX-ALL #3) + material-return gate (module 08),
+      // re-checked on the fresh row inside the lock.
+      const gateState = await JobsService.feedbackGateState(job);
+      if (!gateState.satisfied) {
+        const err: any = new Error(
+          `Job ${job.jobNumber} cannot be finalized: customer feedback has not been recorded for this job. ` +
+            `Record the feedback call, or have a manager record a feedback-gate override with a reason.`
+        );
+        err.code = "FEEDBACK_REQUIRED";
+        throw err;
+      }
+      await this.assertMaterialReturnsClearForFinal(job);
+      if (job.isFoc && !job.focApprovedBy) {
+        throw new Error(
+          `Job ${job.jobNumber} is marked FOC but the FOC approval is still pending. A jobs.approve_foc holder must approve it (Billing panel) before finalizing.`
+        );
+      }
+
+      const prep = await this.prepareJobRevenuePosting(job);
+      const { gross, discount, taxRes, taxAmount } = prep;
+      finalAmount = prep.finalAmount;
+      const wasSentBack = job.qualityFlag === "sent_back";
+
       const claimed = await tx.job.updateMany({
         where: { id: jobId, status: "CompletedPendingVerification" },
         data: {
@@ -2735,13 +3116,15 @@ export class JobsService {
       const gl = await JobsService.syncJobRevenueGL(tx, job, prep, accountantName);
       const { glUnchanged, reversedEntryIds, revenueEntryId } = gl;
 
-      // Invoice: create once; on re-finalize update amount when it drifted
+      // Invoice: create once; on re-finalize update amount AND un-cancel
+      // (pass4 D-4: after auditor send-back the invoice stayed cancelled
+      // with the new amount, invisible to receipts/AR aging).
       const existingInvoice = await tx.invoice.findFirst({
         where: { jobId: job.id },
         orderBy: { createdAt: "desc" },
       });
       let invoiceNumber = existingInvoice?.invoiceNumber;
-      let invoiceAmountBefore: number | null = existingInvoice?.amount ?? null;
+      const invoiceAmountBefore: number | null = existingInvoice?.amount ?? null;
       if (!existingInvoice) {
         invoiceNumber = await DocumentSequenceService.nextInvoiceNumber(tx);
         await tx.invoice.create({
@@ -2752,6 +3135,7 @@ export class JobsService {
             customerName: job.customer.name,
             amount: job.isFoc ? 0 : finalAmount,
             status: job.isFoc ? "paid" : "unpaid",
+            balanceDue: job.isFoc ? 0 : finalAmount,
             taxApplied: true,
             subtotal: gross,
             discountAmount: discount,
@@ -2759,7 +3143,6 @@ export class JobsService {
             taxAmount,
           },
         });
-
         if (finalAmount > 0 && !job.isFoc) {
           await SubLedgerService.recordCustomerEntry({
             customerId: job.customerId,
@@ -2772,29 +3155,61 @@ export class JobsService {
             tx,
           });
         }
-      } else if (!job.isFoc && Math.abs((existingInvoice.amount || 0) - finalAmount) >= 0.005) {
-        const invoiceDelta = Math.round((finalAmount - (existingInvoice.amount || 0)) * 100) / 100;
-        await tx.invoice.update({
-          where: { id: existingInvoice.id },
-          data: { amount: finalAmount, subtotal: gross, discountAmount: discount, taxAmount },
-        });
-        if (invoiceDelta !== 0) {
-          await SubLedgerService.recordCustomerEntry({
-            customerId: job.customerId,
-            entryType: invoiceDelta > 0 ? "invoice" : "credit_note",
-            documentNumber: `${existingInvoice.invoiceNumber}-ADJ`,
-            journalEntryId: revenueEntryId || undefined,
-            debit: invoiceDelta > 0 ? invoiceDelta : 0,
-            credit: invoiceDelta < 0 ? Math.abs(invoiceDelta) : 0,
-            notes: `Re-finalization adjustment for Job ${job.jobNumber}: ${existingInvoice.amount} -> ${finalAmount}`,
-            tx,
+      } else {
+        const wasCancelled = (existingInvoice.status || "").toLowerCase() === "cancelled";
+        const amountPaid = Math.round((existingInvoice.amountPaid || 0) * 100) / 100;
+        if (job.isFoc) {
+          await tx.invoice.update({
+            where: { id: existingInvoice.id },
+            data: { amount: 0, status: "paid", subtotal: gross, discountAmount: discount, taxAmount, balanceDue: 0 },
           });
+        } else {
+          const status =
+            finalAmount > 0.005 && amountPaid >= finalAmount - 0.005
+              ? "paid"
+              : amountPaid > 0.005
+                ? "partially_paid"
+                : "unpaid";
+          await tx.invoice.update({
+            where: { id: existingInvoice.id },
+            data: {
+              amount: finalAmount,
+              subtotal: gross,
+              discountAmount: discount,
+              taxAmount,
+              status,
+              balanceDue: Math.max(0, Math.round((finalAmount - amountPaid) * 100) / 100),
+            },
+          });
+          if (wasCancelled && finalAmount > 0.005) {
+            // Send-back reversed the sub-ledger debit in full; reinstate
+            // the full (possibly corrected) amount, not just the delta.
+            await SubLedgerService.recordCustomerEntry({
+              customerId: job.customerId,
+              entryType: "invoice",
+              documentNumber: existingInvoice.invoiceNumber,
+              journalEntryId: revenueEntryId || undefined,
+              debit: finalAmount,
+              credit: 0,
+              notes: `Invoice reinstated on re-finalization of Job ${job.jobNumber} after auditor send-back`,
+              tx,
+            });
+          } else {
+            const invoiceDelta = Math.round((finalAmount - (existingInvoice.amount || 0)) * 100) / 100;
+            if (invoiceDelta !== 0) {
+              await SubLedgerService.recordCustomerEntry({
+                customerId: job.customerId,
+                entryType: invoiceDelta > 0 ? "invoice" : "credit_note",
+                documentNumber: `${existingInvoice.invoiceNumber}-ADJ`,
+                journalEntryId: revenueEntryId || undefined,
+                debit: invoiceDelta > 0 ? invoiceDelta : 0,
+                credit: invoiceDelta < 0 ? Math.abs(invoiceDelta) : 0,
+                notes: `Re-finalization adjustment for Job ${job.jobNumber}: ${existingInvoice.amount} -> ${finalAmount}`,
+                tx,
+              });
+            }
+          }
         }
-      } else if (job.isFoc && ((existingInvoice.amount || 0) > 0 || existingInvoice.status !== "paid")) {
-        await tx.invoice.update({
-          where: { id: existingInvoice.id },
-          data: { amount: 0, status: "paid" },
-        });
       }
 
       // Customer paid in advance (Cr 21105)? Adjust it against this invoice: Dr Advances / Cr AR.
@@ -2830,17 +3245,14 @@ export class JobsService {
       return await tx.job.findUnique({ where: { id: jobId } });
     }, { maxWait: 10000, timeout: 30000 });
 
-    // The transaction above writes JobStatusHistory directly; log through
-    // logStatusChange as well so finalization reaches the Audit Trail.
-    await this.logStatusChange(jobId, "CompletedPendingVerification", "Finalized", accountantName, {
-      action: "finalize",
-      invoiceNumber: finalizedInvoiceNumber,
-      finalAmount,
-    });
-
-    // Items are locked at finalize — last chance to correct the pending
-    // auto commission to the final line set. Never throws.
-    await AutoExpenseService.syncCommissionForJob(jobId);
+    if (!alreadyFinalized) {
+      await this.logStatusChange(jobId, "CompletedPendingVerification", "Finalized", accountantName, {
+        action: "finalize",
+        invoiceNumber: finalizedInvoiceNumber,
+        finalAmount,
+      });
+      await AutoExpenseService.syncCommissionForJob(jobId);
+    }
 
     return result!;
   }
@@ -2883,21 +3295,30 @@ export class JobsService {
       );
     }
 
-    // The checklist booleans are client attestations; cross-check the one
-    // server-verifiable fact behind "Inventory Returned": no stock return
-    // for this job may still be waiting for storekeeper acknowledgement
-    // (the same check verifyResumeAllowed performs for Paused jobs).
-    const unackedReturns = await prisma.stockReturn.count({
-      where: { jobId, acknowledgedAt: null },
-    });
-    if (unackedReturns > 0) {
-      throw new Error(
-        `Cannot verify Job ${job.jobNumber}: ${unackedReturns} stock return(s) are still unacknowledged by the storekeeper.`
+    // The checklist booleans are client attestations; cross-check the
+    // server-verifiable facts behind "Inventory Returned" with the same
+    // material-return gate finalizeJob enforces (module 08): no
+    // unacknowledged return, no open inventory request, no leftover
+    // stock. This also covers jobs finalized before the gate existed —
+    // acknowledgement of a pre-filed return stays possible on a
+    // Finalized job (InventoryService), and open requests can still be
+    // rejected, so a legacy job is blocked with a named escape, never
+    // deadlocked. Auto-finalize below re-runs the gate via finalizeJob.
+    try {
+      await this.assertMaterialReturnsClearForFinal(job);
+    } catch (err: any) {
+      const wrapped: any = new Error(
+        `Cannot verify Job ${job.jobNumber}: ${String(err?.message || err).replace(
+          `Job ${job.jobNumber} cannot be finalized: `,
+          ""
+        )}`
       );
+      wrapped.code = err?.code || "STOCK_NOT_RETURNED";
+      throw wrapped;
     }
 
     // If job was in CompletedPendingVerification without finalizedAt, auto-finalize to post revenue & invoice
-    if (job.status === "CompletedPendingVerification" && !job.finalizedAt) {
+    if (job.status === "CompletedPendingVerification") {
       // A finalize failure (unmapped account, locked period, pending discount) must stop verification:
       // verifying anyway left jobs Verified with no invoice voucher and no revenue in the GL.
       try {
@@ -2907,15 +3328,13 @@ export class JobsService {
       }
     }
 
-    // Status-scoped flip: re-read the current status (auto-finalize may have
-    // moved it) and claim the transition, so a concurrent send-back is not
-    // silently overwritten to Verified.
-    const current = await prisma.job.findUnique({ where: { id: jobId }, select: { status: true } });
-    if (!current || !["Finalized", "CompletedPendingVerification"].includes(current.status)) {
-      throw new Error(`Job ${job.jobNumber} changed while it was being verified. Refresh and retry.`);
-    }
+    // Status-scoped flip from the EXPECTED status only (pass4 D-11):
+    // Finalized at entry, or Finalized after auto-finalize. Claiming
+    // whatever status is current let a concurrent send-back to
+    // CompletedPendingVerification be overwritten to Verified with its
+    // invoice cancelled and revenue reversed.
     const claimed = await prisma.job.updateMany({
-      where: { id: jobId, status: current.status },
+      where: { id: jobId, status: "Finalized" },
       data: {
         status: "Verified",
         verifiedAt: new Date(),
@@ -2977,6 +3396,25 @@ export class JobsService {
     // locked) throws and rolls everything back, so the books and invoices never disagree.
     const updated = await prisma.$transaction(
       async (tx) => {
+        await JobsService.lockJobMutation(tx, jobId);
+        // Claim the transition FIRST from the observed status (pass4
+        // D-11): a concurrent verify that already flipped the job to
+        // Verified makes this claim fail instead of being overwritten;
+        // if this claim wins, verify's Finalized-only claim fails. Any
+        // reversal failure below rolls the claim back with everything.
+        const claimed = await tx.job.updateMany({
+          where: { id: jobId, status: job.status },
+          data: {
+            status: nextStatus,
+            finalizedAt: null,
+            qualityFlag: "disputed",
+            verifiedAt: null,
+            verifiedChecklist: null,
+          },
+        });
+        if (claimed.count === 0) {
+          throw new Error(`Job ${job.jobNumber} changed while it was being sent back. Refresh and retry.`);
+        }
         if (job.status === "Finalized") {
           const invoices = await tx.invoice.findMany({ where: { jobId } });
           for (const inv of invoices) {
@@ -3017,16 +3455,7 @@ export class JobsService {
           });
         }
 
-        return tx.job.update({
-          where: { id: jobId },
-          data: {
-            status: nextStatus,
-            finalizedAt: null,
-            qualityFlag: "disputed",
-            verifiedAt: null,
-            verifiedChecklist: null,
-          },
-        });
+        return tx.job.findUnique({ where: { id: jobId } });
       },
       { maxWait: 10000, timeout: 30000 }
     );
@@ -3049,7 +3478,7 @@ export class JobsService {
    * Includes jobs where call-center feedback completed (CompletedPendingVerification)
    * as well as accountant-locked (Finalized) jobs awaiting auditor sign-off.
    */
-  static async getVerificationQueue(opts?: { search?: string; includeSentBack?: boolean }) {
+  private static verificationWhere(opts?: { search?: string; includeSentBack?: boolean }) {
     const where: any = {
       OR: [
         { status: "CompletedPendingVerification" },
@@ -3078,24 +3507,55 @@ export class JobsService {
       const q = opts.search;
       const searchClause = [
         { jobNumber: { contains: q, mode: "insensitive" } },
+        { manualJobNumber: { contains: q, mode: "insensitive" } },
         { remarks: { contains: q, mode: "insensitive" } },
         { customer: { name: { contains: q, mode: "insensitive" } } },
       ];
       where.AND = [...(where.AND || []), { OR: searchClause }];
     }
+    return where;
+  }
 
+  static async countVerificationQueue(opts?: { search?: string; includeSentBack?: boolean }) {
+    return prisma.job.count({ where: this.verificationWhere(opts) });
+  }
+
+  static async getVerificationQueue(opts?: { search?: string; includeSentBack?: boolean; limit?: number; offset?: number }) {
+    const where = this.verificationWhere(opts);
+
+    // Light queue rows (pass5-02 P5-3): the old include shipped every
+    // Job scalar incl. base64 completionPhotos for the whole page —
+    // 26.3 MB for 87 jobs, page stuck on "Loading…". Photos are fetched
+    // per job when the auditor opens Approve (?photosFor= on the route);
+    // the full detail already loads via JobDetailSection. Relations the
+    // queue table never renders (inventory/stock/hisaab/history) are
+    // dropped; expense claims stay as light totals rows.
     return prisma.job.findMany({
       where,
-      include: {
-        // Whitelists (J-06): the queue shipped the full Employee row
-        // (salary/CNIC/bank/face/password hash/location), full Customer
-        // row and claim receipt photos to any jobs.verify holder.
+      select: {
+        id: true,
+        jobNumber: true,
+        manualJobNumber: true,
+        jobType: true,
+        remarks: true,
+        status: true,
+        assignedTechnicianId: true,
+        isFoc: true,
+        focReason: true,
+        paymentCollectionMode: true,
+        discountAmount: true,
+        qualityFlag: true,
+        createdAt: true,
+        finalizedAt: true,
+        verifiedAt: true,
         customer: { select: JOB_CUSTOMER_SELECT },
         careOfParty: {
           select: { id: true, companyName: true, personName: true, phone: true },
         },
         assignedTechnician: { select: JOB_TECHNICIAN_SELECT },
-        items: true,
+        items: {
+          select: { id: true, description: true, quantityPlanned: true, quantityActual: true, unitRate: true },
+        },
         expenseClaims: {
           select: {
             id: true,
@@ -3111,15 +3571,30 @@ export class JobsService {
             createdAt: true,
           },
         },
-        inventoryRequests: true,
-        stockReturns: true,
-        hisaabSettlements: true,
         feedbackCalls: {
           orderBy: { calledAt: "desc" },
+          take: 3,
+          select: {
+            id: true, jobId: true, calledBy: true, calledAt: true,
+            outcome: true, remarks: true, rating: true, followUpDate: true, createdAt: true,
+          },
         },
-        statusHistory: { orderBy: { changedAt: "desc" }, take: 5 },
       },
       orderBy: { createdAt: "desc" },
+      // Bounded page (pass4 D-19; pass5-02 P5-3 default page 50).
+      take: Math.min(Math.max(opts?.limit ?? 50, 1), 200),
+      skip: Math.max(opts?.offset ?? 0, 0),
+    });
+  }
+
+  /** Completion photos for ONE queue job (lazy, pass5-02 P5-3). */
+  static async getVerificationPhotos(jobId: string) {
+    return prisma.job.findFirst({
+      where: {
+        id: jobId,
+        status: { in: ["CompletedPendingVerification", "Finalized", "Verified"] },
+      },
+      select: { id: true, jobNumber: true, completionPhotos: true },
     });
   }
 
@@ -3480,36 +3955,109 @@ export class JobsService {
   }
 
   /**
-   * Leftover-stock accounting for one job (client rule 2026-12-02): for
-   * every PHYSICAL inventory line, outstanding = issued − used − returned
-   * − misplaced. "Returned" counts only storekeeper-ACKNOWLEDGED returns
-   * (receipt-only crediting — an unacknowledged return has not restocked
-   * anything); "misplaced" counts quantities reported through the
-   * misplaced-item flow (status-history metas), which are accounted via
-   * their own cash-collection path. Services are never stock. The math
-   * mirrors ReportMisplacedItemDrawer exactly, so what the office sees in
-   * the pickers is what clearance enforces.
+   * Parse the misplaced-item metas of one job (there is no misplaced-items
+   * table): reports (`misplaced_item_by_technician`) and later payments
+   * (`misplaced_payment_recorded`, module 10 2026-12-24). A report is PAID
+   * when it carries a cash recovery (amount > 0, or the shared-batch stamp
+   * for items 2+ of a batch collected once), or when a later payment meta
+   * covers its quantity. Returns per-item unpaid quantities so clearance,
+   * the collect-later action and the job page all read the same truth.
+   */
+  static parseMisplacedMetas(statusHistory: Array<{ metaJson?: string | null; changedAt?: Date | string }>) {
+    const reports: Array<{
+      item: string;
+      qty: number;
+      paidAtReport: boolean;
+      cashAmount: number;
+      reason?: string;
+      changedAt?: Date | string;
+    }> = [];
+    const payments: Array<{ item: string; qtyPaid: number; amount: number; changedAt?: Date | string }> = [];
+    for (const h of statusHistory || []) {
+      if (!h?.metaJson || !String(h.metaJson).includes("misplaced_")) continue;
+      try {
+        const meta = JSON.parse(h.metaJson);
+        if (meta.action === "misplaced_item_by_technician" && meta.item) {
+          const cash = meta.cashRecovery;
+          reports.push({
+            item: String(meta.item),
+            qty: Number(meta.qtyMisplaced) || 0,
+            paidAtReport: Boolean(cash && (Number(cash.amount) > 0 || cash.sharedBatch)),
+            cashAmount: Number(cash?.amount) || 0,
+            reason: meta.reason,
+            changedAt: h.changedAt,
+          });
+        } else if (meta.action === "misplaced_payment_recorded" && meta.item) {
+          payments.push({
+            item: String(meta.item),
+            qtyPaid: Number(meta.qtyPaid) || 0,
+            amount: Number(meta.amount) || 0,
+            changedAt: h.changedAt,
+          });
+        }
+      } catch { /* unparseable legacy meta — ignore */ }
+    }
+    // Unpaid quantity per exact reported item text: reported − paid-at-report
+    // − covered by later payments (capped at what was reported unpaid, so a
+    // stray payment meta can never credit stock that was never reported).
+    const unpaidByItem = new Map<string, number>();
+    for (const r of reports) {
+      if (!r.paidAtReport) unpaidByItem.set(r.item, (unpaidByItem.get(r.item) || 0) + r.qty);
+    }
+    const paymentCredits: Array<{ item: string; qty: number }> = [];
+    for (const pay of payments) {
+      const unpaid = unpaidByItem.get(pay.item) || 0;
+      const applied = Math.min(pay.qtyPaid, unpaid);
+      if (applied > 0) {
+        paymentCredits.push({ item: pay.item, qty: applied });
+        unpaidByItem.set(pay.item, Math.round((unpaid - applied) * 100) / 100);
+      }
+    }
+    const unpaid = [...unpaidByItem.entries()]
+      .filter(([, qty]) => qty > 0.001)
+      .map(([item, qty]) => ({ item, qty }));
+    return { reports, payments, paymentCredits, unpaid };
+  }
+
+  /** Misplaced reports + unpaid summary for the job detail page / drawer. */
+  static async getMisplacedReports(jobId: string) {
+    const history = await prisma.jobStatusHistory.findMany({
+      where: { jobId, metaJson: { contains: "misplaced_" } },
+      orderBy: { changedAt: "asc" },
+      select: { metaJson: true, changedAt: true },
+    });
+    const parsed = this.parseMisplacedMetas(history);
+    return { reports: parsed.reports, payments: parsed.payments, unpaid: parsed.unpaid };
+  }
+
+  /**
+   * Leftover-stock accounting for one job (client rule 2026-12-02, widened
+   * 2026-12-24 module 10): for every PHYSICAL inventory line,
+   * outstanding = issued − used − returned − misplaced-PAID. "Returned"
+   * counts only storekeeper-ACKNOWLEDGED returns (receipt-only crediting);
+   * "misplaced" counts ONLY quantities whose misplaced payment was actually
+   * collected (cash recovery at report time, shared-batch stamp, or a later
+   * collect-misplaced-payment) — a bare report no longer unblocks hisaab.
+   * Services are never stock.
    */
   static async getJobStockClearance(jobId: string): Promise<{
     blocked: boolean;
     outstanding: Array<{ itemId: string; description: string; qty: number }>;
+    misplacedUnpaid: Array<{ item: string; qty: number }>;
   }> {
     const job = await prisma.job.findUnique({
       where: { id: jobId },
       include: { items: true, stockReturns: true, statusHistory: true },
     });
-    if (!job) return { blocked: false, outstanding: [] };
+    if (!job) return { blocked: false, outstanding: [], misplacedUnpaid: [] };
 
-    const misplacedMetas: Array<{ item: string; qty: number }> = [];
-    for (const h of job.statusHistory || []) {
-      if (!h?.metaJson || !String(h.metaJson).includes("misplaced_item_by_technician")) continue;
-      try {
-        const meta = JSON.parse(h.metaJson);
-        if (meta.action === "misplaced_item_by_technician" && meta.item) {
-          misplacedMetas.push({ item: String(meta.item), qty: Number(meta.qtyMisplaced) || 0 });
-        }
-      } catch { /* unparseable legacy meta — ignore */ }
-    }
+    const misplaced = this.parseMisplacedMetas(job.statusHistory || []);
+    const misplacedMetas: Array<{ item: string; qty: number }> = [
+      ...misplaced.reports
+        .filter((r) => r.paidAtReport)
+        .map((r) => ({ item: r.item, qty: r.qty })),
+      ...misplaced.paymentCredits,
+    ];
 
     // Return/misplaced credits are allocated to ONE line each, best
     // match first (deep audit 2026-12-16, expenses M1): substring
@@ -3570,7 +4118,7 @@ export class JobsService {
       }
       if (qty > 0.001) outstanding.push({ itemId: it.id, description: desc, qty });
     }
-    return { blocked: outstanding.length > 0, outstanding };
+    return { blocked: outstanding.length > 0, outstanding, misplacedUnpaid: misplaced.unpaid };
   }
 
   /** Shared wording for the clearance block (service throw + route responses). */
@@ -3582,9 +4130,10 @@ export class JobsService {
       .map((o) => `${o.description} (${o.qty % 1 === 0 ? o.qty.toFixed(0) : o.qty})`)
       .join(", ");
     return (
-      `Expense clearance is blocked for Job ${jobNumber}: leftover stock has not been returned ` +
-      `to the warehouse — ${list}. The stock must be returned to the warehouse (or reported ` +
-      `misplaced) before this job's expense claims can be cleared.`
+      `Hisaab is blocked for Job ${jobNumber}: leftover stock has not been returned ` +
+      `to the warehouse — ${list}. The stock must be returned to the warehouse, or reported ` +
+      `misplaced AND the misplaced payment collected from the technician, before this job's ` +
+      `hisaab, cash handover or expense claims can be settled.`
     );
   }
 
@@ -3621,6 +4170,49 @@ export class JobsService {
       const err: any = new Error(this.jobNotCompletedForClearanceMessage(job));
       err.code = "JOB_NOT_COMPLETED_FOR_CLEARANCE";
       throw err;
+    }
+  }
+
+  /**
+   * Cash-pending gate (module 12): a technician holding collected
+   * customer cash not yet handed to Accounts (field-reported hisaab,
+   * accountantReceivedAt null) cannot be paid expense claims through
+   * ANY door — desk screen, job detail, or bulk. Hisaab settlement
+   * itself does not call clearExpense/clearJobExpenses, so it stays
+   * the exempt netting door. Throws coded CASH_PENDING -> HTTP 400.
+   */
+  static async assertNoCashPendingForClearance(technicianIds: string[]) {
+    const ids = [...new Set(technicianIds.filter(Boolean))];
+    if (ids.length === 0) return;
+    const settlements = await prisma.hisaabSettlement.findMany({
+      where: {
+        technicianId: { in: ids },
+        status: { not: "superseded" },
+        amountCollected: { gt: 0 },
+        accountantReceivedAt: null,
+        OR: [
+          { status: "field_reported" },
+          { settledBy: { contains: "(field app", mode: "insensitive" } },
+        ],
+      },
+      select: { technicianId: true, amountCollected: true },
+    });
+    const byTech = new Map<string, number>();
+    for (const st of settlements) {
+      byTech.set(st.technicianId, Math.round(((byTech.get(st.technicianId) || 0) + (st.amountCollected || 0)) * 100) / 100);
+    }
+    for (const [techId, amount] of byTech) {
+      if (amount > 0.005) {
+        const tech = await prisma.employee.findUnique({ where: { id: techId }, select: { name: true } });
+        const err: any = new Error(
+          `Expense payout blocked: ${tech?.name || "This technician"} is holding PKR ${amount.toLocaleString()} ` +
+          `of collected customer cash that has not been handed over to Accounts yet. ` +
+          `Record the cash handover (or settle hisaab) first, then clear the expenses.`
+        );
+        err.code = "CASH_PENDING";
+        err.cashPendingAmount = amount;
+        throw err;
+      }
     }
   }
 
@@ -3694,6 +4286,7 @@ export class JobsService {
       lateError.code = "LATE_CLAIM_UNAPPROVED";
       throw lateError;
     }
+    await this.assertNoCashPendingForClearance([claimPreview.technicianId]);
     const remainingPreview = this.claimRemaining(claimPreview);
     const requestedPreview = this.assertPayNowAmount(amountToPay) ?? NaN;
     // Pay-now must be > 0 and ≤ remaining (OBS-1 design): an amount
@@ -3877,6 +4470,7 @@ export class JobsService {
       orderBy: { createdAt: "asc" },
     });
     if (previewClaims.length === 0) throw new Error("No pending expense claims to clear on this job");
+    await this.assertNoCashPendingForClearance(previewClaims.map((c) => c.technicianId));
     const previewUnapprovedLate = previewClaims.filter((c) => c.lateAdjustment && !c.approvedAt);
     if (previewUnapprovedLate.length > 0) {
       const lateError: any = new Error(
@@ -4410,15 +5004,29 @@ export class JobsService {
     if (lineError) throw new Error(lineError);
     const qty = parsedQty;
 
-    const newItem = await prisma.jobItem.create({
-      data: {
-        jobId,
-        description: `${description} [Service Added by ${addedBy}]`,
-        quantityPlanned: qty,
-        quantityActual: qty,
-        unitRate: rate,
-      },
-    });
+    // Locked fresh re-check (pass4 D-2): finalize takes the same lock,
+    // so the line either lands before finalize's fresh totals read
+    // (and is invoiced) or is refused on the finalized job.
+    const newItem = await prisma.$transaction(async (tx) => {
+      await JobsService.lockJobMutation(tx, jobId);
+      const fresh = await tx.job.findUnique({ where: { id: jobId }, select: { status: true, finalizedAt: true } });
+      if (!fresh || !canAddServiceOrItem(fresh)) {
+        throw new Error(
+          fresh?.finalizedAt
+            ? "Job is finalized and locked. Services/items cannot be added (auditor send-back reopens it for correction)."
+            : `Cannot add services/items to a job in status '${fresh?.status}'.`
+        );
+      }
+      return tx.jobItem.create({
+        data: {
+          jobId,
+          description: `${description} [Service Added by ${addedBy}]`,
+          quantityPlanned: qty,
+          quantityActual: qty,
+          unitRate: rate,
+        },
+      });
+    }, TX_OPTS);
 
     await this.logStatusChange(jobId, job.status, job.status, addedBy, {
       action: "service_added",
@@ -4521,6 +5129,11 @@ export class JobsService {
 
     const { newDue, collected } = await prisma.$transaction(
       async (tx) => {
+        await JobsService.lockJobMutation(tx, jobId);
+        const fresh = await tx.job.findUnique({ where: { id: jobId }, select: { status: true, finalizedAt: true } });
+        if (!fresh || !canAddServiceOrItem(fresh)) {
+          throw new Error("Job is finalized and locked. Services/items cannot be removed (auditor send-back reopens it for correction).");
+        }
         await tx.jobItem.delete({ where: { id: item.id } });
 
         const remaining = await tx.jobItem.findMany({ where: { jobId } });
@@ -4635,29 +5248,17 @@ export class JobsService {
       );
     }
 
-    // Cap verification: Ensure quantity returned does not exceed what was issued to this job
-    const stockOutEntries = await prisma.stockLedger.findMany({
-      where: {
-        productId: product.id,
-        direction: "out",
-        refType: "job_consumption",
-        OR: [
-          { refId: jobId },
-          { notes: { contains: job.jobNumber } },
-        ],
-      },
-    });
-    const totalIssued = stockOutEntries.reduce((sum, e) => sum + e.qty, 0);
-
-    const previousReturns = await prisma.stockReturn.findMany({
-      where: { jobId, productId: product.id },
-    });
-    const alreadyReturned = previousReturns.reduce((sum, r) => sum + r.qtyReturned, 0);
-    const maxReturnable = Math.max(0, totalIssued - alreadyReturned);
-
-    if (totalIssued > 0 && qty > maxReturnable + 1e-9) {
+    // Cap verification (module 08 / G8): quantity returned can never
+    // exceed what the ledger issued to this job minus returns already
+    // filed — the exact getReturnableQty math acknowledgeStockReturn
+    // enforces, applied unconditionally. The old check was skipped when
+    // ledger-issued was 0 (planned-but-never-issued material could be
+    // "returned" in any qty) and inflated issued qty by matching ledger
+    // notes containing the job number (another job's note could match).
+    const cap = await InventoryService.getReturnableQty(prisma, jobId, product.id);
+    if (qty > cap.returnable + 1e-9) {
       throw new Error(
-        `Cannot return ${qty} of '${product.name}'. Total issued to Job ${job.jobNumber}: ${totalIssued}, already returned: ${alreadyReturned}. Maximum returnable: ${maxReturnable}.`
+        `Cannot return ${qty} of '${product.name}'. Total issued to Job ${job.jobNumber}: ${cap.issuedQty}, already returned/filed: ${cap.returnedQty}. Maximum returnable: ${cap.returnable}.`
       );
     }
 
@@ -4755,6 +5356,14 @@ export class JobsService {
       notes?: string;
       /** COA code the collected cash is received into. Absent = mapped default (11105). */
       accountCode?: string;
+    },
+    opts?: {
+      /**
+       * Batch stamp (module 10): items 2+ of one batch whose cash was
+       * collected once on item 1. No GL posts here; the meta is stamped
+       * sharedBatch so clearance credits the quantity as paid.
+       */
+      batchCashRecovery?: { amount: number; receivedBy: string };
     }
   ) {
     const job = await prisma.job.findUnique({ where: { id: jobId }, include: { items: true } });
@@ -4781,6 +5390,26 @@ export class JobsService {
     if (cashCollection && cashCollection.amount > 0 && !isJobCompleted(job)) {
       throw new Error(
         `Job ${job.jobNumber} is not completed. Cash for a misplaced item cannot be collected before the work order is completed — record the item now and collect the cash after completion.`
+      );
+    }
+
+    // Client rule 2026-12-24 (module 10): inventory not returned blocks
+    // hisaab UNLESS the misplaced payment is collected. On a completed job
+    // the payment is therefore compulsory at report time (every door —
+    // ERP drawer, technician app, crafted PATCH). Before completion the
+    // report may be recorded without cash (collection is barred then), but
+    // it does NOT unblock hisaab: collectMisplacedPayment settles it later.
+    if (isJobCompleted(job) && !opts?.batchCashRecovery && !(cashCollection && cashCollection.amount > 0)) {
+      const err: any = new Error(
+        `Misplaced payment is compulsory for Job ${job.jobNumber}: collect the cash from the technician with this report. ` +
+          `Without the payment the job's hisaab stays blocked.`
+      );
+      err.code = "MISPLACED_PAYMENT_REQUIRED";
+      throw err;
+    }
+    if (cashCollection && cashCollection.amount > 0 && !(technicianId || job.assignedTechnicianId)) {
+      throw new Error(
+        `Job ${job.jobNumber} has no technician assigned, so the misplaced cash recovery cannot be recorded against a technician. Assign the technician first.`
       );
     }
 
@@ -4960,24 +5589,230 @@ export class JobsService {
       };
     }
 
+    const cashRecoveryMeta =
+      cashRecoveryResult ||
+      (opts?.batchCashRecovery
+        ? {
+            amount: 0,
+            sharedBatch: true,
+            batchAmount: opts.batchCashRecovery.amount,
+            receivedBy: opts.batchCashRecovery.receivedBy,
+          }
+        : null);
     await this.logStatusChange(jobId, job.status, job.status, reportedBy, {
       action: "misplaced_item_by_technician",
       technicianId: techId,
       item,
       qtyMisplaced: qty,
       reason: reason || "Item misplaced/lost on site during execution",
-      cashRecovery: cashRecoveryResult,
+      cashRecovery: cashRecoveryMeta,
     });
 
     return {
       success: true,
-      message: `Recorded ${qty}x ${item} as misplaced by technician.${cashRecoveryResult ? ` Recovered PKR ${cashRecoveryResult.amount.toLocaleString()} on the spot cash.` : ""} Logged in audit trail.`,
-      cashRecovery: cashRecoveryResult,
+      message:
+        `Recorded ${qty}x ${item} as misplaced by technician.` +
+        (cashRecoveryResult
+          ? ` Recovered PKR ${cashRecoveryResult.amount.toLocaleString()} on the spot cash.`
+          : opts?.batchCashRecovery
+            ? ` Covered by the batch cash recovery of PKR ${opts.batchCashRecovery.amount.toLocaleString()}.`
+            : ` No payment collected yet — hisaab for this job stays blocked until the misplaced payment is collected.`) +
+        ` Logged in audit trail.`,
+      cashRecovery: cashRecoveryMeta,
+      paymentPending: !cashRecoveryMeta,
     };
   }
 
   /**
-   * Generate an official Invoice with custom invoice number sequence.
+   * Collect the payment for a misplaced item that was reported WITHOUT cash
+   * (module 10 collect-later door: pre-completion reports, legacy/app
+   * reports). Posts the same GL as the at-report recovery (Dr receiving
+   * account / Cr recovery account) + technician sub-ledger, then writes a
+   * `misplaced_payment_recorded` meta covering `qtyCovered` of the unpaid
+   * reported quantity — only then does stock clearance credit it and hisaab
+   * unblock. Amount is free (accountant judgement, same as at-report).
+   */
+  static async collectMisplacedPayment(
+    jobId: string,
+    input: {
+      technicianId?: string;
+      item: string;
+      qtyCovered: number;
+      amount: number;
+      notes?: string;
+      accountCode?: string;
+    },
+    reportedBy: string
+  ) {
+    const job = await prisma.job.findUnique({ where: { id: jobId } });
+    if (!job) throw new Error("Job not found");
+    if (!isJobCompleted(job)) {
+      throw new Error(
+        `Job ${job.jobNumber} is not completed. Cash for a misplaced item cannot be collected before the work order is completed.`
+      );
+    }
+    const item = String(input.item || "").trim();
+    const qty = Number(input.qtyCovered);
+    const qtyError = jobQuantityError(qty, "Quantity covered");
+    if (!item || qtyError) throw new Error(qtyError || "Item is required.");
+    const amount = Math.round((Number(input.amount) || 0) * 100) / 100;
+    const cashError = jobPaymentError(amount, "Cash amount");
+    if (cashError) throw new Error(cashError);
+    const techId = input.technicianId || job.assignedTechnicianId;
+    if (!techId) {
+      throw new Error(
+        `Job ${job.jobNumber} has no technician assigned, so the misplaced payment cannot be recorded against a technician.`
+      );
+    }
+
+    const { unpaid } = await this.getMisplacedReports(jobId);
+    const unpaidForItem = unpaid.find((u) => u.item === item)?.qty || 0;
+    if (unpaidForItem <= 0.001) {
+      throw new Error(
+        `No unpaid misplaced report for '${item}' on Job ${job.jobNumber} — it was either never reported or its payment is already collected.`
+      );
+    }
+    if (qty > unpaidForItem + 0.001) {
+      throw new Error(
+        `Only ${unpaidForItem}x ${item} is reported misplaced without payment on Job ${job.jobNumber}; cannot collect payment for ${qty}.`
+      );
+    }
+
+    let receivedIntoAccountCode: string | null = null;
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `misplaced_payment:${jobId}`);
+      // Re-check unpaid inside the lock: a concurrent collection for the
+      // same report must not double-collect.
+      const history = await tx.jobStatusHistory.findMany({
+        where: { jobId, metaJson: { contains: "misplaced_" } },
+        select: { metaJson: true, changedAt: true },
+      });
+      const stillUnpaid =
+        this.parseMisplacedMetas(history).unpaid.find((u) => u.item === item)?.qty || 0;
+      if (qty > stillUnpaid + 0.001) {
+        throw new Error(
+          `The misplaced payment for '${item}' on Job ${job.jobNumber} is already collected. Refusing to collect it twice.`
+        );
+      }
+      const alreadyCollected = await tx.technicianLedgerEntry.findFirst({
+        where: {
+          technicianId: techId,
+          type: "hisaab_received",
+          refJobId: jobId,
+          amount,
+          notes: { contains: `misplaced payment (${qty}x ${item})` },
+        },
+        select: { id: true },
+      });
+      if (alreadyCollected) {
+        throw new Error(
+          `A misplaced payment of PKR ${amount} for ${qty}x ${item} is already recorded on Job ${job.jobNumber}. Refusing to collect it twice.`
+        );
+      }
+      const receivingAccount = input.accountCode
+        ? await AccountsPostingService.getCashBankAccountByCode(input.accountCode, tx)
+        : await AccountMappingService.resolveAccount({
+            transactionType: "settlement_collection_vault",
+            prismaClient: tx,
+          });
+      receivedIntoAccountCode = receivingAccount.code;
+      const ledgerEntry = await tx.technicianLedgerEntry.create({
+        data: {
+          technicianId: techId,
+          type: "hisaab_received",
+          amount,
+          refJobId: jobId,
+          notes: `Misplaced payment (${qty}x ${item}) collected after report. Received by ${reportedBy}. ${input.notes || ""}`,
+        },
+      });
+      const recoveryAccountCode = await getMisplacedRecoveryAccountCode();
+      let creditAccount;
+      let creditParty: { partyType: string; partyId: string } | Record<string, never> = {};
+      if (recoveryAccountCode) {
+        creditAccount = await tx.account.findFirst({
+          where: { code: recoveryAccountCode, isActive: true },
+        });
+        if (!creditAccount) {
+          throw new Error(
+            `The misplaced-item recovery account set in Settings (${recoveryAccountCode}) does not exist or is inactive. Fix it in Settings → Posting & Payments.`
+          );
+        }
+        const childCount = await tx.account.count({ where: { parentId: creditAccount.id } });
+        if (childCount > 0) {
+          throw new Error(
+            `The misplaced-item recovery account set in Settings (${recoveryAccountCode}) is a group account. Choose a posting (leaf) account in Settings → Posting & Payments.`
+          );
+        }
+      } else {
+        creditAccount = await AccountMappingService.resolveAccount({
+          transactionType: "job_revenue_receivable",
+          prismaClient: tx,
+        });
+        creditParty = job.customerId ? { partyType: "customer", partyId: job.customerId } : {};
+      }
+      await AccountsPostingService.post({
+        memo: `Misplaced item payment on Job ${job.jobNumber}: ${qty}x ${item} collected from technician by ${reportedBy}`,
+        refType: "misplaced_item_collection",
+        refId: ledgerEntry.id,
+        idempotencyKey: `misplaced_item_collection:${ledgerEntry.id}`,
+        postedBy: reportedBy,
+        lines: [
+          { accountId: receivingAccount.id, debit: amount, credit: 0 },
+          { accountId: creditAccount.id, debit: 0, credit: amount, ...creditParty },
+        ],
+        tx,
+      });
+      await tx.jobStatusHistory.create({
+        data: {
+          jobId,
+          fromStatus: job.status,
+          toStatus: job.status,
+          changedBy: reportedBy,
+          metaJson: JSON.stringify({
+            action: "misplaced_payment_recorded",
+            technicianId: techId,
+            item,
+            qtyPaid: qty,
+            amount,
+            receivedBy: reportedBy,
+            receivedIntoAccountCode,
+            notes: input.notes || undefined,
+          }),
+        },
+      });
+    }, TX_OPTS);
+
+    await this.logStatusChange(jobId, job.status, job.status, reportedBy, {
+      action: "collect_misplaced_payment",
+      technicianId: techId,
+      item,
+      qtyPaid: qty,
+      amount,
+      receivedIntoAccountCode,
+    });
+
+    return {
+      success: true,
+      message: `Collected PKR ${amount.toLocaleString()} misplaced payment for ${qty}x ${item} on Job ${job.jobNumber}.`,
+      amount,
+      receivedIntoAccountCode,
+    };
+  }
+
+  /**
+   * Generate (or revise) the job's official tax invoice.
+   *
+   * Numbering unification (2026-12-18): a NEW invoice always draws the next
+   * number from the single ERP series via DocumentSequenceService
+   * (INV-YYYY-NNNN) inside the transaction below — the old
+   * `INV-{jobNumber}` fallback and the caller-supplied custom-number bypass
+   * are gone. `customInvoiceNumber` is kept in the signature only so
+   * existing callers (TaxInvoiceDrawer via generate_custom_invoice) keep
+   * working: the drawer's legacy pre-fill `INV-{jobNumber}` and the
+   * existing invoice's own number are treated as "no custom number", and
+   * any other value is rejected rather than silently ignored (Invoice has
+   * no externalRef column to park it in). Revising an existing invoice
+   * never renumbers it, even if it carries a legacy INV-{jobNumber}.
    */
   static async generateCustomInvoice(
     jobId: string,
@@ -5022,24 +5857,48 @@ export class JobsService {
         `Cannot generate an invoice for Work Order #${job.jobNumber} while status is "${job.status}". The job must be completed ("CompletedPendingVerification" or "Finalized") before an invoice can be issued.`
       );
     }
-
-    const invoiceNum = customInvoiceNumber?.trim() || jobInvoice?.invoiceNumber || `INV-${job.jobNumber}`;
-    if (jobInvoice && jobInvoice.invoiceNumber !== invoiceNum) {
+    // Same gates as finalize (pass4 D-10 note): this door posts revenue,
+    // so it must not bypass the feedback gate, a pending discount
+    // decision, or the material-return gate, and AwaitingFeedback is
+    // not invoiceable yet.
+    if (job.status === "AwaitingFeedback") {
       throw new Error(
-        `Job ${job.jobNumber} already has invoice '${jobInvoice.invoiceNumber}'. Revise that invoice — a job cannot carry two invoices.`
+        `Job ${job.jobNumber} is awaiting customer feedback. Record the feedback first, then generate the invoice.`
+      );
+    }
+    const pendingDiscounts = await prisma.jobDiscountRequest.count({ where: { jobId, status: "pending" } });
+    if (pendingDiscounts > 0) {
+      throw new Error(`Job ${job.jobNumber} has ${pendingDiscounts} pending discount request(s). Approve or reject them before generating the invoice.`);
+    }
+    const feedbackGate = await JobsService.feedbackGateState(job);
+    if (!feedbackGate.satisfied) {
+      const err: any = new Error(
+        `Job ${job.jobNumber} cannot be invoiced: customer feedback has not been recorded for this job. Record the feedback call, or have a manager record a feedback-gate override with a reason.`
+      );
+      err.code = "FEEDBACK_REQUIRED";
+      throw err;
+    }
+    await this.assertMaterialReturnsClearForFinal(job);
+    if (job.isFoc && !job.focApprovedBy) {
+      throw new Error(`Job ${job.jobNumber} is marked FOC but the FOC approval is still pending. A jobs.approve_foc holder must approve it before invoicing.`);
+    }
+
+    // Custom numbers no longer bypass the series (see method doc). The
+    // TaxInvoiceDrawer still pre-fills `INV-{jobNumber}` for a new invoice
+    // and the real number when revising — both mean "system assigns /
+    // keep existing". Anything else was typed deliberately, so fail loudly
+    // instead of issuing a different number than the accountant expects.
+    const requestedNumber = typeof customInvoiceNumber === "string" ? customInvoiceNumber.trim() : "";
+    const isLegacyDrawerDefault = requestedNumber === `INV-${job.jobNumber}`;
+    if (requestedNumber && !isLegacyDrawerDefault && requestedNumber !== jobInvoice?.invoiceNumber) {
+      throw new Error(
+        jobInvoice
+          ? `Job ${job.jobNumber} already has invoice '${jobInvoice.invoiceNumber}'. Revise that invoice — a job cannot carry two invoices, and invoices are never renumbered.`
+          : `Invoice numbers are assigned automatically from the INV-YYYY-NNNN series and cannot be set manually ('${requestedNumber}' was not used). Clear the invoice number and generate again to draw the next number.`
       );
     }
     if (jobInvoice?.status === "paid") {
-      throw new Error(`Invoice '${invoiceNum}' is already marked paid and cannot be modified.`);
-    }
-    const numberOwner = await prisma.invoice.findUnique({
-      where: { invoiceNumber: invoiceNum },
-      select: { jobId: true },
-    });
-    if (numberOwner && numberOwner.jobId && numberOwner.jobId !== job.id) {
-      throw new Error(
-        `Invoice '${invoiceNum}' is already assigned to another Job. Duplicate invoice numbers across different jobs are not permitted.`
-      );
+      throw new Error(`Invoice '${jobInvoice.invoiceNumber}' is already marked paid and cannot be modified.`);
     }
 
     // Manual lines are validated BEFORE anything is wiped (Jobs QA
@@ -5067,8 +5926,18 @@ export class JobsService {
     // and discount update ran outside the transaction, so a failed invoice
     // (duplicate number, unmapped account) left the job's billed items
     // already replaced with no invoice to show for it.
-    const { invoice, gl, advanceAdjusted, net, freshStatus, itemsCount, isRevision } =
+    const { invoice, invoiceNum, gl, advanceAdjusted, net, freshStatus, itemsCount, isRevision } =
       await prisma.$transaction(async (tx) => {
+        // One invoice-creation at a time per job. Previously a duplicate
+        // custom number died on the unique constraint; now that numbers
+        // are auto-drawn, two concurrent generates would each draw a
+        // different serial and create TWO invoices for the job without
+        // this lock (the in-tx re-read below then revises instead).
+        await JobsService.lockJobMutation(tx, jobId);
+        await tx.$executeRawUnsafe(
+          `SELECT pg_advisory_xact_lock(hashtext($1))`,
+          `wms:job-invoice:${jobId}`
+        );
         // Re-check the lock on a fresh in-tx read.
         const locked = await tx.job.findUnique({
           where: { id: jobId },
@@ -5119,6 +5988,9 @@ export class JobsService {
           total += q * it.unitRate;
         }
         const grossTotal = Math.round(total * 100) / 100;
+        if ((freshJob.discountAmount || 0) > grossTotal + 0.005) {
+          throw new Error(`Discount amount cannot exceed the gross total (PKR ${grossTotal.toLocaleString()}) of this job.`);
+        }
         const disc = Math.round(Math.min(Math.max(0, freshJob.discountAmount || 0), grossTotal) * 100) / 100;
         // Sales tax per Settings > Taxes (an existing invoice keeps its own tax snapshot)
         const taxRes = freshJob.isFoc ? null : await TaxSettingsService.forJob(freshJob, grossTotal, disc);
@@ -5134,11 +6006,22 @@ export class JobsService {
         // never drives AR negative while revenue stays 0. FOC jobs keep their voucher at finalize.
         const prep = freshJob.isFoc ? null : await this.prepareJobRevenuePosting(freshJob);
 
-        const existingInTx = jobInvoice
-          ? await tx.invoice.findUnique({ where: { id: jobInvoice.id } })
-          : null;
-        const amountBefore =
-          existingInTx && existingInTx.status !== "cancelled" ? existingInTx.amount || 0 : 0;
+        // Re-resolve by JOB inside the tx (not only the pre-tx snapshot):
+        // a concurrent generate that committed first is revised, never
+        // duplicated. Its number is kept exactly as issued.
+        const existingInTx = await tx.invoice.findFirst({
+          where: { jobId: freshJob.id, status: { not: "cancelled" } },
+          orderBy: { createdAt: "desc" },
+        });
+        if (existingInTx?.status === "paid") {
+          throw new Error(`Invoice '${existingInTx.invoiceNumber}' is already marked paid and cannot be modified.`);
+        }
+        const amountBefore = existingInTx ? existingInTx.amount || 0 : 0;
+        // New invoice: draw from the single INV-YYYY-NNNN series, inside
+        // this tx so the serial commits/rolls back with the invoice.
+        const invoiceNum = existingInTx
+          ? existingInTx.invoiceNumber
+          : await DocumentSequenceService.nextInvoiceNumber(tx);
         let invoice;
         if (existingInTx) {
           invoice = await tx.invoice.update({
@@ -5192,6 +6075,7 @@ export class JobsService {
 
         return {
           invoice,
+          invoiceNum,
           gl,
           advanceAdjusted,
           net,
@@ -5413,6 +6297,10 @@ export class JobsService {
         `Job ${job.jobNumber} is office-collected: the technician holds no cash for it. Record the customer receipt via Accounts (office receipt) instead.`
       );
     }
+    // Client rule 2026-12-24 (module 10): unreturned inventory blocks
+    // hisaab — including this cash-handover door — until the stock is
+    // returned or the misplaced payment is collected.
+    await this.assertJobStockReturnedForClearance(job);
     // Cap at the amount actually due, computed server-side (J-04): a
     // handover of PKR 6,000 on a PKR 1,000 job posted to GL when notes
     // explained the excess — notes no longer waive the cap. The invoice
@@ -5470,6 +6358,16 @@ export class JobsService {
     const cashAccount = await AccountMappingService.resolveAccount({ transactionType: "settlement_collection_vault" });
 
     const settlement = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `job_billing:${jobId}`);
+      const freshBilling = await tx.job.findUnique({
+        where: { id: jobId },
+        select: { isFoc: true, paymentCollectionMode: true },
+      });
+      if (freshBilling?.isFoc || freshBilling?.paymentCollectionMode === "office") {
+        throw new Error(
+          `Job ${job.jobNumber} is ${freshBilling.isFoc ? "FOC" : "office-collected"}: technician cash handover does not apply.`
+        );
+      }
       let target =
         settlementId
           ? await tx.hisaabSettlement.findUnique({ where: { id: settlementId } })
@@ -5508,6 +6406,14 @@ export class JobsService {
         }
       }
 
+      // Never lower a recorded handover (pass4 D-12): amount is the
+      // TOTAL received; a smaller replay/fat-finger silently un-received
+      // cash and reversed GL. Corrections go through Accounts reversal.
+      if (target && (target.amountReceivedByAccountant || 0) > amount + 0.005) {
+        throw new Error(
+          `PKR ${(target.amountReceivedByAccountant || 0).toLocaleString()} has already been recorded as handed over for Job ${job.jobNumber}; a handover of PKR ${amount.toLocaleString()} would lower it. Handovers only top up — correct an earlier entry through Accounts.`
+        );
+      }
       let saved;
       if (target) {
         const wasFieldReported = isFieldReportedSettlement(target);
@@ -5671,6 +6577,9 @@ export class JobsService {
       // It is adjusted (Dr Advances / Cr AR) automatically when the job is invoiced.
       if (whtDeducted > 0) throw new Error("WHT can only be recorded against an invoice. Record the advance without WHT.");
       const advanceResult = await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `job_billing:${jobId}`);
+        const freshJob = await tx.job.findUnique({ where: { id: jobId }, select: { isFoc: true } });
+        if (freshJob?.isFoc) throw new Error("This is an FOC job — record the referring company's payment with 'Record FOC payment'.");
         const cashAcc = await CustomerReceiptService.receivingAccount(tx, {
           receivingAccountCode: opts?.receivingAccountCode,
           mode: opts?.receiptMode,
@@ -5719,6 +6628,9 @@ export class JobsService {
     if (invoice.status === "paid") throw new Error(`Invoice ${invoice.invoiceNumber} is already fully paid.`);
 
     const receiptResult = await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `job_billing:${jobId}`);
+      const freshJob = await tx.job.findUnique({ where: { id: jobId }, select: { isFoc: true } });
+      if (freshJob?.isFoc) throw new Error("This is an FOC job — record the referring company's payment with 'Record FOC payment'.");
       // Serialize receipts per invoice: alreadyPaid is derived from posted
       // journals, and two concurrent receipts could both read the same
       // prior set under READ COMMITTED and both pass the outstanding check.

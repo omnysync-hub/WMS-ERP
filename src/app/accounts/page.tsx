@@ -4,7 +4,7 @@ import React, { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
-import QuickExpenseDrawer from "@/components/drawers/QuickExpenseDrawer";
+import StatementOfAccountsTab from "@/components/accounts/StatementOfAccountsTab";
 import FinancialStatementsTab from "@/components/accounts/FinancialStatementsTab";
 import BankReconciliationTab from "@/components/accounts/BankReconciliationTab";
 import FixedAssetsTab from "@/components/accounts/FixedAssetsTab";
@@ -16,8 +16,10 @@ import CompanyLetterhead from "@/components/company/CompanyLetterhead";
 import ReverseJournalEntryModal from "@/components/accounts/ReverseJournalEntryModal";
 import CoaManagerModal from "@/components/accounts/CoaManagerModal";
 import SideDrawer from "@/components/ui/SideDrawer";
+import ReportMisplacedItemDrawer from "@/components/drawers/ReportMisplacedItemDrawer";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import { useRole } from "@/contexts/RoleContext";
+import { usePosEnabled } from "@/lib/pos/usePosEnabled";
 import { cn, formatCurrency, formatDate, formatDateTime, numberToWords } from "@/lib/utils";
 import { printDocument } from "@/lib/printUtils";
 import { realtimeSync } from "@/lib/realtimeSync";
@@ -153,12 +155,15 @@ export default function AccountsPage() {
   const canPostEntries = hasPermission("accounts.post_entries");
   const canManageChart = hasPermission("accounts.chart_of_accounts");
   const canFinancialReports = hasPermission("accounts.financial_reports");
+  const canGeneralLedger = hasPermission("accounts.general_ledger");
+  const posEnabled = usePosEnabled();
+  const canPosRegister = posEnabled && hasPermission("accounts.pos");
   // Tabs whose API views require accounts.financial_reports (party ledgers,
   // statements, bank rec, sub-ledger): rendering them for a cashier only
   // produced a silent empty screen (403 swallowed).
   // Deep-audit 2026-12-16 accounts D2: journal/cashbook are financial
   // reports too (full GL), and chart needs chart or financial access.
-  const FINANCIAL_REPORT_TABS = ["ledgers", "reports", "bankrec", "subledgers", "cashbook", "journal"];
+  const FINANCIAL_REPORT_TABS = ["ledgers", "reports", "bankrec", "subledgers", "cashbook", "journal", "statements"];
   // Owner rule: POS Register, Bank Reconciliation and Fixed Assets
   // are hidden entirely for the accountant role. No permission key separates
   // accountant from admin/manager for these tabs (accountant holds accounts.pos,
@@ -179,12 +184,17 @@ export default function AccountsPage() {
     | "subledgers"
     | "foc"
     | "returns"
+    | "statements"
   >("ledgers");
   const activeTabHiddenForAccountant =
     activeRole === "accountant" && ACCOUNTANT_HIDDEN_TABS.includes(activeTab);
   const activeTabNoAccess =
     (FINANCIAL_REPORT_TABS.includes(activeTab) && !canFinancialReports) ||
-    (activeTab === "chart" && !canManageChart && !canFinancialReports);
+    (activeTab === "chart" && !canManageChart && !canFinancialReports) ||
+    (activeTab === "pos" && !canPosRegister) ||
+    (activeTab === "returns" && !canPostEntries) ||
+    ((activeTab === "expenses" || activeTab === "fixedassets" || activeTab === "foc") &&
+      !canGeneralLedger);
 
   // Sync tab with URL query parameter (?tab=...)
   useEffect(() => {
@@ -207,6 +217,7 @@ export default function AccountsPage() {
             "subledgers",
             "foc",
             "returns",
+            "statements",
           ].includes(tab)
         ) {
           setActiveTab(tab as any);
@@ -255,12 +266,6 @@ export default function AccountsPage() {
   const [paymentReceiptMode, setPaymentReceiptMode] = useState("");
   const [paymentNotes, setPaymentNotes] = useState("");
 
-  // Technician Ledger state
-  const [selectedTechId, setSelectedTechId] = useState<string>("");
-  const [detailedTechEntries, setDetailedTechEntries] = useState<any[]>([]);
-  const [showAdvanceModal, setShowAdvanceModal] = useState(false);
-  const [advanceAmount, setAdvanceAmount] = useState("");
-  const [advanceNotes, setAdvanceNotes] = useState("");
 
   // Vendor Payment state
   const [selectedVendor, setSelectedVendor] = useState<any>(null);
@@ -372,6 +377,30 @@ export default function AccountsPage() {
   const [cashbookPeriod, setCashbookPeriod] = useState<"all" | "today" | "7d" | "month">("all");
   const [cashbookSearch, setCashbookSearch] = useState("");
   const [cashbookLoading, setCashbookLoading] = useState(false);
+  // Pass5 fix-C: paginate the cashbook DOM (529 rows rendered at once).
+  // Summary/running balances stay server-computed over the full set;
+  // only the rendered page is sliced.
+  const CASHBOOK_PAGE_SIZE = 50;
+  const [cashbookPage, setCashbookPage] = useState(0);
+  const cashbookFiltered = cashbookEntries.filter((entry) => {
+    if (!cashbookSearch.trim()) return true;
+    const query = cashbookSearch.toLowerCase().trim();
+    return (
+      entry.voucherRef?.toLowerCase().includes(query) ||
+      entry.memo?.toLowerCase().includes(query) ||
+      entry.contraAccount?.toLowerCase().includes(query) ||
+      entry.cashAccount?.name?.toLowerCase().includes(query)
+    );
+  });
+  const cashbookPageCount = Math.max(1, Math.ceil(cashbookFiltered.length / CASHBOOK_PAGE_SIZE));
+  const cashbookSafePage = Math.min(cashbookPage, cashbookPageCount - 1);
+  const cashbookPageRows = cashbookFiltered.slice(
+    cashbookSafePage * CASHBOOK_PAGE_SIZE,
+    cashbookSafePage * CASHBOOK_PAGE_SIZE + CASHBOOK_PAGE_SIZE
+  );
+  useEffect(() => {
+    setCashbookPage(0);
+  }, [cashbookSearch, cashbookFilterAccount, cashbookPeriod]);
   const [showRecordCashModal, setShowRecordCashModal] = useState(false);
   const [cashFormType, setCashFormType] = useState<"receipt" | "payment" | "transfer">("receipt");
   const [cashFormAccount, setCashFormAccount] = useState("11101");
@@ -436,6 +465,7 @@ export default function AccountsPage() {
   // Settlements queue state
   const [pendingSettlements, setPendingSettlements] = useState<any[]>([]);
   const [settlementJob, setSettlementJob] = useState<any>(null);
+  const [misplacedDrawerOpen, setMisplacedDrawerOpen] = useState(false);
   const [amountCollected, setAmountCollected] = useState("");
   const [customerPaymentMeans, setCustomerPaymentMeans] = useState("cash");
   const [selectedPaidExpenses, setSelectedPaidExpenses] = useState<string[]>([]);
@@ -466,10 +496,23 @@ export default function AccountsPage() {
     }
   }, []);
 
+  const refreshSettlementJobAfterMisplaced = useCallback(async () => {
+    try {
+      const res = await fetch("/api/hisaab");
+      const data = await res.json();
+      if (!Array.isArray(data)) return;
+      setPendingSettlements(data);
+      setSettlementJob((current: any) => {
+        if (!current) return current;
+        return data.find((j: any) => j.id === current.id) || current;
+      });
+    } catch {
+      // Queue refresh is best-effort; the misplaced report itself saved.
+    }
+  }, []);
 
-  // Drawers & Notifications
-  const [showExpenseDrawer, setShowExpenseDrawer] = useState(false);
-  const [drawerTechId, setDrawerTechId] = useState("");
+
+  // Notifications
   const [actionSuccessMsg, setActionSuccessMsg] = useState("");
   const [actionErrorMsg, setActionErrorMsg] = useState("");
 
@@ -515,6 +558,9 @@ export default function AccountsPage() {
       .catch(() => null);
     // Load the chart on mount: the cashbook contra picker, the expense drawer's
     // fallback list and the COA drilldown all read it, on whichever tab opens first.
+    // Pass5 fix-C: roles without chart/financial-reports (cashier) must
+    // not fire it — it only 403s into the console on their landing.
+    if (!canManageChart && !canFinancialReports) return;
     fetchChartShared()
       .then((data) => {
         if (data.rawAccounts) setAccounts(data.rawAccounts);
@@ -605,6 +651,7 @@ export default function AccountsPage() {
   // 1. DATA LOADER — every tab checks res.ok and surfaces failures in a
   // banner with Retry; a 403/500/offline must never look like "no data".
   const loadData = useCallback(async () => {
+    if (activeTabNoAccess) return;
     setTabLoading(true);
     setTabLoadError("");
     const fetchJson = async (url: string) => {
@@ -687,7 +734,7 @@ export default function AccountsPage() {
     } finally {
       setTabLoading(false);
     }
-  }, [activeTab, cashbookFilterAccount, cashbookPeriod, journalLimit, journalSearch, journalStatus, journalFrom, journalTo]);
+  }, [activeTab, activeTabNoAccess, cashbookFilterAccount, cashbookPeriod, journalLimit, journalSearch, journalStatus, journalFrom, journalTo]);
 
   useEffect(() => {
     loadData();
@@ -776,22 +823,6 @@ export default function AccountsPage() {
     setAccountLedgerLines([]);
     setLedgerSummary(null);
     await fetchAccountDrilldown(acc);
-  };
-
-  // Load technician specific ledger
-  const handleSelectTech = async (techId: string) => {
-    setSelectedTechId(techId);
-    if (!techId) {
-      setDetailedTechEntries([]);
-      return;
-    }
-    try {
-      const res = await fetch(`/api/accounts?view=party_ledger&partyType=technician&partyId=${techId}`);
-      const data = await res.json();
-      if (data.statement) setDetailedTechEntries(data.statement);
-    } catch (e) {
-      console.error("Tech statement error", e);
-    }
   };
 
   // 3. ACTION: RECORD CUSTOMER PAYMENT
@@ -896,39 +927,6 @@ export default function AccountsPage() {
       notify.error(err.message || "Failed to record payment");
     } finally {
       setIsSubmittingJobPayment(false);
-    }
-  };
-
-  // 4. ACTION: GIVE CASH ADVANCE TO TECH
-  const handleGiveAdvance = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedTechId || !advanceAmount || Number(advanceAmount) <= 0) return;
-
-    try {
-      const res = await fetch("/api/accounts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "give_tech_advance",
-          technicianId: selectedTechId,
-          amount: Number(advanceAmount),
-          notes: advanceNotes || "Cash advance float disbursed by accountant",
-          actorName: currentActor,
-        }),
-      });
-
-      if (!res.ok) throw new Error("Cash advance disbursement failed");
-
-      setShowAdvanceModal(false);
-      setAdvanceAmount("");
-      setAdvanceNotes("");
-      setActionSuccessMsg(`Disbursed cash advance of ${formatCurrency(Number(advanceAmount))} to technician.`);
-      notify.success(`Disbursed cash advance of ${formatCurrency(Number(advanceAmount))} to technician.`);
-      handleSelectTech(selectedTechId);
-      loadData();
-    } catch (err: any) {
-      setActionErrorMsg(err.message);
-      notify.error(err.message);
     }
   };
 
@@ -1944,7 +1942,7 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* TAB 4: EXPENSES & OUTFLOWS */}
       {/* ========================================================================= */}
-      {activeTab === "expenses" && (
+      {activeTab === "expenses" && canGeneralLedger && (
         <div className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
@@ -2041,7 +2039,7 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* TAB 5: POINT OF SALE (POS) SALES REGISTER */}
       {/* ========================================================================= */}
-      {activeTab === "pos" && !activeTabHiddenForAccountant && (
+      {activeTab === "pos" && !activeTabHiddenForAccountant && canPosRegister && (
         <div className="space-y-4">
           {/* POS Summary Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
@@ -2338,28 +2336,14 @@ export default function AccountsPage() {
                         {tabLoadError ? "Cashbook could not be loaded — use Retry above." : "No cash transactions recorded for the selected period."}
                       </td>
                     </tr>
-                  ) : cashbookSearch.trim() && !cashbookEntries.some((entry) => {
-                      const q = cashbookSearch.toLowerCase().trim();
-                      return entry.voucherRef?.toLowerCase().includes(q) || entry.memo?.toLowerCase().includes(q) || entry.contraAccount?.toLowerCase().includes(q) || entry.cashAccount?.name?.toLowerCase().includes(q);
-                    }) ? (
+                  ) : cashbookSearch.trim() && cashbookFiltered.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-12 text-center text-xs text-[#71717A]">
                         No cashbook entries match “{cashbookSearch}” in the selected account/period. <button type="button" className="font-bold text-[#0D7A5F]" onClick={() => setCashbookSearch("")}>Clear search</button>
                       </td>
                     </tr>
                   ) : (
-                    cashbookEntries
-                      .filter((entry) => {
-                        if (!cashbookSearch.trim()) return true;
-                        const query = cashbookSearch.toLowerCase().trim();
-                        return (
-                          entry.voucherRef?.toLowerCase().includes(query) ||
-                          entry.memo?.toLowerCase().includes(query) ||
-                          entry.contraAccount?.toLowerCase().includes(query) ||
-                          entry.cashAccount?.name?.toLowerCase().includes(query)
-                        );
-                      })
-                      .map((entry) => (
+                    cashbookPageRows.map((entry) => (
                         <tr key={entry.id} className="hover:bg-[#F9FAFB] transition">
                           <td className="py-2.5 px-4 font-mono text-[11px] text-[#52525B]">
                             {formatDateTime(entry.date)}
@@ -2412,6 +2396,18 @@ export default function AccountsPage() {
                 </tbody>
               </table>
             </div>
+            {cashbookFiltered.length > CASHBOOK_PAGE_SIZE && (
+              <div className="flex items-center justify-between gap-3 px-4 py-3 border-t border-[#E4E4E7] text-xs">
+                <span className="text-[#71717A]">
+                  Showing {cashbookSafePage * CASHBOOK_PAGE_SIZE + 1}–{Math.min(cashbookFiltered.length, cashbookSafePage * CASHBOOK_PAGE_SIZE + CASHBOOK_PAGE_SIZE)} of {cashbookFiltered.length} entries
+                </span>
+                <div className="flex items-center gap-2">
+                  <button type="button" disabled={cashbookSafePage === 0} onClick={() => setCashbookPage(cashbookSafePage - 1)} className="px-3 py-1.5 rounded-lg border border-[#D4D4D8] font-bold disabled:opacity-40">Previous</button>
+                  <span className="font-mono font-bold">Page {cashbookSafePage + 1} / {cashbookPageCount}</span>
+                  <button type="button" disabled={cashbookSafePage >= cashbookPageCount - 1} onClick={() => setCashbookPage(cashbookSafePage + 1)} className="px-3 py-1.5 rounded-lg border border-[#D4D4D8] font-bold disabled:opacity-40">Next</button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2838,6 +2834,19 @@ export default function AccountsPage() {
                                 </span>
                               )}
 
+                              {canManageChart && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedAccountToEdit(node);
+                                    setCoaModalMode("edit");
+                                    setShowCoaModal(true);
+                                  }}
+                                  className="text-[11px] font-bold text-[#18181B] hover:underline inline-flex items-center gap-0.5 px-2 py-1 bg-white rounded border border-[#E4E4E7] hover:bg-[#F4F4F5] transition"
+                                >
+                                  Edit
+                                </button>
+                              )}
                               {node.level === 4 ? (
                                 <button
                                   type="button"
@@ -2990,6 +2999,19 @@ export default function AccountsPage() {
                                 )}
                               </td>
                               <td className="py-2.5 px-4 text-right">
+                                {canManageChart && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedAccountToEdit(acc);
+                                      setCoaModalMode("edit");
+                                      setShowCoaModal(true);
+                                    }}
+                                    className="text-[#18181B] hover:underline font-bold text-[11px] inline-flex items-center gap-1 px-2 py-0.5 bg-white rounded border border-[#E4E4E7] hover:bg-[#F4F4F5] transition mr-1.5"
+                                  >
+                                    Edit
+                                  </button>
+                                )}
                                 {acc.level === 4 ? (
                                   <button
                                     type="button"
@@ -3278,14 +3300,15 @@ export default function AccountsPage() {
       {/* ========================================================================= */}
       {/* ENTERPRISE TAB 10: FIXED ASSETS & DEPRECIATION */}
       {/* ========================================================================= */}
-      {activeTab === "fixedassets" && !activeTabHiddenForAccountant && <FixedAssetsTab />}
+      {activeTab === "fixedassets" && !activeTabHiddenForAccountant && canGeneralLedger && <FixedAssetsTab />}
 
       {/* ========================================================================= */}
       {/* ENTERPRISE TAB 11: SUB-LEDGER DRIFT & AGING */}
       {/* ========================================================================= */}
       {activeTab === "subledgers" && canFinancialReports && <SubLedgerReconciliationTab />}
-      {activeTab === "foc" && <FocPaymentsTab />}
-      {activeTab === "returns" && <ReturnsTab />}
+      {activeTab === "foc" && canGeneralLedger && <FocPaymentsTab />}
+      {activeTab === "returns" && canPostEntries && <ReturnsTab />}
+      {activeTab === "statements" && canFinancialReports && <StatementOfAccountsTab />}
 
       {/* ========================================================================= */}
       {/* DRAWER 1: CUSTOMER STATEMENT OF ACCOUNT */}
@@ -4590,19 +4613,6 @@ export default function AccountsPage() {
         </div>
       )}
 
-      {/* QUICK EXPENSE DRAWER */}
-      <QuickExpenseDrawer
-        isOpen={showExpenseDrawer}
-        onClose={() => setShowExpenseDrawer(false)}
-        jobId="direct_account_entry"
-        technicianId={drawerTechId}
-        onExpenseLogged={() => {
-          setActionSuccessMsg("Field expense voucher logged and netted to technician ledger.");
-          notify.success("Field expense voucher logged and netted to technician ledger.");
-          loadData();
-        }}
-      />
-
       {/* FIELD SETTLEMENT & EXPENSE CLEARANCE SESSION MODAL */}
       {settlementJob && (
         <div
@@ -4773,6 +4783,25 @@ export default function AccountsPage() {
                       </div>
                     ))}
                   </div>
+                  {(settlementJob.stockClearance.misplacedUnpaid || []).length > 0 && (
+                    <p className="text-[11px] text-rose-800">
+                      Misplaced payment pending:{" "}
+                      {settlementJob.stockClearance.misplacedUnpaid
+                        .map((u: any) => `${u.qty}x ${u.item}`)
+                        .join(", ")}
+                      .
+                    </p>
+                  )}
+                  {hasPermission("jobs.misplaced_item") && (
+                    <button
+                      type="button"
+                      onClick={() => setMisplacedDrawerOpen(true)}
+                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-xs font-bold transition shadow-2xs inline-flex items-center gap-1.5"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      Report Misplaced Item
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -4970,6 +4999,23 @@ export default function AccountsPage() {
             </form>
           </div>
         </div>
+      )}
+
+      {/* Report Misplaced Item from the hisaab stock block (notebook
+          2026-12-27): reporting + collecting the misplaced payment is the
+          way hisaab unblocks when inventory does not return. */}
+      {settlementJob && (
+        <ReportMisplacedItemDrawer
+          isOpen={misplacedDrawerOpen}
+          onClose={() => setMisplacedDrawerOpen(false)}
+          job={settlementJob}
+          actor={currentActor}
+          onSuccess={() => {
+            setMisplacedDrawerOpen(false);
+            notify.success("Misplaced item recorded. Hisaab unblocks once no stock is outstanding.");
+            void refreshSettlementJobAfterMisplaced();
+          }}
+        />
       )}
 
       {/* ========================================================================= */}
@@ -5183,6 +5229,7 @@ export default function AccountsPage() {
 
       {/* COA HIERARCHY MANAGER MODAL */}
       <CoaManagerModal
+        key={`${coaModalMode}-${selectedAccountToEdit?.id || "new"}`}
         isOpen={showCoaModal}
         mode={coaModalMode}
         accountToEdit={selectedAccountToEdit}
