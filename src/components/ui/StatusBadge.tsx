@@ -48,7 +48,7 @@ interface StatusBadgeProps {
   size?: "sm" | "md";
 }
 
-function formatStatusText(raw: string): string {
+export function formatStatusText(raw: string): string {
   if (!raw) return "";
 
   // Dedicated human-friendly overrides

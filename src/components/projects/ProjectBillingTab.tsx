@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import React, { useEffect, useState } from "react";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import {
@@ -19,6 +20,7 @@ import {
   Trash2,
   Edit2,
 } from "lucide-react";
+import RowMenu from "@/components/ui/RowMenu";
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
 import { finalBillRemaining, retentionHeld } from "@/components/projects/projectUiUtils";
@@ -171,6 +173,21 @@ export default function ProjectBillingTab({
   const sourceDocument = sourceDocumentProp !== undefined ? sourceDocumentProp : fetchedGate?.sourceDocument;
   const contractBoq = contractBoqProp !== undefined ? contractBoqProp : fetchedGate?.contractBoq;
   const wccMirBlocked = Boolean(billingGate && !billingGate.ready);
+  /** Each thing that stops the final bill, in plain words, with the page that fixes it. */
+  const pageHref = (slug: string, extra = "") => `/projects/${slug}?project=${encodeURIComponent(projectId)}${extra}`;
+  const blockers = (billingGate && !billingGate.ready ? billingGate.missing || [] : []).map((text) => {
+    const material = text.match(/^Material '(.+)' is not installed .*\(status: (\w+), MIR: (\w+)\)$/);
+    if (material) {
+      const [, title, status, mir] = material;
+      const why = status !== "delivered" && status !== "installed" ? "Not delivered to the site yet" : mir === "rejected" ? "The inspection was rejected" : "Needs the signed inspection";
+      return { title, text: why, action: "Open", href: pageHref("material-requests") };
+    }
+    if (/WCC/.test(text)) return { title: "Work completion certificate", text: "Must be approved and signed by the client", action: "Open", href: pageHref("documents") };
+    if (/^Signed DC/.test(text)) return { title: "Signed delivery challan", text: "Not added", action: "Upload", href: pageHref("documents", "&add=dc") };
+    if (/^Signed MIR/.test(text)) return { title: "Signed material inspection", text: "Not added", action: "Upload", href: pageHref("documents", "&add=mir") };
+    return { title: text, text: "Not done", action: "Open", href: pageHref("completion-audit") };
+  });
+  if (auditStatus !== "cleared") blockers.push({ title: "Audit", text: "Not cleared yet", action: "Open", href: pageHref("completion-audit") });
   const finalBillReady =
     !wccMirBlocked &&
     (completionStatus === undefined ||
@@ -532,13 +549,9 @@ export default function ProjectBillingTab({
             <Receipt className="w-3.5 h-3.5" />
             <span>{creatingFinalBill ? "Creating..." : "Make final bill"}</span>
           </button>
-          {(!finalBillReady || remainingToBill <= 0) && (
-            <p className="mt-1.5 max-w-[260px] text-xs font-semibold text-amber-700">
-              {remainingToBill < 0
-                ? `Over-billed by ${formatCurrency(Math.abs(remainingToBill))} — no final bill can be created.`
-                : remainingToBill <= 0
-                  ? "Nothing left to bill on this contract."
-                  : wccMirBlocked ? `Still missing: ${(billingGate?.missing || []).join("; ")}` : "The audit must be cleared first."}
+          {remainingToBill <= 0 && (
+            <p className="mt-1.5 max-w-[260px] text-sm text-[#71717A]">
+              {remainingToBill < 0 ? `Billed ${formatCurrency(Math.abs(remainingToBill))} more than the contract.` : "Nothing is left to bill."}
             </p>
           )}
           </div>
@@ -548,6 +561,23 @@ export default function ProjectBillingTab({
           </p>
         ) : null}
       </div>
+      {!finalBillDone && remainingToBill > 0 && blockers.length > 0 && (
+        <section className="bg-white rounded-xl border border-[#E4E4E7]" aria-label="Before the final bill">
+          <h3 className="px-5 pt-4 text-sm font-bold text-[#18181B]">Finish {blockers.length === 1 ? "this" : `these ${blockers.length}`} before the final bill</h3>
+          <ul className="divide-y divide-[#F4F4F5]">
+            {blockers.map((b) => (
+              <li key={b.title} className="px-5 py-3 flex items-center gap-4">
+                <span className="h-5 w-5 shrink-0 rounded-full border-2 border-[#A1A1AA]" aria-hidden />
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium text-[#18181B] break-words">{b.title}</p>
+                  <p className="text-sm text-[#71717A]">{b.text}</p>
+                </div>
+                <Link href={b.href} className="h-10 px-4 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#18181B] inline-flex items-center shrink-0">{b.action}</Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {/* Milestones Section */}
       <div id="project-billing-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
@@ -635,30 +665,6 @@ export default function ProjectBillingTab({
                   </div>
 
                   <div className="flex items-center gap-2 self-end sm:self-center">
-                    {!isBilled && canManage && ms.title !== "Retention release" && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={submitting}
-                          onClick={() => openEditMilestone(ms)}
-                          aria-label={`Edit milestone ${ms.title}`}
-                          title="Edit milestone"
-                          className="p-1.5 hover:bg-[#F4F4F5] rounded-lg text-[#71717A] hover:text-[#18181B] transition disabled:opacity-50"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={submitting}
-                          onClick={() => handleDeleteMilestone(ms)}
-                          aria-label={`Delete milestone ${ms.title}`}
-                          title="Delete milestone"
-                          className="p-1.5 hover:bg-rose-50 rounded-lg text-[#71717A] hover:text-rose-600 transition disabled:opacity-50"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </>
-                    )}
                     {!isBilled && (canManage || (ms.title === "Retention release" && canCreateFinalBill)) && (
                       <button
                         type="button"
@@ -671,6 +677,15 @@ export default function ProjectBillingTab({
                         <Receipt className="w-3.5 h-3.5" />
                         <span>Generate Invoice</span>
                       </button>
+                    )}
+                    {!isBilled && canManage && ms.title !== "Retention release" && (
+                      <RowMenu
+                        label={`More actions for ${ms.title}`}
+                        items={[
+                          { label: "Edit", disabled: submitting, onClick: () => openEditMilestone(ms) },
+                          { label: "Delete", danger: true, disabled: submitting, onClick: () => { handleDeleteMilestone(ms); } },
+                        ]}
+                      />
                     )}
                   </div>
                 </div>

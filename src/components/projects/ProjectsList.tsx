@@ -1,10 +1,11 @@
 "use client";
 
 /** All projects: one row each, click a row to open that project. */
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useMemo, useState } from "react";
 import Link from "next/link";
-import { ChevronRight, FolderKanban, Plus, Search } from "lucide-react";
+import { FolderKanban, Plus, Search } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
+import RowMenu, { type RowMenuItem } from "@/components/ui/RowMenu";
 import { projectStageInfo, ProjectStageGroup } from "@/components/projects/projectSections";
 
 export interface ProjectListRow {
@@ -48,30 +49,18 @@ export default function ProjectsList({
   showMoney,
   createLabel,
   onCreate,
+  menuFor,
 }: {
   projects: ProjectListRow[];
   loading: boolean;
   showMoney: boolean;
   createLabel: string;
   onCreate?: () => void;
+  /** Shortcuts and actions for one project, shown behind its 3 dots. */
+  menuFor: (project: ProjectListRow) => Array<RowMenuItem | false>;
 }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-
-  const [waiting, setWaiting] = useState<Array<{ projectId: string; projectNumber: string; projectName: string; title: string; type: string }>>([]);
-
-  // Budgets, BOQs, teams and drawings this user has to approve.
-  useEffect(() => {
-    let cancelled = false;
-    fetch("/api/projects/flow?queue=1")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        // Inquiries are already the "Quoting" filter; they are not approvals.
-        if (!cancelled && Array.isArray(d?.queue)) setWaiting(d.queue.filter((q: any) => q.type !== "inquiry"));
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, []);
 
   const rows = useMemo(() => {
     const q = query.toLowerCase().trim();
@@ -115,22 +104,6 @@ export default function ProjectsList({
 
   return (
     <div className="space-y-3">
-      {waiting.length > 0 && (
-        <details open={waiting.length <= 3} className="bg-amber-50 border border-amber-200 rounded-xl px-5 py-3">
-          <summary className="cursor-pointer text-sm font-semibold text-amber-900">
-            {waiting.length} {waiting.length === 1 ? "approval is" : "approvals are"} waiting for you
-          </summary>
-          <ul className="mt-2 space-y-1.5">
-            {waiting.map((q, i) => (
-              <li key={`${q.projectId}-${q.type}-${i}`} className="text-sm">
-                <Link href={`/projects/flow?project=${encodeURIComponent(q.projectId)}`} className="font-medium text-amber-900 hover:underline">
-                  {q.projectNumber} {q.projectName}: {q.title}
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
       <div className="flex flex-col lg:flex-row lg:items-center gap-3">
         <div className="relative w-full lg:w-96">
           <Search className="w-4 h-4 text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2" />
@@ -166,7 +139,7 @@ export default function ProjectsList({
       </div>
 
       <div className="bg-white rounded-xl border border-[#E4E4E7] overflow-hidden">
-        <div className="hidden md:grid grid-cols-12 gap-4 px-5 py-2.5 border-b border-[#E4E4E7] text-xs font-semibold text-[#71717A]">
+        <div className="hidden md:grid grid-cols-12 gap-4 pl-5 pr-[4.25rem] py-2.5 border-b border-[#E4E4E7] text-xs font-semibold text-[#71717A]">
           <span className={showMoney ? "col-span-4" : "col-span-5"}>Project</span>
           <span className="col-span-2">Stage</span>
           <span className={showMoney ? "col-span-2" : "col-span-3"}>Next step</span>
@@ -186,10 +159,10 @@ export default function ProjectsList({
               const info = projectStageInfo(p.stage);
               const value = Number(p.contractValue) || 0;
               return (
-                <li key={p.id}>
+                <li key={p.id} className="group flex items-center hover:bg-[#FAFAFA]">
                   <Link
                     href={`/projects/flow?project=${encodeURIComponent(p.id)}`}
-                    className="group grid grid-cols-2 md:grid-cols-12 gap-x-4 gap-y-2 px-5 py-3.5 items-center hover:bg-[#FAFAFA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0D7A5F]"
+                    className="flex-1 min-w-0 grid grid-cols-2 md:grid-cols-12 gap-x-4 gap-y-2 pl-5 pr-3 py-3.5 items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0D7A5F]"
                   >
                     <span className={cn("col-span-2 min-w-0", showMoney ? "md:col-span-4" : "md:col-span-5")}>
                       <span className="block text-sm font-semibold text-[#18181B] truncate group-hover:text-[#0D7A5F]">{p.name}</span>
@@ -213,9 +186,9 @@ export default function ProjectsList({
                     )}
                     <span className="md:col-span-2 text-sm text-[#71717A] flex items-center justify-end gap-1 whitespace-nowrap">
                       {p.endDate ? formatDate(p.endDate) : <span className="hidden md:inline">—</span>}
-                      <ChevronRight className="w-4 h-4 text-[#A1A1AA] shrink-0" />
                     </span>
                   </Link>
+                  <RowMenu label={`More actions for ${p.name}`} items={menuFor(p)} className="mr-5" />
                 </li>
               );
             })}

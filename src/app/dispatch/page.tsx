@@ -1,11 +1,13 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { cn } from "@/lib/utils";
+import { Dot, IconChip, Initials, Kpi, look } from "@/components/ui/Look";
 import PageHeader from "@/components/layout/PageHeader";
 import LiveMap, { TechnicianPin } from "@/components/maps/LiveMap";
 import DispatchTechDrawer from "@/components/drawers/DispatchTechDrawer";
 import StatusBadge from "@/components/ui/StatusBadge";
-import { Users, Briefcase, MapPin, RefreshCw, CheckCircle2, ChevronRight, Phone, ShieldCheck, Lock } from "lucide-react";
+import { Users, Briefcase, Inbox, Check, RefreshCw, CheckCircle2, ShieldCheck, Lock } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
@@ -128,12 +130,11 @@ export default function DispatchMapPage() {
   }
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
+    <div className="space-y-5 max-w-7xl mx-auto">
       {/* Enterprise Page Header */}
       <PageHeader
-        breadcrumbs={[{ label: "Dispatch Map" }]}
+        clean
         title="Live Field Dispatch & Proximity Map"
-        subtitle="Real-time GPS technician tracking and proximity-based job assignment"
         secondaryActions={[
           ...(canSurveillance
             ? [{
@@ -166,43 +167,11 @@ export default function DispatchMapPage() {
         </div>
       )}
 
-      {/* Metric Quick-Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center border border-emerald-200">
-            <Users className="w-4 h-4" />
-          </div>
-          <div>
-            <p className="text-[11px] font-semibold text-[#71717A] uppercase tracking-wider">
-              Available Techs
-            </p>
-            <p className="text-lg font-bold text-[#18181B] font-mono">{availableCount} Ready</p>
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center border border-amber-200">
-            <Briefcase className="w-4 h-4" />
-          </div>
-          <div>
-            <p className="text-[11px] font-semibold text-[#71717A] uppercase tracking-wider">
-              On Active Jobs
-            </p>
-            <p className="text-lg font-bold text-[#18181B] font-mono">{onJobCount} In Progress</p>
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-rose-50 text-rose-700 flex items-center justify-center border border-rose-200">
-            <Briefcase className="w-4 h-4" />
-          </div>
-          <div>
-            <p className="text-[11px] font-semibold text-[#71717A] uppercase tracking-wider">
-              Unassigned Queue
-            </p>
-            <p className="text-lg font-bold text-[#18181B] font-mono">{unassignedJobs.length} Awaiting</p>
-          </div>
-        </div>
+      {/* The three numbers dispatch works from */}
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Kpi label="Available technicians" value={availableCount} unit="ready" note="Can take a job now" visual={<IconChip tone="green"><Users /></IconChip>} />
+        <Kpi label="On active jobs" value={onJobCount} unit="in progress" note="Working right now" visual={<IconChip tone="amber"><Briefcase /></IconChip>} />
+        <Kpi label="Unassigned jobs" value={unassignedJobs.length} unit="waiting" note="Need a technician" visual={<IconChip tone="red"><Inbox /></IconChip>} />
       </div>
 
       {/* Main Full-Bleed Map Container - Only present technicians plotted on map */}
@@ -218,154 +187,86 @@ export default function DispatchMapPage() {
       {/* Technician Roster Bar below Map — every technician with today's
           presence (biometric machine + app); present first. Presence is
           information for dispatching, never a block on assigning. */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs">
-        <div className="flex items-center justify-between pb-3 border-b border-[#E4E4E7] mb-3">
+      <section className={look.panel}>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
           <div>
-            <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
-              <span>Field Technicians</span>
-              <span className="text-[11px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 font-mono">
-                {presentTechnicians.length} Present
-              </span>
+            <h3 className="flex items-center gap-2.5 text-[15px] font-semibold text-[#18181B]">
+              Field technicians <Dot tone="green">{presentTechnicians.length} present</Dot>
             </h3>
-            <p className="text-[11px] text-[#71717A] mt-0.5">
-              Presence from the biometric machine and the app — see who is actually present before assigning. Anyone can still be assigned.
-              {machineSync?.lastIngestAt && (
-                <> Machine attendance last synced {formatPktTime(machineSync.lastIngestAt)}.</>
-              )}
+            <p className={look.sub}>
+              Anyone can be assigned, present or not.
+              {machineSync?.lastIngestAt && <> Machine attendance last synced {formatPktTime(machineSync.lastIngestAt)}.</>}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setPresentTodayOnly((v) => !v)}
-            className={`text-[11px] font-bold px-2.5 py-1 rounded-md border transition ${
-              presentTodayOnly
-                ? "bg-emerald-600 text-white border-emerald-600"
-                : "bg-zinc-100 text-zinc-600 border-zinc-200 hover:border-emerald-400"
-            }`}
-          >
-            {presentTodayOnly ? "✓ " : ""}Present today
+          <button type="button" aria-pressed={presentTodayOnly} onClick={() => setPresentTodayOnly((v) => !v)} className={cn(look.btn, presentTodayOnly && "border-[#0D7A5F] bg-[#EAF6F2] text-[#0A624C]")}>
+            {presentTodayOnly && <Check className="h-4 w-4" />} Present today
           </button>
         </div>
 
         {rosterTechnicians.length === 0 ? (
-          <div className="p-8 text-center bg-zinc-50 rounded-xl border border-dashed border-zinc-200">
-            <Users className="w-8 h-8 text-zinc-400 mx-auto mb-2" />
-            <p className="text-xs font-bold text-zinc-700">
-              {presentTodayOnly ? "No technicians have punched in today yet" : "No technicians found"}
-            </p>
-            <p className="text-[11px] text-zinc-500 mt-1">
+          <div className="border-t border-[#F0F1F4] px-5 py-10 text-center">
+            <p className="text-sm font-medium text-[#18181B]">{presentTodayOnly ? "No technicians have punched in today yet" : "No technicians found"}</p>
+            <p className={cn(look.sub, "mt-1")}>
               {presentTodayOnly
-                ? "Turn off “Present today” to see everyone — a technician who has not punched in can still be assigned."
+                ? "Turn off \u201cPresent today\u201d to see everyone. A technician who has not punched in can still be assigned."
                 : "Technicians will appear here once they are set up in HR."}
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {rosterTechnicians.map((tech) => (
-              <button
-                key={tech.id}
-                type="button"
-                onClick={() => handleSelectTech(tech)}
-                className="p-3 rounded-lg border border-[#E4E4E7] hover:border-[#0D7A5F] bg-[#FAFAFA] hover:bg-white text-left transition flex items-center justify-between group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
-              >
-                <div className="flex items-center gap-2.5">
-                  <div
-                    className={`w-8 h-8 rounded-full border text-xs font-bold flex items-center justify-center ${
-                      techPresence(tech).present
-                        ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                        : "bg-zinc-50 border-zinc-200 text-zinc-500"
-                    }`}
-                  >
-                    {tech.name.split(" ").map((n: string) => n[0]).join("")}
-                  </div>
-                  <div>
-                    <p className="text-xs font-bold text-[#18181B] group-hover:text-[#0D7A5F] transition">
-                      {tech.name}
-                    </p>
-                    <p className="text-[11px] text-[#71717A] flex items-center gap-1 font-mono">
-                      <Phone className="w-2.5 h-2.5" /> {tech.phone}
-                    </p>
-                    {/* Job number in Live Dispatch (B8): shown for ANY
-                        active job (On Job, Paused, Assigned…), not only
-                        "On Job" — a paused technician's job number was
-                        previously invisible in the roster. */}
-                    {tech.activeJob?.jobNumber && (
-                      <p className="text-[11px] font-mono font-bold text-amber-700 mt-0.5">
-                        Job {tech.activeJob.jobNumber}
-                      </p>
-                    )}
-                    <p
-                      className={`text-[11px] font-semibold mt-0.5 ${
-                        techPresence(tech).present ? "text-emerald-700" : "text-zinc-500"
-                      }`}
-                    >
-                      {presenceLine(tech)}
-                    </p>
+          <div className="grid gap-3 border-t border-[#F0F1F4] p-4 sm:grid-cols-2 xl:grid-cols-3">
+            {rosterTechnicians.map((tech) => {
+              const present = techPresence(tech).present;
+              return (
+                <button key={tech.id} type="button" onClick={() => handleSelectTech(tech)} className="flex min-w-0 items-start gap-3 rounded-[12px] border border-[#E9EAEE] bg-white p-3.5 text-left transition hover:border-[#0D7A5F]/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]">
+                  <Initials name={tech.name} size={36} className={present ? "" : "bg-[#F1F2F5] text-[#52525B]"} />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-medium text-[#18181B]">{tech.name}</span>
+                      <StatusBadge status={tech.currentStatus} />
+                    </span>
+                    <span className="block text-[13px] tabular-nums text-[#63636B]">{tech.phone}</span>
+                    {/* Shown for any active job (on job, paused, assigned), not only "On Job". */}
+                    {tech.activeJob?.jobNumber && <span className="block text-[13px] font-medium text-[#8A5200]">Job {tech.activeJob.jobNumber}</span>}
+                    <span className={cn("mt-0.5 block text-[13px]", present ? "text-[#0A624C]" : "text-[#63636B]")}>{presenceLine(tech)}</span>
                     {tech.locationState === "offline" && tech.lastPingAt && (
-                      <p className="text-[11px] font-semibold mt-0.5 text-zinc-500">
-                        Offline — last known{" "}
-                        {new Date(tech.lastPingAt).toLocaleTimeString("en-PK", {
-                          timeZone: "Asia/Karachi",
-                          hour: "numeric",
-                          minute: "2-digit",
-                        })}{" "}
-                        PKT
-                        {tech.lastPingAgeMinutes != null
-                          ? ` (${tech.lastPingAgeMinutes} min ago)`
-                          : ""}
-                      </p>
+                      <span className="block text-[13px] text-[#63636B]">
+                        Offline, last known{" "}
+                        {new Date(tech.lastPingAt).toLocaleTimeString("en-PK", { timeZone: "Asia/Karachi", hour: "numeric", minute: "2-digit" })}
+                        {tech.lastPingAgeMinutes != null ? ` (${tech.lastPingAgeMinutes} min ago)` : ""}
+                      </span>
                     )}
-                    {tech.locationState === "none" && techPresence(tech).present && (
-                      <p className="text-[11px] font-semibold mt-0.5 text-zinc-500">
-                        No GPS position recorded yet
-                      </p>
-                    )}
-                  </div>
-                </div>
-                <StatusBadge status={tech.currentStatus} />
-              </button>
-            ))}
+                    {tech.locationState === "none" && present && <span className="block text-[13px] text-[#63636B]">No GPS position recorded yet</span>}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         )}
-      </div>
+      </section>
 
       {/* Unlocated Unassigned Jobs — no customer coordinates, so they cannot be
           plotted on the map; listed here with job numbers for manual dispatch. */}
       {unassignedJobs.filter((j) => !j.customer?.lat || !j.customer?.lng).length > 0 && (
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs">
-          <div className="pb-3 border-b border-[#E4E4E7] mb-3">
-            <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
-              <span>Unlocated Unassigned Jobs</span>
-              <span className="text-[11px] font-semibold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200 font-mono">
-                {unassignedJobs.filter((j) => !j.customer?.lat || !j.customer?.lng).length} Without Map Location
-              </span>
+        <section className={look.panel}>
+          <div className="px-5 py-4">
+            <h3 className="flex flex-wrap items-center gap-2.5 text-[15px] font-semibold text-[#18181B]">
+              Unassigned jobs not on the map
+              <Dot tone="red">{unassignedJobs.filter((j) => !j.customer?.lat || !j.customer?.lng).length} without a map location</Dot>
             </h3>
-            <p className="text-[11px] text-[#71717A] mt-0.5">
-              These jobs have no customer GPS coordinates, so they do not appear as pins on the map. Open a technician from the roster above to assign one.
-            </p>
+            <p className={look.sub}>Open a technician above to assign one of these.</p>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div>
             {unassignedJobs
               .filter((j) => !j.customer?.lat || !j.customer?.lng)
               .map((job) => (
-                <div
-                  key={job.id}
-                  className="p-3 rounded-lg border border-rose-200 bg-rose-50/50 text-left flex items-start gap-2.5"
-                >
-                  <MapPin className="w-4 h-4 text-rose-500 shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <p className="text-xs font-mono font-bold text-rose-700">{job.jobNumber}</p>
-                    <p className="text-xs font-semibold text-[#18181B] truncate">
-                      {job.customer?.name || "Customer"}
-                    </p>
-                    <p className="text-[11px] text-[#71717A] line-clamp-2">
-                      {job.customer?.addressText || "No address specified"}
-                    </p>
-                  </div>
+                <div key={job.id} className="grid gap-x-4 border-t border-[#F0F1F4] px-5 py-3 sm:grid-cols-[150px_220px_1fr]">
+                  <span className="text-sm font-medium tabular-nums text-[#18181B]">{job.jobNumber}</span>
+                  <span className="truncate text-sm text-[#27272A]">{job.customer?.name || "Customer"}</span>
+                  <span className="text-[13px] text-[#63636B]">{job.customer?.addressText || "No address specified"}</span>
                 </div>
               ))}
           </div>
-        </div>
+        </section>
       )}
 
       {/* DISPATCH TECH SIDE DRAWER (Sliding from Right, leaving map visible) */}

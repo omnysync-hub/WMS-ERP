@@ -25,7 +25,7 @@ interface PageHeaderProps {
   moduleName?: string;
   breadcrumbs?: BreadcrumbItem[];
   title?: string;
-  subtitle?: string;
+  subtitle?: React.ReactNode;
   badge?: React.ReactNode;
   currentView?: string;
   viewVariants?: ViewVariant[];
@@ -45,6 +45,8 @@ interface PageHeaderProps {
   onExport?: () => void;
   onImport?: () => void;
   extraActions?: React.ReactNode;
+  /** The calmer header: bigger name, no line under it, 36px buttons. */
+  clean?: boolean;
 }
 
 export default function PageHeader({
@@ -61,6 +63,7 @@ export default function PageHeader({
   onExport,
   onImport,
   extraActions,
+  clean,
 }: PageHeaderProps) {
   const [isViewDropdownOpen, setIsViewDropdownOpen] = useState(false);
   const [isKebabOpen, setIsKebabOpen] = useState(false);
@@ -93,7 +96,9 @@ export default function PageHeader({
   const displayTitle = title || currentView || moduleName || "Dashboard";
 
   return (
-    <div ref={headerRef} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-[#EDEDED]">
+    <div ref={headerRef} className={clean
+      ? "flex flex-col gap-3 lg:flex-row lg:items-center justify-between [&_[data-actions]>a]:h-9 [&_[data-actions]>button]:h-9 [&_[data-actions]>a]:rounded-[10px] [&_[data-actions]>button]:rounded-[10px] [&_[data-actions]>a]:text-[13px] [&_[data-actions]>button]:text-[13px]"
+      : "flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3.5 border-b border-[#EDEDED]"}>
       {/* Breadcrumb / Title with Dropdown Caret */}
       <div className="relative">
         {breadcrumbs && breadcrumbs.length > 0 ? (
@@ -120,7 +125,7 @@ export default function PageHeader({
           </div>
         ) : null}
 
-        <div className="flex items-center gap-3">
+        <div className={clean ? "flex flex-wrap items-center gap-x-3 gap-y-1" : "flex items-center gap-3"}>
           {viewVariants && viewVariants.some((v) => v.onClick) ? (
             <button
               onClick={() => setIsViewDropdownOpen(!isViewDropdownOpen)}
@@ -133,7 +138,7 @@ export default function PageHeader({
               <ChevronDown className="w-4 h-4 text-[#71717A]" />
             </button>
           ) : (
-            <h1 className="text-lg font-bold text-[#18181B] tracking-tight">
+            <h1 className={clean ? "text-xl font-semibold text-[#18181B] tracking-tight" : "text-lg font-bold text-[#18181B] tracking-tight"}>
               {displayTitle}
             </h1>
           )}
@@ -142,7 +147,7 @@ export default function PageHeader({
         </div>
 
         {subtitle && (
-          <p className="text-xs text-[#71717A] mt-0.5 max-w-2xl leading-relaxed">
+          <p className={clean ? "text-sm text-[#63636B] mt-0.5 max-w-3xl" : "text-xs text-[#71717A] mt-0.5 max-w-2xl leading-relaxed"}>
             {subtitle}
           </p>
         )}
@@ -177,7 +182,7 @@ export default function PageHeader({
       </div>
 
       {/* Action Buttons & Page-Header Utility Icon Cluster */}
-      <div className="flex items-center gap-2 shrink-0">
+      <div data-actions className={clean ? "flex flex-wrap items-center gap-2 lg:shrink-0" : "flex items-center gap-2 shrink-0"}>
         {actions}
 
         {secondaryActions?.filter((sec) => sec.href || sec.onClick).map((sec, idx) =>
@@ -252,7 +257,7 @@ export default function PageHeader({
         )}
 
         {/* Page-Header Utility Icons Cluster (Kebab menu) */}
-        <div className="flex items-center gap-1 pl-1 border-l border-[#EDEDED]">
+        <div className={clean ? "flex items-center [&>div>button]:h-9 [&>div>button]:w-9 [&>div>button]:rounded-[10px]" : "flex items-center gap-1 pl-1 border-l border-[#EDEDED]"}>
 
           {/* Kebab / Vertical-Dots Menu */}
           <div className="relative">

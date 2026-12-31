@@ -34,11 +34,15 @@ import {
   ShieldCheck,
   Scale,
   PenLine,
+  Wrench,
 } from "lucide-react";
 import { cn, formatCurrency, formatDate, readableNote } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import { finalBillRemaining, retentionHeld, safeHref, isValidFileUrl, readUploadAsDataUrl, UPLOAD_ACCEPT, printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
 import { askChoice, askConfirm, askText } from "@/lib/dialog";
+import Link from "next/link";
+import { Dot, IconChip, look, Meter, StepLine, toneOf, type Step } from "@/components/ui/Look";
+import SearchPick from "@/components/ui/SearchPick";
 
 export interface CompletionDocument {
   id: string;
@@ -253,20 +257,10 @@ export default function ProjectCompletionAuditTab({
   const [busy, setBusy] = useState(false);
   const [checkNotes, setCheckNotes] = useState<Record<string, string>>({});
 
-  // Add-document form
-  const [docKind, setDocKind] = useState("survey");
-  const [docTitle, setDocTitle] = useState("");
-  const [docUrl, setDocUrl] = useState("");
-  const [docFileName, setDocFileName] = useState("");
-  const [docNotes, setDocNotes] = useState("");
-  const docFileInputRef = useRef<HTMLInputElement>(null);
-  const docTitleInputRef = useRef<HTMLInputElement>(null);
   const [assetName, setAssetName] = useState("");
   const [assetIssuedTo, setAssetIssuedTo] = useState("");
   const [assetRegisterId, setAssetRegisterId] = useState("");
   const [registerAssets, setRegisterAssets] = useState<any[]>([]);
-  const [docSubtype, setDocSubtype] = useState("");
-  const [docResult, setDocResult] = useState("pass");
 
   const loadSeq = useRef(0);
   const load = useCallback(async () => {
@@ -430,33 +424,33 @@ export default function ProjectCompletionAuditTab({
     const items = [
       {
         key: "wcc",
-        label: "Signed WCC (Work Completion Certificate)",
+        label: "Work completion certificate, signed",
         ok: signedOfKind("wcc"),
         hint: anyOfKind("wcc")
-          ? "WCC must be approved, signed, and have its file attached (approval alone is not enough — use Sign)."
-          : "Upload the WCC file below and get it signed.",
+          ? "It is uploaded. It still needs approval and the client's signature."
+          : "Upload it, then record who signed.",
       },
       {
         key: "mir",
-        label: "Approved MIR for every material request",
+        label: "Material inspections approved",
         ok: incompleteMaterials.length === 0,
         hint:
           activeMaterials.length === 0
             ? "No material requests on this project — not required."
             : incompleteMaterials.length === 0
               ? "Every material request is installed with signed DC + approved MIR."
-              : `Not installed / MIR not approved / no signed DC: ${incompleteNames}${incompleteMaterials.length > 4 ? "…" : ""}. Finish each one on the Material page.`,
+              : `Still to do: ${incompleteNames}${incompleteMaterials.length > 4 ? " and more" : ""}`,
       },
       {
         key: "dc",
-        label: "Signed DC for every material request",
+        label: "Delivery challans signed",
         ok: activeMaterials.every((r) => Boolean(r.signedDcUrl)),
         hint:
           activeMaterials.length === 0
             ? "No material requests on this project — not required."
             : activeMaterials.every((r) => Boolean(r.signedDcUrl))
               ? "Every material request has its signed DC recorded."
-              : "Add the signed DC for each request on the Material page.",
+              : "Some material has no signed challan yet.",
       },
       {
         key: "material_pending",
@@ -465,7 +459,7 @@ export default function ProjectCompletionAuditTab({
         hint:
           pendingMaterials.length === 0
             ? "No material request is still waiting, in transit or only delivered."
-            : `${pendingMaterials.length} request(s) not yet installed — finish them on the Material page.`,
+            : `${pendingMaterials.length} still to finish`,
       },
       {
         key: "assets",
@@ -491,7 +485,7 @@ export default function ProjectCompletionAuditTab({
         hint:
           project.completionTestsRequired === false
             ? "Not needed on this project."
-            : "Add two files below: the pressure, vacuum and gas test, and the testing and commissioning report.",
+            : "Two files: the pressure, vacuum and gas test, and the testing and commissioning report.",
       },
       {
         key: "snag",
@@ -502,7 +496,7 @@ export default function ProjectCompletionAuditTab({
         hint:
           project.completionSnagRequired === false
             ? "Not needed on this project."
-            : "Add the approved snag list and the signed closure below.",
+            : "The snag list, then the closure signed by the client.",
       },
       {
         key: "warranty_docs",
@@ -513,7 +507,7 @@ export default function ProjectCompletionAuditTab({
         hint:
           project.completionWarrantyRequired === false
             ? "Not needed on this project."
-            : "Two separate approved documents: warranty certificate and O&M manual.",
+            : "Two files: the warranty certificate and the O&M manual.",
       },
       {
         key: "as_built",
@@ -535,7 +529,7 @@ export default function ProjectCompletionAuditTab({
         hint:
           project.completionFeedbackRequired === false
             ? "Not needed on this project."
-            : "Record it on the Overview page, step 14.",
+            : "Record what the client said.",
       },
       {
         key: "petty",
@@ -621,13 +615,6 @@ export default function ProjectCompletionAuditTab({
     hisaab,
   ]);
 
-  const groupedDocs = useMemo(() => {
-    const map = new Map<string, CompletionDocument[]>();
-    for (const kind of DOC_KINDS) map.set(kind.kind, []);
-    for (const doc of documents) map.get(canonicalKind(doc.kind))!.push(doc);
-    return DOC_KINDS.map((k) => ({ ...k, docs: map.get(k.kind) || [] }));
-  }, [documents]);
-
   const checksCleared = auditChecks.filter((c) => c.status === "cleared").length;
   const auditReadyToClear =
     auditChecks.length > 0 && auditChecks.every((c) => c.status === "cleared");
@@ -690,56 +677,6 @@ export default function ProjectCompletionAuditTab({
       setBusy(false);
     }
   }
-
-  async function readDocFile(file: File | undefined | null) {
-    if (!file) return;
-    try {
-      const dataUrl = await readUploadAsDataUrl(file);
-      setDocUrl(dataUrl);
-      setDocFileName(file.name);
-      if (!docTitle.trim()) setDocTitle(file.name.replace(/\.[^.]+$/, ""));
-    } catch (e: any) {
-      showToast(e.message || "Could not read the selected file.", "error");
-    }
-  }
-
-  const handleAddDocument = async () => {
-    if (!docTitle.trim()) {
-      showToast("Document title is required.", "error");
-      return;
-    }
-    if (docUrl.trim() && !isValidFileUrl(docUrl.trim())) {
-      showToast("Document URL must be an http(s) link or an uploaded file.", "error");
-      return;
-    }
-    if (["wcc", "mir", "dc", "test_report", "snag", "warranty", "as_built", "feedback"].includes(docKind) && !docUrl.trim()) {
-      showToast("This document needs the actual file attached (upload or URL) — it feeds the completion gate.", "error");
-      return;
-    }
-    if (["test_report", "snag", "warranty"].includes(docKind) && !docSubtype) {
-      showToast("Select the document subtype — the completion gate checks each subtype separately.", "error");
-      return;
-    }
-    const ok = await postProjects(
-      "add_document",
-      {
-        kind: docKind,
-        subtype: docSubtype || undefined,
-        result: docKind === "test_report" ? docResult : undefined,
-        title: docTitle.trim(),
-        url: docUrl.trim() || undefined,
-        notes: docNotes.trim() || undefined,
-      },
-      "Document added to the project register."
-    );
-    if (ok) {
-      setDocTitle("");
-      setDocUrl("");
-      setDocFileName("");
-      setDocNotes("");
-      if (docFileInputRef.current) docFileInputRef.current.value = "";
-    }
-  };
 
   const defectPeriodEnd = defectPeriodEndProp || project.defectPeriodEnd || null;
   const retentionAlreadyBilled = ["billed", "paid"].includes((retentionMilestoneStatus || "").toLowerCase()) || (ledger as any).retentionBilled > 0;
@@ -819,26 +756,26 @@ export default function ProjectCompletionAuditTab({
     }
   };
 
-  const handleSign = async (doc: CompletionDocument) => {
-    if ((doc.status || "").toLowerCase() === "rejected") {
-      showToast("A rejected document cannot be signed. Upload a corrected document.", "error");
-      return;
+  /** Where each unfinished check is fixed. */
+  const fixFor = (key: string): { label: string; href: string } | null => {
+    const to = (slug: string, extra = "") => `/projects/${slug}?project=${encodeURIComponent(projectId)}${extra}`;
+    const paper = (kind: string, subtype?: string) => {
+      const has = documents.some((d) => canonicalKind(d.kind) === kind && (!subtype || d.subtype === subtype) && !["rejected", "withdrawn"].includes((d.status || "").toLowerCase()));
+      return has || !canAddDocument ? { label: "Open", href: to("documents") } : { label: "Upload", href: to("documents", `&add=${kind}${subtype ? `:${subtype}` : ""}`) };
+    };
+    const firstOpen = (kind: string, a: string, b: string) => (paper(kind, a).label === "Upload" ? paper(kind, a) : paper(kind, b));
+    switch (key) {
+      case "wcc": return paper("wcc");
+      case "mir": case "dc": case "material_pending": return { label: "Open", href: to("material-requests") };
+      case "assets": return { label: "Open", href: to("tools") };
+      case "tests": return firstOpen("test_report", "pressure_vacuum_gas", "tc");
+      case "snag": return firstOpen("snag", "snag_list", "snag_closure");
+      case "warranty_docs": return firstOpen("warranty", "warranty_cert", "om_manual");
+      case "as_built": return paper("as_built");
+      case "feedback": return { label: "Open", href: to("flow", "&step=14") };
+      case "petty": return { label: "Open", href: to("petty-cash") };
+      default: return null;
     }
-    if (!safeHref(doc.url)) {
-      showToast("Attach the document file before signing it off.", "error");
-      return;
-    }
-    const name = (await askText(`Who signed "${doc.title}"?\nName of the site owner or client representative.`, { confirmLabel: "Sign", required: true, singleLine: true }));
-    if (name === null) return;
-    if (!name.trim()) {
-      showToast("Signer name is required.", "error");
-      return;
-    }
-    await postProjects(
-      "sign_document",
-      { documentId: doc.id, signedByName: name.trim() },
-      "Document signed."
-    );
   };
 
   const statusChip = (label: string, cls: string) => (
@@ -877,7 +814,7 @@ export default function ProjectCompletionAuditTab({
     completionStatus === "auditor_approved" &&
     ledger.remainingToBill > 0;
 
-  if (loading) {
+  if (loading && !flow) {
     return (
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-6 shadow-xs">
         <p className="text-xs text-[#71717A]">Loading…</p>
@@ -909,24 +846,32 @@ export default function ProjectCompletionAuditTab({
               (completionMeta[completionStatus] || completionMeta.none).cls
             )}
           </h3>
-          <p className="text-sm text-[#71717A] mt-0.5">
-            {gate.missing.length > 0
-              ? `${gate.missing.length} of ${gate.items.length} checks still to do.`
-              : "Every check is done."}
-          </p>
+          <div className="mt-3">
+            <div className="flex items-baseline justify-between gap-3 text-sm">
+              <span className="text-[#18181B]"><span className="font-semibold">{gate.items.length - gate.missing.length} of {gate.items.length}</span> done</span>
+              <span className={gate.missing.length ? "text-[#71717A]" : "font-semibold text-[#0A624C]"}>{gate.missing.length ? `${gate.missing.length} left` : canSubmitCompletion ? "All good, send for audit" : "All good"}</span>
+            </div>
+            <div className="h-2 rounded-full bg-[#E4E4E7] mt-1.5 overflow-hidden" role="progressbar" aria-label="Checks done" aria-valuemin={0} aria-valuemax={gate.items.length} aria-valuenow={gate.items.length - gate.missing.length}>
+              <div className="h-full rounded-full bg-[#0D7A5F]" style={{ width: `${(100 * (gate.items.length - gate.missing.length)) / Math.max(1, gate.items.length)}%` }} />
+            </div>
+          </div>
         </div>
-        <div className="p-4 space-y-3">
+        <div className="p-4 space-y-4">
           {gate.missing.length > 0 && (
-            <ul className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg">
-              {gate.missing.map((item) => (
-                <li key={item.key} className="px-3 py-2.5 flex items-start gap-2.5">
-                  <span className="mt-0.5 h-4 w-4 shrink-0 rounded-full border-2 border-[#A1A1AA]" aria-hidden />
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-[#18181B]">{item.label}</p>
-                    <p className="text-xs text-[#71717A] break-words">{item.hint}</p>
-                  </div>
-                </li>
-              ))}
+            <ul className="divide-y divide-[#F4F4F5]">
+              {gate.missing.map((item) => {
+                const fix = fixFor(item.key);
+                return (
+                  <li key={item.key} className="py-3 first:pt-0 flex items-center gap-3">
+                    <span className="h-5 w-5 shrink-0 rounded-full border-2 border-[#A1A1AA]" aria-hidden />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-medium text-[#18181B]">{item.label}</p>
+                      <p className="text-sm text-[#71717A] break-words">{item.hint}</p>
+                    </div>
+                    {fix && <Link href={fix.href} className={cn(btnGhost, "h-10 px-4 text-sm font-semibold shrink-0")}>{fix.label}</Link>}
+                  </li>
+                );
+              })}
             </ul>
           )}
           {gate.items.length > gate.missing.length && (
@@ -995,7 +940,7 @@ export default function ProjectCompletionAuditTab({
                 }
                 className={btnPrimary}
               >
-                <Send className="w-3.5 h-3.5" /> Submit work completion
+                <Send className="w-3.5 h-3.5" /> Send for audit
               </button>
             )}
             {!canSubmitCompletion && completionStatus !== "billed" && (
@@ -1017,19 +962,24 @@ export default function ProjectCompletionAuditTab({
 
       )}
 
-      {/* Tool requests from the app */}
-      {toolsOnly && (flow?.assetRequests || []).length > 0 && (
-        <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-          <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-            <h3 className="text-sm font-semibold text-[#18181B]">Tool requests</h3>
-            <p className="text-xs text-[#71717A] mt-0.5">Approve the request, then the store hands the tool over below.</p>
+      {/* Tool requests from the app, and handover and return */}
+      {toolsOnly && (
+      <div className={cn("grid items-start gap-4", (flow?.assetRequests || []).length > 0 && "xl:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]")}>
+      {(flow?.assetRequests || []).length > 0 && (
+        <div className={look.panel}>
+          <div className="px-5 py-4">
+            <h3 className={look.title}>Tool requests</h3>
+            <p className={look.sub}>Approve, then the store hands the tool over.</p>
           </div>
-          <div className="divide-y divide-[#F4F4F5]">
+          <div>
             {(flow?.assetRequests || []).map((r: any) => (
-              <div key={r.id} className="px-4 py-2.5 flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-[#18181B]">{r.assetName} ×{r.quantity}</span>
-                <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700">{r.status}</span>
-                <span className="text-xs text-[#71717A]">{r.requestedByName || ""}{r.purpose ? ` · ${r.purpose}` : ""}{r.decisionNote ? ` · ${r.decisionNote}` : ""}</span>
+              <div key={r.id} className="flex flex-wrap items-center gap-3 border-t border-[#F0F1F4] px-5 py-3">
+                <IconChip><Wrench /></IconChip>
+                <span className="min-w-0 flex-1 text-sm">
+                  <span className="block break-words font-medium text-[#18181B]">{r.assetName} ×{r.quantity}</span>
+                  <span className="block break-words text-[13px] text-[#63636B]">{[r.requestedByName, r.purpose, r.decisionNote].filter(Boolean).join(", ")}</span>
+                </span>
+                <Dot tone={toneOf(r.status)} className="capitalize">{String(r.status || "").replace(/_/g, " ")}</Dot>
                 {r.status === "requested" && (canManage || isProjectManager === true) && (
                   <span className="ml-auto flex gap-1.5">
                     <button type="button" disabled={busy} className={btnPrimary}
@@ -1052,41 +1002,46 @@ export default function ProjectCompletionAuditTab({
         </div>
       )}
 
-      {/* Tool handover and return */}
-      {toolsOnly && (
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-sm font-semibold text-[#18181B]">Tools on this project</h3>
-          <p className="text-xs text-[#71717A] mt-0.5">Every tool must come back before the work can be marked complete.</p>
+      <div className={look.panel}>
+        <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2 px-5 py-4">
+          <div className="min-w-0">
+            <h3 className={look.title}>Tools on this project</h3>
+            <p className={look.sub}>Every tool must come back before the work can be marked complete.</p>
+          </div>
+          {assetCustody.length > 0 && (
+            <span className="flex items-center gap-3 pt-0.5 text-[13px] text-[#52525B]">
+              {assetCustody.filter((a: any) => a.status === "returned").length} of {assetCustody.length} returned
+              <Meter className="w-24" label="Tools returned" value={(assetCustody.filter((a: any) => a.status === "returned").length / assetCustody.length) * 100} />
+            </span>
+          )}
         </div>
-        <div className="p-4 space-y-3">
-          {assetCustody.length === 0 ? (
-            <p className="text-xs text-[#71717A] italic">No assets issued on this project.</p>
-          ) : (
-            <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden">
-              {assetCustody.map((a: any) => {
-                const open = ["issued", "acknowledged", "return_requested"].includes(a.status || "issued");
-                const statusLabel =
-                  a.status === "return_requested" ? "Return requested — confirm take-back"
-                  : a.status === "acknowledged" ? "Acknowledged — still out"
-                  : a.status === "lost" ? "Lost"
-                  : a.status === "damaged" ? "Damaged"
-                  : open ? "Issued — still out" : "Returned";
-                return (
-                  <div key={a.id} className="px-3 py-2.5 flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">
-                      {a.assetName || "Asset"}{a.assetTag ? ` (${a.assetTag})` : a.assetId ? "" : " · unregistered"}
-                    </span>
-                    <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full", open ? "bg-amber-100 text-amber-800" : ["lost", "damaged"].includes(a.status) ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800")}>
-                      {statusLabel}
-                    </span>
-                    <span className="text-xs text-[#71717A] break-words">
-                      {a.issuedToName ? `To ${a.issuedToName}` : ""}{a.issuedBy ? ` · by ${a.issuedBy}` : ""}
-                      {a.acknowledgedAt ? ` · acknowledged ${formatDate(a.acknowledgedAt)}` : ""}
-                      {a.returnedAt ? ` · returned ${formatDate(a.returnedAt)}` : ""}
-                      {a.returnedBy ? ` · take-back by ${a.returnedBy}` : ""}
-                      {a.conditionNotes ? ` · ${a.conditionNotes}` : ""}
-                    </span>
+        {assetCustody.length === 0 ? (
+          <p className="border-t border-[#F0F1F4] px-5 py-4 text-sm text-[#63636B]">No tools given out on this project yet.</p>
+        ) : assetCustody.map((a: any) => {
+          const open = ["issued", "acknowledged", "return_requested"].includes(a.status || "issued");
+          const bad = ["lost", "damaged"].includes(a.status);
+          const statusLabel =
+            a.status === "return_requested" ? "Return requested, confirm take-back"
+            : a.status === "acknowledged" ? "Still out"
+            : a.status === "lost" ? "Lost"
+            : a.status === "damaged" ? "Damaged"
+            : open ? "Handed over, not acknowledged" : "Returned";
+          const on = (d: any) => (d ? ` ${formatDate(d)}` : "");
+          const steps: Step[] = [
+            { label: a.issuedBy ? `Handed over by ${a.issuedBy}` : "Handed over", state: "done" },
+            { label: `Acknowledged${on(a.acknowledgedAt)}`, state: a.acknowledgedAt || a.status !== "issued" && a.status ? "done" : "now" },
+            { label: `Returned${on(a.returnedAt)}`, state: !open || a.status === "return_requested" ? "done" : a.status === "acknowledged" ? "now" : "todo" },
+            { label: a.returnedBy ? `Taken back by ${a.returnedBy}` : "Taken back", state: !open ? "done" : a.status === "return_requested" ? "now" : "todo" },
+          ];
+          return (
+            <div key={a.id} className="border-t border-[#F0F1F4] px-5 py-4">
+              <div className="flex flex-wrap items-center gap-3">
+                <IconChip><Wrench /></IconChip>
+                <span className="min-w-0 flex-1 text-sm">
+                  <span className="block break-words font-medium text-[#18181B]">{a.assetName || "Tool"}{a.assetTag ? `, ${a.assetTag}` : a.assetId ? "" : ", not in the register"}</span>
+                  <span className="block text-[13px] text-[#63636B]">{a.issuedToName || ""}</span>
+                </span>
+                <Dot tone={open ? "amber" : bad ? "red" : "green"}>{statusLabel}</Dot>
                     {open && canCustody && (
                       <button
                         type="button"
@@ -1115,48 +1070,52 @@ export default function ProjectCompletionAuditTab({
                         <Check className="w-3.5 h-3.5" /> Confirm Take-Back
                       </button>
                     )}
-                  </div>
-                );
-              })}
+              </div>
+              {!bad && <StepLine className="mt-4" steps={steps} />}
+              {a.conditionNotes && <p className="mt-3 break-words text-[13px] text-[#63636B]">{a.conditionNotes}</p>}
             </div>
-          )}
-          {canCustody && (
-            <div className="flex flex-wrap items-center gap-2">
-              <select
+          );
+        })}
+      </div>
+      </div>
+      )}
+      {toolsOnly && canCustody && (
+        <div className={cn(look.panel, "px-5 py-4")}>
+          <h3 className={look.title}>Hand over a tool</h3>
+          <div className="mt-3 grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-[1.2fr_1fr_1fr_auto]">
+            <div className="min-w-0">
+              <span className="mb-1.5 block text-[13px] text-[#3F3F46]">Tool</span>
+              <SearchPick
+                label="Tool from the register"
+                className="w-full"
                 value={assetRegisterId}
-                onChange={(e) => setAssetRegisterId(e.target.value)}
-                className={cn(selectCls, "min-w-0 sm:max-w-[260px]")}
-                aria-label="Registered asset"
-              >
-                <option value="">Not in the register (type its name)</option>
-                {registerAssets
-                  .filter((a: any) => a.status !== "Under Repair")
-                  .map((a: any) => (
-                    <option key={a.id} value={a.id}>
-                      {a.tag} — {a.name} ({a.status})
-                    </option>
-                  ))}
-              </select>
-              {!assetRegisterId && (
-                <input value={assetName} onChange={(e) => setAssetName(e.target.value)} placeholder="Tool name" className={cn(inputCls, "min-w-0 sm:max-w-[240px]")} />
-              )}
-              <select
+                onChange={setAssetRegisterId}
+                emptyLabel="Not in the register (type its name)"
+                placeholder="Not in the register (type its name)"
+                options={registerAssets.filter((a: any) => a.status !== "Under Repair").map((a: any) => ({ value: a.id, label: a.name, hint: `${a.tag}, ${a.status}` }))}
+              />
+            </div>
+            {!assetRegisterId && (
+              <label className="min-w-0">
+                <span className="mb-1.5 block text-[13px] text-[#3F3F46]">Tool name</span>
+                <input value={assetName} onChange={(e) => setAssetName(e.target.value)} placeholder="Type a name" className={cn(inputCls, "h-10")} />
+              </label>
+            )}
+            <div className="min-w-0">
+              <span className="mb-1.5 block text-[13px] text-[#3F3F46]">Give to</span>
+              <SearchPick
+                label="Give to"
+                className="w-full"
                 value={assetIssuedTo}
-                onChange={(e) => setAssetIssuedTo(e.target.value)}
-                className={cn(selectCls, "min-w-0 sm:max-w-[220px]")}
-                aria-label="Issued to"
-              >
-                <option value="">Give to…</option>
-                {(flow?.siteAttendance?.members || []).map((m: any) => (
-                  <option key={m.employeeId} value={m.employeeId}>
-                    {m.name} ({String(m.projectRole || "").replace(/_/g, " ")})
-                  </option>
-                ))}
-              </select>
+                onChange={setAssetIssuedTo}
+                placeholder="Choose a person"
+                options={(flow?.siteAttendance?.members || []).map((m: any) => ({ value: m.employeeId, label: m.name, hint: String(m.projectRole || "").replace(/_/g, " ") }))}
+              />
+            </div>
               <button
                 type="button"
                 disabled={busy || !assetIssuedTo || (!assetRegisterId && !assetName.trim())}
-                className={btnPrimary}
+                className={cn(btnPrimary, "h-10 justify-center")}
                 onClick={async () => {
                   const ok = await postFlow(
                     "issue_asset",
@@ -1170,11 +1129,8 @@ export default function ProjectCompletionAuditTab({
               >
                 <Plus className="w-3.5 h-3.5" /> Hand over
               </button>
-            </div>
-          )}
+          </div>
         </div>
-      </div>
-
       )}
 
       {!toolsOnly && (
@@ -1537,264 +1493,6 @@ export default function ProjectCompletionAuditTab({
         </div>
       </div>
 
-      {/* Documents grouped by kind */}
-      <details
-        className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden"
-        open={gate.missing.length > 0 && canAddDocument && completionStatus === "none"}
-      >
-        <summary className="cursor-pointer p-4 text-sm font-semibold text-[#18181B]">Files ({documents.length})</summary>
-        <div className="p-4 space-y-4">
-          {groupedDocs.map((group) => (
-            <div key={group.kind}>
-              <h4 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
-                {group.label}
-                <span className="text-[11px] tabular-nums px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
-                  {group.docs.length}
-                </span>
-                {canAddDocument && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDocKind(group.kind);
-                      document.getElementById("project-completion-doc-create")?.scrollIntoView({ behavior: "smooth", block: "center" });
-                      window.setTimeout(() => docTitleInputRef.current?.focus({ preventScroll: true }), 350);
-                    }}
-                    className="h-9 px-2 text-sm font-semibold text-[#0D7A5F] hover:underline normal-case tracking-normal"
-                  >
-                    Add here
-                  </button>
-                )}
-              </h4>
-              {group.docs.length === 0 ? (
-                <p className="text-xs text-[#A1A1AA] italic mt-1">No documents yet.</p>
-              ) : (
-                <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden mt-1.5">
-                  {group.docs.map((doc) => {
-                    const status = (doc.status || "pending").toLowerCase();
-                    return (
-                      <div key={doc.id} className="px-3 py-2.5">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{doc.title}</span>
-                          {doc.revisionNo ? (
-                            <span className="text-[11px] tabular-nums px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B]">
-                              Rev {doc.revisionNo}
-                            </span>
-                          ) : null}
-                          <span
-                            className={cn(
-                              "text-[11px] font-bold px-2 py-0.5 rounded-full capitalize",
-                              status === "approved"
-                                ? "bg-emerald-100 text-emerald-800"
-                                : status === "rejected"
-                                  ? "bg-rose-100 text-rose-800"
-                                  : "bg-amber-100 text-amber-800"
-                            )}
-                          >
-                            {status === "am_approved" ? "AM approved — awaiting PM" : status.replace(/_/g, " ")}
-                          </span>
-                          {safeHref(doc.url) && (
-                            <a
-                              href={safeHref(doc.url) as string}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D7A5F] hover:underline"
-                            >
-                              <ExternalLink className="w-3 h-3" /> Open file
-                            </a>
-                          )}
-                          <span className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
-                            {canDocsApprove &&
-                              (status === "pending_approval" || status === "am_approved") && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={() => {
-                                      if (!safeHref(doc.url)) {
-                                        showToast("Attach the document file before approving it.", "error");
-                                        return;
-                                      }
-                                      postProjects(
-                                        "approve_document",
-                                        { documentId: doc.id },
-                                        status === "am_approved"
-                                          ? "PM approval recorded (step 2 of 2) — drawing approved."
-                                          : doc.kind === "drawing" || doc.kind === "as_built"
-                                            ? "AM approval recorded (step 1 of 2) — now awaiting PM approval."
-                                            : "Document approved."
-                                      );
-                                    }}
-                                    className={cn(btnGhost, "h-9 px-3 text-sm text-emerald-700 border-emerald-200 hover:bg-emerald-50")}
-                                  >
-                                    <Check className="w-3 h-3" /> {status === "am_approved" ? "Approve (PM step 2)" : doc.kind === "drawing" || doc.kind === "as_built" ? "Approve (AM step 1)" : "Approve"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy}
-                                    onClick={async () => {
-                                      // Drawing rejects need a reason at
-                                      // either step (draftsman loop).
-                                      const isDrawing = doc.kind === "drawing" || doc.kind === "as_built";
-                                      const reason = isDrawing
-                                        ? (await askText(`Why is "${doc.title}" being rejected?\nThe draughtsman will see this reason.`, { confirmLabel: "Reject", danger: true, required: true }))
-                                        : null;
-                                      if (isDrawing && !reason?.trim()) return;
-                                      postProjects(
-                                        "reject_document",
-                                        { documentId: doc.id, ...(reason?.trim() ? { reason: reason.trim() } : {}) },
-                                        "Document rejected with reason."
-                                      );
-                                    }}
-                                    className={cn(btnGhost, "h-9 px-3 text-sm text-rose-700 border-rose-200 hover:bg-rose-50")}
-                                  >
-                                    <X className="w-3 h-3" /> Reject
-                                  </button>
-                                </>
-                              )}
-                            {status === "rejected" && (
-                              <span className="text-xs font-semibold text-rose-700">Rejected — upload a corrected document below.</span>
-                            )}
-                            {canDocsApprove && status !== "rejected" && !doc.signedByName && (
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => handleSign(doc)}
-                                className={cn(btnGhost, "h-9 px-3 text-sm")}
-                              >
-                                <PenLine className="w-3 h-3" /> Sign
-                              </button>
-                            )}
-                          </span>
-                        </div>
-                        {(doc.notes || doc.signedByName || doc.uploadedBy || doc.createdAt) && (
-                          <p className="text-xs text-[#71717A] mt-0.5 break-words">
-                            {doc.notes && <span>{readableNote(doc.notes)} </span>}
-                            {doc.signedByName && (
-                              <span className="text-emerald-700 font-semibold">
-                                Signed by {doc.signedByName}
-                                {doc.signedAt ? ` on ${formatDate(doc.signedAt)}` : ""}
-                              </span>
-                            )}
-                            {doc.uploadedBy && <span> · Uploaded by {doc.uploadedBy}</span>}
-                            {doc.createdAt && <span> · {formatDate(doc.createdAt)}</span>}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          ))}
-
-          {/* Add document */}
-          <div id="project-completion-doc-create" className="pt-3 border-t border-dashed border-[#E4E4E7] scroll-mt-24">
-            <h4 className="text-sm font-semibold text-[#18181B] mb-2">
-              Add Document
-            </h4>
-            {canAddDocument ? (
-              <div className="space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <select
-                    value={docKind}
-                    onChange={(e) => { setDocKind(e.target.value); setDocSubtype(""); }}
-                    className={cn(selectCls, "sm:col-span-3")}
-                    aria-label="Document kind"
-                  >
-                    {DOC_KINDS.map((k) => (
-                      <option key={k.kind} value={k.kind}>
-                        {k.label}
-                      </option>
-                    ))}
-                  </select>
-                  {["test_report", "snag", "warranty"].includes(docKind) && (
-                    <select
-                      value={docSubtype}
-                      onChange={(e) => setDocSubtype(e.target.value)}
-                      className={cn(selectCls, "sm:col-span-3")}
-                      aria-label="Document subtype"
-                    >
-                      <option value="">Subtype (required)…</option>
-                      {docKind === "test_report" && (<>
-                        <option value="pressure_vacuum_gas">Pressure / Vacuum / Gas test</option>
-                        <option value="tc">T&C (testing & commissioning)</option>
-                      </>)}
-                      {docKind === "snag" && (<>
-                        <option value="snag_list">Snag list</option>
-                        <option value="snag_closure">Snag closure (signed)</option>
-                      </>)}
-                      {docKind === "warranty" && (<>
-                        <option value="warranty_cert">Warranty certificate</option>
-                        <option value="om_manual">O&M manual</option>
-                      </>)}
-                    </select>
-                  )}
-                  {docKind === "test_report" && (
-                    <select
-                      value={docResult}
-                      onChange={(e) => setDocResult(e.target.value)}
-                      className={cn(selectCls, "sm:col-span-2")}
-                      aria-label="Test result"
-                    >
-                      <option value="pass">Result: Pass</option>
-                      <option value="fail">Result: Fail</option>
-                    </select>
-                  )}
-                  <input
-                    ref={docTitleInputRef}
-                    value={docTitle}
-                    onChange={(e) => setDocTitle(e.target.value)}
-                    placeholder="Title e.g. Signed WCC — ground floor"
-                    className={cn(inputCls, "sm:col-span-4")}
-                  />
-                  <input
-                    value={docNotes}
-                    onChange={(e) => setDocNotes(e.target.value)}
-                    placeholder="Notes (optional)"
-                    className={cn(inputCls, "sm:col-span-3")}
-                  />
-                  <label className={cn(btnGhost, "cursor-pointer justify-center sm:col-span-2")}>
-                    <Upload className="w-3.5 h-3.5" /> Upload file
-                    <input
-                      ref={docFileInputRef}
-                      type="file"
-                      accept={UPLOAD_ACCEPT}
-                      className="hidden"
-                      onChange={(e) => readDocFile(e.target.files?.[0])}
-                    />
-                  </label>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  {docFileName && (
-                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
-                      <Check className="w-3.5 h-3.5 shrink-0" /> {docFileName}
-                      <button
-                        type="button"
-                        aria-label="Remove file"
-                        onClick={() => {
-                          setDocUrl("");
-                          setDocFileName("");
-                          if (docFileInputRef.current) docFileInputRef.current.value = "";
-                        }}
-                        className="text-[#A1A1AA] hover:text-rose-600 shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </span>
-                  )}
-                  <button type="button" onClick={handleAddDocument} disabled={busy} className={btnPrimary}>
-                    <Plus className="w-3.5 h-3.5" /> Add Document
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <p className="text-xs text-[#A1A1AA] italic">
-                You can view these files but not add to them.
-              </p>
-            )}
-          </div>
-        </div>
-      </details>
       </>
       )}
     </div>

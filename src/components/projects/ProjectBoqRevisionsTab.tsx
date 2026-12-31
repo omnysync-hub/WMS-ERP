@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
+import RowMenu from "@/components/ui/RowMenu";
 import toastNotify from "@/lib/toast";
 import { printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
 import { askConfirm, askText } from "@/lib/dialog";
@@ -510,37 +511,13 @@ export default function ProjectBoqRevisionsTab({
                           onClick={() => post("submit_revision", { revisionId: rev.id }, `R${num(rev.revisionNo)} submitted for manager approval.`)}>
                           <Send className="w-3.5 h-3.5" /> Submit for approval
                         </button>
-                        <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={async () => {
-                            if (!(await askConfirm(`Discard draft R${num(rev.revisionNo)}? It was never submitted, so the R number is freed.`, { confirmLabel: "Discard draft", danger: true }))) return;
-                            post("discard_draft_revision", { revisionId: rev.id }, `Draft R${num(rev.revisionNo)} discarded.`);
-                          }}>
-                          <XCircle className="w-3.5 h-3.5" /> Discard draft
-                        </button>
                       </>
                     )}
-                    <button type="button" className={btnGhost}
-                      onClick={() => {
-                        const rows = items.map((it) => `<tr><td>${escapeHtml(str(it.itemCode))}</td><td>${escapeHtml(str(it.description))}</td><td>${escapeHtml(str(it.unit))}</td><td class="r">${num(it.plannedQty).toLocaleString("en-PK")}</td><td class="r">${formatCurrency(num(it.unitRate))}</td><td class="r">${formatCurrency(num(it.plannedQty) * num(it.unitRate))}</td></tr>`).join("");
-                        if (!printDocument(`BOQ Quotation R${num(rev.revisionNo)}`, `<h1>BOQ / Quotation — Revision R${num(rev.revisionNo)}</h1><div class="sub">${escapeHtml(str(project?.projectNumber))} ${escapeHtml(str(project?.name))} · ${escapeHtml(meta.label)}</div><table><tr><th>Code</th><th>Description</th><th>Unit</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr>${rows}<tr><td colspan="5"><strong>Total</strong></td><td class="r"><strong>${formatCurrency(totalSale)}</strong></td></tr></table><p style="margin-top:24px">Terms as per contract. Client approval signature: ______________________</p>`))
-                          toast("Allow pop-ups to print the quotation.", "error");
-                      }}>
-                      Print quotation (sale only)
-                    </button>
                     {status === "waiting_approval" && canApprove && (
                       <>
                         <button type="button" disabled={busy !== null} className={btnPrimary}
                           onClick={() => post("manager_approve_revision", { revisionId: rev.id }, `R${num(rev.revisionNo)} manager-approved. It can now go to the client.`)}>
                           <BadgeCheck className="w-3.5 h-3.5" /> Manager approve
-                        </button>
-                        <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={async () => {
-                            const reason = (await askText(`Why is R${num(rev.revisionNo)} being rejected?`, { confirmLabel: "Reject", danger: true, required: true }));
-                            if (reason === null) return;
-                            if (!reason.trim()) { toast("A reason is required to reject a revision.", "error"); return; }
-                            post("reject_revision", { revisionId: rev.id, notes: reason.trim() }, `R${num(rev.revisionNo)} rejected.`);
-                          }}>
-                          <XCircle className="w-3.5 h-3.5" /> Reject
                         </button>
                       </>
                     )}
@@ -559,19 +536,36 @@ export default function ProjectBoqRevisionsTab({
                               `${approver.trim()} approved R${num(rev.revisionNo)}? It becomes the locked contract BOQ and sets the contract value to ${formatCurrency(totalSale)}. Earlier revisions stay read-only.`, { confirmLabel: "Lock as contract" }))) return;
                             post("client_approve_revision", { revisionId: rev.id, clientApprovedBy: approver.trim() }, `R${num(rev.revisionNo)} is now the locked contract BOQ.`);
                           }}>
-                          <Lock className="w-3.5 h-3.5" /> Client approved — lock as contract
+                          <Lock className="w-3.5 h-3.5" /> Client approved
                         </button>
-                        <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={async () => {
+                      </>
+                    )}
+                    <RowMenu
+                      label={`More actions for R${num(rev.revisionNo)}`}
+                      items={[
+                        { label: "Print quotation", hint: "Sale prices only, no costs", onClick: () => {
+                        const rows = items.map((it) => `<tr><td>${escapeHtml(str(it.itemCode))}</td><td>${escapeHtml(str(it.description))}</td><td>${escapeHtml(str(it.unit))}</td><td class="r">${num(it.plannedQty).toLocaleString("en-PK")}</td><td class="r">${formatCurrency(num(it.unitRate))}</td><td class="r">${formatCurrency(num(it.plannedQty) * num(it.unitRate))}</td></tr>`).join("");
+                        if (!printDocument(`BOQ Quotation R${num(rev.revisionNo)}`, `<h1>BOQ / Quotation — Revision R${num(rev.revisionNo)}</h1><div class="sub">${escapeHtml(str(project?.projectNumber))} ${escapeHtml(str(project?.name))} · ${escapeHtml(meta.label)}</div><table><tr><th>Code</th><th>Description</th><th>Unit</th><th class="r">Qty</th><th class="r">Rate</th><th class="r">Amount</th></tr>${rows}<tr><td colspan="5"><strong>Total</strong></td><td class="r"><strong>${formatCurrency(totalSale)}</strong></td></tr></table><p style="margin-top:24px">Terms as per contract. Client approval signature: ______________________</p>`))
+                          toast("Allow pop-ups to print the quotation.", "error");
+                      } },
+                        status === "draft" && canManage && { label: "Discard draft", danger: true, disabled: busy !== null, onClick: async () => {
+                            if (!(await askConfirm(`Discard draft R${num(rev.revisionNo)}? It was never submitted, so the R number is freed.`, { confirmLabel: "Discard draft", danger: true }))) return;
+                            post("discard_draft_revision", { revisionId: rev.id }, `Draft R${num(rev.revisionNo)} discarded.`);
+                          } },
+                        status === "waiting_approval" && canApprove && { label: "Reject", danger: true, disabled: busy !== null, onClick: async () => {
+                            const reason = (await askText(`Why is R${num(rev.revisionNo)} being rejected?`, { confirmLabel: "Reject", danger: true, required: true }));
+                            if (reason === null) return;
+                            if (!reason.trim()) { toast("A reason is required to reject a revision.", "error"); return; }
+                            post("reject_revision", { revisionId: rev.id, notes: reason.trim() }, `R${num(rev.revisionNo)} rejected.`);
+                          } },
+                        status === "manager_approved" && canLock && { label: "Client rejected it", danger: true, disabled: busy !== null, onClick: async () => {
                             const reason = (await askText(`Why did the client reject R${num(rev.revisionNo)}?`, { confirmLabel: "Reject", danger: true, required: true }));
                             if (reason === null) return;
                             if (!reason.trim()) { toast("A reason is required.", "error"); return; }
                             post("reject_revision", { revisionId: rev.id, notes: `Client rejected: ${reason.trim()}` }, `R${num(rev.revisionNo)} rejected by client. Create a new revision for the changes.`);
-                          }}>
-                          <XCircle className="w-3.5 h-3.5" /> Client rejected
-                        </button>
-                      </>
-                    )}
+                          } },
+                      ]}
+                    />
                     {revBusy && <span className="text-xs text-[#71717A] self-center">Working…</span>}
                   </div>
                 </div>

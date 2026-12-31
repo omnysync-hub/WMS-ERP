@@ -28,6 +28,7 @@ import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import toastNotify from "@/lib/toast";
 import { askConfirm } from "@/lib/dialog";
+import SearchPick from "@/components/ui/SearchPick";
 
 export interface ProjectTrackControlTabProps {
   projectId: string;
@@ -614,15 +615,9 @@ export default function ProjectTrackControlTab({
             </div>
             <div>
               <label className={labelCls}>BOQ item (optional)</label>
-              <select className={inputCls} value={issueForm.boqItemId}
-                onChange={(e) => setIssueForm({ ...issueForm, boqItemId: e.target.value })}>
-                <option value="">— Whole project / head —</option>
-                {perItem.map((item, i) => (
-                  <option key={str(item?.boqItemId || item?.id) || i} value={str(item?.boqItemId || item?.id)}>
-                    {str(item?.itemCode) || "BOQ"} — {str(item?.description)}
-                  </option>
-                ))}
-              </select>
+              <SearchPick label="BOQ item" value={issueForm.boqItemId} onChange={(v) => setIssueForm({ ...issueForm, boqItemId: v })}
+                emptyLabel="Whole project" placeholder="Whole project"
+                options={perItem.map((item) => ({ value: str(item?.boqItemId || item?.id), label: str(item?.description) || str(item?.itemCode) || "BOQ item", hint: str(item?.itemCode) || undefined }))} />
             </div>
             <div>
               <label className={labelCls}>Reason</label>

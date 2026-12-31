@@ -3,42 +3,13 @@
 import React, { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import PageHeader from "@/components/layout/PageHeader";
-import StatusBadge from "@/components/ui/StatusBadge";
+import { Count, IconChip, Initials, Kpi, look, Ring, seg, segGroup, Split, Status, tab, tabRow } from "@/components/ui/Look";
 import AddCustomerDrawer from "@/components/drawers/AddCustomerDrawer";
 import { formatCurrency, formatDateTime, formatJobType, cn } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import toast from "@/lib/toast";
 import { notify } from "@/lib/notify";
-import {
-  Users,
-  Search,
-  Plus,
-  Phone,
-  MapPin,
-  Mail,
-  Calendar,
-  Briefcase,
-  Receipt,
-  MessageSquare,
-  FolderGit2,
-  Layers,
-  ExternalLink,
-  ChevronRight,
-  CheckCircle2,
-  Clock,
-  AlertTriangle,
-  CreditCard,
-  X,
-  RefreshCw,
-  FileCheck,
-  User,
-  ShieldCheck,
-  ArrowDownLeft,
-  ArrowUpRight,
-  Building2,
-  ShoppingCart,
-  Landmark,
-} from "lucide-react";
+import { Search, Plus, Phone, MapPin, Mail, MessageSquare, ChevronRight, CreditCard, X, RefreshCw, User, Building2, Landmark } from "lucide-react";
 
 /**
  * Supplier 360 panel (2026-12-24): suppliers inside Customer 360.
@@ -120,119 +91,47 @@ function Supplier360Panel() {
   );
   const costsMasked = supplier360?.costsMasked === true;
 
-  const tabButton = (
-    tab: "pos" | "invoices" | "payments" | "ledger",
-    label: string,
-    Icon: any
-  ) => (
-    <button
-      type="button"
-      onClick={() => setActiveTab(tab)}
-      className={cn(
-        "py-3.5 border-b-2 flex items-center gap-2 transition whitespace-nowrap",
-        activeTab === tab
-          ? "border-[#0D7A5F] text-[#0D7A5F]"
-          : "border-transparent text-[#71717A] hover:text-[#18181B]"
-      )}
-    >
-      <Icon className="w-4 h-4" />
-      <span>{label}</span>
+  const tabButton = (t: "pos" | "invoices" | "payments" | "ledger", label: string, count: number) => (
+    <button type="button" onClick={() => setActiveTab(t)} aria-current={activeTab === t ? "page" : undefined} className={tab(activeTab === t)}>
+      {label} <Count>{count}</Count>
     </button>
   );
 
   const emptyState = (text: string) => (
-    <div className="p-8 text-center text-xs text-[#71717A] border border-dashed rounded-xl">
+    <div className="p-8 text-center text-sm text-[#63636B]">
       {text}
     </div>
   );
 
   return (
     <div className="space-y-5">
-      {/* Top Metric Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Total Suppliers
-          </span>
-          <p className="text-2xl font-black text-[#18181B] mt-1 font-mono">{suppliers.length}</p>
-          <span className="text-[11px] text-emerald-700 font-medium">Vendor master records</span>
-        </div>
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Purchase Orders
-          </span>
-          <p className="text-2xl font-black text-[#0D7A5F] mt-1 font-mono">
-            {suppliers.reduce((sum, s) => sum + (s._count?.purchaseOrders || 0), 0)}
-          </p>
-          <span className="text-[11px] text-[#71717A] font-medium">Across listed suppliers</span>
-        </div>
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Total Payable (Ledger)
-          </span>
-          <p
-            className={cn(
-              "text-2xl font-black mt-1 font-mono",
-              totalPayable > 0 ? "text-amber-600" : "text-emerald-700"
-            )}
-          >
-            {suppliers.some((s) => typeof s.ledgerBalance === "number")
-              ? formatCurrency(totalPayable)
-              : "—"}
-          </p>
-          <span className="text-[11px] text-[#71717A] font-medium">
-            {totalPayable > 0 ? "Owed to suppliers" : "Settled / In Advance"}
-          </span>
-        </div>
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Selected Supplier Balance
-          </span>
-          <p
-            className={cn(
-              "text-2xl font-black mt-1 font-mono",
-              (supplier360?.stats?.ledgerBalance || 0) > 0 ? "text-amber-600" : "text-emerald-700"
-            )}
-          >
-            {moneyText(supplier360?.stats?.ledgerBalance)}
-          </p>
-          <span className="text-[11px] text-[#71717A] font-medium">
-            {(supplier360?.stats?.ledgerBalance || 0) > 0 ? "Payable Due" : "Settled / In Advance"}
-          </span>
-        </div>
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Kpi label="Suppliers" value={suppliers.length} note="Vendor records" />
+        <Kpi label="Purchase orders" value={suppliers.reduce((sum, s) => sum + (s._count?.purchaseOrders || 0), 0)} note="All listed suppliers" />
+        <Kpi label="Total payable" value={suppliers.some((s) => typeof s.ledgerBalance === "number") ? formatCurrency(totalPayable) : "\u2014"} tone={totalPayable > 0 ? "amber" : undefined} note={totalPayable > 0 ? "Owed to suppliers" : "Settled or in advance"} />
+        <Kpi
+          label="We owe this supplier"
+          value={moneyText(supplier360?.stats?.ledgerBalance)}
+          tone={(supplier360?.stats?.ledgerBalance || 0) > 0 ? "amber" : undefined}
+          visual={supplier360?.stats?.totalInvoiced > 0 ? <Ring size={44} label="Paid to this supplier" value={((supplier360.stats.totalPaid || 0) / supplier360.stats.totalInvoiced) * 100} /> : undefined}
+          note={(supplier360?.stats?.ledgerBalance || 0) > 0 ? "Payable due" : "Settled or in advance"}
+        />
       </div>
 
       {/* Main Split Layout: Supplier Directory (Left) + Supplier 360 Hub (Right) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div className="lg:col-span-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-sm overflow-hidden flex flex-col h-[760px]">
-          <div className="p-3.5 border-b border-[#E4E4E7] bg-[#FAFAFA] space-y-2.5">
+      <div className="grid grid-cols-1 lg:grid-cols-[290px_minmax(0,1fr)] items-start gap-4">
+        <section className={`${look.panel} flex max-h-[420px] flex-col overflow-hidden lg:h-[760px] lg:max-h-none`}>
+          <div className="space-y-2.5 p-4">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-1.5">
-                <Building2 className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                Supplier List ({suppliers.length})
-              </span>
-              <button
-                type="button"
-                onClick={fetchSuppliers}
-                className="p-1 rounded-md text-[#71717A] hover:text-black hover:bg-zinc-200/60 transition"
-                title="Refresh list"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
+              <h2 className={look.title}>Suppliers ({suppliers.length})</h2>
+              <button type="button" onClick={fetchSuppliers} className="grid h-8 w-8 place-items-center rounded-lg text-[#52525B] hover:bg-[#F1F2F5]" title="Refresh list" aria-label="Refresh list"><RefreshCw className="h-4 w-4" /></button>
             </div>
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search name, contact, phone, category..."
-                className="w-full h-9 pl-9 pr-3 rounded-xl border border-[#E4E4E7] bg-white text-xs focus:outline-none focus:border-[#0D7A5F] focus:ring-2 focus:ring-emerald-500/10"
-              />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#71717A]" />
+              <input type="search" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Name, contact, category" aria-label="Search" className={`${look.input} !h-9 !pl-9`} />
             </div>
           </div>
-
-          <div className="flex-1 overflow-y-auto divide-y divide-[#F4F4F5]">
+          <div className="flex-1 overflow-y-auto border-t border-[#F0F1F4]">
             {loading ? (
               <div className="p-8 text-center text-xs text-[#71717A]">Loading suppliers...</div>
             ) : loadError ? (
@@ -255,86 +154,52 @@ function Supplier360Panel() {
               suppliers.map((s) => {
                 const isSelected = selectedSupplierId === s.id;
                 return (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => setSelectedSupplierId(s.id)}
-                    className={cn(
-                      "w-full text-left p-3.5 transition flex items-start justify-between gap-2",
-                      isSelected
-                        ? "bg-emerald-50/70 border-l-4 border-l-[#0D7A5F]"
-                        : "hover:bg-zinc-50/80"
-                    )}
-                  >
-                    <div className="overflow-hidden mr-1">
-                      <p className="font-bold text-xs text-[#18181B] truncate">{s.name}</p>
-                      <p className="text-[11px] text-[#71717A] flex items-center gap-1 mt-0.5 truncate">
-                        <Building2 className="w-3 h-3 text-[#0D7A5F] shrink-0" />
-                        {s.category}
-                        {s.vendorCode ? ` · ${s.vendorCode}` : ""}
-                      </p>
-                      <p className="text-[10px] text-[#A1A1AA] truncate mt-0.5">
-                        {s.contactPerson || s.phone || s.email || s.addressText || "—"}
-                      </p>
-                    </div>
-                    <div className="flex flex-col items-end shrink-0 gap-1">
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 font-bold border border-zinc-200">
-                        {s._count?.purchaseOrders || 0} POs
-                      </span>
-                      {typeof s.ledgerBalance === "number" && s.ledgerBalance !== 0 && (
-                        <span
-                          className={cn(
-                            "text-[10px] font-mono font-bold",
-                            s.ledgerBalance > 0 ? "text-amber-600" : "text-emerald-700"
-                          )}
-                        >
-                          {formatCurrency(s.ledgerBalance)}
-                        </span>
-                      )}
-                      <ChevronRight
-                        className={cn(
-                          "w-3.5 h-3.5 transition",
-                          isSelected ? "text-[#0D7A5F] translate-x-0.5" : "text-zinc-300"
-                        )}
-                      />
-                    </div>
+                  <button key={s.id} type="button" aria-current={isSelected || undefined} onClick={() => setSelectedSupplierId(s.id)} className={cn("flex w-full items-center gap-3 border-b border-l-[3px] border-b-[#F0F1F4] px-4 py-2.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0D7A5F]", isSelected ? "border-l-[#0D7A5F] bg-[#EFF8F5]" : "border-l-transparent hover:bg-[#FAFBFB]")}>
+                    <Initials name={s.name} size={34} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium text-[#18181B]" title={s.name}>{s.name}</span>
+                      <span className="block truncate text-[13px] tabular-nums text-[#63636B]">{s.category}{s.vendorCode ? `, ${s.vendorCode}` : ""}</span>
+                      <span className="block truncate text-[13px] text-[#63636B]">{s.contactPerson || s.phone || s.email || s.addressText || "\u2014"}</span>
+                    </span>
+                    <span className="shrink-0 text-right">
+                      <Count>{s._count?.purchaseOrders || 0} POs</Count>
+                      {typeof s.ledgerBalance === "number" && s.ledgerBalance !== 0 && <span className={cn("mt-1 block text-xs font-medium tabular-nums", s.ledgerBalance > 0 ? "text-[#8A5200]" : "text-[#0A624C]")}>{formatCurrency(s.ledgerBalance)}</span>}
+                    </span>
                   </button>
                 );
               })
             )}
           </div>
-        </div>
+        </section>
 
-        <div className="lg:col-span-8 bg-white rounded-2xl border border-[#E4E4E7] shadow-sm overflow-hidden flex flex-col min-h-[760px]">
+        <div className="min-w-0 bg-white rounded-[14px] border border-[#E9EAEE] overflow-hidden flex flex-col lg:min-h-[760px]">
           {loading360 ? (
-            <div className="p-16 text-center text-xs text-[#71717A] m-auto">
+            <div className="p-16 text-center text-[13px] text-[#63636B] m-auto">
               <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-[#0D7A5F]" />
               Loading complete Supplier 360 profile...
             </div>
           ) : !supplier360 ? (
-            <div className="p-16 text-center text-xs text-[#71717A] m-auto">
+            <div className="p-16 text-center text-[13px] text-[#63636B] m-auto">
               Select a supplier on the left to inspect purchase orders, invoices, payments and
               ledger history.
             </div>
           ) : (
             <div className="flex flex-col h-full">
-              <div className="p-5 border-b border-[#E4E4E7] bg-gradient-to-r from-zinc-50 via-white to-emerald-50/30">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="p-5 border-b border-[#E9EAEE] ">
+                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
                   <div className="flex items-start gap-3.5">
-                    <div className="w-13 h-13 rounded-2xl bg-[#0D7A5F] text-white flex items-center justify-center font-bold text-lg shadow-md shadow-emerald-950/20 shrink-0">
-                      {supplier360.name?.slice(0, 2).toUpperCase()}
-                    </div>
+                    <Initials name={supplier360.name} size={44} />
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <h2 className="text-base sm:text-lg font-black text-[#18181B] tracking-tight">
+                        <h2 className="text-base font-semibold text-[#18181B] tracking-tight">
                           {supplier360.name}
                         </h2>
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold border border-emerald-200">
+                        <span className="text-[13px] text-[#63636B]">
                           {supplier360.vendorCode || `ID: ${supplier360.id.slice(0, 8)}`}
                         </span>
                         <span
                           className={cn(
-                            "text-[10px] font-mono px-2 py-0.5 rounded-full font-bold border",
+                            "text-[13px] tabular-nums px-2 py-0.5 rounded-full font-medium border",
                             supplier360.status === "Active"
                               ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                               : "bg-rose-50 text-rose-700 border-rose-200"
@@ -343,14 +208,14 @@ function Supplier360Panel() {
                           {supplier360.status}
                         </span>
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#71717A]">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-[#63636B]">
                         {supplier360.contactPerson && (
                           <span className="font-semibold text-[#18181B]">{supplier360.contactPerson}</span>
                         )}
                         {supplier360.phone && (
                           <a
                             href={`tel:${supplier360.phone}`}
-                            className="font-mono font-semibold text-[#18181B] hover:text-[#0D7A5F] flex items-center gap-1"
+                            className="tabular-nums font-semibold text-[#18181B] hover:text-[#0D7A5F] flex items-center gap-1"
                           >
                             <Phone className="w-3.5 h-3.5 text-[#0D7A5F]" />
                             {supplier360.phone}
@@ -359,9 +224,9 @@ function Supplier360Panel() {
                         {supplier360.email && (
                           <a
                             href={`mailto:${supplier360.email}`}
-                            className="text-[#71717A] hover:text-[#18181B] flex items-center gap-1"
+                            className="text-[#63636B] hover:text-[#18181B] flex items-center gap-1"
                           >
-                            <Mail className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                            <Mail className="w-3.5 h-3.5 text-[#63636B]" />
                             {supplier360.email}
                           </a>
                         )}
@@ -372,7 +237,7 @@ function Supplier360Panel() {
                           </span>
                         )}
                       </div>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[#71717A]">
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-[#63636B]">
                         <span>Category: {supplier360.category}</span>
                         <span>
                           Terms: {supplier360.paymentTerms || "Net 30"}
@@ -382,7 +247,7 @@ function Supplier360Panel() {
                         {supplier360.strnNumber && <span>STRN: {supplier360.strnNumber}</span>}
                         {supplier360.bankName && (
                           <span className="flex items-center gap-1">
-                            <Landmark className="w-3 h-3 text-[#A1A1AA]" />
+                            <Landmark className="w-3 h-3 text-[#63636B]" />
                             {supplier360.bankName}
                             {supplier360.bankAccountNumber ? ` · ${supplier360.bankAccountNumber}` : ""}
                           </span>
@@ -393,7 +258,7 @@ function Supplier360Panel() {
                   <div className="flex items-center gap-2 shrink-0">
                     <Link
                       href="/procurement?tab=vendors"
-                      className="px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-50 border border-[#E4E4E7] text-xs font-semibold text-zinc-800 flex items-center gap-1 transition"
+                      className="px-3 py-1.5 rounded-[10px] bg-white hover:bg-[#FBFBFC] border border-[#E9EAEE] text-[13px] font-semibold text-zinc-800 flex items-center gap-1 transition"
                     >
                       <Building2 className="w-3.5 h-3.5 text-[#0D7A5F]" />
                       <span>Manage in Procurement</span>
@@ -402,112 +267,96 @@ function Supplier360Panel() {
                 </div>
 
                 <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-3">
-                  <div className="p-3 bg-white rounded-xl border border-[#E4E4E7]">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
+                  <div className="p-3 bg-white rounded-[10px] border border-[#E9EAEE]">
+                    <span className="text-[13px] font-medium text-[#63636B] block">
                       Open POs
                     </span>
-                    <p className="text-lg font-black text-[#18181B] font-mono">
+                    <p className="text-lg font-semibold text-[#18181B] tabular-nums">
                       {supplier360.stats?.openPurchaseOrders || 0}
-                      <span className="text-[11px] text-[#71717A] font-semibold">
+                      <span className="text-[13px] text-[#63636B] font-semibold">
                         {" "}
                         / {supplier360.stats?.totalPurchaseOrders || 0} total
                       </span>
                     </p>
                   </div>
-                  <div className="p-3 bg-white rounded-xl border border-[#E4E4E7]">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
+                  <div className="p-3 bg-white rounded-[10px] border border-[#E9EAEE]">
+                    <span className="text-[13px] font-medium text-[#63636B] block">
                       Total Invoiced
                     </span>
-                    <p className="text-lg font-black text-[#18181B] font-mono">
+                    <p className="text-lg font-semibold text-[#18181B] tabular-nums">
                       {moneyText(supplier360.stats?.totalInvoiced)}
                     </p>
                   </div>
-                  <div className="p-3 bg-white rounded-xl border border-[#E4E4E7]">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
+                  <div className="p-3 bg-white rounded-[10px] border border-[#E9EAEE]">
+                    <span className="text-[13px] font-medium text-[#63636B] block">
                       Outstanding Invoices
                     </span>
-                    <p className="text-lg font-black text-amber-600 font-mono">
+                    <p className="text-lg font-semibold text-[#8A5200] tabular-nums">
                       {moneyText(supplier360.stats?.outstandingInvoices)}
                     </p>
                   </div>
-                  <div className="p-3 bg-white rounded-xl border border-[#E4E4E7]">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
+                  <div className="p-3 bg-white rounded-[10px] border border-[#E9EAEE]">
+                    <span className="text-[13px] font-medium text-[#63636B] block">
                       WHT Withheld
                     </span>
-                    <p className="text-lg font-black text-[#18181B] font-mono">
+                    <p className="text-lg font-semibold text-[#18181B] tabular-nums">
                       {moneyText(supplier360.stats?.whtWithheld)}
                     </p>
                   </div>
                 </div>
                 {costsMasked && (
-                  <p className="mt-3 text-[11px] text-[#71717A] italic">
+                  <p className="mt-3 text-[13px] text-[#63636B]">
                     Amounts are hidden — viewing supplier costs needs the
                     procurement.costs.view permission.
                   </p>
                 )}
               </div>
 
-              <div className="px-5 border-b border-[#E4E4E7] bg-white flex items-center gap-6 overflow-x-auto text-xs font-bold">
-                {tabButton(
-                  "pos",
-                  `Purchase Orders (${supplier360.stats?.totalPurchaseOrders || 0})`,
-                  ShoppingCart
-                )}
-                {tabButton(
-                  "invoices",
-                  `Supplier Invoices (${supplier360.stats?.totalInvoices || 0})`,
-                  FileCheck
-                )}
-                {tabButton(
-                  "payments",
-                  `Payments (${supplier360.stats?.totalPayments || 0})`,
-                  CreditCard
-                )}
-                {tabButton(
-                  "ledger",
-                  `AP Ledger (${supplier360.vendorLedgerEntries?.length || 0})`,
-                  Receipt
-                )}
+              <div className="px-5 border-b border-[#E9EAEE] bg-white flex items-center gap-6 overflow-x-auto text-[13px] font-medium">
+                {tabButton("pos", "Purchase Orders", supplier360.stats?.totalPurchaseOrders || 0)}
+                {tabButton("invoices", "Invoices", supplier360.stats?.totalInvoices || 0)}
+                {tabButton("payments", "Payments", supplier360.stats?.totalPayments || 0)}
+                {tabButton("ledger", "Ledger", supplier360.vendorLedgerEntries?.length || 0)}
               </div>
 
-              <div className="flex-1 p-5 overflow-y-auto">
+              <div className="flex-1 overflow-y-auto p-5 [&>div>.-mx-5:first-child]:-mt-5 [&>.-mx-5:first-child]:-mt-5">
                 {activeTab === "pos" &&
                   (supplier360.purchaseOrders?.length === 0 ? (
                     emptyState("No purchase orders raised for this supplier yet.")
                   ) : (
-                    <div className="border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs overflow-x-auto">
-                      <table className="w-full text-left text-xs border-collapse">
+                    <div className="-mx-5 overflow-x-auto">
+                      <table className="w-full border-collapse text-left text-sm">
                         <thead>
-                          <tr className="bg-[#F4F4F5] border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase">
-                            <th className="py-2.5 px-3">PO Number</th>
-                            <th className="py-2.5 px-3">Date</th>
-                            <th className="py-2.5 px-3">Expected Delivery</th>
-                            <th className="py-2.5 px-3">Status</th>
-                            <th className="py-2.5 px-3 text-right">Total</th>
-                            <th className="py-2.5 px-3 text-right">Net Payable</th>
+                          <tr>
+                            <th className={look.th}>PO Number</th>
+                            <th className={look.th}>Date</th>
+                            <th className={look.th}>Expected Delivery</th>
+                            <th className={look.th}>Status</th>
+                            <th className={`${look.th} text-right`}>Total</th>
+                            <th className={`${look.th} text-right`}>Net Payable</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+                        <tbody>
                           {supplier360.purchaseOrders.map((po: any) => (
-                            <tr key={po.id} className="hover:bg-[#FAFAFA] transition">
-                              <td className="py-3 px-3 font-mono font-bold text-[#0D7A5F]">
+                            <tr key={po.id} className={look.row}>
+                              <td className={`${look.td} font-medium text-[#0D7A5F]`}>
                                 <Link href="/procurement?tab=pos" className="hover:underline">
                                   {po.poNumber}
                                 </Link>
                               </td>
-                              <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
+                              <td className={look.td}>
                                 {formatDateTime(po.poDate)}
                               </td>
-                              <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
+                              <td className={look.td}>
                                 {po.expectedDeliveryDate ? formatDateTime(po.expectedDeliveryDate) : "—"}
                               </td>
-                              <td className="py-3 px-3">
-                                <StatusBadge status={po.status} />
+                              <td className={look.td}>
+                                <Status status={po.status} />
                               </td>
-                              <td className="py-3 px-3 text-right font-mono font-bold">
+                              <td className={`${look.td} text-right font-medium`}>
                                 {moneyText(po.totalAmount)}
                               </td>
-                              <td className="py-3 px-3 text-right font-mono font-bold">
+                              <td className={`${look.td} text-right font-medium`}>
                                 {moneyText(po.netPayable)}
                               </td>
                             </tr>
@@ -521,50 +370,50 @@ function Supplier360Panel() {
                   (supplier360.supplierInvoices?.length === 0 ? (
                     emptyState("No supplier invoices recorded for this supplier yet.")
                   ) : (
-                    <div className="border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs overflow-x-auto">
-                      <table className="w-full text-left text-xs border-collapse">
+                    <div className="-mx-5 overflow-x-auto">
+                      <table className="w-full border-collapse text-left text-sm">
                         <thead>
-                          <tr className="bg-[#F4F4F5] border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase">
-                            <th className="py-2.5 px-3">Invoice</th>
-                            <th className="py-2.5 px-3">Date / Due</th>
-                            <th className="py-2.5 px-3">PO</th>
-                            <th className="py-2.5 px-3">Match / Payment</th>
-                            <th className="py-2.5 px-3 text-right">Total</th>
-                            <th className="py-2.5 px-3 text-right">Paid</th>
-                            <th className="py-2.5 px-3 text-right">Outstanding</th>
+                          <tr>
+                            <th className={look.th}>Invoice</th>
+                            <th className={look.th}>Date / Due</th>
+                            <th className={look.th}>PO</th>
+                            <th className={look.th}>Match / Payment</th>
+                            <th className={`${look.th} text-right`}>Total</th>
+                            <th className={`${look.th} text-right`}>Paid</th>
+                            <th className={`${look.th} text-right`}>Outstanding</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+                        <tbody>
                           {supplier360.supplierInvoices.map((inv: any) => (
-                            <tr key={inv.id} className="hover:bg-[#FAFAFA] transition">
-                              <td className="py-3 px-3 font-mono font-bold text-[#18181B]">
+                            <tr key={inv.id} className={look.row}>
+                              <td className={`${look.td} font-medium`}>
                                 {inv.invoiceNumber}
-                                <span className="block text-[10px] text-[#A1A1AA] font-normal">
+                                <span className="block text-[13px] text-[#63636B] font-normal">
                                   {inv.referenceNumber}
                                 </span>
                               </td>
-                              <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
+                              <td className={look.td}>
                                 {formatDateTime(inv.invoiceDate)}
                                 {inv.dueDate && (
                                   <span className="block">Due {formatDateTime(inv.dueDate)}</span>
                                 )}
                               </td>
-                              <td className="py-3 px-3 font-mono text-[11px]">
+                              <td className={look.td}>
                                 {inv.po?.poNumber || "Direct bill"}
                               </td>
-                              <td className="py-3 px-3">
-                                <StatusBadge status={inv.matchStatus} />
-                                <span className="block text-[10px] text-[#71717A] mt-1 capitalize">
+                              <td className={look.td}>
+                                <Status status={inv.matchStatus} />
+                                <span className="block text-[13px] text-[#63636B] mt-1 capitalize">
                                   {String(inv.paymentStatus || "").replace(/_/g, " ")}
                                 </span>
                               </td>
-                              <td className="py-3 px-3 text-right font-mono font-bold">
+                              <td className={`${look.td} text-right font-medium`}>
                                 {moneyText(inv.totalAmount)}
                               </td>
-                              <td className="py-3 px-3 text-right font-mono font-semibold text-emerald-700">
+                              <td className={`${look.td} text-right font-semibold text-emerald-700`}>
                                 {moneyText(inv.paidAmount)}
                               </td>
-                              <td className="py-3 px-3 text-right font-mono font-bold text-amber-600">
+                              <td className={`${look.td} text-right font-medium text-[#8A5200]`}>
                                 {moneyText(inv.outstanding)}
                               </td>
                             </tr>
@@ -578,42 +427,42 @@ function Supplier360Panel() {
                   (supplier360.supplierPayments?.length === 0 ? (
                     emptyState("No payments recorded for this supplier yet.")
                   ) : (
-                    <div className="border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs overflow-x-auto">
-                      <table className="w-full text-left text-xs border-collapse">
+                    <div className="-mx-5 overflow-x-auto">
+                      <table className="w-full border-collapse text-left text-sm">
                         <thead>
-                          <tr className="bg-[#F4F4F5] border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase">
-                            <th className="py-2.5 px-3">Payment</th>
-                            <th className="py-2.5 px-3">Date</th>
-                            <th className="py-2.5 px-3">Against Invoice</th>
-                            <th className="py-2.5 px-3">Method / Reference</th>
-                            <th className="py-2.5 px-3 text-right">WHT</th>
-                            <th className="py-2.5 px-3 text-right">Amount</th>
+                          <tr>
+                            <th className={look.th}>Payment</th>
+                            <th className={look.th}>Date</th>
+                            <th className={look.th}>Against Invoice</th>
+                            <th className={look.th}>Method / Reference</th>
+                            <th className={`${look.th} text-right`}>WHT</th>
+                            <th className={`${look.th} text-right`}>Amount</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+                        <tbody>
                           {supplier360.supplierPayments.map((pay: any) => (
-                            <tr key={pay.id} className="hover:bg-[#FAFAFA] transition">
-                              <td className="py-3 px-3 font-mono font-bold text-[#18181B]">
+                            <tr key={pay.id} className={look.row}>
+                              <td className={`${look.td} font-medium`}>
                                 {pay.paymentNumber}
                               </td>
-                              <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
+                              <td className={look.td}>
                                 {formatDateTime(pay.paymentDate)}
                               </td>
-                              <td className="py-3 px-3 font-mono text-[11px]">
+                              <td className={look.td}>
                                 {pay.supplierInvoice?.invoiceNumber || "—"}
                               </td>
-                              <td className="py-3 px-3 capitalize">
+                              <td className={`${look.td} capitalize`}>
                                 {String(pay.paymentMethod || "").replace(/_/g, " ")}
                                 {pay.reference && (
-                                  <span className="block text-[10px] text-[#A1A1AA] normal-case">
+                                  <span className="block text-[13px] text-[#63636B] normal-case">
                                     {pay.reference}
                                   </span>
                                 )}
                               </td>
-                              <td className="py-3 px-3 text-right font-mono font-semibold">
+                              <td className={`${look.td} text-right font-semibold`}>
                                 {moneyText(pay.whtAmount)}
                               </td>
-                              <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700">
+                              <td className={`${look.td} text-right font-medium text-emerald-700`}>
                                 {moneyText(pay.amount)}
                               </td>
                             </tr>
@@ -628,32 +477,32 @@ function Supplier360Panel() {
                     emptyState("No AP ledger entries posted for this supplier yet.")
                   ) : (
                     <div className="space-y-4">
-                      <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200 flex flex-wrap items-center gap-6">
+                      <div className="p-4 bg-[#FBFBFC] rounded-[10px] border border-[#E9EAEE] flex flex-wrap items-center gap-6">
                         <div>
-                          <span className="text-[10px] uppercase font-bold text-zinc-500 block">
+                          <span className="text-[13px] font-medium text-[#63636B] block">
                             Total Invoiced
                           </span>
-                          <span className="text-base font-black font-mono text-zinc-900">
+                          <span className="text-base font-semibold tabular-nums text-zinc-900">
                             {moneyText(supplier360.stats?.totalInvoiced)}
                           </span>
                         </div>
                         <div>
-                          <span className="text-[10px] uppercase font-bold text-zinc-500 block">
+                          <span className="text-[13px] font-medium text-[#63636B] block">
                             Total Paid
                           </span>
-                          <span className="text-base font-black font-mono text-emerald-700">
+                          <span className="text-base font-semibold tabular-nums text-emerald-700">
                             {moneyText(supplier360.stats?.totalPaid)}
                           </span>
                         </div>
                         <div>
-                          <span className="text-[10px] uppercase font-bold text-zinc-500 block">
+                          <span className="text-[13px] font-medium text-[#63636B] block">
                             Ledger Balance Payable
                           </span>
                           <span
                             className={cn(
-                              "text-base font-black font-mono",
+                              "text-base font-semibold tabular-nums",
                               (supplier360.stats?.ledgerBalance || 0) > 0
-                                ? "text-amber-700"
+                                ? "text-[#8A5200]"
                                 : "text-emerald-700"
                             )}
                           >
@@ -661,32 +510,32 @@ function Supplier360Panel() {
                           </span>
                         </div>
                       </div>
-                      <div className="border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs overflow-x-auto">
-                        <table className="w-full text-left text-xs border-collapse">
+                      <div className="-mx-5 overflow-x-auto">
+                        <table className="w-full border-collapse text-left text-sm">
                           <thead>
-                            <tr className="bg-[#F4F4F5] border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase font-mono">
-                              <th className="py-2.5 px-3">Posting Date</th>
-                              <th className="py-2.5 px-3">Document #</th>
-                              <th className="py-2.5 px-3">Type</th>
-                              <th className="py-2.5 px-3 text-right">Debit (Paid)</th>
-                              <th className="py-2.5 px-3 text-right">Credit (Bill)</th>
-                              <th className="py-2.5 px-3 text-right">Running Balance</th>
-                              <th className="py-2.5 px-3">Notes</th>
+                            <tr>
+                              <th className={look.th}>Posting Date</th>
+                              <th className={look.th}>Document #</th>
+                              <th className={look.th}>Type</th>
+                              <th className={`${look.th} text-right`}>Debit (Paid)</th>
+                              <th className={`${look.th} text-right`}>Credit (Bill)</th>
+                              <th className={`${look.th} text-right`}>Running Balance</th>
+                              <th className={look.th}>Notes</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+                          <tbody>
                             {supplier360.vendorLedgerEntries.map((e: any) => (
-                              <tr key={e.id} className="hover:bg-[#FAFAFA] transition">
-                                <td className="py-2.5 px-3 font-mono text-[11px] text-[#71717A]">
+                              <tr key={e.id} className={look.row}>
+                                <td className={look.td}>
                                   {formatDateTime(e.postingDate)}
                                 </td>
-                                <td className="py-2.5 px-3 font-mono font-bold text-[#18181B]">
+                                <td className={`${look.td} font-medium`}>
                                   {e.documentNumber}
                                 </td>
-                                <td className="py-2.5 px-3">
+                                <td className={look.td}>
                                   <span
                                     className={cn(
-                                      "px-2 py-0.5 rounded text-[10px] font-bold uppercase",
+                                      "px-2 py-0.5 rounded-full text-[13px] font-medium capitalize",
                                       e.entryType === "payment"
                                         ? "bg-emerald-100 text-emerald-800"
                                         : e.entryType === "bill"
@@ -697,20 +546,20 @@ function Supplier360Panel() {
                                     {String(e.entryType || "").replace(/_/g, " ")}
                                   </span>
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-700">
+                                <td className={`${look.td} text-right font-semibold text-emerald-700`}>
                                   {typeof e.debit === "number" && e.debit > 0
                                     ? formatCurrency(e.debit)
                                     : "—"}
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono font-semibold text-rose-700">
+                                <td className={`${look.td} text-right font-semibold text-rose-700`}>
                                   {typeof e.credit === "number" && e.credit > 0
                                     ? formatCurrency(e.credit)
                                     : "—"}
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono font-black text-zinc-900">
+                                <td className={`${look.td} text-right font-semibold`}>
                                   {moneyText(e.runningBalance)}
                                 </td>
-                                <td className="py-2.5 px-3 text-[11px] text-[#71717A] max-w-xs truncate">
+                                <td className={`${look.td} max-w-xs truncate`}>
                                   {e.notes || "—"}
                                 </td>
                               </tr>
@@ -900,157 +749,67 @@ export default function Customers360Page() {
   // Directory Stats Calculations
   const totalCustomers = customers.length;
   const totalActiveJobs = customers.reduce((sum, c) => sum + (c._count?.jobs || 0), 0);
+  const topCustomers = [...customers].filter((c) => c._count?.jobs > 0).sort((a, b) => b._count.jobs - a._count.jobs).slice(0, 3);
+  const debits = customer360?.stats?.totalDebits || 0;
+  const paidPct = debits > 0 ? ((customer360?.stats?.totalCredits || 0) / debits) * 100 : null;
 
   return (
     <div className="space-y-5 pb-12">
       {/* Page Header */}
       <PageHeader
-        title={
-          partyType === "suppliers"
-            ? "Supplier 360° Records & History"
-            : "Customer 360° Records & History"
-        }
-        subtitle={
-          partyType === "suppliers"
-            ? "Comprehensive 360-degree view of supplier purchase orders, invoices, payments, and AP ledger."
-            : "Comprehensive 360-degree view of client work orders, accounts ledger, service complaints, and warranty history."
-        }
+        clean
+        title={partyType === "suppliers" ? "Supplier 360\u00b0" : "Customer 360\u00b0"}
         actions={
-          <div className="flex items-center gap-2">
-            {partyType === "customers" && canCreateCustomer && (
-            <button
-              onClick={() => setIsAddCustomerOpen(true)}
-              className="flex items-center gap-1.5 px-3.5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-xl text-xs font-bold shadow-sm shadow-emerald-900/10 transition"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Customer</span>
-            </button>
+          <>
+            {canViewSuppliers && (
+              <div className={segGroup} role="group" aria-label="Customers or suppliers">
+                <button type="button" aria-pressed={partyType === "customers"} onClick={() => setPartyType("customers")} className={seg(partyType === "customers")}>Customers</button>
+                <button type="button" aria-pressed={partyType === "suppliers"} onClick={() => setPartyType("suppliers")} className={seg(partyType === "suppliers")}>Suppliers</button>
+              </div>
             )}
-          </div>
+            {partyType === "customers" && canCreateCustomer && (
+              <button type="button" onClick={() => setIsAddCustomerOpen(true)} className={look.primary}><Plus className="h-4 w-4" /> Add Customer</button>
+            )}
+          </>
         }
       />
-
-      {/* Customers | Suppliers switch (suppliers only for vendor-gate holders) */}
-      {canViewSuppliers && (
-        <div className="inline-flex items-center gap-1 p-1 bg-white border border-[#E4E4E7] rounded-xl shadow-2xs">
-          <button
-            type="button"
-            onClick={() => setPartyType("customers")}
-            className={cn(
-              "flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition",
-              partyType === "customers"
-                ? "bg-[#0D7A5F] text-white shadow-sm"
-                : "text-[#71717A] hover:text-[#18181B] hover:bg-zinc-100"
-            )}
-          >
-            <Users className="w-3.5 h-3.5" />
-            <span>Customers</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setPartyType("suppliers")}
-            className={cn(
-              "flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition",
-              partyType === "suppliers"
-                ? "bg-[#0D7A5F] text-white shadow-sm"
-                : "text-[#71717A] hover:text-[#18181B] hover:bg-zinc-100"
-            )}
-          >
-            <Building2 className="w-3.5 h-3.5" />
-            <span>Suppliers</span>
-          </button>
-        </div>
-      )}
 
       {partyType === "suppliers" && canViewSuppliers ? (
         <Supplier360Panel />
       ) : (
         <>
-      {/* Top Metric Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Total Client Base
-          </span>
-          <p className="text-2xl font-black text-[#18181B] mt-1 font-mono">
-            {totalCustomers}
-          </p>
-          <span className="text-[11px] text-emerald-700 font-medium">Registered Accounts</span>
-        </div>
-
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Total Work Orders
-          </span>
-          <p className="text-2xl font-black text-[#0D7A5F] mt-1 font-mono">
-            {totalActiveJobs}
-          </p>
-          <span className="text-[11px] text-[#71717A] font-medium">Historical executions</span>
-        </div>
-
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Selected Client Balance
-          </span>
-          <p className={cn(
-            "text-2xl font-black mt-1 font-mono",
-            (customer360?.stats?.ledgerBalance || 0) > 0 ? "text-amber-600" : "text-emerald-700"
-          )}>
-            {formatCurrency(customer360?.stats?.ledgerBalance || 0)}
-          </p>
-          <span className="text-[11px] text-[#71717A] font-medium">
-            {(customer360?.stats?.ledgerBalance || 0) > 0 ? "Receivable Due" : "Settled / In Credit"}
-          </span>
-        </div>
-
-        <div className="p-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-2xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Complaints / Inquiries
-          </span>
-          <p className="text-2xl font-black text-[#18181B] mt-1 font-mono">
-            {customer360?.stats?.totalFeedbackCalls || 0}
-          </p>
-          <span className="text-[11px] text-[#71717A] font-medium">Call center records</span>
-        </div>
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Kpi label="Client base" value={totalCustomers} note="Registered accounts" />
+        <Kpi
+          label="Work orders"
+          value={totalActiveJobs}
+          visual={topCustomers.length > 1 ? <Split className="max-w-28" label="Work orders of the busiest customers" parts={[...topCustomers.map((c, i) => ({ value: c._count?.jobs || 0, tone: (["green", "blue", "violet"] as const)[i] })), { value: totalActiveJobs - topCustomers.reduce((n, c) => n + (c._count?.jobs || 0), 0), tone: "grey" as const }]} /> : undefined}
+          note={topCustomers.length ? `Most: ${topCustomers[0].name} ${topCustomers[0]._count?.jobs || 0}` : "None yet"}
+        />
+        <Kpi
+          label="Selected client owes"
+          value={formatCurrency(customer360?.stats?.ledgerBalance || 0)}
+          tone={(customer360?.stats?.ledgerBalance || 0) > 0 ? "amber" : undefined}
+          visual={paidPct !== null ? <Ring size={44} label="Paid by this client" value={paidPct} /> : undefined}
+          note={paidPct !== null ? `${Math.round(paidPct)}% of ${formatCurrency(customer360?.stats?.totalDebits || 0)} paid` : "Settled or in credit"}
+        />
+        <Kpi label="Complaints and calls" value={customer360?.stats?.totalFeedbackCalls || 0} note="Selected client" visual={<IconChip tone="green"><MessageSquare /></IconChip>} />
       </div>
 
       {/* Main Split Layout: Customer Selector Directory (Left) + Customer 360 Hub (Right) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* ========================================================================= */}
-        {/* LEFT COLUMN: CUSTOMER DIRECTORY LIST (col-span-4)                         */}
-        {/* ========================================================================= */}
-        <div className="lg:col-span-4 bg-white rounded-2xl border border-[#E4E4E7] shadow-sm overflow-hidden flex flex-col h-[760px]">
-          {/* List Search Header */}
-          <div className="p-3.5 border-b border-[#E4E4E7] bg-[#FAFAFA] space-y-2.5">
+      <div className="grid grid-cols-1 lg:grid-cols-[290px_minmax(0,1fr)] items-start gap-4">
+        <section className={`${look.panel} flex max-h-[420px] flex-col overflow-hidden lg:h-[760px] lg:max-h-none`}>
+          <div className="space-y-2.5 p-4">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                Customer List ({customers.length})
-              </span>
-              <button
-                type="button"
-                onClick={fetchCustomers}
-                className="p-1 rounded-md text-[#71717A] hover:text-black hover:bg-zinc-200/60 transition"
-                title="Refresh list"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </button>
+              <h2 className={look.title}>Customers ({customers.length})</h2>
+              <button type="button" onClick={fetchCustomers} className="grid h-8 w-8 place-items-center rounded-lg text-[#52525B] hover:bg-[#F1F2F5]" title="Refresh list" aria-label="Refresh list"><RefreshCw className="h-4 w-4" /></button>
             </div>
-
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search name, phone, address..."
-                className="w-full h-9 pl-9 pr-3 rounded-xl border border-[#E4E4E7] bg-white text-xs focus:outline-none focus:border-[#0D7A5F] focus:ring-2 focus:ring-emerald-500/10"
-              />
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#71717A]" />
+              <input type="search" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} placeholder="Name, phone, address" aria-label="Search" className={`${look.input} !h-9 !pl-9`} />
             </div>
           </div>
-
-          {/* Customer Items Scrollable List */}
-          <div className="flex-1 overflow-y-auto divide-y divide-[#F4F4F5]">
+          <div className="flex-1 overflow-y-auto border-t border-[#F0F1F4]">
             {loading ? (
               <div className="p-8 text-center text-xs text-[#71717A]">Loading customers...</div>
             ) : customers.length === 0 ? (
@@ -1067,80 +826,52 @@ export default function Customers360Page() {
               customers.map((c) => {
                 const isSelected = selectedCustomerId === c.id;
                 return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    onClick={() => setSelectedCustomerId(c.id)}
-                    className={cn(
-                      "w-full text-left p-3.5 transition flex items-start justify-between gap-2",
-                      isSelected
-                        ? "bg-emerald-50/70 border-l-4 border-l-[#0D7A5F]"
-                        : "hover:bg-zinc-50/80"
-                    )}
-                  >
-                    <div className="overflow-hidden mr-1">
-                      <p className="font-bold text-xs text-[#18181B] truncate">{c.name}</p>
-                      <p className="text-[11px] text-[#71717A] font-mono flex items-center gap-1 mt-0.5">
-                        <Phone className="w-3 h-3 text-[#0D7A5F]" />
-                        {c.phone}
-                      </p>
-                      <p className="text-[10px] text-[#A1A1AA] truncate mt-0.5">
-                        {c.addressText}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-col items-end shrink-0 gap-1">
-                      <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 font-bold border border-zinc-200">
-                        {c._count?.jobs || 0} jobs
-                      </span>
-                      <ChevronRight className={cn(
-                        "w-3.5 h-3.5 transition",
-                        isSelected ? "text-[#0D7A5F] translate-x-0.5" : "text-zinc-300"
-                      )} />
-                    </div>
+                  <button key={c.id} type="button" aria-current={isSelected || undefined} onClick={() => setSelectedCustomerId(c.id)} className={cn("flex w-full items-center gap-3 border-b border-l-[3px] border-b-[#F0F1F4] px-4 py-2.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0D7A5F]", isSelected ? "border-l-[#0D7A5F] bg-[#EFF8F5]" : "border-l-transparent hover:bg-[#FAFBFB]")}>
+                    <Initials name={c.name} size={34} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium text-[#18181B]" title={c.name}>{c.name}</span>
+                      <span className="block truncate text-[13px] tabular-nums text-[#63636B]">{c.phone}</span>
+                      <span className="block truncate text-[13px] text-[#63636B]">{c.addressText}</span>
+                    </span>
+                    <Count>{c._count?.jobs || 0}</Count>
                   </button>
                 );
               })
             )}
           </div>
-        </div>
+        </section>
 
-        {/* ========================================================================= */}
-        {/* RIGHT COLUMN: COMPLETE 360° PROFILE HUB (col-span-8)                      */}
-        {/* ========================================================================= */}
-        <div className="lg:col-span-8 bg-white rounded-2xl border border-[#E4E4E7] shadow-sm overflow-hidden flex flex-col min-h-[760px]">
+        <div className="min-w-0 bg-white rounded-[14px] border border-[#E9EAEE] overflow-hidden flex flex-col lg:min-h-[760px]">
           {loading360 ? (
-            <div className="p-16 text-center text-xs text-[#71717A] m-auto">
+            <div className="p-16 text-center text-[13px] text-[#63636B] m-auto">
               <RefreshCw className="w-6 h-6 animate-spin mx-auto mb-2 text-[#0D7A5F]" />
               Loading complete Customer 360 profile...
             </div>
           ) : !customer360 ? (
-            <div className="p-16 text-center text-xs text-[#71717A] m-auto">
+            <div className="p-16 text-center text-[13px] text-[#63636B] m-auto">
               Select a customer on the left to inspect complete 360° operations & ledger history.
             </div>
           ) : (
             <div className="flex flex-col h-full">
               {/* Customer 360 Header Profile Card */}
-              <div className="p-5 border-b border-[#E4E4E7] bg-gradient-to-r from-zinc-50 via-white to-emerald-50/30">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="p-5 border-b border-[#E9EAEE] ">
+                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
                   <div className="flex items-start gap-3.5">
-                    <div className="w-13 h-13 rounded-2xl bg-[#0D7A5F] text-white flex items-center justify-center font-bold text-lg shadow-md shadow-emerald-950/20 shrink-0">
-                      {customer360.name?.slice(0, 2).toUpperCase()}
-                    </div>
+                    <Initials name={customer360.name} size={44} />
                     <div>
                       <div className="flex items-center gap-2 flex-wrap">
-                        <h2 className="text-base sm:text-lg font-black text-[#18181B] tracking-tight">
+                        <h2 className="text-base font-semibold text-[#18181B] tracking-tight">
                           {customer360.name}
                         </h2>
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold border border-emerald-200">
-                          ID: {customer360.id.slice(0, 8)}
+                        <span className="text-[13px] text-[#63636B]">
+                          ID {customer360.id.slice(0, 8)}
                         </span>
                       </div>
 
-                      <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#71717A]">
+                      <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-[#63636B]">
                         <a
                           href={`tel:${customer360.phone}`}
-                          className="font-mono font-semibold text-[#18181B] hover:text-[#0D7A5F] flex items-center gap-1"
+                          className="tabular-nums font-semibold text-[#18181B] hover:text-[#0D7A5F] flex items-center gap-1"
                         >
                           <Phone className="w-3.5 h-3.5 text-[#0D7A5F]" />
                           {customer360.phone}
@@ -1148,9 +879,9 @@ export default function Customers360Page() {
                         {customer360.email && (
                           <a
                             href={`mailto:${customer360.email}`}
-                            className="text-[#71717A] hover:text-[#18181B] flex items-center gap-1"
+                            className="text-[#63636B] hover:text-[#18181B] flex items-center gap-1"
                           >
-                            <Mail className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                            <Mail className="w-3.5 h-3.5 text-[#63636B]" />
                             {customer360.email}
                           </a>
                         )}
@@ -1162,144 +893,53 @@ export default function Customers360Page() {
                     </div>
                   </div>
 
-                  {/* Header Action Buttons */}
-                  <div className="flex items-center gap-2 shrink-0">
-                    {canLogInquiry && (
-                    <Link
-                      href={`/projects/overview?newInquiry=1&customerId=${customer360.id}`}
-                      className="px-3 py-1.5 rounded-xl bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold flex items-center gap-1 shadow-xs transition"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Log Project Inquiry</span>
-                    </Link>
-                    )}
-                    {canCreateJob && (
-                    <Link
-                      href={`/jobs/new?customerId=${customer360.id}`}
-                      className="px-3 py-1.5 rounded-xl bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold flex items-center gap-1 shadow-xs transition"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>New Job</span>
-                    </Link>
-                    )}
-                    {canPostLedger && (
-                    <button
-                      type="button"
-                      onClick={() => setIsAddLedgerOpen(true)}
-                      className="px-3 py-1.5 rounded-xl bg-white hover:bg-zinc-50 border border-[#E4E4E7] text-xs font-semibold text-zinc-800 flex items-center gap-1 transition"
-                    >
-                      <CreditCard className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                      <span>Post Ledger Entry</span>
-                    </button>
-                    )}
-                    {!canCreateJob && !canPostLedger && !canLogInquiry && (
-                      <span className="text-[11px] text-[#71717A] italic">
-                        View only — New Job needs jobs.create_job, ledger entries need accounts.post_entries, project inquiries need projects.inquiry.
-                      </span>
-                    )}
+                  <div className="flex flex-wrap items-center gap-2 xl:shrink-0">
+                    {canPostLedger && <button type="button" onClick={() => setIsAddLedgerOpen(true)} className={look.btn}>Post Ledger Entry</button>}
+                    {canLogInquiry && <Link href={`/projects/overview?newInquiry=1&customerId=${customer360.id}`} className={look.btn}>Log Project Inquiry</Link>}
+                    {canCreateJob && <Link href={`/jobs/new?customerId=${customer360.id}`} className={look.primary}><Plus className="h-4 w-4" /> New Job</Link>}
+                    {!canCreateJob && !canPostLedger && !canLogInquiry && <span className={look.sub}>View only. Ask an admin if you need to add jobs, ledger entries or inquiries.</span>}
                   </div>
                 </div>
               </div>
 
-              {/* 360 Navigation Tabs */}
-              <div className="px-5 border-b border-[#E4E4E7] bg-white flex items-center gap-6 overflow-x-auto text-xs font-bold">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("jobs")}
-                  className={cn(
-                    "py-3.5 border-b-2 flex items-center gap-2 transition whitespace-nowrap",
-                    activeTab === "jobs"
-                      ? "border-[#0D7A5F] text-[#0D7A5F]"
-                      : "border-transparent text-[#71717A] hover:text-[#18181B]"
-                  )}
-                >
-                  <Briefcase className="w-4 h-4" />
-                  <span>Work Orders & Jobs ({customer360.jobs?.length || 0})</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("ledger")}
-                  className={cn(
-                    "py-3.5 border-b-2 flex items-center gap-2 transition whitespace-nowrap",
-                    activeTab === "ledger"
-                      ? "border-[#0D7A5F] text-[#0D7A5F]"
-                      : "border-transparent text-[#71717A] hover:text-[#18181B]"
-                  )}
-                >
-                  <Receipt className="w-4 h-4" />
-                  <span>Sub-Ledger & Invoices ({customer360.customerLedgerEntries?.length || 0})</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("complaints")}
-                  className={cn(
-                    "py-3.5 border-b-2 flex items-center gap-2 transition whitespace-nowrap",
-                    activeTab === "complaints"
-                      ? "border-[#0D7A5F] text-[#0D7A5F]"
-                      : "border-transparent text-[#71717A] hover:text-[#18181B]"
-                  )}
-                >
-                  <MessageSquare className="w-4 h-4" />
-                  <span>Feedback & Complaints ({customer360.allFeedbackCalls?.length || 0})</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("equipment")}
-                  className={cn(
-                    "py-3.5 border-b-2 flex items-center gap-2 transition whitespace-nowrap",
-                    activeTab === "equipment"
-                      ? "border-[#0D7A5F] text-[#0D7A5F]"
-                      : "border-transparent text-[#71717A] hover:text-[#18181B]"
-                  )}
-                >
-                  <Layers className="w-4 h-4" />
-                  <span>Installed Units ({customer360.equipmentHistory?.length || 0})</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("projects")}
-                  className={cn(
-                    "py-3.5 border-b-2 flex items-center gap-2 transition whitespace-nowrap",
-                    activeTab === "projects"
-                      ? "border-[#0D7A5F] text-[#0D7A5F]"
-                      : "border-transparent text-[#71717A] hover:text-[#18181B]"
-                  )}
-                >
-                  <FolderGit2 className="w-4 h-4" />
-                  <span>Projects ({customer360.projects?.length || 0})</span>
-                </button>
+              <div className={cn(tabRow, "px-5")}>
+                {([
+                  ["jobs", "Work Orders", customer360.jobs?.length],
+                  ["ledger", "Ledger & Invoices", customer360.customerLedgerEntries?.length],
+                  ["complaints", "Feedback", customer360.allFeedbackCalls?.length],
+                  ["equipment", "Installed Units", customer360.equipmentHistory?.length],
+                  ["projects", "Projects", customer360.projects?.length],
+                ] as const).map(([t, label, count]) => (
+                  <button key={t} type="button" onClick={() => setActiveTab(t)} aria-current={activeTab === t ? "page" : undefined} className={tab(activeTab === t)}>
+                    {label} <Count>{count || 0}</Count>
+                  </button>
+                ))}
               </div>
 
               {/* Tab Content Display Area */}
-              <div className="flex-1 p-5 overflow-y-auto">
-                {/* =============================================================== */}
+              <div className="flex-1 overflow-y-auto p-5 [&>div>.-mx-5:first-child]:-mt-5 [&>.-mx-5:first-child]:-mt-5">
                 {/* TAB 1: WORK ORDERS & JOBS                                       */}
-                {/* =============================================================== */}
                 {activeTab === "jobs" && (
                   <div className="space-y-3">
                     {customer360.jobs?.length === 0 ? (
-                      <div className="p-8 text-center text-xs text-[#71717A] border border-dashed rounded-xl">
+                      <div className="p-8 text-center text-[13px] text-[#63636B] ">
                         No jobs or service work orders created yet for this customer.
                       </div>
                     ) : (
-                      <div className="border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs">
-                        <table className="w-full text-left text-xs border-collapse">
+                      <div className="-mx-5 overflow-x-auto">
+                        <table className="w-full border-collapse text-left text-sm">
                           <thead>
-                            <tr className="bg-[#F4F4F5] border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase">
-                              <th className="py-2.5 px-3">Job Number</th>
-                              <th className="py-2.5 px-3">Date</th>
-                              <th className="py-2.5 px-3">Type</th>
-                              <th className="py-2.5 px-3">Assigned Tech</th>
-                              <th className="py-2.5 px-3">Status</th>
-                              <th className="py-2.5 px-3 text-right">Items / Billed</th>
-                              <th className="py-2.5 px-3 text-center">Action</th>
+                            <tr>
+                              <th className={look.th}>Job Number</th>
+                              <th className={look.th}>Date</th>
+                              <th className={look.th}>Type</th>
+                              <th className={look.th}>Technician</th>
+                              <th className={look.th}>Status</th>
+                              <th className={`${look.th} text-right`}>Billed</th>
+                              <th className={`${look.th} text-center`}><span className="sr-only">Action</span></th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+                          <tbody>
                             {customer360.jobs.map((job: any) => {
                               const jobTotal = (job.items || []).reduce(
                                 (s: number, it: any) =>
@@ -1312,50 +952,44 @@ export default function Customers360Page() {
                               ) - (job.discountAmount || 0);
 
                               return (
-                                <tr key={job.id} className="hover:bg-[#FAFAFA] transition">
-                                  <td className="py-3 px-3 font-mono font-bold text-[#0D7A5F]">
-                                    <Link href={`/jobs/${job.id}`} className="hover:underline flex items-center gap-1">
+                                <tr key={job.id} className={look.row}>
+                                  <td className={`${look.td} font-medium text-[#0D7A5F]`}>
+                                    <Link href={`/jobs/${job.id}`} className={look.link}>
                                       {job.jobNumber}
-                                      <ExternalLink className="w-3 h-3 text-[#A1A1AA]" />
                                     </Link>
                                     {job.manualJobNumber && (
-                                      <span className="text-[10px] text-[#A1A1AA] block">
+                                      <span className="text-[13px] text-[#63636B] block">
                                         Manual: {job.manualJobNumber}
                                       </span>
                                     )}
                                   </td>
-                                  <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
+                                  <td className={look.td}>
                                     {formatDateTime(job.createdAt)}
                                   </td>
-                                  <td className="py-3 px-3">
+                                  <td className={look.td}>
                                     {formatJobType(job.jobType) || job.jobType}
                                   </td>
-                                  <td className="py-3 px-3 text-[#52525B]">
+                                  <td className={look.td}>
                                     {job.assignedTechnician ? (
                                       <span className="inline-flex items-center gap-1 font-medium">
-                                        <User className="w-3 h-3 text-[#A1A1AA]" />
+                                        <User className="w-3 h-3 text-[#63636B]" />
                                         {job.assignedTechnician.name}
                                       </span>
                                     ) : (
-                                      <span className="text-[#A1A1AA] italic">Unassigned</span>
+                                      <span className="text-[#63636B]">Unassigned</span>
                                     )}
                                   </td>
-                                  <td className="py-3 px-3">
-                                    <StatusBadge status={job.status} />
+                                  <td className={look.td}>
+                                    <Status status={job.status} />
                                   </td>
-                                  <td className="py-3 px-3 text-right font-mono font-bold">
+                                  <td className={`${look.td} text-right font-medium`}>
                                     {formatCurrency(jobTotal)}
-                                    <span className="block text-[10px] text-[#A1A1AA] font-normal">
-                                      {job.items?.length || 0} line items
+                                    <span className="block text-[13px] text-[#63636B] font-normal">
+                                      {job.items?.length || 0}{(job.items?.length || 0) === 1 ? " line item" : " line items"}
                                     </span>
                                   </td>
-                                  <td className="py-3 px-3 text-center">
-                                    <Link
-                                      href={`/jobs/${job.id}`}
-                                      className="px-2.5 py-1 rounded-lg border border-[#E4E4E7] hover:bg-[#F4F4F5] text-[11px] font-semibold text-zinc-700 transition inline-block"
-                                    >
-                                      View Details
-                                    </Link>
+                                  <td className={`${look.td} text-center`}>
+                                    <Link href={`/jobs/${job.id}`} className={look.icon} aria-label={`View details of ${job.jobNumber}`} title="View details"><ChevronRight className="h-4 w-4" /></Link>
                                   </td>
                                 </tr>
                               );
@@ -1367,31 +1001,29 @@ export default function Customers360Page() {
                   </div>
                 )}
 
-                {/* =============================================================== */}
                 {/* TAB 2: FINANCIAL SUB-LEDGER & INVOICES                          */}
-                {/* =============================================================== */}
                 {activeTab === "ledger" && (
                   <div className="space-y-4">
                     {/* Ledger Balance Summary Card */}
-                    <div className="p-4 bg-zinc-50 rounded-xl border border-zinc-200 flex flex-wrap items-center justify-between gap-3">
+                    <div className="p-4 bg-[#FBFBFC] rounded-[10px] border border-[#E9EAEE] flex flex-wrap items-center justify-between gap-3">
                       <div className="flex items-center gap-6">
                         <div>
-                          <span className="text-[10px] uppercase font-bold text-zinc-500 block">Total Invoiced (Debits)</span>
-                          <span className="text-base font-black font-mono text-zinc-900">
+                          <span className="text-[13px] font-medium text-[#63636B] block">Total Invoiced (Debits)</span>
+                          <span className="text-base font-semibold tabular-nums text-zinc-900">
                             {formatCurrency(customer360.stats?.totalDebits || 0)}
                           </span>
                         </div>
                         <div>
-                          <span className="text-[10px] uppercase font-bold text-zinc-500 block">Total Payments (Credits)</span>
-                          <span className="text-base font-black font-mono text-emerald-700">
+                          <span className="text-[13px] font-medium text-[#63636B] block">Total Payments (Credits)</span>
+                          <span className="text-base font-semibold tabular-nums text-emerald-700">
                             {formatCurrency(customer360.stats?.totalCredits || 0)}
                           </span>
                         </div>
                         <div>
-                          <span className="text-[10px] uppercase font-bold text-zinc-500 block">Net Balance Due</span>
+                          <span className="text-[13px] font-medium text-[#63636B] block">Net Balance Due</span>
                           <span className={cn(
-                            "text-base font-black font-mono",
-                            (customer360.stats?.ledgerBalance || 0) > 0 ? "text-amber-700" : "text-emerald-700"
+                            "text-base font-semibold tabular-nums",
+                            (customer360.stats?.ledgerBalance || 0) > 0 ? "text-[#8A5200]" : "text-emerald-700"
                           )}>
                             {formatCurrency(customer360.stats?.ledgerBalance || 0)}
                           </span>
@@ -1402,48 +1034,48 @@ export default function Customers360Page() {
                       <button
                         type="button"
                         onClick={() => setIsAddLedgerOpen(true)}
-                        className="px-3.5 py-1.5 rounded-xl bg-[#0D7A5F] hover:bg-[#0A624C] text-white font-bold text-xs flex items-center gap-1.5 shadow-xs transition"
+                        className="px-3.5 py-1.5 rounded-[10px] bg-[#0D7A5F] hover:bg-[#0A624C] text-white font-medium text-[13px] flex items-center gap-1.5 transition"
                       >
                         <Plus className="w-3.5 h-3.5" />
                         <span>Add Entry / Payment</span>
                       </button>
                       ) : (
-                        <span className="text-[11px] text-[#71717A] italic">
+                        <span className="text-[13px] text-[#63636B]">
                           Posting entries needs the accounts.post_entries permission.
                         </span>
                       )}
                     </div>
 
                     {customer360.customerLedgerEntries?.length === 0 ? (
-                      <div className="p-8 text-center text-xs text-[#71717A] border border-dashed rounded-xl">
+                      <div className="p-8 text-center text-[13px] text-[#63636B] ">
                         No financial ledger entries posted for this customer yet.
                       </div>
                     ) : (
-                      <div className="border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs">
-                        <table className="w-full text-left text-xs border-collapse">
+                      <div className="-mx-5 overflow-x-auto">
+                        <table className="w-full border-collapse text-left text-sm">
                           <thead>
-                            <tr className="bg-[#F4F4F5] border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase font-mono">
-                              <th className="py-2.5 px-3">Posting Date</th>
-                              <th className="py-2.5 px-3">Document #</th>
-                              <th className="py-2.5 px-3">Type</th>
-                              <th className="py-2.5 px-3 text-right">Debit (PKR)</th>
-                              <th className="py-2.5 px-3 text-right">Credit (PKR)</th>
-                              <th className="py-2.5 px-3 text-right">Running Balance</th>
-                              <th className="py-2.5 px-3">Notes</th>
+                            <tr>
+                              <th className={look.th}>Posting Date</th>
+                              <th className={look.th}>Document #</th>
+                              <th className={look.th}>Type</th>
+                              <th className={`${look.th} text-right`}>Debit (PKR)</th>
+                              <th className={`${look.th} text-right`}>Credit (PKR)</th>
+                              <th className={`${look.th} text-right`}>Running Balance</th>
+                              <th className={look.th}>Notes</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+                          <tbody>
                             {customer360.customerLedgerEntries.map((e: any) => (
-                              <tr key={e.id} className="hover:bg-[#FAFAFA] transition">
-                                <td className="py-2.5 px-3 font-mono text-[11px] text-[#71717A]">
+                              <tr key={e.id} className={look.row}>
+                                <td className={look.td}>
                                   {formatDateTime(e.postingDate)}
                                 </td>
-                                <td className="py-2.5 px-3 font-mono font-bold text-[#18181B]">
+                                <td className={`${look.td} font-medium`}>
                                   {e.documentNumber}
                                 </td>
-                                <td className="py-2.5 px-3">
+                                <td className={look.td}>
                                   <span className={cn(
-                                    "px-2 py-0.5 rounded text-[10px] font-bold uppercase",
+                                    "px-2 py-0.5 rounded-full text-[13px] font-medium capitalize",
                                     e.entryType === "payment"
                                       ? "bg-emerald-100 text-emerald-800"
                                       : e.entryType === "invoice"
@@ -1453,16 +1085,16 @@ export default function Customers360Page() {
                                     {e.entryType}
                                   </span>
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono font-semibold text-rose-700">
+                                <td className={`${look.td} text-right font-semibold text-rose-700`}>
                                   {e.debit > 0 ? formatCurrency(e.debit) : "—"}
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono font-semibold text-emerald-700">
+                                <td className={`${look.td} text-right font-semibold text-emerald-700`}>
                                   {e.credit > 0 ? formatCurrency(e.credit) : "—"}
                                 </td>
-                                <td className="py-2.5 px-3 text-right font-mono font-black text-zinc-900">
+                                <td className={`${look.td} text-right font-semibold`}>
                                   {formatCurrency(e.runningBalance)}
                                 </td>
-                                <td className="py-2.5 px-3 text-[11px] text-[#71717A] max-w-xs truncate">
+                                <td className={`${look.td} max-w-xs truncate`}>
                                   {e.notes || "—"}
                                 </td>
                               </tr>
@@ -1474,13 +1106,11 @@ export default function Customers360Page() {
                   </div>
                 )}
 
-                {/* =============================================================== */}
                 {/* TAB 3: FEEDBACK, QUALITY CALLS & COMPLAINTS                     */}
-                {/* =============================================================== */}
                 {activeTab === "complaints" && (
                   <div className="space-y-3">
                     {customer360.allFeedbackCalls?.length === 0 ? (
-                      <div className="p-8 text-center text-xs text-[#71717A] border border-dashed rounded-xl">
+                      <div className="p-8 text-center text-[13px] text-[#63636B] ">
                         No quality audit calls or complaints recorded for this customer.
                       </div>
                     ) : (
@@ -1489,52 +1119,52 @@ export default function Customers360Page() {
                           <div
                             key={call.id}
                             className={cn(
-                              "p-4 rounded-xl border transition",
+                              "p-4 rounded-[10px] border transition",
                               call.outcome === "approved"
                                 ? "bg-emerald-50/40 border-emerald-200"
                                 : call.outcome === "disapproved"
                                 ? "bg-rose-50/40 border-rose-200"
-                                : "bg-zinc-50 border-zinc-200"
+                                : "bg-[#FBFBFC] border-[#E9EAEE]"
                             )}
                           >
                             <div className="flex items-center justify-between">
                               <div className="flex items-center gap-2">
                                 <span className={cn(
-                                  "px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase",
+                                  "px-2.5 py-0.5 rounded-full text-[13px] font-medium",
                                   call.outcome === "approved"
                                     ? "bg-emerald-100 text-emerald-800"
                                     : call.outcome === "disapproved"
                                     ? "bg-rose-100 text-rose-800"
                                     : "bg-amber-100 text-amber-800"
                                 )}>
-                                  Outcome: {call.outcome}
+                                  {call.outcome}
                                 </span>
                                 <Link
                                   href={`/jobs/${call.jobId}`}
-                                  className="text-xs font-mono font-bold text-[#0D7A5F] hover:underline"
+                                  className="text-[13px] tabular-nums font-medium text-[#0D7A5F] hover:underline"
                                 >
                                   Ref Work Order: #{call.jobNumber}
                                 </Link>
                               </div>
 
-                              <span className="text-[11px] font-mono text-[#71717A]">
+                              <span className="text-[13px] tabular-nums text-[#63636B]">
                                 {formatDateTime(call.calledAt)}
                               </span>
                             </div>
 
-                            <div className="mt-2 text-xs text-[#18181B] bg-white p-3 rounded-lg border border-zinc-200/80">
-                              <span className="font-bold text-[#71717A] text-[10px] uppercase block mb-0.5">
-                                Client Remarks / Complaint Log:
+                            <div className="mt-2 text-[13px] text-[#18181B] bg-white p-3 rounded-lg border border-zinc-200/80">
+                              <span className="font-medium text-[#63636B] text-[13px] block mb-0.5">
+                                Client remarks
                               </span>
-                              <p className="italic text-[#3F3F46] leading-relaxed">
+                              <p className="text-[#3F3F46] leading-relaxed">
                                 &ldquo;{call.remarks || "No verbal feedback recorded."}&rdquo;
                               </p>
                             </div>
 
-                            <div className="mt-2 flex items-center justify-between text-[11px] text-[#71717A]">
-                              <span>Logged by: <strong>{call.calledBy}</strong> (Call Center Quality Desk)</span>
+                            <div className="mt-2 flex items-center justify-between text-[13px] text-[#63636B]">
+                              <span>Logged by: <strong>{call.calledBy}</strong> </span>
                               {call.followUpDate && (
-                                <span className="text-amber-700 font-semibold">
+                                <span className="text-[#8A5200] font-semibold">
                                   Follow-up scheduled: {formatDateTime(call.followUpDate)}
                                 </span>
                               )}
@@ -1546,31 +1176,29 @@ export default function Customers360Page() {
                   </div>
                 )}
 
-                {/* =============================================================== */}
                 {/* TAB 4: INSTALLED HVAC EQUIPMENT SERVICE HISTORY                */}
-                {/* =============================================================== */}
                 {activeTab === "equipment" && (
                   <div className="space-y-3">
                     {customer360.equipmentHistory?.length === 0 ? (
-                      <div className="p-8 text-center text-xs text-[#71717A] border border-dashed rounded-xl">
+                      <div className="p-8 text-center text-[13px] text-[#63636B] ">
                         No equipment units recorded on job specifications yet.
                       </div>
                     ) : (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         {customer360.equipmentHistory.map((eq: any, idx: number) => (
-                          <div key={idx} className="p-3.5 bg-zinc-50 rounded-xl border border-zinc-200 text-xs space-y-1.5">
+                          <div key={idx} className="p-3.5 bg-[#FBFBFC] rounded-[10px] border border-[#E9EAEE] text-[13px] space-y-1.5">
                             <div className="flex items-center justify-between">
-                              <span className="font-bold text-zinc-900 text-sm">{eq.type}</span>
-                              <span className="text-[10px] font-mono bg-white px-2 py-0.5 rounded border border-zinc-200 text-[#0D7A5F] font-bold">
+                              <span className="font-medium text-zinc-900 text-sm">{eq.type}</span>
+                              <span className="text-[13px] tabular-nums bg-white px-2 py-0.5 rounded border border-[#E9EAEE] text-[#0D7A5F] font-medium">
                                 Work Order #{eq.jobNumber}
                               </span>
                             </div>
-                            <div className="text-[11px] text-zinc-600">
+                            <div className="text-[13px] text-zinc-600">
                               <p>Brand: <strong>{eq.brand || "Standard"}</strong> {eq.model && `• Model: ${eq.model}`}</p>
                               {eq.quantity && <p>Units: <strong>{eq.quantity}</strong></p>}
                               {eq.total && <p>Serviced Charge: <strong>{formatCurrency(eq.total)}</strong></p>}
                             </div>
-                            <div className="pt-1 border-t border-zinc-200 text-[10px] text-zinc-500 flex items-center justify-between">
+                            <div className="pt-1 border-t border-[#E9EAEE] text-[13px] text-[#63636B] flex items-center justify-between">
                               <span>Tech: {eq.technicianName || "Field Team"}</span>
                               <span>Date: {formatDateTime(eq.serviceDate)}</span>
                             </div>
@@ -1581,49 +1209,47 @@ export default function Customers360Page() {
                   </div>
                 )}
 
-                {/* =============================================================== */}
                 {/* TAB 5: COMMERCIAL PROJECTS & BOQS                               */}
-                {/* =============================================================== */}
                 {activeTab === "projects" && (
                   <div className="space-y-3">
                     {customer360.projects?.length === 0 ? (
-                      <div className="p-8 text-center text-xs text-[#71717A] border border-dashed rounded-xl space-y-3">
+                      <div className="p-8 text-center text-[13px] text-[#63636B]  space-y-3">
                         <p>No long-term contracts or commercial HVAC projects linked to this customer.</p>
                         {canLogInquiry && (
-                          <Link href={`/projects/overview?newInquiry=1&customerId=${customer360.id}`} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold hover:bg-[#0A624C] transition">
+                          <Link href={`/projects/overview?newInquiry=1&customerId=${customer360.id}`} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] text-white text-[13px] font-semibold hover:bg-[#0A624C] transition">
                             <Plus className="w-3.5 h-3.5" /> Log Project Inquiry
                           </Link>
                         )}
                       </div>
                     ) : (
-                      <div className="border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs">
-                        <table className="w-full text-left text-xs border-collapse">
+                      <div className="-mx-5 overflow-x-auto">
+                        <table className="w-full border-collapse text-left text-sm">
                           <thead>
-                            <tr className="bg-[#F4F4F5] border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase">
-                              <th className="py-2.5 px-3">Project Title</th>
-                              <th className="py-2.5 px-3">Code</th>
-                              <th className="py-2.5 px-3">Stage</th>
-                              <th className="py-2.5 px-3">Site</th>
-                              <th className="py-2.5 px-3">Survey</th>
-                              <th className="py-2.5 px-3 text-right">Contract Value</th>
-                              <th className="py-2.5 px-3 text-center">Status</th>
+                            <tr>
+                              <th className={look.th}>Project Title</th>
+                              <th className={look.th}>Code</th>
+                              <th className={look.th}>Stage</th>
+                              <th className={look.th}>Site</th>
+                              <th className={look.th}>Survey</th>
+                              <th className={`${look.th} text-right`}>Contract Value</th>
+                              <th className={`${look.th} text-center`}>Status</th>
                             </tr>
                           </thead>
-                          <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+                          <tbody>
                             {customer360.projects.map((p: any) => (
-                              <tr key={p.id} className="hover:bg-[#FAFAFA] transition">
-                                <td className="py-3 px-3 font-bold text-zinc-900">
+                              <tr key={p.id} className={look.row}>
+                                <td className={`${look.td} font-medium`}>
                                   <Link href={`/projects/flow?project=${p.id}`} className="hover:text-[#0D7A5F] hover:underline">{p.name}</Link>
                                 </td>
-                                <td className="py-3 px-3 font-mono text-[11px] text-zinc-500">{p.projectNumber || p.code || "—"}</td>
-                                <td className="py-3 px-3 text-zinc-700">{p.stage || "—"}</td>
-                                <td className="py-3 px-3 text-zinc-700">{p.siteAddress || "—"}</td>
-                                <td className="py-3 px-3 text-zinc-700">{p.surveyDate ? new Date(p.surveyDate).toLocaleDateString("en-GB") : "—"}</td>
-                                <td className="py-3 px-3 text-right font-mono font-bold">
+                                <td className={look.td}>{p.projectNumber || p.code || "—"}</td>
+                                <td className={look.td}>{p.stage || "—"}</td>
+                                <td className={look.td}>{p.siteAddress || "—"}</td>
+                                <td className={look.td}>{p.surveyDate ? new Date(p.surveyDate).toLocaleDateString("en-GB") : "—"}</td>
+                                <td className={`${look.td} text-right font-medium`}>
                                   {p.stage === "inquiry" ? "—" : formatCurrency(p.contractValue || 0)}
                                 </td>
-                                <td className="py-3 px-3 text-center">
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                                <td className={`${look.td} text-center`}>
+                                  <span className="px-2 py-0.5 rounded-full text-[13px] font-medium bg-emerald-100 text-emerald-800">
                                     {p.status}
                                   </span>
                                 </td>
@@ -1647,21 +1273,21 @@ export default function Customers360Page() {
       {/* MODAL: POST CUSTOMER LEDGER ENTRY */}
       {isAddLedgerOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-          <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 shadow-2xl border border-zinc-200">
+          <div className="bg-white rounded-[14px] max-w-md w-full p-5 space-y-4 shadow-2xl border border-[#E9EAEE]">
             <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-xl bg-emerald-50 text-[#0D7A5F] flex items-center justify-center">
+                <div className="w-8 h-8 rounded-[10px] bg-emerald-50 text-[#0D7A5F] flex items-center justify-center">
                   <CreditCard className="w-4 h-4" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-bold text-zinc-900">Post Ledger Entry</h3>
-                  <p className="text-[10px] text-zinc-500">Record customer payment, receipt, or balance adjustment</p>
+                  <h3 className="text-sm font-medium text-zinc-900">Post Ledger Entry</h3>
+                  <p className="text-[13px] text-[#63636B]">Record customer payment, receipt, or balance adjustment</p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setIsAddLedgerOpen(false)}
-                className="p-1 rounded-md text-zinc-400 hover:text-zinc-800"
+                className="p-1 rounded-md text-[#63636B] hover:text-zinc-800"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1669,13 +1295,13 @@ export default function Customers360Page() {
 
             <form onSubmit={handlePostLedgerEntry} className="space-y-3.5">
               <div>
-                <label className="text-xs font-semibold text-zinc-800 block mb-1">
+                <label className="text-[13px] font-semibold text-zinc-800 block mb-1">
                   Entry Type *
                 </label>
                 <select
                   value={ledgerEntryType}
                   onChange={(e: any) => setLedgerEntryType(e.target.value)}
-                  className="w-full p-2.5 rounded-xl border border-zinc-200 text-xs bg-zinc-50 focus:bg-white focus:border-[#0D7A5F] outline-none"
+                  className="w-full p-2.5 rounded-[10px] border border-[#E9EAEE] text-[13px] bg-[#FBFBFC] focus:bg-white focus:border-[#0D7A5F] outline-none"
                 >
                   <option value="payment">Payment Received (Credit Client)</option>
                   <option value="invoice">Manual Invoice / Bill (Debit Client)</option>
@@ -1685,13 +1311,13 @@ export default function Customers360Page() {
 
               {ledgerEntryType === "payment" && (
                 <div>
-                  <label className="text-xs font-semibold text-zinc-800 block mb-1">
+                  <label className="text-[13px] font-semibold text-zinc-800 block mb-1">
                     Received Into (Cash / Bank Account)
                   </label>
                   <select
                     value={ledgerReceivingAccount}
                     onChange={(e) => setLedgerReceivingAccount(e.target.value)}
-                    className="w-full p-2.5 rounded-xl border border-zinc-200 text-xs bg-zinc-50 focus:bg-white focus:border-[#0D7A5F] outline-none"
+                    className="w-full p-2.5 rounded-[10px] border border-[#E9EAEE] text-[13px] bg-[#FBFBFC] focus:bg-white focus:border-[#0D7A5F] outline-none"
                   >
                     <option value="">Auto — mapped account for the payment mode</option>
                     {cashBankAccounts.map((acc: any) => (
@@ -1704,7 +1330,7 @@ export default function Customers360Page() {
               )}
 
               <div>
-                <label className="text-xs font-semibold text-zinc-800 block mb-1">
+                <label className="text-[13px] font-semibold text-zinc-800 block mb-1">
                   Amount (PKR) *
                 </label>
                 <input
@@ -1715,12 +1341,12 @@ export default function Customers360Page() {
                   value={ledgerAmount}
                   onChange={(e) => setLedgerAmount(e.target.value)}
                   placeholder="e.g. 5000"
-                  className="w-full p-2.5 rounded-xl border border-zinc-200 text-xs font-mono font-bold focus:border-[#0D7A5F] outline-none"
+                  className="w-full p-2.5 rounded-[10px] border border-[#E9EAEE] text-[13px] tabular-nums font-medium focus:border-[#0D7A5F] outline-none"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-800 block mb-1">
+                <label className="text-[13px] font-semibold text-zinc-800 block mb-1">
                   Document Number (Optional)
                 </label>
                 <input
@@ -1728,12 +1354,12 @@ export default function Customers360Page() {
                   value={ledgerDocNumber}
                   onChange={(e) => setLedgerDocNumber(e.target.value)}
                   placeholder="e.g. REC-2026-9041"
-                  className="w-full p-2.5 rounded-xl border border-zinc-200 text-xs font-mono focus:border-[#0D7A5F] outline-none"
+                  className="w-full p-2.5 rounded-[10px] border border-[#E9EAEE] text-[13px] tabular-nums focus:border-[#0D7A5F] outline-none"
                 />
               </div>
 
               <div>
-                <label className="text-xs font-semibold text-zinc-800 block mb-1">
+                <label className="text-[13px] font-semibold text-zinc-800 block mb-1">
                   Description / Remarks
                 </label>
                 <textarea
@@ -1741,7 +1367,7 @@ export default function Customers360Page() {
                   onChange={(e) => setLedgerNotes(e.target.value)}
                   rows={2}
                   placeholder="e.g. Advance cash received for compressor replacement"
-                  className="w-full p-2.5 rounded-xl border border-zinc-200 text-xs focus:border-[#0D7A5F] outline-none"
+                  className="w-full p-2.5 rounded-[10px] border border-[#E9EAEE] text-[13px] focus:border-[#0D7A5F] outline-none"
                 />
               </div>
 
@@ -1749,14 +1375,14 @@ export default function Customers360Page() {
                 <button
                   type="button"
                   onClick={() => setIsAddLedgerOpen(false)}
-                  className="px-3.5 py-2 text-xs font-semibold text-zinc-600 hover:bg-zinc-100 rounded-xl"
+                  className="px-3.5 py-2 text-[13px] font-semibold text-zinc-600 hover:bg-zinc-100 rounded-[10px]"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={postingLedger}
-                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold rounded-xl shadow-xs transition"
+                  className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-[13px] font-medium rounded-[10px] transition"
                 >
                   {postingLedger ? "Posting..." : "Confirm & Post"}
                 </button>

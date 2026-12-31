@@ -1,5 +1,7 @@
 "use client";
 
+import { Eye, EyeOff } from "lucide-react";
+import { Dot, look, seg, segGroup } from "@/components/ui/Look";
 import React, { useState } from "react";
 import dynamic from "next/dynamic";
 import { Users, CheckCircle2, Briefcase, MapPin, Loader2 } from "lucide-react";
@@ -91,70 +93,19 @@ export default function LiveMap({
 
   return (
     <div className="space-y-3">
-      {/* Top Filter & Dispatch Action Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-3 rounded-xl border border-[#EDEDED] shadow-2xs">
-        {/* Left: Quick Status Filters */}
-        <div className="flex items-center gap-1.5 text-xs">
-          <button
-            type="button"
-            onClick={() => setFilter("ALL")}
-            className={`px-3 py-1.5 rounded-lg font-bold transition ${
-              filter === "ALL"
-                ? "bg-[#0D7A5F] text-white shadow-xs"
-                : "bg-[#F4F4F5] text-zinc-600 hover:text-zinc-900"
-            }`}
-          >
-            Present in Field ({presentTechs.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilter("AVAILABLE")}
-            className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 ${
-              filter === "AVAILABLE"
-                ? "bg-emerald-600 text-white shadow-xs"
-                : "bg-emerald-50 text-emerald-800 hover:bg-emerald-100"
-            }`}
-          >
-            <span className="w-2 h-2 rounded-full bg-emerald-300 animate-pulse" />
-            Available ({availableCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilter("ON_JOB")}
-            className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 ${
-              filter === "ON_JOB"
-                ? "bg-amber-600 text-white shadow-xs"
-                : "bg-amber-50 text-amber-800 hover:bg-amber-100"
-            }`}
-          >
-            <span className="w-2 h-2 rounded-full bg-amber-400" />
-            On Job ({onJobCount})
-          </button>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className={segGroup} role="group" aria-label="Technicians to show">
+            <button type="button" aria-pressed={filter === "ALL"} onClick={() => setFilter("ALL")} className={seg(filter === "ALL")}>Present in field {presentTechs.length}</button>
+            <button type="button" aria-pressed={filter === "AVAILABLE"} onClick={() => setFilter("AVAILABLE")} className={seg(filter === "AVAILABLE")}>Available {availableCount}</button>
+            <button type="button" aria-pressed={filter === "ON_JOB"} onClick={() => setFilter("ON_JOB")} className={seg(filter === "ON_JOB")}>On job {onJobCount}</button>
+          </div>
+          {offlineCount > 0 && <Dot>{offlineCount} offline, last position shown</Dot>}
         </div>
-
-        {offlineCount > 0 && (
-          <span className="flex items-center gap-1.5 text-xs font-bold text-zinc-600 bg-zinc-100 border border-zinc-200 px-3 py-1.5 rounded-lg">
-            <span className="w-2 h-2 rounded-full bg-zinc-400" />
-            Offline — last known position ({offlineCount})
-          </span>
-        )}
-
-        {/* Right: Unassigned Jobs Toggle */}
-        <div className="flex items-center gap-3 text-xs">
-          <button
-            type="button"
-            onClick={() => setShowUnassigned(!showUnassigned)}
-            className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 border ${
-              showUnassigned
-                ? "bg-rose-50 border-rose-200 text-rose-800"
-                : "bg-white border-zinc-200 text-zinc-500 hover:bg-zinc-50"
-            }`}
-          >
-            <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping" />
-            <span>Unassigned Jobs ({unassignedJobs.length})</span>
-            <span className="text-[10px] font-mono ml-0.5">{showUnassigned ? "Visible" : "Hidden"}</span>
-          </button>
-        </div>
+        <button type="button" aria-pressed={showUnassigned} onClick={() => setShowUnassigned(!showUnassigned)} title={showUnassigned ? "Hide unassigned jobs on the map" : "Show unassigned jobs on the map"} className={look.btn}>
+          {showUnassigned ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+          <Dot tone={showUnassigned ? "red" : "grey"}>{unassignedJobs.length} unassigned jobs {showUnassigned ? "shown" : "hidden"}</Dot>
+        </button>
       </div>
 
       {/* The Real Interactive Leaflet Map */}

@@ -28,14 +28,19 @@ import {
   Banknote,
   Send,
   X,
+  Fuel,
+  Printer,
+  Receipt,
 } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
+import { Dot, IconChip, look, Meter, type Tone } from "@/components/ui/Look";
 import { pktDateString } from "@/lib/pktTime";
 import DateField from "@/components/ui/DateField";
 import ProjectPettySlips from "@/components/projects/ProjectPettySlips";
 import { useRole } from "@/contexts/RoleContext";
 import { safeHref, isValidFileUrl, readUploadAsDataUrl, UPLOAD_ACCEPT, printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
 import { askConfirm } from "@/lib/dialog";
+import SearchPick from "@/components/ui/SearchPick";
 
 export interface PettyCashEntry {
   id: string;
@@ -112,6 +117,8 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   claim_submitted: { label: "Claim Submitted", cls: "bg-blue-100 text-blue-800" },
   claim_paid: { label: "Claim Paid", cls: "bg-emerald-100 text-emerald-800" },
 };
+
+const DAY_TONE: Record<string, Tone> = { open: "amber", closed: "blue", pm_approved: "violet", cleared: "green", claim_submitted: "blue", claim_paid: "green" };
 
 function num(v: unknown): number {
   const n = Number(v);
@@ -515,47 +522,41 @@ export default function ProjectPettyCashTab({
     const isClaim = (day.mode || "petty") === "own_pocket";
     const spent = daySpent(day);
     return (
-      <div key={day.id} className="border border-[#E4E4E7] rounded-lg overflow-hidden">
-        <div className="px-3 py-2.5 bg-[#FAFAFA] flex flex-wrap items-center gap-2">
-          <span className="text-xs font-bold text-[#18181B]">
-            {day.date ? formatDate(day.date) : day.createdAt ? formatDate(day.createdAt) : "Petty day"}
+      <div key={day.id} className="px-5 py-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
+          <span>
+            <span className="block text-sm font-medium text-[#18181B]">
+              {day.date ? formatDate(day.date) : day.createdAt ? formatDate(day.createdAt) : "Petty day"}
+            </span>
+            <span className="block text-[13px] text-[#63636B]">{isClaim ? "Own pocket" : "Petty cash"}</span>
           </span>
-          <span
-            className={cn(
-              "text-[11px] font-bold px-1.5 py-0.5 rounded border",
-              isClaim
-                ? "bg-purple-50 text-purple-700 border-purple-200"
-                : "bg-emerald-50 text-emerald-700 border-emerald-200"
-            )}
-          >
-            {isClaim ? "Own Pocket" : "Petty Cash"}
-          </span>
-          <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full max-w-full break-words", meta.cls)}>
-            {meta.label}
-          </span>
-          <span className="ml-auto tabular-nums text-xs text-[#52525B] min-w-0 break-words">
-            {isClaim ? (
-              <>Claim <span className="font-bold text-[#18181B]">{formatCurrency(spent)}</span></>
-            ) : (
-              <>
-                {num(day.opening) > 0 ? `Opening ${formatCurrency(num(day.opening))} + Issued ${formatCurrency(num(day.issued))} · ` : `Issued ${formatCurrency(num(day.issued))} · `}Spent{" "}
-                {formatCurrency(spent)} ·{" "}
-                <span className={cn("font-bold", dayRemaining(day) < 0 ? "text-rose-700" : "text-[#0D7A5F]")}>
-                  Remaining {formatCurrency(dayRemaining(day))}
-                </span>
-              </>
-            )}
+          <span className="text-right">
+            <Dot tone={DAY_TONE[status] || "grey"}>{meta.label}</Dot>
+            <span className="block text-[13px] tabular-nums text-[#52525B]">
+              {isClaim ? <>Claim <b className="font-semibold text-[#18181B]">{formatCurrency(spent)}</b></> : (
+                <span className={cn(dayRemaining(day) < 0 && "text-rose-700")}>{formatCurrency(dayRemaining(day))} left</span>
+              )}
+            </span>
           </span>
         </div>
+        {!isClaim && (
+          <div className="mt-2 flex items-center gap-3">
+            <Meter className="flex-1" label="Spent" value={(spent / Math.max(1, num(day.opening) + num(day.issued))) * 100} tone={dayRemaining(day) < 0 ? "red" : "green"} />
+            <span className="text-[13px] tabular-nums text-[#52525B]">
+              {formatCurrency(spent)} spent of {num(day.opening) > 0 ? `${num(day.opening).toLocaleString()} opening + ${num(day.issued).toLocaleString()} issued` : `${num(day.issued).toLocaleString()} issued`}
+            </span>
+          </div>
+        )}
         {(day.entries || []).length === 0 ? (
-          <p className="px-3 py-2 text-xs text-[#A1A1AA] italic">No entries recorded for this day yet.</p>
+          <p className="py-2 text-[13px] text-[#63636B]">No entries recorded for this day yet.</p>
         ) : (
           <div className="divide-y divide-[#F4F4F5]">
             {(day.entries || []).map((e) => (
-              <div key={e.id} className="px-3 py-2 flex items-center gap-3">
+              <div key={e.id} className="py-2.5 flex items-center gap-3">
+                <IconChip>{e.head === "fuel" || /fuel|petrol/i.test(e.title) ? <Fuel /> : <Receipt />}</IconChip>
                 <div className="flex-1 min-w-0">
-                  <p className="text-xs font-semibold text-[#18181B] truncate">{e.title}</p>
-                  <p className="text-[11px] text-[#71717A] break-words">
+                  <p className="text-sm font-medium text-[#18181B] break-words">{e.title}</p>
+                  <p className="text-[13px] text-[#63636B] break-words">
                     {HEADS.find((h) => h.value === e.head)?.label || e.head || "Petty Cash"}
                     {boqLabel(e.boqItemId) ? ` · ${boqLabel(e.boqItemId)}` : ""}
                     {e.createdBy ? ` · ${e.createdBy}` : ""}
@@ -566,22 +567,22 @@ export default function ProjectPettyCashTab({
                     href={safeHref(e.receiptUrl) as string}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D7A5F] hover:underline shrink-0"
+                    className="inline-flex items-center gap-1 text-[13px] font-medium text-[#0B6B53] hover:underline shrink-0"
                   >
                     <ExternalLink className="w-3 h-3" /> Receipt
                   </a>
                 ) : (
                   <span className="text-[11px] font-bold text-rose-600 shrink-0">No receipt</span>
                 )}
-                <span className="tabular-nums font-bold text-xs text-rose-700 shrink-0">
-                  − {formatCurrency(e.amount)}
+                <span className="tabular-nums font-semibold text-sm text-[#18181B] shrink-0">
+                  {formatCurrency(e.amount)}
                 </span>
               </div>
             ))}
           </div>
         )}
-        <div className="px-3 py-2 flex flex-wrap items-center gap-2 border-t border-[#F4F4F5]">
-          <p className="text-[11px] text-[#A1A1AA] min-w-0 break-words">
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-[13px] text-[#63636B] min-w-0 break-words">
             {day.submittedBy ? `Submitted by ${day.submittedBy} ` : ""}
             {day.approvedBy ? `· Approved by ${day.approvedBy} ` : ""}
             {day.clearedBy ? `· Cleared by ${day.clearedBy}` : ""}
@@ -603,7 +604,6 @@ export default function ProjectPettyCashTab({
 
   return (
     <div className="space-y-4">
-      <ProjectPettySlips projectId={projectId} stage={stage} canAsk={isSupervisor === true || canManageOrPm || can("projects.petty_approve")} />
 
       {/* Header figures */}
       {/* Slips above carry their own figures; these boxes cover only old petty days and unpaid claims. */}
@@ -716,14 +716,8 @@ export default function ProjectPettyCashTab({
                       <option key={h.value} value={h.value}>{h.label}</option>
                     ))}
                   </select>
-                  <select value={entryBoqId} onChange={(e) => setEntryBoqId(e.target.value)} className={selectCls} aria-label="BOQ line">
-                    <option value="">No BOQ line</option>
-                    {boqItems.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.itemCode || "BOQ"} — {b.description || ""}
-                      </option>
-                    ))}
-                  </select>
+                  <SearchPick label="BOQ item" value={entryBoqId} onChange={setEntryBoqId} emptyLabel="No BOQ item" placeholder="No BOQ item"
+                    options={boqItems.map((b) => ({ value: b.id, label: b.description || b.itemCode || "BOQ item", hint: b.itemCode || undefined }))} />
                 </div>
                 {receiptField(receiptUrl, setReceiptUrl, receiptName, setReceiptName, receiptInputRef)}
                 <button type="button" onClick={handleAddEntry} disabled={busy || Boolean(loadError)} className={btnPrimary}>
@@ -740,9 +734,12 @@ export default function ProjectPettyCashTab({
       </div>
       )}
 
+      <div className={cn("grid items-start gap-4", sortedDays.length > 0 && "xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]")}>
+      <div className="min-w-0 space-y-4">
+      <ProjectPettySlips projectId={projectId} stage={stage} canAsk={isSupervisor === true || canManageOrPm || can("projects.petty_approve")} />
       {/* Own-pocket claim */}
       {canEnterInWeb && (
-        <details className="rounded-xl border border-[#E4E4E7] bg-white">
+        <details className={look.panel}>
           <summary className="cursor-pointer px-5 py-3.5 text-sm font-medium text-[#18181B]">Spent your own money? Claim it back</summary>
           <div className="space-y-3 px-5 pb-5">
             <p className="text-sm text-[#71717A]">
@@ -759,16 +756,19 @@ export default function ProjectPettyCashTab({
           </div>
         </details>
       )}
+      </div>
 
       {/* Day statements */}
       {sortedDays.length > 0 && (
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-[#18181B]">Own-pocket claims and earlier days</h3>
+      <div className={look.panel}>
+        <div className="px-5 py-3.5 border-b border-[#F0F1F4] flex items-center justify-between gap-3">
+          <h3 className={look.title}>Own-pocket claims and earlier days</h3>
           <span className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            className={btnGhost}
+            className={look.icon}
+            aria-label="Print statement"
+            title="Print statement"
             onClick={() => {
               const body = sortedDays.map((d) => {
                 const rows = (d.entries || []).map((e) => `<tr><td>${escapeHtml(e.title)}</td><td>${escapeHtml(e.head || "")}</td><td class="r">${escapeHtml(formatCurrency(num(e.amount)))}</td></tr>`).join("");
@@ -780,18 +780,19 @@ export default function ProjectPettyCashTab({
                 showToast("Allow pop-ups to print.", "error");
             }}
           >
-            Print Statement
+            <Printer className="h-4 w-4" />
           </button>
-          <button type="button" onClick={load} disabled={loading} className={btnGhost}>
-            <RefreshCw className="w-3.5 h-3.5" /> Refresh
+          <button type="button" onClick={load} disabled={loading} className={look.icon} aria-label="Refresh" title="Refresh">
+            <RefreshCw className="w-4 h-4" />
           </button>
           </span>
         </div>
-        <div className="p-4 space-y-3">
+        <div className="divide-y divide-[#F0F1F4]">
           {sortedDays.map(renderDay)}
         </div>
       </div>
       )}
+      </div>
     </div>
   );
 }

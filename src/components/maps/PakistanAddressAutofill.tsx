@@ -1,5 +1,6 @@
 "use client";
 
+import { look } from "@/components/ui/Look";
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import {
   MapPin,
@@ -612,52 +613,14 @@ export default function PakistanAddressAutofill({
 
   return (
     <div className="space-y-2.5">
-      {/* Label and GPS Action Bar */}
-      <div className="flex items-center justify-between flex-wrap gap-2">
-        <div className="flex items-center gap-2 flex-wrap">
-          <label className="font-semibold text-xs text-[#18181B] flex items-center gap-1.5">
-            <MapPin className="w-3.5 h-3.5 text-[#0D7A5F]" />
-            {label} {required && <span className="text-rose-500">*</span>}
-          </label>
-          {statusNotice && (
-            <span className="text-[10px] font-semibold text-emerald-800 bg-emerald-100/80 px-2 py-0.5 rounded-full flex items-center gap-1 animate-in fade-in">
-              <CheckCircle2 className="w-3 h-3 text-[#0D7A5F]" />
-              {statusNotice}
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={handleDetectCurrentGps}
-            disabled={isDetectingGps}
-            className="text-[11px] text-[#0D7A5F] hover:bg-emerald-100 font-bold flex items-center gap-1 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 transition shadow-2xs"
-            title="Auto-detect current GPS coordinates"
-          >
-            <Navigation className={`w-3 h-3 text-[#0D7A5F] ${isDetectingGps ? "animate-spin" : ""}`} />
-            {isDetectingGps ? "Detecting GPS..." : "📍 Use My Location"}
-          </button>
-
-          {showMapPicker && (
-            <button
-              type="button"
-              onClick={() => setIsMapExpanded(!isMapExpanded)}
-              className={`text-[11px] font-bold flex items-center gap-1 px-2 py-0.5 rounded border transition shadow-2xs ${
-                isMapExpanded
-                  ? "bg-[#0D7A5F] text-white border-[#0D7A5F]"
-                  : "bg-[#F4F4F5] text-[#18181B] border-[#E4E4E7] hover:bg-[#E4E4E7]"
-              }`}
-            >
-              <Map className="w-3 h-3" />
-              {isMapExpanded ? "Hide Map" : "Pin on Map"}
-            </button>
-          )}
-        </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="text-[13px] font-medium text-[#3F3F46]">{label} {required && <span className="text-[#B01E42]">*</span>}</label>
+        {statusNotice && <span role="status" className="inline-flex items-center gap-1 text-[13px] text-[#0A624C]"><CheckCircle2 className="h-3.5 w-3.5" />{statusNotice}</span>}
       </div>
 
       {/* Autocomplete Input */}
-      <div className="relative" ref={dropdownRef}>
+      <div className="flex flex-wrap gap-2">
+      <div className="relative min-w-[220px] flex-1" ref={dropdownRef}>
         <div className="relative">
           <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[#71717A]" />
           <input
@@ -674,7 +637,7 @@ export default function PakistanAddressAutofill({
               if (suggestions.length > 0) setIsOpenDropdown(true);
             }}
             placeholder={placeholder}
-            className="w-full bg-[#F4F4F5] pl-9 pr-9 py-2.5 rounded-lg border border-[#EDEDED] focus:bg-white focus:border-[#0D7A5F] focus:outline-none text-xs text-[#18181B] font-medium transition shadow-2xs"
+            className={`${look.input} !pl-9 !pr-9`}
           />
           {addressInput ? (
             <button
@@ -696,8 +659,8 @@ export default function PakistanAddressAutofill({
         {/* Real-time Suggestions Dropdown */}
         {isOpenDropdown && suggestions.length > 0 && (
           <div className="absolute left-0 right-0 top-full mt-1.5 bg-white border border-[#EDEDED] rounded-xl shadow-xl z-40 max-h-64 overflow-y-auto divide-y divide-[#EDEDED] text-xs animate-in fade-in zoom-in-95 duration-100">
-            <div className="p-2 bg-[#F9FAFB] text-[10px] font-bold text-[#71717A] uppercase tracking-wider flex items-center justify-between">
-              <span>Verified Pakistan / Lahore Locations</span>
+            <div className="p-2 bg-[#F9FAFB] text-xs text-[#63636B] flex items-center justify-between">
+              <span>Matching places</span>
               <span className="text-emerald-700 font-mono">{useMapbox ? "Mapbox" : "OpenStreetMap Free Engine"}</span>
             </div>
             {suggestions.map((s, idx) => (
@@ -711,16 +674,16 @@ export default function PakistanAddressAutofill({
                 className={`w-full text-left p-2.5 hover:bg-emerald-50/60 ${idx === activeIndex ? "bg-emerald-50/80" : ""} transition flex items-start justify-between gap-2.5 group`}
               >
                 <div className="min-w-0">
-                  <div className="font-bold text-[#18181B] group-hover:text-[#0D7A5F] truncate">
+                  <div className="font-medium text-[#18181B] group-hover:text-[#0D7A5F] truncate">
                     {s.title}
                   </div>
-                  <div className="text-[11px] text-[#71717A] truncate mt-0.5">
+                  <div className="text-[13px] text-[#71717A] truncate mt-0.5">
                     {s.subtitle || s.fullAddress}
                   </div>
                 </div>
                 <div className="shrink-0 text-right">
                   {Number.isFinite(s.lat) && Number.isFinite(s.lng) && (
-                    <span className="text-[10px] font-mono font-bold text-[#0D7A5F] bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                    <span className="text-xs font-mono font-bold text-[#0D7A5F] bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
                       {s.lat.toFixed(4)}, {s.lng.toFixed(4)}
                     </span>
                   )}
@@ -730,43 +693,48 @@ export default function PakistanAddressAutofill({
           </div>
         )}
       </div>
+        <button type="button" onClick={handleDetectCurrentGps} disabled={isDetectingGps} className={`${look.btn} !h-10`} title="Fill in where you are now">
+          <Navigation className={`h-4 w-4 ${isDetectingGps ? "animate-spin" : ""}`} /> {isDetectingGps ? "Finding you..." : "Use My Location"}
+        </button>
+        {showMapPicker && (
+          <button type="button" aria-expanded={isMapExpanded} onClick={() => setIsMapExpanded(!isMapExpanded)} className={`${look.btn} !h-10`}>
+            <Map className="h-4 w-4" /> {isMapExpanded ? "Hide Map" : "Pin on Map"}
+          </button>
+        )}
+      </div>
 
-      {/* Quick 1-Click Chips for Top Lahore Societies */}
-      <div className="space-y-1">
-        <span className="text-[10px] text-[#71717A] uppercase font-bold tracking-wider block">
-          Quick Lahore & Pakistan Presets:
-        </span>
-        <div className="flex flex-wrap gap-1.5">
-          {PAKISTAN_POPULAR_ZONES.slice(0, 8).map((preset) => (
-            <button
-              key={preset.name}
-              type="button"
-              onClick={() => {
-                cancelPendingSearch();
-                setAddressInput(preset.address);
-                setCurrentLat(preset.lat);
-                setCurrentLng(preset.lng);
-                onChange(preset.address, preset.lat, preset.lng);
-                showNotice(`✓ Selected ${preset.name}`);
-              }}
-              className="text-[10px] font-semibold text-[#0D7A5F] bg-[#ECFDF5] hover:bg-[#D1FAE5] px-2 py-0.5 rounded border border-emerald-200 transition shadow-2xs"
-            >
-              + {preset.name}
-            </button>
-          ))}
-        </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-1 text-[13px] text-[#63636B]">Quick pick</span>
+        {PAKISTAN_POPULAR_ZONES.slice(0, 8).map((preset) => (
+          <button
+            key={preset.name}
+            type="button"
+            title={preset.name}
+            onClick={() => {
+              cancelPendingSearch();
+              setAddressInput(preset.address);
+              setCurrentLat(preset.lat);
+              setCurrentLng(preset.lng);
+              onChange(preset.address, preset.lat, preset.lng);
+              showNotice(`Selected ${preset.name}`);
+            }}
+            className="h-7 rounded-full bg-[#F1F2F5] px-3 text-[13px] text-[#27272A] transition hover:bg-[#E3F4EE] hover:text-[#0A624C] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
+          >
+            {preset.name.replace(/\s*\(.*\)$/, "")}
+          </button>
+        ))}
       </div>
 
       {/* Interactive Leaflet Map Pin Picker (Collapsible) */}
       {showMapPicker && isMapExpanded && (
-        <div className="p-3 bg-white rounded-xl border border-emerald-200 shadow-xs space-y-2 animate-in fade-in">
+        <div className="p-3 bg-white rounded-xl border border-[#E9EAEE] space-y-2 animate-in fade-in">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-bold text-[#18181B] flex items-center gap-1.5">
+            <span className="font-medium text-[#18181B] flex items-center gap-1.5">
               <Compass className="w-3.5 h-3.5 text-[#0D7A5F]" />
-              Drag Pin to Exact Rooftop / Plot in Lahore
+              Drag the pin to the exact place
             </span>
-            <span className="text-[10px] text-[#71717A]">
-              Click anywhere on map to reposition pin
+            <span className="text-xs text-[#71717A]">
+              Or click anywhere on the map
             </span>
           </div>
 
@@ -775,12 +743,12 @@ export default function PakistanAddressAutofill({
             className="w-full h-56 rounded-lg border border-[#E4E4E7] overflow-hidden relative z-10"
           />
 
-          <div className="flex items-center justify-between text-[11px] text-[#71717A] pt-1">
+          <div className="flex items-center justify-between text-[13px] text-[#71717A] pt-1">
             <span>
-              Target Coordinates: <strong className="font-mono text-[#18181B]">{currentLat.toFixed(6)}, {currentLng.toFixed(6)}</strong>
+              Pin at <strong className="font-mono text-[#18181B]">{currentLat.toFixed(6)}, {currentLng.toFixed(6)}</strong>
             </span>
             <span className="text-[#0D7A5F] font-semibold">
-              Live reverse geocoding enabled
+              The address follows the pin
             </span>
           </div>
         </div>

@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useCallback, useMemo, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
+import { Count, IconChip, Kpi, look, tab as tabCls, tabRow, type Tone } from "@/components/ui/Look";
 import PageHeader from "@/components/layout/PageHeader";
 import type { ProcurementStage } from "@/components/procurement/ProcurementProcessPipeline";
 import VendorsTab from "@/components/procurement/VendorsTab";
@@ -371,7 +372,7 @@ function ProcurementPageContent() {
         key: "overdue",
         label: "Overdue Deliveries",
         value: kpi.overdueDeliveriesCount,
-        tone: kpi.overdueDeliveriesCount ? "red" : "slate",
+        tone: "red",
         tab: "pos",
         hint: "Supplier delays",
         icon: Clock,
@@ -417,117 +418,25 @@ function ProcurementPageContent() {
   return (
     <div className="space-y-4 max-w-7xl mx-auto pb-16">
       <PageHeader
-        moduleName="Procurement"
-        breadcrumbs={[
-          { label: "Operations", href: activeRole === "admin" ? "/dashboards" : "/jobs" },
-          { label: "Procurement" },
-        ]}
+        clean
         title="Procurement"
-        subtitle={roleSubtitle}
-        actions={
-          <button
-            type="button"
-            onClick={() => loadAllData()}
-            className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 text-slate-700 px-3 py-1.5 rounded-lg text-xs font-semibold border border-[#EDEDED] transition"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-slate-400" />
-            Refresh
-          </button>
-        }
+        subtitle={activeRole === "admin" ? undefined : roleSubtitle}
+        actions={<button type="button" onClick={() => loadAllData()} className={look.btn}><RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} /> Refresh</button>}
       />
 
       <div className="space-y-4">
-        {/* Role-specific Metric KPI Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3.5">
+        <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
           {roleChips.filter((chip) => canSeeTab(chip.tab)).map((chip) => {
-            const isSelected = activeTab === chip.tab && (!chip.filter || queueFilter === chip.filter);
             const Icon = chip.icon || FileText;
-            const isAlert = chip.tone === "red" && Number(chip.value) > 0;
-            const isWarning = chip.tone === "amber" && Number(chip.value) > 0;
-
-            return (
-              <button
-                key={chip.key}
-                type="button"
-                onClick={() => goQueue(chip.tab, chip.filter)}
-                className={cn(
-                  "group relative p-4 rounded-2xl border text-left transition-all duration-200 cursor-pointer overflow-hidden",
-                  "bg-white shadow-2xs hover:shadow-md hover:-translate-y-0.5",
-                  isSelected
-                    ? "border-[#0D7A5F] ring-2 ring-[#0D7A5F]/20 bg-gradient-to-br from-emerald-50/40 via-white to-white"
-                    : isAlert
-                    ? "border-rose-200 hover:border-rose-300"
-                    : isWarning
-                    ? "border-amber-200 hover:border-amber-300"
-                    : "border-slate-200/90 hover:border-slate-300"
-                )}
-              >
-                {/* Active Indicator Top Accent Bar */}
-                {isSelected && (
-                  <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-[#0D7A5F] to-[#0A624C]" />
-                )}
-
-                {/* Card Header: Label & Icon */}
-                <div className="flex items-center justify-between gap-2 mb-3">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 font-mono">
-                    {chip.label}
-                  </span>
-                  <div
-                    className={cn(
-                      "w-8 h-8 rounded-xl flex items-center justify-center transition-all duration-200 shrink-0",
-                      isSelected
-                        ? "bg-[#0D7A5F] text-white shadow-xs"
-                        : isAlert
-                        ? "bg-rose-100 text-rose-700 group-hover:bg-rose-600 group-hover:text-white"
-                        : isWarning
-                        ? "bg-amber-100 text-amber-800 group-hover:bg-amber-600 group-hover:text-white"
-                        : "bg-slate-100 text-slate-600 group-hover:bg-emerald-50 group-hover:text-[#0D7A5F]"
-                    )}
-                  >
-                    <Icon className="w-4 h-4" />
-                  </div>
-                </div>
-
-                {/* Card Body: Metric Value */}
-                <div className="flex items-baseline justify-between gap-2 mt-auto">
-                  <div
-                    className={cn(
-                      "text-3xl font-black font-mono tracking-tight leading-none",
-                      isAlert
-                        ? "text-rose-600"
-                        : isWarning
-                        ? "text-amber-700"
-                        : isSelected
-                        ? "text-[#0D7A5F]"
-                        : "text-slate-900 group-hover:text-[#0D7A5F]"
-                    )}
-                  >
-                    {chip.value}
-                  </div>
-                  {isSelected && (
-                    <span className="text-[10px] font-bold text-[#0D7A5F] bg-[#0D7A5F]/10 px-2 py-0.5 rounded-full font-mono">
-                      Active
-                    </span>
-                  )}
-                </div>
-
-                {/* Card Footer: Hint */}
-                {chip.hint && (
-                  <div className="text-[11px] text-slate-500 font-medium mt-2.5 pt-2 border-t border-slate-100 flex items-center justify-between">
-                    <span>{chip.hint}</span>
-                    <span className="text-[10px] text-slate-400 group-hover:text-[#0D7A5F] group-hover:translate-x-0.5 transition-all">
-                      &rarr;
-                    </span>
-                  </div>
-                )}
-              </button>
-            );
+            const busy = Number(chip.value) > 0;
+            const tone: Tone = busy && chip.tone === "red" ? "red" : busy && chip.tone === "amber" ? "amber" : chip.tone === "red" ? "green" : "blue";
+            return <Kpi key={chip.key} label={chip.label} value={chip.value} note={chip.hint} visual={<IconChip tone={tone}><Icon /></IconChip>} onClick={() => goQueue(chip.tab, chip.filter)} />;
           })}
         </div>
 
         {queueFilter && (
-          <div className="flex items-center gap-2 text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 w-fit">
-            <span>Filter active: <strong className="font-mono text-slate-800">{queueFilter}</strong></span>
+          <div className="flex items-center gap-2 w-fit text-[13px] text-[#52525B]">
+            <span>Showing only: <strong className="font-medium text-[#18181B]">{queueFilter.replace(/_/g, " ")}</strong></span>
             <button
               type="button"
               onClick={() => setQueueFilter(null)}
@@ -538,49 +447,28 @@ function ProcurementPageContent() {
           </div>
         )}
 
-        {/* Single Navigation Tabs Bar */}
-        <div className="flex items-center gap-1 overflow-x-auto border-b border-[#EDEDED] pt-1">
-          {subTabButtons.map((tab) => {
-            const isActive = activeTab === tab.id;
-            const Icon = tab.icon;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => {
-                  setQueueFilter(null);
-                  setActiveTab(tab.id);
-                  if (typeof window !== "undefined") {
-                    const url = new URL(window.location.href);
-                    url.searchParams.set("tab", tab.id);
-                    window.history.pushState(null, "", url.toString());
-                    window.dispatchEvent(new Event("popstate"));
-                  }
-                }}
-                className={cn(
-                  "flex items-center gap-2 px-3.5 py-2.5 text-xs whitespace-nowrap border-b-2 -mb-px transition-all font-medium",
-                  isActive
-                    ? "border-[#0D7A5F] text-[#0D7A5F] font-bold bg-[#0D7A5F]/5 rounded-t-lg"
-                    : "border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300"
-                )}
-              >
-                <Icon className={cn("w-3.5 h-3.5", isActive ? "text-[#0D7A5F]" : "text-slate-400")} />
-                <span>{tab.label}</span>
-                {tab.count !== undefined && tab.count > 0 && (
-                  <span
-                    className={cn(
-                      "text-[10px] px-1.5 py-0.5 rounded-full font-mono font-bold ml-0.5",
-                      isActive
-                        ? "bg-[#0D7A5F] text-white"
-                        : "bg-slate-100 text-slate-600"
-                    )}
-                  >
-                    {tab.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
+        <div className={tabRow}>
+          {subTabButtons.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              aria-current={activeTab === t.id ? "page" : undefined}
+              onClick={() => {
+                setQueueFilter(null);
+                setActiveTab(t.id);
+                if (typeof window !== "undefined") {
+                  const url = new URL(window.location.href);
+                  url.searchParams.set("tab", t.id);
+                  window.history.pushState(null, "", url.toString());
+                  window.dispatchEvent(new Event("popstate"));
+                }
+              }}
+              className={tabCls(activeTab === t.id)}
+            >
+              {t.label}
+              {t.count !== undefined && t.count > 0 && <Count tone={t.id === "approvals" ? "amber" : "grey"}>{t.count}</Count>}
+            </button>
+          ))}
         </div>
 
         {loadError && visibleTabs.length > 0 && (

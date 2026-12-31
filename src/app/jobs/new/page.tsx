@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useMemo } from "react";
 import { useRouter } from "next/navigation";
+import { Dot, look, seg, segGroup } from "@/components/ui/Look";
 import Link from "next/link";
 import {
   Plus,
@@ -15,6 +16,7 @@ import {
   Building,
   Check,
   Search,
+  Wrench,
 } from "lucide-react";
 import { realtimeSync } from "@/lib/realtimeSync";
 import { notify } from "@/lib/notify";
@@ -97,6 +99,8 @@ interface WorkRow {
   charges: number;
   remarks: string;
 }
+
+const FIELD = "!h-10 !rounded-[10px] !border-[#DFE1E6] !bg-white !text-sm !font-normal";
 
 export default function FastJobIntakePage() {
   const router = useRouter();
@@ -746,52 +750,39 @@ export default function FastJobIntakePage() {
   }
 
   return (
-    <div className="min-h-[calc(100vh-4rem)] bg-[#F8FAFC] p-4 lg:p-6 flex flex-col justify-start">
-      {/* Top Breadcrumb & Status */}
-      <div className="flex items-center justify-between mb-3 max-w-6xl mx-auto w-full">
-        <div className="flex items-center gap-2 text-xs text-slate-500">
-          <Link href="/jobs" className="hover:text-emerald-700 font-semibold transition">
-            Jobs
-          </Link>
-          <span>/</span>
-          <span className="font-bold text-slate-800">Fast Job Intake</span>
+    <div className="mx-auto w-full max-w-6xl">
+      <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-[13px] text-[#63636B]"><Link href="/jobs" className="hover:text-[#0B6B53] hover:underline">Jobs</Link> / New</p>
+          <h1 className="text-xl font-semibold tracking-tight text-[#18181B]">Fast Job Intake</h1>
         </div>
-
-        <Link
-          href="/jobs"
-          className="text-xs font-semibold text-slate-500 hover:text-slate-800 transition flex items-center gap-1"
-        >
-          <X className="w-3.5 h-3.5" />
-          Cancel & Close
-        </Link>
+        <Link href="/jobs" className={look.btn}><X className="h-4 w-4" /> Cancel & Close</Link>
       </div>
 
-      {/* Main Single-Card Form (Exact Reference Layout) */}
-      <div className="max-w-6xl mx-auto w-full bg-white rounded-2xl shadow-sm border border-slate-200/90 p-5 lg:p-6">
+      <div>
         {errorMsg && (
-          <div className="mb-4 p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center gap-2">
-            <AlertCircle className="w-4 h-4 shrink-0" />
+          <div role="alert" className="mb-4 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-700">
+            <AlertCircle className="h-4 w-4 shrink-0" />
             <span>{errorMsg}</span>
           </div>
         )}
 
         <form noValidate onSubmit={handleSubmit} className="space-y-4">
-          {/* ========================================================================= */}
-          {/* ROW 1: Customer (Name / Searchable Dropdown), Mobile, Secondary Mobile No */}
-          {/* ========================================================================= */}
+          <section className={cn(look.panel, "space-y-4 px-5 py-4")}>
+          <h2 className="flex items-center gap-2 text-[15px] font-semibold text-[#18181B]"><User className="h-4 w-4 text-[#0D7A5F]" aria-hidden /> Customer & place</h2>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {/* Customer Searchable Dropdown or Custom Input */}
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                  Customer:<span className="text-red-500">*</span>
+                <label className="text-[13px] font-medium text-[#3F3F46] flex items-center gap-1.5">
+                  Customer <span className="text-red-500">*</span>
                   {selectedCustomerId ? (
-                    <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded inline-flex items-center gap-1">
+                    <span className="text-xs font-medium text-[#0A624C] bg-[#E3F4EE] px-2 py-0.5 rounded-full inline-flex items-center gap-1">
                       <Check className="w-2.5 h-2.5" />
-                      Presaved
+                      Saved
                     </span>
                   ) : isNewCustomer ? (
-                    <span className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.2 rounded">
+                    <span className="text-xs font-medium text-[#1F56C4] bg-[#E6EDFD] px-2 py-0.5 rounded-full">
                       New Walk-in
                     </span>
                   ) : null}
@@ -804,10 +795,10 @@ export default function FastJobIntakePage() {
                       setIsNewCustomer(false);
                       handleClearCustomer();
                     }}
-                    className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 flex items-center gap-1 transition"
+                    className="text-[13px] font-medium text-[#0B6B53] hover:underline flex items-center gap-1 transition"
                   >
                     <Search className="w-3 h-3" />
-                    Select Presaved
+                    Pick a saved customer
                   </button>
                 ) : (
                   <div className="flex items-center gap-2">
@@ -815,7 +806,7 @@ export default function FastJobIntakePage() {
                       <button
                         type="button"
                         onClick={handleClearCustomer}
-                        className="text-[11px] font-semibold text-rose-600 hover:text-rose-800"
+                        className="text-[13px] font-medium text-[#B01E42] hover:underline"
                       >
                         Clear
                       </button>
@@ -826,7 +817,7 @@ export default function FastJobIntakePage() {
                         setIsNewCustomer(true);
                         handleClearCustomer();
                       }}
-                      className="text-[11px] font-bold text-blue-600 hover:text-blue-800 flex items-center gap-1 transition"
+                      className="text-[13px] font-medium text-[#0B6B53] hover:underline flex items-center gap-1 transition"
                     >
                       <Plus className="w-3 h-3" />
                       New Customer
@@ -844,7 +835,7 @@ export default function FastJobIntakePage() {
                     onChange={(e) => setCustomerName(e.target.value)}
                     placeholder="Enter full customer name..."
                     className={cn(
-                      "w-full h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 transition",
+                      "w-full h-10 px-3 bg-white border border-[#DFE1E6] rounded-[10px] text-sm text-[#18181B] placeholder:text-[#71717A] focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] transition",
                       customerNameError && INVALID_FIELD_CLS
                     )}
                   />
@@ -872,7 +863,7 @@ export default function FastJobIntakePage() {
                   placeholder="Search customer by name, mobile, address..."
                   searchPlaceholder="Type name or phone to search..."
                   clearable={true}
-                  className="h-10 bg-white"
+                  className="h-10 rounded-[10px] border-[#DFE1E6] bg-white text-sm"
                 />
               )}
             </div>
@@ -880,13 +871,13 @@ export default function FastJobIntakePage() {
             {/* Mobile (Primary) */}
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-bold text-slate-700">
-                  Mobile:<span className="text-red-500 ml-0.5">*</span>
+                <label className="text-[13px] font-medium text-[#3F3F46]">
+                  Mobile <span className="text-red-500">*</span>
                 </label>
                 {isMobileTouched && (
                   <span
                     className={cn(
-                      "text-[10px] font-mono font-bold px-1.5 py-0.2 rounded",
+                      "text-xs font-medium tabular-nums px-2 py-0.5 rounded-full",
                       mobileDigits.length === 11
                         ? "text-emerald-700 bg-emerald-50 border border-emerald-200"
                         : "text-rose-700 bg-rose-50 border border-rose-200"
@@ -908,12 +899,12 @@ export default function FastJobIntakePage() {
                   }}
                   placeholder="Mobile (e.g. 03001234567)"
                   className={cn(
-                    "w-full h-10 px-3.5 pr-9 bg-white border rounded-lg text-xs font-semibold placeholder:text-slate-400 focus:outline-none transition font-mono",
+                    "w-full h-10 px-3 pr-9 bg-white border rounded-[10px] text-sm tabular-nums placeholder:text-[#71717A] focus:outline-none transition",
                     isMobileInvalid
                       ? "border-rose-400 bg-rose-50/20 text-rose-900 focus:ring-1 focus:ring-rose-500 focus:border-rose-500"
                       : isMobileValid
                       ? "border-emerald-400 bg-emerald-50/20 text-slate-900 focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600"
-                      : "border-slate-300 text-slate-900 focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600"
+                      : "border-[#DFE1E6] text-[#18181B] focus:ring-2 focus:ring-[#0D7A5F]"
                   )}
                 />
                 {isMobileValid && (
@@ -924,7 +915,7 @@ export default function FastJobIntakePage() {
                 )}
               </div>
               {isMobileInvalid && (
-                <p className="text-[11px] font-semibold text-rose-600 mt-1 flex items-center gap-1 animate-in fade-in">
+                <p className="text-[13px] text-[#B01E42] mt-1 flex items-center gap-1 animate-in fade-in">
                   <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-500" />
                   <span>
                     {mobileDigits.length < 11
@@ -944,7 +935,7 @@ export default function FastJobIntakePage() {
                   <button
                     type="button"
                     onClick={() => handleSelectCustomer(matchingCustomer)}
-                    className="text-[11px] font-bold text-amber-900 underline hover:text-black shrink-0 ml-2"
+                    className="text-[13px] font-medium text-amber-900 underline hover:text-black shrink-0 ml-2"
                   >
                     Select Existing
                   </button>
@@ -955,13 +946,13 @@ export default function FastJobIntakePage() {
             {/* Secondary Mobile No */}
             <div>
               <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-bold text-slate-700">
-                  Secondary Mobile No:
+                <label className="text-[13px] font-medium text-[#3F3F46]">
+                  Secondary mobile
                 </label>
                 {isSecMobileTouched && (
                   <span
                     className={cn(
-                      "text-[10px] font-mono font-bold px-1.5 py-0.2 rounded",
+                      "text-xs font-medium tabular-nums px-2 py-0.5 rounded-full",
                       secMobileDigits.length === 11
                         ? "text-emerald-700 bg-emerald-50 border border-emerald-200"
                         : "text-rose-700 bg-rose-50 border border-rose-200"
@@ -980,14 +971,14 @@ export default function FastJobIntakePage() {
                     const cleaned = e.target.value.replace(/\D/g, "").slice(0, 11);
                     setCustomerSecMobile(cleaned);
                   }}
-                  placeholder="Secondary Mobile No"
+                  placeholder="Optional"
                   className={cn(
-                    "w-full h-10 px-3.5 pr-9 bg-white border rounded-lg text-xs font-semibold placeholder:text-slate-400 focus:outline-none transition font-mono",
+                    "w-full h-10 px-3 pr-9 bg-white border rounded-[10px] text-sm tabular-nums placeholder:text-[#71717A] focus:outline-none transition",
                     isSecMobileInvalid
                       ? "border-rose-400 bg-rose-50/20 text-rose-900 focus:ring-1 focus:ring-rose-500 focus:border-rose-500"
                       : isSecMobileValid
                       ? "border-emerald-400 bg-emerald-50/20 text-slate-900 focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600"
-                      : "border-slate-300 text-slate-900 focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600"
+                      : "border-[#DFE1E6] text-[#18181B] focus:ring-2 focus:ring-[#0D7A5F]"
                   )}
                 />
                 {isSecMobileValid && (
@@ -998,7 +989,7 @@ export default function FastJobIntakePage() {
                 )}
               </div>
               {isSecMobileInvalid && (
-                <p className="text-[11px] font-semibold text-rose-600 mt-1 flex items-center gap-1 animate-in fade-in">
+                <p className="text-[13px] text-[#B01E42] mt-1 flex items-center gap-1 animate-in fade-in">
                   <AlertCircle className="w-3.5 h-3.5 shrink-0 text-rose-500" />
                   <span>
                     {secMobileDigits.length < 11
@@ -1010,9 +1001,7 @@ export default function FastJobIntakePage() {
             </div>
           </div>
 
-          {/* ========================================================================= */}
           {/* ROW 2: Address (Mapbox Autofill & GPS Pinpoint)                          */}
-          {/* ========================================================================= */}
           <div
             id="job-customer-address"
             data-field-invalid={customerAddressError ? "true" : undefined}
@@ -1029,7 +1018,7 @@ export default function FastJobIntakePage() {
                 }
               }}
               label="Address"
-              placeholder="Search address with Mapbox (e.g. DHA Phase 5, Gulberg III, Model Town, Johar Town)..."
+              placeholder="Search address, e.g. DHA Phase 5 or Model Town"
               required={true}
               showMapPicker={true}
               cityBias="lahore"
@@ -1039,188 +1028,82 @@ export default function FastJobIntakePage() {
             )}
           </div>
 
-          {/* ========================================================================= */}
-          {/* ROWS 3, 4, 5: Work Items & Equipment Details                              */}
-          {/* ========================================================================= */}
-          <div className="space-y-4 pt-1">
-            {rows.map((row, index) => {
-              const rowTotal =
-                (Math.max(0, Number(row.qty) || 0)) *
-                (Math.max(0, Number(row.charges) || 0));
+          </section>
 
-              return (
-                <div
-                  key={row.id}
-                  className={cn(
-                    "rounded-xl border border-slate-200/90 p-4 space-y-3 transition",
-                    rows.length > 1 ? "bg-slate-50/50" : "bg-transparent"
-                  )}
-                >
-                  {/* Row Top Indicator (if multiple rows) */}
-                  {rows.length > 1 && (
-                    <div className="flex items-center justify-between pb-2 border-b border-slate-200">
-                      <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                        Work Item #{index + 1}
-                      </span>
+          {rows.map((row, index) => {
+            const rowTotal = Math.max(0, Number(row.qty) || 0) * Math.max(0, Number(row.charges) || 0);
+            return (
+              <section key={row.id} className={cn(look.panel, "px-5 py-4")}>
+                <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-2 text-[15px] font-semibold text-[#18181B]">
+                    <Wrench className="h-4 w-4 text-[#0D7A5F]" aria-hidden /> {rows.length > 1 ? `Work item ${index + 1}` : "Work"}
+                  </h2>
+                  <div className="flex items-center gap-2">
+                    <div className={segGroup} role="group" aria-label="Who the job comes from">
+                      <button type="button" aria-pressed={row.careOff === "direct"} onClick={() => handleUpdateRow(row.id, "careOff", "direct")} className={seg(row.careOff === "direct")}>Direct / Cash</button>
                       <button
                         type="button"
-                        onClick={() => handleRemoveRow(row.id)}
-                        className="text-xs font-semibold text-rose-600 hover:text-rose-800 flex items-center gap-1"
+                        aria-pressed={row.careOff !== "direct"}
+                        onClick={() => {
+                          const defaultParty = careOfParties[0]?.id || "corporate";
+                          handleUpdateRow(row.id, "careOff", defaultParty);
+                        }}
+                        className={seg(row.careOff !== "direct")}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Remove
+                        Care-Of
                       </button>
                     </div>
-                  )}
+                    {rows.length > 1 && (
+                      <button type="button" onClick={() => handleRemoveRow(row.id)} className={cn(look.icon, "hover:text-[#B01E42]")} aria-label={`Remove work item ${index + 1}`} title="Remove this item">
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-                  {/* ROW 3: Type Of Work, Product, Brand, Care Off */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                    {/* Type Of Work with SearchableCombobox + Blue (+) Button */}
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Type Of Work:<span className="text-red-500 ml-0.5">*</span>
-                      </label>
-                      <div className="flex items-center gap-1.5">
-                        <div className="flex-1">
-                          <SearchableCombobox
-                            value={row.typeOfWork}
-                            onChange={(val) => handleUpdateRow(row.id, "typeOfWork", val)}
-                            options={jobTypes}
-                            placeholder="Select or type work..."
-                            allowCustom={true}
-                            inputClassName="h-10 text-xs font-semibold"
-                          />
+                <div className="grid gap-4 md:grid-cols-3">
+                  <div>
+                    <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Type of work <span className="text-[#B01E42]">*</span></label>
+                    <div className="flex items-center gap-2">
+                      <div className="min-w-0 flex-1">
+                        <SearchableCombobox value={row.typeOfWork} onChange={(val) => handleUpdateRow(row.id, "typeOfWork", val)} options={jobTypes} placeholder="Select or type work..." allowCustom={true} inputClassName={FIELD} />
+                      </div>
+                      {canQuickAddType && (
+                        <button type="button" onClick={() => { setQuickAddError(""); setActiveRowIdForAddType(row.id); setShowAddTypeModal(true); }} className={cn(look.icon, "h-10 w-10")} title="Add new Type of Work" aria-label="Add new Type of Work">
+                          <Plus className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Product</label>
+                    <SearchableCombobox value={row.product} onChange={(val) => handleUpdateRow(row.id, "product", val)} options={equipmentTypes} placeholder="Select or type equipment..." allowCustom={true} inputClassName={FIELD} />
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Brand</label>
+                    <div className="flex items-center gap-2">
+                      <div className="min-w-0 flex-1">
+                        <SearchableCombobox value={row.brand} onChange={(val) => handleUpdateRow(row.id, "brand", val)} options={brands} placeholder="Select or type brand..." allowCustom={true} inputClassName={FIELD} />
+                      </div>
+                      {canQuickAddBrand && (
+                        <button type="button" onClick={() => { setQuickAddError(""); setActiveRowIdForAddBrand(row.id); setShowAddBrandModal(true); }} className={cn(look.icon, "h-10 w-10")} title="Add new Brand" aria-label="Add new Brand">
+                          <Plus className="h-4 w-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {row.careOff !== "direct" && (
+                  <div className="mt-4 grid items-start gap-4 md:grid-cols-3">
+                    <div className="min-w-0 md:col-span-2">
+                      <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Care-Of partner <span className="text-[#B01E42]">*</span></label>
+                      <div className="flex items-center gap-2">
+                        <div className="min-w-0 flex-1">
+                          <SearchableSelect value={row.careOff} onChange={(val) => handleUpdateRow(row.id, "careOff", val)} options={careOfOptions} placeholder="Select Care-Of Partner..." searchPlaceholder="Search company, contact person, or phone..." className="h-10 rounded-[10px] border-[#DFE1E6] bg-white text-sm" />
                         </div>
-                        {canQuickAddType && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setQuickAddError("");
-                            setActiveRowIdForAddType(row.id);
-                            setShowAddTypeModal(true);
-                          }}
-                          className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-700 text-white flex items-center justify-center shrink-0 transition shadow-xs"
-                          title="Add new Type of Work"
-                        >
-                          <Plus className="w-4 h-4 stroke-[2.5]" />
-                        </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Product / Equipment with SearchableCombobox */}
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Product:
-                      </label>
-                      <SearchableCombobox
-                        value={row.product}
-                        onChange={(val) => handleUpdateRow(row.id, "product", val)}
-                        options={equipmentTypes}
-                        placeholder="Select or type equipment..."
-                        allowCustom={true}
-                        inputClassName="h-10 text-xs font-semibold"
-                      />
-                    </div>
-
-                    {/* Brand with SearchableCombobox + Blue (+) Button */}
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Brand:
-                      </label>
-                      <div className="flex items-center gap-1.5">
-                        <div className="flex-1">
-                          <SearchableCombobox
-                            value={row.brand}
-                            onChange={(val) => handleUpdateRow(row.id, "brand", val)}
-                            options={brands}
-                            placeholder="Select or type brand..."
-                            allowCustom={true}
-                            inputClassName="h-10 text-xs font-semibold"
-                          />
-                        </div>
-                        {canQuickAddBrand && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setQuickAddError("");
-                            setActiveRowIdForAddBrand(row.id);
-                            setShowAddBrandModal(true);
-                          }}
-                          className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-700 text-white flex items-center justify-center shrink-0 transition shadow-xs"
-                          title="Add new Brand"
-                        >
-                          <Plus className="w-4 h-4 stroke-[2.5]" />
-                        </button>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Care Off with Toggle (Direct vs Care-Of) */}
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="text-xs font-bold text-slate-700">
-                          Care Off:<span className="text-red-500 ml-0.5">*</span>
-                        </label>
-                        {/* Care Off Toggle Switch */}
-                        <div className="inline-flex rounded-md p-0.5 bg-slate-100 border border-slate-200 text-[10px] font-bold">
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateRow(row.id, "careOff", "direct")}
-                            className={cn(
-                              "px-2 py-0.5 rounded transition",
-                              row.careOff === "direct"
-                                ? "bg-white text-emerald-700 shadow-xs"
-                                : "text-slate-500 hover:text-slate-800"
-                            )}
-                          >
-                            Direct
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const defaultParty = careOfParties[0]?.id || "corporate";
-                              handleUpdateRow(row.id, "careOff", defaultParty);
-                            }}
-                            className={cn(
-                              "px-2 py-0.5 rounded transition",
-                              row.careOff !== "direct"
-                                ? "bg-blue-600 text-white shadow-xs"
-                                : "text-slate-500 hover:text-slate-800"
-                            )}
-                          >
-                            Care-Of
-                          </button>
-                        </div>
-                      </div>
-
-                      {row.careOff === "direct" ? (
-                        <div className="h-10 px-3 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-600 flex items-center justify-between">
-                          <span className="flex items-center gap-1.5 text-emerald-700 font-bold">
-                            <Check className="w-3.5 h-3.5" />
-                            Direct / Cash Customer
-                          </span>
-                          <span className="w-2 h-2 rounded-full bg-emerald-500"></span>
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center gap-1.5">
-                            {/* min-w-0 lets the select actually shrink: without it the
-                                flex row's min-content (long partner label + contact line)
-                                pushes the round + button past the card edge on narrow
-                                screens, where it is clipped and looks "gone". */}
-                            <div className="flex-1 min-w-0">
-                              <SearchableSelect
-                                value={row.careOff}
-                                onChange={(val) => handleUpdateRow(row.id, "careOff", val)}
-                                options={careOfOptions}
-                                placeholder="Select Care-Of Partner..."
-                                searchPlaceholder="Search company, contact person, or phone..."
-                                className="h-10 bg-white"
-                              />
-                            </div>
-                            <button
-                              type="button"
                               onClick={() => {
                                 setNewCareOfCompany("");
                                 setNewCareOfPerson("");
@@ -1229,342 +1112,119 @@ export default function FastJobIntakePage() {
                                 setActiveRowIdForAddCareOf(row.id);
                                 setShowAddCareOfModal(true);
                               }}
-                              className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-700 text-white flex items-center justify-center shrink-0 transition shadow-xs"
-                              title="Add new Care Off Company"
-                            >
-                              <Plus className="w-4 h-4 stroke-[2.5]" />
-                            </button>
-                          </div>
-                          {/* Always-visible text twin of the round + button: it sits on
-                              its own line, so it can never be squeezed or clipped out
-                              of the card the way the icon button could on small screens. */}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setNewCareOfCompany("");
-                              setNewCareOfPerson("");
-                              setNewCareOfPhone("");
-                              setCareOfError("");
-                              setActiveRowIdForAddCareOf(row.id);
-                              setShowAddCareOfModal(true);
-                            }}
-                            className="text-[11px] font-bold text-blue-600 hover:text-blue-800 hover:underline"
-                          >
-                            + Add New Care-Off Partner
-                          </button>
-                          {(() => {
-                            const party = careOfParties.find((p) => p.id === row.careOff);
-                            if (!party) return null;
-                            const hasPerson = Boolean(party.personName && party.personName.trim());
-                            const hasPhone = Boolean(party.phone && party.phone.trim());
-                            return (
-                              <div className="p-2 rounded-lg bg-blue-50/80 border border-blue-200/90 text-xs space-y-1 animate-in fade-in duration-150 shadow-2xs">
-                                <div className="flex items-center justify-between gap-1 text-[11px]">
-                                  <div className="flex items-center gap-1 text-slate-600 font-medium">
-                                    <User className="w-3 h-3 text-blue-600 shrink-0" />
-                                    <span>Contact:</span>
-                                  </div>
-                                  <span className="font-semibold text-slate-900 truncate">
-                                    {hasPerson ? party.personName : <span className="text-slate-400 italic font-normal">Not set</span>}
-                                  </span>
-                                </div>
-                                <div className="flex items-center justify-between gap-1 text-[11px]">
-                                  <div className="flex items-center gap-1 text-slate-600 font-medium">
-                                    <Phone className="w-3 h-3 text-blue-600 shrink-0" />
-                                    <span>Phone:</span>
-                                  </div>
-                                  {hasPhone ? (
-                                    <a
-                                      href={`tel:${party.phone}`}
-                                      className="font-mono font-bold text-blue-700 hover:text-blue-900 hover:underline"
-                                    >
-                                      {party.phone}
-                                    </a>
-                                  ) : (
-                                    <span className="text-slate-400 italic font-mono text-[10px]">Not set</span>
-                                  )}
-                                </div>
-                                {(!hasPerson || !hasPhone) && (
-                                  <div className="pt-1 border-t border-blue-100 flex justify-end">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setNewCareOfCompany(party.companyName);
-                                        setNewCareOfPerson(party.personName || "");
-                                        setNewCareOfPhone(party.phone || "");
-                                        setCareOfError("");
-                                        setActiveRowIdForAddCareOf(row.id);
-                                        setShowAddCareOfModal(true);
-                                      }}
-                                      className="text-[10px] font-bold text-blue-600 hover:text-blue-800 hover:underline"
-                                    >
-                                      + Add Contact Info
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })()}
-                          {/* External Job # — the care-of partner's own job /
-                              reference number, typed in by staff. Restored
-                              2026-12-03: the Fast Intake redesign (4b178eb)
-                              dropped this input while the state, the submit
-                              payload and the API all kept carrying
-                              manualJobNumber end-to-end. */}
-                          <div>
-                            <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                              External Job #
-                            </label>
-                            <input
-                              type="text"
-                              placeholder="e.g. APX-9981"
-                              value={manualJobNumber}
-                              onChange={(e) => setManualJobNumber(e.target.value)}
-                              className="w-full h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 transition font-mono"
-                            />
-                          </div>
-                        </div>
-                      )}
+                          className={cn(look.btn, "h-10")}
+                          title="Add new Care-Of partner"
+                        >
+                          <Plus className="h-4 w-4" /> Add New
+                        </button>
+                      </div>
+                      {(() => {
+                        const party = careOfParties.find((p) => p.id === row.careOff);
+                        if (!party) return null;
+                        const person = party.personName?.trim();
+                        const phone = party.phone?.trim();
+                        return (
+                          <p className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] text-[#52525B]">
+                            <span className="inline-flex items-center gap-1.5"><User className="h-3.5 w-3.5" aria-hidden /> {person || "Contact not set"}</span>
+                            <span className="inline-flex items-center gap-1.5">
+                              <Phone className="h-3.5 w-3.5" aria-hidden />
+                              {phone ? <a href={`tel:${party.phone}`} className={look.link}>{party.phone}</a> : "Phone not set"}
+                            </span>
+                            {(!person || !phone) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNewCareOfCompany(party.companyName);
+                                  setNewCareOfPerson(party.personName || "");
+                                  setNewCareOfPhone(party.phone || "");
+                                  setCareOfError("");
+                                  setActiveRowIdForAddCareOf(row.id);
+                                  setShowAddCareOfModal(true);
+                                }}
+                                className={look.link}
+                              >
+                                Add Contact Info
+                              </button>
+                            )}
+                          </p>
+                        );
+                      })()}
+                    </div>
+                    {/* The partner's own job number, typed in by staff. */}
+                    <div>
+                      <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">External job number</label>
+                      <input type="text" placeholder="e.g. APX-9981" value={manualJobNumber} onChange={(e) => setManualJobNumber(e.target.value)} className={look.input} />
                     </div>
                   </div>
+                )}
 
-                  {/* ROW 4: Qty (mandatory, starts blank), Charges, Total */}
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Qty <span className="text-rose-600">*</span>
-                      </label>
-                      <input
-                        type="number"
-                        min="0.01"
-                        step="any"
-                        required
-                        placeholder="Qty"
-                        value={row.qty}
-                        onChange={(e) =>
-                          handleUpdateRow(
-                            row.id,
-                            "qty",
-                            e.target.value === ""
-                              ? ""
-                              : Math.max(0, parseFloat(e.target.value) || 0)
-                          )
-                        }
-                        className={cn(
-                          "w-full h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 transition font-mono font-bold",
-                          jobSubmitAttempted &&
-                            (!Number.isFinite(Number(row.qty)) || Number(row.qty) <= 0) &&
-                            INVALID_FIELD_CLS
-                        )}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Charges
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        value={row.charges}
-                        onChange={(e) =>
-                          handleUpdateRow(
-                            row.id,
-                            "charges",
-                            Math.max(0, parseFloat(e.target.value) || 0)
-                          )
-                        }
-                        placeholder="Charges in PKR"
-                        className="w-full h-10 px-3.5 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 transition font-mono font-bold"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                        Total
-                      </label>
-                      <input
-                        type="text"
-                        readOnly
-                        value={formatCurrency(rowTotal)}
-                        className="w-full h-10 px-3.5 bg-slate-100 border border-slate-200 rounded-lg text-sm font-bold text-slate-700 cursor-not-allowed font-mono"
-                      />
-                    </div>
-                  </div>
-
-                  {/* ROW 5: Remarks */}
+                <div className="mt-4 grid gap-4 sm:grid-cols-2 md:grid-cols-[1fr_1fr_2fr]">
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                      Remarks
-                    </label>
-                    <textarea
-                      rows={2}
-                      value={row.remarks}
-                      onChange={(e) => handleUpdateRow(row.id, "remarks", e.target.value)}
-                      placeholder="Enter job remarks, site instructions, access notes, or unit specifications..."
-                      className="w-full p-2.5 bg-white border border-slate-300 rounded-lg text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-1 focus:ring-emerald-600 focus:border-emerald-600 transition resize-none"
+                    <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Quantity <span className="text-[#B01E42]">*</span></label>
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      required
+                      placeholder="Qty"
+                      value={row.qty}
+                      onChange={(e) => handleUpdateRow(row.id, "qty", e.target.value === "" ? "" : Math.max(0, parseFloat(e.target.value) || 0))}
+                      className={cn(look.input, "tabular-nums", jobSubmitAttempted && (!Number.isFinite(Number(row.qty)) || Number(row.qty) <= 0) && INVALID_FIELD_CLS)}
                     />
                   </div>
+                  <div>
+                    <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Charges (PKR)</label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={row.charges}
+                      onChange={(e) => handleUpdateRow(row.id, "charges", Math.max(0, parseFloat(e.target.value) || 0))}
+                      placeholder="Charges in PKR"
+                      className={cn(look.input, "tabular-nums")}
+                    />
+                  </div>
+                  <div className="sm:col-span-2 md:col-span-1">
+                    <label className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Remarks</label>
+                    <textarea rows={1} value={row.remarks} onChange={(e) => handleUpdateRow(row.id, "remarks", e.target.value)} placeholder="Site instructions, access notes, unit details..." className={cn(look.input, "block min-h-10 resize-y py-[9px] leading-5")} />
+                  </div>
                 </div>
-              );
-            })}
+                {rows.length > 1 && <p className="mt-3 text-right text-[13px] text-[#52525B]">Item total <span className="font-semibold tabular-nums text-[#18181B]">{formatCurrency(rowTotal)}</span></p>}
+              </section>
+            );
+          })}
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button type="button" onClick={handleAddRow} className={look.btn}><Plus className="h-4 w-4" /> Add Row</button>
+            <p className="flex items-baseline gap-2 text-[13px] text-[#52525B]">Total <span className="text-xl font-semibold tabular-nums text-[#18181B]">{formatCurrency(grandTotal)}</span></p>
           </div>
 
-          {/* ========================================================================= */}
-          {/* ROW 6: + Add Row Button                                                   */}
-          {/* ========================================================================= */}
-          <div className="pt-1">
-            <button
-              type="button"
-              onClick={handleAddRow}
-              className="h-10 px-5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-sm inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Plus className="w-4 h-4 stroke-[2.5]" />
-              Add Row
-            </button>
-          </div>
-
-          {/* ========================================================================= */}
-          {/* BOTTOM COMPACT DISPATCH & SUBMIT BAR                                     */}
-          {/* ========================================================================= */}
-          <div className="pt-4 mt-2 border-t border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-50/70 p-4 rounded-xl">
-            {/* Technician & Payment Options */}
-            <div className="flex flex-wrap items-center gap-4">
-              {/* Technician Dropdown */}
-              <div className="w-64">
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-[11px] font-bold text-slate-600">
-                    Assign Technician:
-                  </label>
-                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
-                    {presentCount} Checked In
-                  </span>
+          <section className={cn(look.panel, "flex flex-col gap-5 px-5 py-4 lg:flex-row lg:items-start lg:justify-between")}>
+            <div className="flex flex-wrap items-start gap-x-6 gap-y-4">
+              <div className="w-full sm:w-72">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <label className="text-[13px] font-medium text-[#3F3F46]">Assign technician</label>
+                  <Dot tone="green">{presentCount} checked in</Dot>
                 </div>
-                <SearchableSelect
-                  value={assignedTechnicianId}
-                  onChange={(val) => setAssignedTechnicianId(val)}
-                  options={technicianOptions}
-                  placeholder="Unassigned (Queue in Dispatch)"
-                  searchPlaceholder="Search technician..."
-                  clearable={true}
-                  className="h-10 bg-white"
-                />
-                <div className="flex flex-wrap items-center gap-2 mt-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setPresentTodayOnly((v) => !v)}
-                    className={cn(
-                      "text-[10px] font-bold px-1.5 py-0.5 rounded border transition",
-                      presentTodayOnly
-                        ? "bg-emerald-600 text-white border-emerald-600"
-                        : "bg-white text-slate-600 border-slate-300 hover:border-emerald-400"
-                    )}
-                  >
-                    {presentTodayOnly ? "✓ " : ""}Present today
-                  </button>
-                  {machineSync?.lastIngestAt && (
-                    <span className="text-[10px] text-slate-500">
-                      Machine attendance last synced {formatPktTime(machineSync.lastIngestAt)}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Payment Mode Toggle Pills */}
-              <div>
-                <label className="block text-[11px] font-bold text-slate-600 mb-1">
-                  Payment Collection:
+                <SearchableSelect value={assignedTechnicianId} onChange={(val) => setAssignedTechnicianId(val)} options={technicianOptions} placeholder="Unassigned (Queue in Dispatch)" searchPlaceholder="Search technician..." clearable={true} className="h-10 rounded-[10px] border-[#DFE1E6] bg-white text-sm" />
+                <label className="mt-2 inline-flex cursor-pointer items-center gap-2 text-[13px] text-[#3F3F46]">
+                  <input type="checkbox" checked={presentTodayOnly} onChange={() => setPresentTodayOnly((v) => !v)} className="h-4 w-4 accent-[#0D7A5F]" /> Present today only
                 </label>
-                <div className="inline-flex rounded-xl bg-white p-1 border border-slate-300 text-xs font-semibold gap-1 shadow-2xs">
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMode("technician")}
-                    className={cn(
-                      "px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 text-xs font-bold",
-                      paymentMode === "technician"
-                        ? "bg-emerald-600 text-white shadow-xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "w-2 h-2 rounded-full",
-                        paymentMode === "technician" ? "bg-white" : "bg-emerald-500"
-                      )}
-                    />
-                    Tech Collects
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMode("office")}
-                    className={cn(
-                      "px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 text-xs font-bold",
-                      paymentMode === "office"
-                        ? "bg-blue-600 text-white shadow-xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "w-2 h-2 rounded-full",
-                        paymentMode === "office" ? "bg-white" : "bg-blue-500"
-                      )}
-                    />
-                    Office Billed
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMode("foc")}
-                    className={cn(
-                      "px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 text-xs font-bold",
-                      paymentMode === "foc"
-                        ? "bg-amber-600 text-white shadow-xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "w-2 h-2 rounded-full",
-                        paymentMode === "foc" ? "bg-white" : "bg-amber-500"
-                      )}
-                    />
-                    FOC
-                  </button>
+                {machineSync?.lastIngestAt && <p className="mt-1 text-[13px] text-[#63636B]">Machine attendance last synced {formatPktTime(machineSync.lastIngestAt)}</p>}
+              </div>
+              <div>
+                <span className="mb-1.5 block text-[13px] font-medium text-[#3F3F46]">Payment collection</span>
+                <div className={segGroup} role="group" aria-label="Payment collection">
+                  <button type="button" aria-pressed={paymentMode === "technician"} onClick={() => setPaymentMode("technician")} className={seg(paymentMode === "technician")}>Tech Collects</button>
+                  <button type="button" aria-pressed={paymentMode === "office"} onClick={() => setPaymentMode("office")} className={seg(paymentMode === "office")}>Office Billed</button>
+                  <button type="button" aria-pressed={paymentMode === "foc"} onClick={() => setPaymentMode("foc")} className={seg(paymentMode === "foc")} title="Free of charge">FOC</button>
                 </div>
-
-
               </div>
             </div>
-
-            {/* Total & Action Buttons */}
-            <div className="flex items-center gap-4 justify-end">
-              <div className="text-right">
-                <span className="text-[11px] font-bold text-slate-500 uppercase block">
-                  Grand Total
-                </span>
-                <span className="text-xl font-bold text-emerald-700 font-mono">
-                  {formatCurrency(grandTotal)}
-                </span>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <Link
-                  href="/jobs"
-                  className="h-10 px-4 rounded-lg border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold transition flex items-center"
-                >
-                  Cancel
-                </Link>
-
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="h-10 px-6 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white font-bold text-xs transition shadow-xs flex items-center gap-2 disabled:opacity-50"
-                >
-                  {isSubmitting ? "Saving & Dispatching..." : "Save & Dispatch Job"}
-                </button>
-              </div>
+            <div className="flex items-center gap-2 lg:pt-[26px]">
+              <Link href="/jobs" className={cn(look.btn, "h-10")}>Cancel</Link>
+              <button type="submit" disabled={isSubmitting} className={cn(look.primary, "h-10 px-5")}>{isSubmitting ? "Saving & Dispatching..." : "Save & Dispatch Job"}</button>
             </div>
-          </div>
+          </section>
         </form>
       </div>
 
@@ -1572,22 +1232,22 @@ export default function FastJobIntakePage() {
       {/* 1. Add Type of Work Modal */}
       {showAddTypeModal && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl border border-slate-200">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-              <h3 className="font-bold text-sm text-slate-800">Add New Type Of Work</h3>
-              <button onClick={() => setShowAddTypeModal(false)} className="text-slate-400 hover:text-slate-600">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl border border-[#E9EAEE]">
+            <div className="flex items-center justify-between pb-1">
+              <h3 className="font-semibold text-[15px] text-[#18181B]">Add new type of work</h3>
+              <button onClick={() => setShowAddTypeModal(false)} aria-label="Close" className="text-[#52525B] hover:text-[#18181B]">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Work / Job Type Name:</label>
+              <label className="block text-[13px] font-medium text-[#3F3F46] mb-1">Name of the work</label>
               <input
                 type="text"
                 autoFocus
                 value={newTypeName}
                 onChange={(e) => setNewTypeName(e.target.value)}
                 placeholder="e.g. PCB Board Inspection"
-                className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                className="w-full h-10 px-3 bg-white border border-[#DFE1E6] rounded-[10px] text-sm text-[#18181B] placeholder:text-[#71717A] focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
               />
             </div>
             {quickAddError && (
@@ -1597,14 +1257,14 @@ export default function FastJobIntakePage() {
               <button
                 type="button"
                 onClick={() => setShowAddTypeModal(false)}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                className="h-9 px-3 text-[13px] font-medium text-[#52525B] hover:bg-[#F1F2F5] rounded-[10px]"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleSaveNewType}
-                className="px-4 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-lg shadow-xs"
+                className="h-9 px-4 text-[13px] font-semibold bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg shadow-xs"
               >
                 Add & Select
               </button>
@@ -1616,22 +1276,22 @@ export default function FastJobIntakePage() {
       {/* 2. Add Brand Modal */}
       {showAddBrandModal && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl border border-slate-200">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-              <h3 className="font-bold text-sm text-slate-800">Add New HVAC Brand</h3>
-              <button onClick={() => setShowAddBrandModal(false)} className="text-slate-400 hover:text-slate-600">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 shadow-xl border border-[#E9EAEE]">
+            <div className="flex items-center justify-between pb-1">
+              <h3 className="font-semibold text-[15px] text-[#18181B]">Add new brand</h3>
+              <button onClick={() => setShowAddBrandModal(false)} aria-label="Close" className="text-[#52525B] hover:text-[#18181B]">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Brand Name:</label>
+              <label className="block text-[13px] font-medium text-[#3F3F46] mb-1">Brand name</label>
               <input
                 type="text"
                 autoFocus
                 value={newBrandName}
                 onChange={(e) => setNewBrandName(e.target.value)}
                 placeholder="e.g. Electrolux"
-                className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                className="w-full h-10 px-3 bg-white border border-[#DFE1E6] rounded-[10px] text-sm text-[#18181B] placeholder:text-[#71717A] focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
               />
             </div>
             {quickAddError && (
@@ -1641,14 +1301,14 @@ export default function FastJobIntakePage() {
               <button
                 type="button"
                 onClick={() => setShowAddBrandModal(false)}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                className="h-9 px-3 text-[13px] font-medium text-[#52525B] hover:bg-[#F1F2F5] rounded-[10px]"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleSaveNewBrand}
-                className="px-4 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white rounded-lg shadow-xs"
+                className="h-9 px-4 text-[13px] font-semibold bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg shadow-xs"
               >
                 Add & Select
               </button>
@@ -1660,42 +1320,42 @@ export default function FastJobIntakePage() {
       {/* 3. Add Care Of Company Modal */}
       {showAddCareOfModal && (
         <div className="fixed inset-0 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-3.5 shadow-xl border border-slate-200">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
-              <h3 className="font-bold text-sm text-slate-800">Add Care Off Partner</h3>
-              <button onClick={() => setShowAddCareOfModal(false)} className="text-slate-400 hover:text-slate-600">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-3.5 shadow-xl border border-[#E9EAEE]">
+            <div className="flex items-center justify-between pb-1">
+              <h3 className="font-semibold text-[15px] text-[#18181B]">Add Care-Of partner</h3>
+              <button onClick={() => setShowAddCareOfModal(false)} aria-label="Close" className="text-[#52525B] hover:text-[#18181B]">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Company / Partner Name:*</label>
+              <label className="block text-[13px] font-medium text-[#3F3F46] mb-1">Company or partner name *</label>
               <input
                 type="text"
                 autoFocus
                 value={newCareOfCompany}
                 onChange={(e) => setNewCareOfCompany(e.target.value)}
                 placeholder="e.g. Gree Corporate Care"
-                className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                className="w-full h-10 px-3 bg-white border border-[#DFE1E6] rounded-[10px] text-sm text-[#18181B] placeholder:text-[#71717A] focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
               />
             </div>
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Contact Person (Optional):</label>
+              <label className="block text-[13px] font-medium text-[#3F3F46] mb-1">Contact person (optional)</label>
               <input
                 type="text"
                 value={newCareOfPerson}
                 onChange={(e) => setNewCareOfPerson(e.target.value)}
                 placeholder="e.g. Engr. Usman"
-                className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                className="w-full h-10 px-3 bg-white border border-[#DFE1E6] rounded-[10px] text-sm text-[#18181B] placeholder:text-[#71717A] focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
               />
             </div>
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Phone (Optional):</label>
+              <label className="block text-[13px] font-medium text-[#3F3F46] mb-1">Phone (optional)</label>
               <input
                 type="text"
                 value={newCareOfPhone}
                 onChange={(e) => setNewCareOfPhone(e.target.value)}
                 placeholder="e.g. 03001234567"
-                className="w-full h-9 px-3 bg-white border border-slate-300 rounded-lg text-xs text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-600 font-mono"
+                className="w-full h-10 px-3 bg-white border border-[#DFE1E6] rounded-[10px] text-sm text-[#18181B] placeholder:text-[#71717A] focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] font-mono"
               />
             </div>
             {careOfError && (
@@ -1707,7 +1367,7 @@ export default function FastJobIntakePage() {
               <button
                 type="button"
                 onClick={() => setShowAddCareOfModal(false)}
-                className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg"
+                className="h-9 px-3 text-[13px] font-medium text-[#52525B] hover:bg-[#F1F2F5] rounded-[10px]"
               >
                 Cancel
               </button>
@@ -1715,7 +1375,7 @@ export default function FastJobIntakePage() {
                 type="button"
                 onClick={handleSaveNewCareOf}
                 disabled={careOfSaving}
-                className="px-4 py-1.5 text-xs font-bold bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white rounded-lg shadow-xs"
+                className="h-9 px-4 text-[13px] font-semibold bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-60 text-white rounded-lg shadow-xs"
               >
                 {careOfSaving ? "Adding..." : "Add & Select"}
               </button>

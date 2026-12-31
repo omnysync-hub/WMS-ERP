@@ -4,6 +4,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
+import { Dot, look, Meter } from "@/components/ui/Look";
 import { siteWorkStarted, SITE_WORK_NOT_STARTED } from "@/lib/projects/stageRules";
 import { isOpenStatus, STATUS_LABELS, PettyStatus } from "@/lib/petty/pettyCash";
 import toastNotify from "@/lib/toast";
@@ -20,6 +21,9 @@ interface Slip {
   status: PettyStatus;
   businessDate: string;
 }
+
+/** What was paid out, or the best figure known before that. */
+const slipTotal = (s: Slip) => Number(s.releasedAmount || s.approvedAmount || s.requestedAmount || 0);
 
 const inputCls =
   "h-10 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
@@ -73,13 +77,13 @@ export default function ProjectPettySlips({ projectId, stage, canAsk }: { projec
   };
 
   return (
-    <section className="bg-white rounded-xl border border-[#E4E4E7]">
+    <section className={look.panel}>
       <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-sm font-bold text-[#18181B]">Petty cash slips</h2>
-        <div className="flex items-center gap-4">
-          <Link href="/petty-cash" className="text-sm font-semibold text-[#0D7A5F] hover:underline">Open petty cash</Link>
+        <h2 className={look.title}>Petty cash slips</h2>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link href="/petty-cash" className={look.btn}>Open petty cash</Link>
           {canAsk && !asking && slips && !openSlip && siteWorkStarted(stage) && (
-            <button type="button" onClick={() => setAsking(true)} className="h-10 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold">
+            <button type="button" onClick={() => setAsking(true)} className={look.primary}>
               Ask for petty cash
             </button>
           )}
@@ -116,21 +120,19 @@ export default function ProjectPettySlips({ projectId, stage, canAsk }: { projec
       ) : (
         <ul className="border-t border-[#E4E4E7] divide-y divide-[#F4F4F5]">
           {slips.map((s) => (
-            <li key={s.id} className="px-5 py-3 grid grid-cols-2 md:grid-cols-[1fr_9rem_9rem] gap-x-4 gap-y-1 items-center text-sm">
-              <span className="min-w-0 col-span-2 md:col-span-1">
-                <span className="block font-medium text-[#18181B] break-words">{s.purpose}</span>
-                <span className="block text-xs text-[#71717A] mt-0.5">{s.slipNumber} · {s.requesterName} · {formatDate(s.businessDate)}</span>
-                <span className={cn("block text-xs mt-0.5 font-medium", isOpenStatus(s.status) ? "text-amber-700" : s.status === "cleared" ? "text-emerald-700" : "text-[#71717A]")}>
-                  {STATUS_LABELS[s.status] || s.status}
+            <li key={s.id} className="px-5 py-3.5 text-sm">
+              <span className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
+                <span className="min-w-0">
+                  <span className="block break-words font-medium text-[#18181B]">{s.purpose}</span>
+                  <span className="mt-0.5 block text-[13px] text-[#63636B]">{s.slipNumber}, {s.requesterName}, {formatDate(s.businessDate)}</span>
                 </span>
+                <Dot tone={isOpenStatus(s.status) ? "amber" : s.status === "cleared" ? "green" : "grey"}>{STATUS_LABELS[s.status] || s.status}</Dot>
               </span>
-              <span className="md:text-right tabular-nums">
-                {formatCurrency(Number(s.releasedAmount || s.approvedAmount || s.requestedAmount))}
-                <span className="block text-xs text-[#71717A]">{s.releasedAmount ? "paid" : s.approvedAmount ? "approved" : "asked"}</span>
-              </span>
-              <span className="text-right tabular-nums">
-                {formatCurrency(Number(s.spentAmount || 0))}
-                <span className="block text-xs text-[#71717A]">spent</span>
+              <span className="mt-2.5 flex items-center gap-3">
+                <Meter className="flex-1" label="Spent" value={(Number(s.spentAmount || 0) / Math.max(1, slipTotal(s))) * 100} tone={Number(s.spentAmount || 0) > slipTotal(s) ? "red" : "green"} />
+                <span className="shrink-0 text-[13px] tabular-nums text-[#52525B]">
+                  {formatCurrency(Number(s.spentAmount || 0))} spent of {slipTotal(s).toLocaleString()} {s.releasedAmount ? "paid" : s.approvedAmount ? "approved" : "asked"}
+                </span>
               </span>
             </li>
           ))}

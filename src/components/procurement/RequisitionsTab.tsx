@@ -48,6 +48,7 @@ import {
   PR_ATTACHMENT_TYPES,
   type PrAttachment,
 } from "@/lib/procurement/prRules";
+import { Dot, Initials, look, Status } from "@/components/ui/Look";
 import SideDrawer from "@/components/ui/SideDrawer";
 import { FieldErrorText, INVALID_FIELD_CLS } from "@/components/ui/form";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -57,7 +58,6 @@ import {
   ProcurementStatusBadge,
   ProcurementEmptyState,
   CTA_PRIMARY,
-  CTA_GHOST,
 } from "@/components/procurement/procurementUi";
 import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
@@ -759,16 +759,17 @@ export default function RequisitionsTab({
   return (
     <div className="space-y-4">
       {/* Controls Bar */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white border border-[#EDEDED] p-3.5 rounded-xl shadow-2xs">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center">
         <div className="flex flex-wrap items-center gap-2.5 flex-1">
-          <div className="relative min-w-[240px] flex-1 max-w-sm">
+          <div className="relative min-w-[240px] flex-1">
             <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
-              type="text"
-              placeholder="Search PR number, site, target, requester..."
+              type="search"
+              aria-label="Search requisitions"
+              placeholder="Search PR number, site, target, requester"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-9 pr-3 py-1.5 bg-white border border-[#D4D4D8] rounded-lg text-xs text-[#18181B] placeholder-[#A1A1AA] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
+              className={cn(look.input, "h-9 pl-9")}
             />
           </div>
 
@@ -811,7 +812,7 @@ export default function RequisitionsTab({
           {selectedApprovedPrs.length > 0 && canCreatePo && (
             <button
               onClick={() => openPoGenerationModal(selectedApprovedPrs)}
-              className="inline-flex items-center gap-1.5 bg-purple-600 hover:bg-purple-700 text-white px-3.5 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition animate-pulse"
+              className={look.btn}
             >
               <ShoppingCart className="w-3.5 h-3.5" />
               Generate PO from Selected ({selectedApprovedPrs.length} PRs)
@@ -824,7 +825,7 @@ export default function RequisitionsTab({
                 setShowCreateModal(true);
                 setFormError("");
               }}
-              className="inline-flex items-center gap-1.5 bg-[#0D7A5F] hover:bg-[#0B6851] text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition shrink-0"
+              className={look.primary}
             >
               <Plus className="w-3.5 h-3.5" />
               Create Purchase Requisition
@@ -834,12 +835,12 @@ export default function RequisitionsTab({
       </div>
 
       {/* PR Table without Pricing */}
-      <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
+      <div className="overflow-hidden rounded-[14px] border border-[#E9EAEE] bg-white">
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[980px] text-left border-collapse text-sm">
+          <table className="w-full min-w-[940px] border-collapse text-left text-sm">
             <thead>
-              <tr className="border-b border-[#EDEDED] bg-[#F8FAFC] text-[#71717A] font-mono text-[11px] uppercase tracking-wider">
-                <th className="py-3 px-3 w-8 text-center">
+              <tr>
+                <th className={cn(look.th, "w-8")}>
                   <input
                     type="checkbox"
                     checked={
@@ -857,20 +858,19 @@ export default function RequisitionsTab({
                     className="rounded border-[#D4D4D8] text-[#0D7A5F] focus:ring-[#0D7A5F]"
                   />
                 </th>
-                <th className="py-3 px-3">PR Number & Date</th>
-                <th className="py-3 px-3">Target (Site / Store / Job)</th>
-                <th className="py-3 px-3">Requisitioner & Tech</th>
-                <th className="py-3 px-3 text-center">Priority</th>
-                <th className="py-3 px-3">Required By</th>
-                <th className="py-3 px-3">Requested Items</th>
-                <th className="py-3 px-3 text-center">Status</th>
-                <th className="py-3 px-4 text-right sticky right-0 bg-[#F8FAFC]">Action</th>
+                <th className={look.th}>Request</th>
+                <th className={look.th}>Status</th>
+                <th className={look.th}>For</th>
+                <th className={look.th}>Requester</th>
+                <th className={look.th}>Items</th>
+                <th className={look.th}>Needed</th>
+                <th className={cn(look.th, "sm:sticky sm:right-0")}><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#EDEDED] text-[#18181B]">
+            <tbody>
               {filteredPrs.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="p-0">
+                  <td colSpan={8} className="p-0">
                     <ProcurementEmptyState
                       title="No requisitions in this view"
                       description="Create a purchase requisition to request materials for a site, store, or job."
@@ -900,13 +900,12 @@ export default function RequisitionsTab({
                     <tr
                       key={pr.id}
                       className={cn(
-                        "hover:bg-[#F8FAFC] transition-colors group cursor-pointer",
-                        isSelected && "bg-purple-50/50"
+                        look.row, "group cursor-pointer", isSelected && "bg-[#EFF8F5]"
                       )}
                       onClick={() => openPrDetail(pr)}
                     >
                       <td
-                        className="py-3 px-3 text-center"
+                        className={look.td}
                         onClick={(e) => e.stopPropagation()}
                       >
                         {isApproved ? (
@@ -914,155 +913,60 @@ export default function RequisitionsTab({
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => togglePrSelection(pr.id)}
-                            className="rounded border-[#D4D4D8] text-purple-600 focus:ring-purple-600 cursor-pointer"
+                            className="rounded border-[#D4D4D8] accent-[#0D7A5F] cursor-pointer"
                           />
                         ) : (
-                          <span className="text-[#D4D4D8]">—</span>
+                          <input type="checkbox" disabled aria-label="Only approved requests can be picked" className="rounded border-[#D4D4D8] opacity-50" />
                         )}
                       </td>
 
-                      <td className="py-3 px-3">
-                        <div className="font-mono font-bold text-[#18181B] group-hover:text-[#0D7A5F] transition-colors">
-                          {pr.prNumber}
-                        </div>
-                        <div className="text-[10px] text-[#A1A1AA] font-mono">
-                          {formatDateTime(pr.createdAt)}
-                        </div>
+                      <td className={look.td}>
+                        <span className="block whitespace-nowrap font-medium text-[#18181B] group-hover:text-[#0B6B53]">{pr.prNumber}</span>
+                        <span className="block whitespace-nowrap text-[13px] text-[#63636B]">{formatDateTime(pr.createdAt)}</span>
                       </td>
 
-                      <td className="py-3 px-3">
-                        <div className="font-semibold text-[#18181B] flex items-center gap-1.5">
-                          {pr.site?.toLowerCase().includes("job") ? (
-                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-blue-50 text-blue-700 border border-blue-200 font-mono">
-                              JOB
-                            </span>
-                          ) : pr.site?.toLowerCase().includes("site") ? (
-                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-amber-50 text-amber-700 border border-amber-200 font-mono">
-                              SITE
-                            </span>
-                          ) : (
-                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-mono">
-                              STORE
-                            </span>
-                          )}
-                          <span className="truncate max-w-[170px]">
-                            {pr.site || pr.department || "Central Store"}
-                          </span>
-                        </div>
-                        {pr.projectCode && (
-                          <div className="text-[10px] text-[#71717A] font-mono truncate max-w-[170px]">
-                            Ref: {pr.projectCode}
-                          </div>
-                        )}
+                      <td className={look.td}>
+                        {pr.status === "converted_to_po" ? <Dot tone="green" className="whitespace-nowrap">Converted to PO</Dot> : <Status status={pr.status} />}
                       </td>
 
-                      <td className="py-3 px-3">
-                        <div className="text-[#18181B] font-medium truncate max-w-[150px]">
-                          {pr.requestedBy}
-                        </div>
-                        {pr.notes && pr.notes.includes("[Tech:") && (
-                          <div className="text-[10px] text-[#0D7A5F] font-mono truncate max-w-[150px]">
-                            {pr.notes.split("[Supervisor:")[0].replace("[", "").replace("]", "")}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-3 text-center">
-                        <span
-                          className={cn(
-                            "inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold border uppercase tracking-wider font-mono",
-                            pr.priority === "Urgent" || pr.priority === "High"
-                              ? "bg-amber-50 text-amber-800 border-amber-200"
-                              : pr.priority === "Low"
-                                ? "bg-slate-50 text-slate-400 border-slate-200"
-                                : "bg-slate-100 text-slate-600 border-slate-200"
-                          )}
-                        >
-                          {pr.priority || "Normal"}
+                      <td className={look.td}>
+                        <span className="block max-w-[150px] truncate font-medium text-[#18181B]" title={pr.site || undefined}>{pr.site || pr.department || "Central Store"}</span>
+                        <span className="block max-w-[150px] truncate text-[13px] text-[#63636B]">
+                          {pr.site?.toLowerCase().includes("job") ? "Job" : pr.site?.toLowerCase().includes("site") ? "Site" : "Store"}
+                          {pr.projectCode ? `, ${pr.projectCode}` : ""}
                         </span>
                       </td>
 
-                      <td className="py-3 px-3 font-mono text-[11px] text-[#71717A]">
-                        {pr.dateRequired ? new Date(pr.dateRequired).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" }) : "Flexible"}
+                      <td className={look.td}>
+                        <span className="flex items-center gap-2">
+                          <Initials name={pr.requestedBy} size={28} />
+                          <span className="min-w-0">
+                            <span className="block max-w-[110px] truncate">{pr.requestedBy}</span>
+                            {pr.notes && pr.notes.includes("[Tech:") && (
+                              <span className="block max-w-[110px] truncate text-[13px] text-[#63636B]">{pr.notes.split("[Supervisor:")[0].replace("[", "").replace("]", "")}</span>
+                            )}
+                          </span>
+                        </span>
                       </td>
 
-                      <td className="py-3 px-3">
-                        <div className="font-semibold text-[#18181B]">
-                          {pr.items?.length || 0} requested item(s)
-                        </div>
-                        <div className="text-[10px] text-[#71717A] truncate max-w-[150px]">
-                          {pr.items?.[0]?.description || "—"}
-                        </div>
+                      <td className={look.td}>
+                        <span className="block max-w-[120px] truncate font-medium text-[#18181B]" title={pr.items?.[0]?.description}>{pr.items?.[0]?.description || "\u2014"}</span>
+                        <span className="block text-[13px] text-[#63636B]">{pr.items?.length || 0} {pr.items?.length === 1 ? "item" : "items"}</span>
                       </td>
 
-                      <td className="py-2 px-3 text-center">
-                        <ProcurementStatusBadge
-                          status={pr.status}
-                          label={
-                            pr.status === "converted_to_po"
-                              ? "Converted to PO"
-                              : undefined
-                          }
-                        />
+                      <td className={look.td}>
+                        <span className="block whitespace-nowrap">{pr.dateRequired ? new Date(pr.dateRequired).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" }) : "Flexible"}</span>
+                        <span className={cn("block whitespace-nowrap text-[13px]", pr.priority === "Urgent" ? "font-medium text-[#B01E42]" : pr.priority === "High" ? "font-medium text-[#8A5200]" : "text-[#63636B]")}>{pr.priority || "Normal"} priority</span>
                       </td>
 
-                      <td className="py-2 px-4 text-right" onClick={(e) => e.stopPropagation()}>
-                        <div className="inline-flex items-center gap-1 justify-end">
-                          {pr.status === "draft" && canCreatePr && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEditModal(pr)}
-                              className="p-1.5 rounded bg-white hover:bg-[#F4F4F5] text-slate-700 hover:text-[#18181B] border border-[#D4D4D8] transition shadow-2xs"
-                              title="Edit Draft Requisition"
-                            >
-                              <Edit3 className="w-3.5 h-3.5 text-slate-600" />
-                            </button>
-                          )}
-                          {pr.status === "draft" && canSubmitPr && (
-                            <button
-                              type="button"
-                              className={CTA_PRIMARY}
-                              disabled={isSubmitting}
-                              onClick={() => handleUpdateStatus("submitted", undefined, pr)}
-                            >
-                              Submit
-                            </button>
-                          )}
-                          {pr.status === "submitted" && canApprovePr && (
-                            <button
-                              type="button"
-                              className={CTA_PRIMARY}
-                              disabled={isSubmitting}
-                              onClick={() => handleUpdateStatus("approved", undefined, pr)}
-                            >
-                              Approve
-                            </button>
-                          )}
-                          {pr.status === "approved" && canCreatePo && (
-                            <button
-                              type="button"
-                              className={CTA_PRIMARY}
-                              onClick={() => openPoGenerationModal([pr])}
-                            >
-                              Create PO
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setPrintablePr(pr)}
-                            className="p-1.5 rounded bg-white hover:bg-[#F4F4F5] text-[#71717A] hover:text-[#18181B] border border-[#D4D4D8] transition"
-                            title="Print Requisition / PDF Preview"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => openPrDetail(pr)}
-                            className={CTA_GHOST}
-                            title="View details"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                          </button>
+                      <td className={cn(look.td, "sm:sticky sm:right-0 bg-white text-right group-hover:bg-[#FAFBFB]")} onClick={(e) => e.stopPropagation()}>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {pr.status === "draft" && canCreatePr && <button type="button" onClick={() => handleOpenEditModal(pr)} className={look.icon} title="Edit draft requisition" aria-label="Edit draft requisition"><Edit3 className="h-4 w-4" /></button>}
+                          <button type="button" onClick={() => setPrintablePr(pr)} className={look.icon} title="Print or preview PDF" aria-label="Print or preview PDF"><Printer className="h-4 w-4" /></button>
+                          <button type="button" onClick={() => openPrDetail(pr)} className={look.icon} title="View details" aria-label="View details"><Eye className="h-4 w-4" /></button>
+                          {pr.status === "draft" && canSubmitPr && <button type="button" disabled={isSubmitting} onClick={() => handleUpdateStatus("submitted", undefined, pr)} className={look.primary}>Submit</button>}
+                          {pr.status === "submitted" && canApprovePr && <button type="button" disabled={isSubmitting} onClick={() => handleUpdateStatus("approved", undefined, pr)} className={look.primary}>Approve</button>}
+                          {pr.status === "approved" && canCreatePo && <button type="button" onClick={() => openPoGenerationModal([pr])} className={look.primary}>Create PO</button>}
                         </div>
                       </td>
                     </tr>

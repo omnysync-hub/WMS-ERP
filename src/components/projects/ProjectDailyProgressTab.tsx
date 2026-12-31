@@ -28,12 +28,15 @@ import {
   Trash2,
 } from "lucide-react";
 import { cn, formatDate } from "@/lib/utils";
+import SearchPick from "@/components/ui/SearchPick";
+import SideDrawer from "@/components/ui/SideDrawer";
 import { siteWorkStarted, SITE_WORK_NOT_STARTED } from "@/lib/projects/stageRules";
 import { pktDateString } from "@/lib/pktTime";
+import RowMenu from "@/components/ui/RowMenu";
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
 import { safeHref, isValidFileUrl, readUploadAsDataUrl, PHOTO_ACCEPT } from "@/components/projects/projectUiUtils";
-import { askConfirm } from "@/lib/dialog";
+import { askConfirm, askText } from "@/lib/dialog";
 
 export interface DailyProgressPost {
   id: string;
@@ -187,14 +190,15 @@ export default function ProjectDailyProgressTab({
   const [requestWir, setRequestWir] = useState(false);
   const photoInputRef = useRef<HTMLInputElement>(null);
 
-  // Per-post WIR note inputs
-  const [wirNotes, setWirNotes] = useState<Record<string, string>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editWorkDone, setEditWorkDone] = useState("");
   const [editProblems, setEditProblems] = useState("");
   const [editCompletion, setEditCompletion] = useState("");
   const [editQuantities, setEditQuantities] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [allBars, setAllBars] = useState(false);
+  const [site, setSite] = useState<{ present: number; total: number } | null>(null);
   const [visibleCount, setVisibleCount] = useState(20);
 
   const loadSeq = useRef(0);
@@ -213,6 +217,7 @@ export default function ProjectDailyProgressTab({
       if (seq !== loadSeq.current) return;
       const list = root.dailyProgress || root.progressPosts || root.progress || [];
       setPosts(Array.isArray(list) ? list : []);
+      setSite(root.siteAttendance ? { present: num(root.siteAttendance.present), total: num(root.siteAttendance.total) } : null);
     } catch (e: any) {
       if (seq !== loadSeq.current) return;
       setLoadError(e.message || "Could not load daily progress.");
@@ -262,7 +267,8 @@ export default function ProjectDailyProgressTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sorted, search, boqItems]);
 
-  const pendingWir = sorted.filter((p) => p.wirStatus === "requested").length;
+  const dayOf = (p: DailyProgressPost) => String(p.date || p.createdAt || "").slice(0, 10);
+  const todayPosted = sorted.some((p) => dayOf(p) === pktDateString());
 
   async function postFlow(
     action: string,
@@ -283,6 +289,7 @@ export default function ProjectDailyProgressTab({
         throw new Error(`${data?.error || data?.message || "Action failed"}${missing}`);
       }
       showToast(successMsg, "success");
+      window.dispatchEvent(new Event("projects-waiting-changed"));
       await load();
       onRefresh();
       return true;
@@ -359,6 +366,7 @@ export default function ProjectDailyProgressTab({
       "Daily progress posted."
     );
     if (ok) {
+      setAdding(false);
       setWorkDone("");
       setCompletion("");
       setTeam("");
@@ -370,7 +378,7 @@ export default function ProjectDailyProgressTab({
     }
   };
 
-  if (loading) {
+  if (loading && posts.length === 0) {
     return (
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-6 shadow-xs">
         <p className="text-xs text-[#71717A]">Loading daily progress…</p>
@@ -390,287 +398,155 @@ export default function ProjectDailyProgressTab({
         </div>
       )}
 
-      {/* Latest completion per BOQ line */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-sm text-[#52525B]">
+          {notStarted ? SITE_WORK_NOT_STARTED
+            : site && site.total > 0 ? <><span className="font-semibold text-[#18181B]">{site.present} of {site.total}</span> people are on site today{todayPosted ? "." : ". No report yet today."}</>
+            : todayPosted ? "Today's report is in." : "No report yet today."}
+        </p>
+        {canPost && (
+          <button type="button" className={cn(btnPrimary, "h-10 px-4")} onClick={() => setAdding(true)}><Plus className="w-4 h-4" /> Add today&apos;s progress</button>
+        )}
+      </div>
+
       {latestByBoq.length > 0 && (
-        <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-          <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-            <h3 className="text-sm font-semibold text-[#18181B]">Latest Completion by BOQ Line</h3>
-          </div>
-          <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3">
-            {latestByBoq.map(([boqId, post]) => {
+        <section className="bg-white rounded-xl border border-[#E4E4E7] p-5">
+          <h3 className="text-sm font-bold text-[#18181B] mb-4">Work completed</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-4">
+            {(allBars ? latestByBoq : latestByBoq.slice(0, 4)).map(([boqId, post]) => {
               const pct = Math.min(100, Math.max(0, num(post.completionPercent)));
               return (
                 <div key={boqId}>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#18181B] truncate min-w-0 flex-1">
-                      {boqLabel(boqId) || "BOQ line"}
-                    </span>
-                    <span className="tabular-nums text-xs font-bold text-[#0D7A5F] shrink-0">
-                      {pct}%
-                    </span>
+                  <div className="flex items-baseline justify-between gap-3 text-sm">
+                    <span className="text-[#18181B] truncate min-w-0" title={boqLabel(boqId) || undefined}>{boqLabel(boqId) || "BOQ item"}</span>
+                    <span className="tabular-nums font-semibold text-[#18181B]">{pct}%</span>
                   </div>
-                  <div className="h-1.5 rounded-full bg-[#F4F4F5] mt-1 overflow-hidden">
+                  <div className="h-2 rounded-full bg-[#E4E4E7] mt-1.5 overflow-hidden">
                     <div className="h-full rounded-full bg-[#0D7A5F]" style={{ width: `${pct}%` }} />
                   </div>
-                  <p className="text-[11px] text-[#A1A1AA] mt-0.5 break-words">
-                    {post.date ? formatDate(post.date) : ""}
-                    {post.postedBy ? ` · ${post.postedBy}` : ""}
-                  </p>
                 </div>
               );
             })}
           </div>
-        </div>
-      )}
-
-      {/* New post */}
-      {notStarted && (
-        <p className="bg-white rounded-xl border border-[#E4E4E7] p-5 text-sm text-[#71717A]">{SITE_WORK_NOT_STARTED}</p>
-      )}
-      {!frozen && !notStarted && (
-      <div id="project-daily-progress-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
-            <ClipboardList className="w-4 h-4 text-[#0D7A5F]" />
-            Add today&apos;s progress
-          </h3>
-          <p className="text-xs text-[#71717A] mt-0.5">
-            What was done today, with photos. Who was present comes from site attendance.
-          </p>
-        </div>
-        <div className="p-4">
-          {canPost ? (
-            <div className="space-y-2">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <DateField
-                  value={date}
-                  onChange={(e) => setDate(e.target.value)}
-                  className={inputCls}
-                  aria-label="Progress date"
-                />
-                <select
-                  value={boqItemId}
-                  onChange={(e) => setBoqItemId(e.target.value)}
-                  className={selectCls}
-                  aria-label="BOQ line"
-                >
-                  <option value="">General work</option>
-                  {boqItems.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.itemCode || "BOQ"} — {b.description || ""}
-                    </option>
-                  ))}
-                </select>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min="0"
-                    max="100"
-                    value={completion}
-                    onChange={(e) => setCompletion(e.target.value)}
-                    placeholder="Completion %"
-                    disabled={!canSetCompletion}
-                    title={
-                      canSetCompletion
-                        ? "Completion % for this BOQ line"
-                        : "Only the supervisor sets completion %"
-                    }
-                    className={cn(inputCls, "min-w-0 flex-1")}
-                  />
-                  <span className="text-xs font-bold text-[#71717A] shrink-0">%</span>
-                </div>
-              </div>
-              {!canSetCompletion && (
-                <p className="text-xs text-[#A1A1AA] italic">
-                  Completion % is set by the supervisor — your post will be recorded without it.
-                </p>
-              )}
-              <textarea
-                value={workDone}
-                onChange={(e) => setWorkDone(e.target.value)}
-                placeholder="Work done today…"
-                rows={3}
-                className={textareaCls}
-              />
-              <div>
-                <input
-                  value={problems}
-                  onChange={(e) => setProblems(e.target.value)}
-                  placeholder="Problems faced (optional)"
-                  className={inputCls}
-                />
-              </div>
-
-              {/* Photos */}
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <label className={cn(btnGhost, "cursor-pointer")}>
-                    <Camera className="w-3.5 h-3.5" /> Add photos ({photos.length}/{MAX_PHOTOS})
-                    <input
-                      ref={photoInputRef}
-                      type="file"
-                      accept={PHOTO_ACCEPT}
-                      multiple
-                      className="hidden"
-                      onChange={(e) => {
-                        readPhotos(e.target.files);
-                        e.target.value = "";
-                      }}
-                    />
-                  </label>
-                </div>
-                {photos.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {photos.map((src, i) => (
-                      <span key={i} className="relative inline-block">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={src}
-                          alt={`Progress photo ${i + 1}`}
-                          className="w-16 h-16 object-cover rounded-lg border border-[#E4E4E7]"
-                        />
-                        <button
-                          type="button"
-                          aria-label="Remove photo"
-                          onClick={() => setPhotos((prev) => prev.filter((_, j) => j !== i))}
-                          className="absolute -top-1.5 -right-1.5 bg-white border border-[#E4E4E7] rounded-full p-0.5 text-[#71717A] hover:text-rose-600 shadow-xs"
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {canRequestWir ? (
-              <label className="flex items-center gap-2 text-xs font-semibold text-[#52525B] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={requestWir}
-                  onChange={(e) => setRequestWir(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-[#0D7A5F]"
-                />
-                Needs inspection before it is covered (WIR)
-              </label>
-              ) : (
-                <p className="text-xs text-[#A1A1AA] italic">WIR requests are raised by the supervisor / PM.</p>
-              )}
-              <button type="button" onClick={handlePost} disabled={busy || Boolean(loadError)} className={btnPrimary}>
-                <Send className="w-3.5 h-3.5" /> Save progress
-              </button>
-            </div>
-          ) : (
-            <p className="text-xs text-[#A1A1AA] italic">
-              The supervisor posts daily progress from the mobile app.
-            </p>
+          {latestByBoq.length > 4 && (
+            <button type="button" className="mt-4 text-sm font-semibold text-[#0D7A5F] hover:underline" onClick={() => setAllBars(!allBars)}>
+              {allBars ? "Show fewer" : `Show all ${latestByBoq.length}`}
+            </button>
           )}
-        </div>
-      </div>
-
+        </section>
       )}
 
-      {/* Timeline */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-[#18181B]">Progress so far</h3>
-          <span className="flex flex-wrap items-center gap-2">
-          <input value={search} onChange={(e) => { setSearch(e.target.value); setVisibleCount(20); }} placeholder="Search posts…" className={cn(inputCls, "w-44 max-w-full")} aria-label="Search daily progress" />
-          <button type="button" onClick={load} disabled={loading} className={btnGhost}>
-            <RefreshCw className="w-3.5 h-3.5" /> Refresh
-          </button>
-          </span>
-        </div>
-        <div className="p-4 space-y-3">
-          {filtered.length === 0 ? (
-            <p className="text-xs text-[#71717A] italic">
-              {search.trim() ? "No posts match your search." : canPost
-                ? "No daily progress posted yet. Post the first update above."
-                : "No daily progress yet. The supervisor posts it from the mobile app."}
-            </p>
-          ) : (
-            filtered.slice(0, visibleCount).map((post) => {
+      <section className="bg-white rounded-xl border border-[#E4E4E7]">
+        <header className="px-5 py-3.5 border-b border-[#F4F4F5] flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-sm font-bold text-[#18181B]">Daily reports</h3>
+          {sorted.length > 5 && (
+            <input type="search" value={search} onChange={(e) => { setSearch(e.target.value); setVisibleCount(20); }} placeholder="Search reports" className={cn(inputCls, "w-56 max-w-full")} aria-label="Search daily reports" />
+          )}
+        </header>
+        {filtered.length === 0 ? (
+          <p className="px-5 py-10 text-center text-sm text-[#71717A]">
+            {search.trim() ? "Nothing matches your search." : canPost ? "No reports yet." : "No reports yet. The supervisor sends them from the mobile app."}
+          </p>
+        ) : (
+          <ol className="px-5 py-5">
+            {filtered.slice(0, visibleCount).map((post, index, list) => {
               const wir = post.wirStatus || "none";
               const wirMeta = WIR_META[wir] || WIR_META.none;
               const hasPct = post.completionPercent !== null && post.completionPercent !== undefined;
-              const pct = Math.min(100, Math.max(0, num(post.completionPercent)));
               const names = teamNames(post.teamPresent);
               const urls = photoUrls(post.photos).map((u) => safeHref(u)).filter(Boolean) as string[];
               const payload = { progressId: post.id, dailyProgressId: post.id };
+              const day = dayOf(post);
+              const firstOfDay = index === 0 || dayOf(list[index - 1]) !== day;
               return (
-                <div key={post.id} className="border border-[#E4E4E7] rounded-lg overflow-hidden">
-                  <div className="px-3 py-2.5 flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-bold text-[#18181B]">
-                      {post.date ? formatDate(post.date) : post.createdAt ? formatDate(post.createdAt) : "Progress"}
-                    </span>
-                    {boqLabel(post.boqItemId) && (
-                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] max-w-full break-words">
-                        {boqLabel(post.boqItemId)}
-                      </span>
-                    )}
-                    {wir !== "none" && (
-                      <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full", wirMeta.cls)}>
-                        {wirMeta.label}
-                      </span>
-                    )}
-                    <span className="ml-auto tabular-nums text-xs font-bold text-[#0D7A5F]">
-                      {hasPct ? `${pct}% complete` : "No % set"}
-                    </span>
-                  </div>
-                  <div className="px-3">
-                    <div className="h-1.5 rounded-full bg-[#F4F4F5] overflow-hidden">
-                      <div className="h-full rounded-full bg-[#0D7A5F]" style={{ width: `${pct}%` }} />
+                <li key={post.id} className="relative pl-6 pb-6 last:pb-0 border-l border-[#E4E4E7] ml-1.5">
+                  {firstOfDay && (
+                    <>
+                      <span className="absolute -left-[6.5px] top-1 h-3 w-3 rounded-full bg-[#0D7A5F] ring-4 ring-white" aria-hidden />
+                      <h4 className="text-sm font-bold text-[#18181B] mb-2">{day === pktDateString() ? "Today" : day ? formatDate(day) : "No date"}</h4>
+                    </>
+                  )}
+                  <div className="space-y-2.5">
+                    <div className="flex items-start gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm text-[#18181B] whitespace-pre-wrap break-words max-w-prose">{post.workDone}</p>
+                        <p className="text-sm text-[#71717A] break-words mt-0.5">
+                          {[boqLabel(post.boqItemId), hasPct ? `${num(post.completionPercent)}% complete` : "", post.postedBy ? `Sent by ${post.postedBy}` : ""].filter(Boolean).join(". ")}
+                        </p>
+                      </div>
+                      {wir !== "none" && <span className={cn("shrink-0 text-xs font-semibold px-2.5 py-1 rounded-full", wirMeta.cls)}>{wirMeta.label}</span>}
+                      {!frozen && wir === "requested" && canDecideWir && (
+                        <button type="button" disabled={busy} className={cn(btnPrimary, "h-10 px-4 shrink-0")}
+                          onClick={async () => {
+                            if (!(await askConfirm(`Approve this inspection?\n${post.workDone}`, { confirmLabel: "Approve" }))) return;
+                            postFlow("wir_decide", { ...payload, decision: "approve", approve: true }, "Inspection approved.");
+                          }}>
+                          Approve
+                        </button>
+                      )}
+                      {!frozen && (
+                    <RowMenu
+                      label="More actions for this report"
+                      
+                      items={[
+                        (wir === "none" || wir === "rejected") && canRequestWir && { label: "Ask for inspection", disabled: busy, onClick: () => {
+                            postFlow("wir_request", payload, "Inspection asked for.");
+                          } },
+                        canCorrectPost(post) && editingId !== post.id && { label: "Edit", disabled: busy, onClick: () => {
+                            setEditingId(post.id);
+                            setEditWorkDone(post.workDone || "");
+                            setEditProblems(post.problems || "");
+                            setEditCompletion(post.completionPercent == null ? "" : String(post.completionPercent));
+                            setEditQuantities(Object.fromEntries(
+                              (Array.isArray(post.boqQuantities) ? (post.boqQuantities as any[]) : [])
+                                .map((q: any) => [q.boqItemId, String(num(q?.qtyDone))])
+                            ));
+                          } },
+                        wir === "requested" && canDecideWir && {
+                          label: "Reject inspection",
+                          hint: "The site must fix it and ask again",
+                          danger: true,
+                          disabled: busy,
+                          onClick: async () => {
+                            const reason = await askText("Why is this inspection being rejected?\nThe site will see this.", { confirmLabel: "Reject", danger: true, required: true });
+                            if (!reason?.trim()) return;
+                            postFlow("wir_decide", { ...payload, decision: "reject", approve: false, wirNotes: reason.trim() }, "Inspection rejected.");
+                          },
+                        },
+                        canCorrectPost(post) && editingId !== post.id && { label: "Delete", danger: true, disabled: busy, onClick: async () => {
+                            if (!(await askConfirm("Delete this report? Its BOQ quantities are taken back out.", { confirmLabel: "Delete", danger: true }))) return;
+                            postFlow("daily_progress_delete", { progressId: post.id }, "Daily progress deleted.");
+                          } },
+                      ]}
+                    />
+                      )}
                     </div>
-                  </div>
-                  <div className="px-3 py-2.5 space-y-2">
-                    <p className="text-xs text-[#18181B] whitespace-pre-wrap break-words">{post.workDone}</p>
                     {Array.isArray(post.boqQuantities) && post.boqQuantities.length > 0 && (
-                      <ul className="text-xs text-[#3F3F46] space-y-0.5">
+                      <ul className="text-sm text-[#52525B] list-disc pl-5">
                         {(post.boqQuantities as any[]).map((q: any, i: number) => (
-                          <li key={i} className="break-words">
-                            • {q?.description || boqLabel(q?.boqItemId) || "BOQ line"}:{" "}
-                            <span className="font-bold">{num(q?.qtyDone)} {q?.unit || ""} done</span>
-                          </li>
+                          <li key={i} className="break-words">{q?.description || boqLabel(q?.boqItemId) || "BOQ item"}: {num(q?.qtyDone)} {q?.unit || ""} done</li>
                         ))}
                       </ul>
                     )}
-                    {names.length > 0 && (
-                      <p className="text-xs text-[#52525B] flex flex-wrap items-center gap-1.5">
-                        <Users className="w-3.5 h-3.5 text-[#A1A1AA]" />
-                        {names.map((n, i) => (
-                          <span key={i} className="px-1.5 py-0.5 rounded bg-[#F4F4F5] font-semibold max-w-full break-words">
-                            {n}
-                          </span>
-                        ))}
-                      </p>
-                    )}
                     {post.problems && (
-                      <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 flex gap-1.5">
-                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-px" />
-                        <span className="min-w-0 break-words"><span className="font-bold">Problem:</span> {post.problems}</span>
-                      </p>
+                      <p className="text-sm text-amber-900 bg-amber-50 rounded-lg px-3 py-2 break-words"><span className="font-semibold">Problem:</span> {post.problems}</p>
+                    )}
+                    {wir === "rejected" && post.wirNotes && (
+                      <p className="text-sm text-rose-800 bg-rose-50 rounded-lg px-3 py-2 break-words"><span className="font-semibold">Inspection rejected:</span> {post.wirNotes}</p>
                     )}
                     {urls.length > 0 && (
                       <div className="flex flex-wrap gap-2">
                         {urls.map((src, i) => (
-                          <a key={i} href={src} target="_blank" rel="noreferrer" className="inline-block">
+                          <a key={i} href={src} target="_blank" rel="noreferrer" className="rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]">
                             {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={src}
-                              alt={`Site progress ${i + 1}`}
-                              className="w-20 h-20 object-cover rounded-lg border border-[#E4E4E7] hover:opacity-90"
-                            />
+                            <img src={src} alt={`Site photo ${i + 1}`} loading="lazy" className="w-28 h-28 object-cover rounded-lg border border-[#E4E4E7]" />
                           </a>
                         ))}
                       </div>
                     )}
-                    <p className="text-[11px] text-[#A1A1AA] break-words">
-                      {post.postedBy ? `Posted by ${post.postedBy}` : ""}
-                      {post.wirNotes ? ` · WIR note: ${post.wirNotes}` : ""}
-                    </p>
-                  </div>
+                    {names.length > 0 && <p className="text-sm text-[#71717A] break-words">On site: {names.join(", ")}</p>}
                   {editingId === post.id && (
-                    <div className="px-3 py-2.5 border-t border-[#F4F4F5] space-y-2">
+                    <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-2">
                       <textarea
                         value={editWorkDone}
                         onChange={(e) => setEditWorkDone(e.target.value)}
@@ -742,112 +618,139 @@ export default function ProjectDailyProgressTab({
                       </div>
                     </div>
                   )}
-                  {!frozen && <div className="px-3 py-2.5 border-t border-[#F4F4F5] bg-[#FAFAFA] flex flex-wrap items-center gap-2">
-                    {canCorrectPost(post) && editingId !== post.id && (
-                      <>
-                        <button
-                          type="button" disabled={busy} className={btnGhost}
-                          onClick={() => {
-                            setEditingId(post.id);
-                            setEditWorkDone(post.workDone || "");
-                            setEditProblems(post.problems || "");
-                            setEditCompletion(post.completionPercent == null ? "" : String(post.completionPercent));
-                            setEditQuantities(Object.fromEntries(
-                              (Array.isArray(post.boqQuantities) ? (post.boqQuantities as any[]) : [])
-                                .map((q: any) => [q.boqItemId, String(num(q?.qtyDone))])
-                            ));
-                          }}
-                        >
-                          <Pencil className="w-3.5 h-3.5" /> Edit
-                        </button>
-                        <button
-                          type="button" disabled={busy}
-                          className={cn(btnGhost, "text-rose-700 border-rose-200 hover:bg-rose-50")}
-                          onClick={async () => {
-                            if (!(await askConfirm("Delete this daily progress post? Its BOQ quantities will be rolled back.", { confirmLabel: "Delete", danger: true }))) return;
-                            postFlow("daily_progress_delete", { progressId: post.id }, "Daily progress deleted.");
-                          }}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" /> Delete
-                        </button>
-                      </>
-                    )}
-                    <input
-                      value={wirNotes[post.id] || ""}
-                      onChange={(e) => setWirNotes((prev) => ({ ...prev, [post.id]: e.target.value }))}
-                      placeholder="Inspection note (optional)"
-                      className={cn(inputCls, "min-w-0 sm:max-w-[240px]")}
-                    />
-                    {(wir === "none" || wir === "rejected") && canRequestWir && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() =>
-                          postFlow(
-                            "wir_request",
-                            { ...payload, notes: wirNotes[post.id]?.trim() || undefined, wirNotes: wirNotes[post.id]?.trim() || undefined },
-                            "Work Inspection Request (WIR) raised."
-                          )
-                        }
-                        className={btnPrimary}
-                      >
-                        <ShieldCheck className="w-3.5 h-3.5" /> Request WIR
-                      </button>
-                    )}
-                    {wir === "requested" && canDecideWir && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            postFlow(
-                              "wir_decide",
-                              { ...payload, decision: "approve", approve: true, wirNotes: wirNotes[post.id]?.trim() || undefined },
-                              "WIR approved."
-                            )
-                          }
-                          className={btnPrimary}
-                        >
-                          <Check className="w-3.5 h-3.5" /> Approve WIR
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            postFlow(
-                              "wir_decide",
-                              { ...payload, decision: "reject", approve: false, wirNotes: wirNotes[post.id]?.trim() || undefined },
-                              "WIR rejected — rectify and request again."
-                            )
-                          }
-                          className={cn(btnGhost, "text-rose-700 border-rose-200 hover:bg-rose-50")}
-                        >
-                          <X className="w-3.5 h-3.5" /> Reject WIR
-                        </button>
-                      </>
-                    )}
-                    {wir === "requested" && !canDecideWir && (
-                      <span className="text-xs text-amber-700 font-semibold">
-                        Waiting for PM / client inspection decision.
-                      </span>
-                    )}
-                    {wir === "approved" && (
-                      <span className="text-xs text-emerald-700 font-semibold inline-flex items-center gap-1">
-                        <Check className="w-3.5 h-3.5" /> Inspection approved
-                      </span>
-                    )}
-                  </div>}
-                </div>
+                  </div>
+                </li>
               );
-            })
-          )}
-          {filtered.length > visibleCount && (
-            <button type="button" className={btnGhost} onClick={() => setVisibleCount((c) => c + 20)}>
-              Show more ({filtered.length - visibleCount} older posts)
-            </button>
-          )}
-        </div>
-      </div>
+            })}
+          </ol>
+        )}
+        {filtered.length > visibleCount && (
+          <button type="button" className="px-5 pb-5 text-sm font-semibold text-[#0D7A5F] hover:underline" onClick={() => setVisibleCount((c) => c + 20)}>
+            Show {Math.min(20, filtered.length - visibleCount)} older reports
+          </button>
+        )}
+      </section>
+
+      <SideDrawer isOpen={adding && canPost} onClose={() => setAdding(false)} title="Add today's progress" width="max-w-md"
+        footer={
+          <div className="flex justify-end gap-2">
+            <button type="button" className={cn(btnGhost, "h-10 px-4")} onClick={() => setAdding(false)}>Cancel</button>
+            <button type="button" className={cn(btnPrimary, "h-10 px-4")} onClick={handlePost} disabled={busy || Boolean(loadError)}>{busy ? "Saving" : "Save progress"}</button>
+          </div>
+        }>
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3">
+                <DateField
+                  value={date}
+                  onChange={(e) => setDate(e.target.value)}
+                  className={inputCls}
+                  aria-label="Progress date"
+                />
+                <SearchPick
+                  label="BOQ item"
+                  value={boqItemId}
+                  onChange={setBoqItemId}
+                  emptyLabel="General work"
+                  placeholder="General work"
+                  options={boqItems.map((b) => ({ value: b.id, label: b.description || b.itemCode || "BOQ item", hint: b.itemCode || undefined }))}
+                />
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={completion}
+                    onChange={(e) => setCompletion(e.target.value)}
+                    placeholder="Completion %"
+                    disabled={!canSetCompletion}
+                    title={
+                      canSetCompletion
+                        ? "Completion % for this BOQ line"
+                        : "Only the supervisor sets completion %"
+                    }
+                    className={cn(inputCls, "min-w-0 flex-1")}
+                  />
+                  <span className="text-xs font-bold text-[#71717A] shrink-0">%</span>
+                </div>
+              </div>
+              {!canSetCompletion && (
+                <p className="text-sm text-[#71717A]">
+                  The supervisor sets the completion %.
+                </p>
+              )}
+              <textarea
+                value={workDone}
+                onChange={(e) => setWorkDone(e.target.value)}
+                placeholder="What was done today?"
+                rows={3}
+                className={textareaCls}
+              />
+              <div>
+                <input
+                  value={problems}
+                  onChange={(e) => setProblems(e.target.value)}
+                  placeholder="Problems faced (optional)"
+                  className={inputCls}
+                />
+              </div>
+
+              {/* Photos */}
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className={cn(btnGhost, "cursor-pointer")}>
+                    <Camera className="w-3.5 h-3.5" /> Add photos ({photos.length}/{MAX_PHOTOS})
+                    <input
+                      ref={photoInputRef}
+                      type="file"
+                      accept={PHOTO_ACCEPT}
+                      multiple
+                      className="hidden"
+                      onChange={(e) => {
+                        readPhotos(e.target.files);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                </div>
+                {photos.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {photos.map((src, i) => (
+                      <span key={i} className="relative inline-block">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={src}
+                          alt={`Progress photo ${i + 1}`}
+                          className="w-16 h-16 object-cover rounded-lg border border-[#E4E4E7]"
+                        />
+                        <button
+                          type="button"
+                          aria-label="Remove photo"
+                          onClick={() => setPhotos((prev) => prev.filter((_, j) => j !== i))}
+                          className="absolute -top-1.5 -right-1.5 bg-white border border-[#E4E4E7] rounded-full p-0.5 text-[#71717A] hover:text-rose-600 shadow-xs"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {canRequestWir ? (
+              <label className="flex items-center gap-2 text-xs font-semibold text-[#52525B] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={requestWir}
+                  onChange={(e) => setRequestWir(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-[#0D7A5F]"
+                />
+                Needs inspection before it is covered
+              </label>
+              ) : (
+                <p className="text-sm text-[#71717A]">The supervisor or Project Manager asks for inspections.</p>
+              )}
+            </div>
+      </SideDrawer>
     </div>
   );
 }

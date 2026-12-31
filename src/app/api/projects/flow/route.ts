@@ -33,11 +33,12 @@ import {
   retentionOf,
   retentionWrite,
 } from "@/lib/projects/projectMoney";
+import { MobilePushService } from "@/lib/services/MobilePushService";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import { CustomerReceiptService } from "@/lib/services/CustomerReceiptService";
 import { InventoryService } from "@/lib/services/InventoryService";
 import { AccountMappingService } from "@/lib/services/AccountMappingService";
-import { DRAWING_AM_APPROVED_STATUS, documentGateMissing, drawingAmApprover, drawingSheetKey, filterDocumentsForSite, isClientApprovedDrawing, isShopDrawing, latestClientApprovedDrawings, pendingDrawingRevisions, wccMirGateSummary, SHOP_DRAWING_TYPES, wirBlockers } from "@/lib/projects/projectDocs";
+import { DRAWING_AM_APPROVED_STATUS, documentGateMissing, drawingAmApprover, isDrawingKind, drawingSheetKey, filterDocumentsForSite, isClientApprovedDrawing, isShopDrawing, latestClientApprovedDrawings, pendingDrawingRevisions, wccMirGateSummary, SHOP_DRAWING_TYPES, wirBlockers } from "@/lib/projects/projectDocs";
 import { normalizeBoqMargin } from "@/lib/projects/boqMargin";
 import { executionReadiness, maybeStartExecution } from "@/lib/projects/executionStart";
 import { isJobPhotoRef, jobPhotoRefExists, readJobPhotoMeta, JOB_PHOTO_URL_PREFIX } from "@/lib/jobPhotos";
@@ -471,7 +472,13 @@ export async function GET(req: NextRequest) {
                 { kind: { in: ["drawing", "as_built"] }, status: { in: ["pending_approval", DRAWING_AM_APPROVED_STATUS] } },
                 { kind: "drawing", status: "approved", clientApprovedBy: null },
                 { kind: "budget_team", subtype: "team_allocation", status: "pending_approval" },
+                { kind: { notIn: ["drawing", "as_built", "budget_team"] }, status: "pending_approval" },
               ],
+            },
+            // No file contents: they are large and this runs often.
+            select: {
+              id: true, projectId: true, kind: true, subtype: true, title: true, status: true, notes: true,
+              uploadedBy: true, drawingNo: true, drawingType: true, revisionNo: true, createdAt: true,
             },
             orderBy: { createdAt: "asc" },
             take: 500,
@@ -479,10 +486,14 @@ export async function GET(req: NextRequest) {
         : [];
       const byId = new Map<string, any>(projects.map((x: any) => [x.id, x]));
       const items: any[] = [];
-      // BOQ revisions waiting for manager approval (fix D, QA 01): the
-      // queue counted budgets/drawings/team only, so a submitted R0 never
-      // appeared for the approver (queue 0). Approver = boq_approve holder
-      // who did not create the revision (segregation).
+      // Only list what this person can really decide: the rules below repeat
+      // the ones each action checks, so "Approve" is never shown and refused.
+      const isAdmin = ctx.actor.role === "admin";
+      const notOwn = (by?: string | null) => isAdmin || !by || by !== ctx.actor.name;
+      const docApprover = ctx.has("projects.documents_approve") || ctx.has("projects.drawings_approve") || ctx.has("projects.manage");
+      const push = (proj: any, item: any) =>
+        items.push({ projectId: proj.id, projectNumber: proj.projectNumber, projectName: proj.name, ...item });
+
       if (ctx.has("projects.boq_approve") && ids.length) {
         const waitingRevisions = await db.projectBoqRevision.findMany({
           where: { projectId: { in: ids }, status: "waiting_approval" },
@@ -490,87 +501,108 @@ export async function GET(req: NextRequest) {
           take: 200,
         }).catch(() => []);
         for (const rev of waitingRevisions as any[]) {
-          if (rev.createdBy && gate.actor.name && rev.createdBy === gate.actor.name) continue;
           const proj = byId.get(rev.projectId);
-          if (!proj) continue;
-          items.push({
-            type: "boq_revision", projectId: proj.id, projectNumber: proj.projectNumber,
-            projectName: proj.name,
-            title: `BOQ revision R${rev.revisionNo} awaiting manager approval`,
+          if (!proj || !notOwn(rev.createdBy)) continue;
+          push(proj, {
+            type: "boq_revision", title: `BOQ revision R${rev.revisionNo}`,
             submittedBy: rev.createdBy || null, status: rev.status, revisionId: rev.id,
-            revisionNo: rev.revisionNo, totalSale: rev.totalSale, totalCost: rev.totalCost,
+            revisionNo: rev.revisionNo, amount: rev.totalSale, totalSale: rev.totalSale, totalCost: rev.totalCost,
             createdAt: rev.createdAt, mine: false,
           });
         }
       }
-      // Salesman inquiry handoff (fix2-A): stage=inquiry projects are
-      // queued for manage/boq_approve holders to price/award — they
-      // were invisible to every manager.
+      // Sales inquiries are the "Quoting" filter in the list; still returned for managers.
       if (ctx.has("projects.manage") || ctx.has("projects.boq_approve")) {
         for (const proj of projects) {
           if (proj.stage !== "inquiry") continue;
-          items.push({
-            type: "inquiry", projectId: proj.id, projectNumber: proj.projectNumber,
-            projectName: proj.name, title: "Sales inquiry awaiting pricing / award",
-            submittedBy: null, status: "inquiry", mine: false,
-          });
+          push(proj, { type: "inquiry", title: "Sales inquiry awaiting pricing / award", submittedBy: null, status: "inquiry", mine: false });
         }
       }
-      for (const proj of projects) {
-        if (proj.budgetStatus === "waiting_approval" && (managerQueue || isPM(ctx, proj))) {
-          items.push({
-            type: "budget", projectId: proj.id, projectNumber: proj.projectNumber,
-            projectName: proj.name, title: "Budget awaiting PM approval",
-            submittedBy: proj.budgetSubmittedBy || null, status: "waiting_approval",
-            mine: !!ctx.employeeId && proj.managerId === ctx.employeeId,
-          });
-        }
+      const budgetProjects = projects.filter((proj: any) =>
+        proj.budgetStatus === "waiting_approval" && (ctx.has("projects.boq_approve") || isPM(ctx, proj)) && notOwn(proj.budgetSubmittedBy));
+      const heads = budgetProjects.length
+        ? await db.projectBudgetHead.findMany({ where: { projectId: { in: budgetProjects.map((x: any) => x.id) } }, select: { projectId: true, amount: true } })
+        : [];
+      for (const proj of budgetProjects) {
+        push(proj, {
+          type: "budget", title: "Budget", submittedBy: proj.budgetSubmittedBy || null, status: "waiting_approval",
+          amount: round2(heads.filter((h: any) => h.projectId === proj.id).reduce((sum: number, h: any) => sum + num(h.amount), 0)),
+          mine: isPM(ctx, proj),
+        });
       }
       for (const d of docs as any[]) {
         const proj = byId.get(d.projectId);
         if (!proj) continue;
-        const mine = !!ctx.employeeId && proj.managerId === ctx.employeeId;
-        const mineAm = isAM(ctx, proj);
+        const pm = isPM(ctx, proj);
+        const am = isAM(ctx, proj);
+        // The person who added a paper cannot approve it.
+        if (d.status === "pending_approval" && !notOwn(d.uploadedBy)) continue;
+        const base = { submittedBy: d.uploadedBy || null, status: d.status, documentId: d.id, createdAt: d.createdAt };
         if (d.kind === "budget_team") {
-          if (!managerQueue && !mine) continue;
-          items.push({
-            type: "team_allocation", projectId: proj.id, projectNumber: proj.projectNumber,
-            projectName: proj.name, title: d.title || "Team allocation awaiting PM approval",
-            submittedBy: d.uploadedBy || null, status: d.status, documentId: d.id,
-            createdAt: d.createdAt, mine,
-          });
+          if (!pm && !ctx.has("projects.assign_team") && !ctx.has("projects.manage")) continue;
+          push(proj, { ...base, type: "team_allocation", title: "Site team", mine: pm });
+          continue;
+        }
+        const sheet = `${d.kind === "as_built" ? "As-built drawing" : "Drawing"} ${d.drawingNo || d.title} R${d.revisionNo ?? 0}`;
+        if (!isDrawingKind(d.kind)) {
+          if (!docApprover && !pm && !am) continue;
+          push(proj, { ...base, type: "document", title: d.title, mine: pm || am });
         } else if (d.status === "pending_approval") {
-          // Step 1 belongs to the AM (manager override queue sees all).
-          if (!managerQueue && !mineAm) continue;
-          items.push({
-            type: "drawing", step: "am", projectId: proj.id, projectNumber: proj.projectNumber,
-            projectName: proj.name,
-            title: `${d.kind === "as_built" ? "As-built" : "Drawing"} ${d.drawingType || ""} ${d.drawingNo || d.title} R${d.revisionNo ?? 0} awaiting AM approval (step 1 of 2)`,
-            submittedBy: d.uploadedBy || null, status: d.status, documentId: d.id,
-            createdAt: d.createdAt, mine: mineAm,
-          });
+          if (!am && !(docApprover && !pm)) continue;
+          push(proj, { ...base, type: "drawing", step: "am", title: sheet, note: "First check, then the Project Manager", mine: am });
         } else if (d.status === DRAWING_AM_APPROVED_STATUS) {
-          // Step 2 belongs to the PM, only after the AM step.
-          if (!managerQueue && !mine) continue;
-          items.push({
-            type: "drawing", step: "pm", projectId: proj.id, projectNumber: proj.projectNumber,
-            projectName: proj.name,
-            title: `${d.kind === "as_built" ? "As-built" : "Drawing"} ${d.drawingType || ""} ${d.drawingNo || d.title} R${d.revisionNo ?? 0} awaiting PM approval (step 2 of 2, AM approved${drawingAmApprover(d.notes) ? ` by ${drawingAmApprover(d.notes)}` : ""})`,
-            submittedBy: d.uploadedBy || null, status: d.status, documentId: d.id,
-            amApprovedBy: drawingAmApprover(d.notes),
-            createdAt: d.createdAt, mine,
-          });
+          const by = drawingAmApprover(d.notes);
+          if ((!pm && !(docApprover && !am)) || !notOwn(by) || !notOwn(d.uploadedBy)) continue;
+          push(proj, { ...base, type: "drawing", step: "pm", title: sheet, note: by ? `Already checked by ${by}` : "Already checked by the Assistant Manager", amApprovedBy: by, mine: pm });
         } else {
-          if (!managerQueue && !mine) continue;
-          items.push({
-            type: "drawing_client_approval", projectId: proj.id, projectNumber: proj.projectNumber,
-            projectName: proj.name,
-            title: `Drawing ${d.drawingType || ""} ${d.drawingNo || d.title} R${d.revisionNo ?? 0} awaiting client approval record`,
-            submittedBy: d.uploadedBy || null, status: d.status, documentId: d.id,
-            createdAt: d.createdAt, mine,
-          });
+          if ((!docApprover && !pm) || !notOwn(d.uploadedBy)) continue;
+          push(proj, { ...base, type: "drawing_client_approval", title: sheet, note: "Record the client's answer", mine: pm });
         }
       }
+      const running = projects.filter((x: any) => x.stage === "in_execution").map((x: any) => x.id);
+      if (ids.length) {
+        const [materials, inspections, tools] = await Promise.all([
+          db.projectMaterialRequest.findMany({
+            where: { projectId: { in: running }, status: { in: [...MATERIAL_PENDING_DECISION_STATUSES] } },
+            select: { id: true, projectId: true, title: true, qty: true, unit: true, estimatedRate: true, actualRate: true, requestedBy: true, status: true, createdAt: true },
+            orderBy: { createdAt: "asc" }, take: 200,
+          }).catch(() => []),
+          db.projectDailyProgress.findMany({
+            where: { projectId: { in: ids }, wirStatus: "requested" },
+            select: { id: true, projectId: true, workDone: true, postedBy: true, wirRequestedBy: true, createdAt: true },
+            orderBy: { createdAt: "asc" }, take: 200,
+          }).catch(() => []),
+          db.projectAssetRequest.findMany({
+            where: { projectId: { in: ids }, status: "requested" },
+            orderBy: { createdAt: "asc" }, take: 200,
+          }).catch(() => []),
+        ]);
+        for (const m of materials as any[]) {
+          const proj = byId.get(m.projectId);
+          const decides = isAM(ctx, proj) || isAdmin || (!proj.assistantManagerId && (isPM(ctx, proj) || ctx.has("projects.manage")));
+          if (!decides || !notOwn(m.requestedBy)) continue;
+          const rate = num(m.actualRate) || num(m.estimatedRate);
+          push(proj, {
+            type: "material", title: `${m.title}, ${num(m.qty)} ${m.unit || ""}`.trim(), submittedBy: m.requestedBy, status: m.status,
+            requestId: m.id, amount: rate > 0 ? round2(num(m.qty) * rate) : null, needsRate: !(rate > 0), createdAt: m.createdAt, mine: isAM(ctx, proj),
+          });
+        }
+        for (const w of inspections as any[]) {
+          const proj = byId.get(w.projectId);
+          if (!ctx.has("projects.documents_approve") && !ctx.has("projects.manage") && !isPM(ctx, proj) && !isAM(ctx, proj)) continue;
+          if (!notOwn(w.postedBy) || !notOwn(w.wirRequestedBy)) continue;
+          push(proj, { type: "inspection", title: String(w.workDone || "Work").slice(0, 90), submittedBy: w.wirRequestedBy || w.postedBy, status: "requested", progressId: w.id, createdAt: w.createdAt, mine: isPM(ctx, proj) });
+        }
+        for (const t of tools as any[]) {
+          const proj = byId.get(t.projectId);
+          if (!ctx.has("projects.manage") && !isPM(ctx, proj) && !isAM(ctx, proj)) continue;
+          push(proj, { type: "tool", title: `${t.assetName} x${num(t.quantity)}`, submittedBy: t.requestedByName, status: t.status, requestId: t.id, note: t.purpose || undefined, createdAt: t.createdAt, mine: isPM(ctx, proj) || isAM(ctx, proj) });
+        }
+      }
+      // Oldest first; items without a date (budgets) lead because nothing can start before them.
+      items.sort((x, y) => new Date(x.createdAt || 0).getTime() - new Date(y.createdAt || 0).getTime());
+      const approvals = items.filter((i) => i.type !== "inquiry").length;
+      if (searchParams.get("countOnly") === "1") return NextResponse.json({ count: approvals });
       const counts = {
         inquiries: items.filter((i) => i.type === "inquiry").length,
         boqRevisions: items.filter((i) => i.type === "boq_revision").length,
@@ -580,6 +612,7 @@ export async function GET(req: NextRequest) {
         drawingsAm: items.filter((i) => i.type === "drawing" && i.step === "am").length,
         drawingsPm: items.filter((i) => i.type === "drawing" && i.step === "pm").length,
         drawingClientApproval: items.filter((i) => i.type === "drawing_client_approval").length,
+        approvals,
         total: items.length,
       };
       // Identity for the requested project (Documents/Team tabs use this to
@@ -4029,6 +4062,29 @@ export async function POST(req: NextRequest) {
       }
 
       // -----------------------------------------------------------------
+      case "remind_daily_progress": {
+        // Office nudge to the supervisor's phone when today's report is missing.
+        if (!managePmAm) return permissionDenied(actor, "projects.manage' (or be PM/AM");
+        if (project.stage !== "in_execution") return err("Daily reports are only needed while site work is running.", 409, { code: "STAGE_GATE" });
+        if (!project.supervisorId) return err("Choose a supervisor for this project first.", 400);
+        const recent = await db.projectStageEvent.findFirst({
+          where: { projectId, action: "remind_daily_progress", createdAt: { gte: new Date(Date.now() - 60 * 60 * 1000) } },
+        });
+        if (recent) return err("A reminder was already sent in the last hour.", 409, { code: "ALREADY_REMINDED" });
+        await MobilePushService.sendAppRequest({
+          recipientId: project.supervisorId,
+          senderName: actor.name || "Projects",
+          senderRole: "manager",
+          type: "GENERAL_MESSAGE",
+          title: "Daily progress is missing",
+          body: `Please add today's progress for ${project.name}.`,
+          priority: "high",
+          payload: { projectId },
+        });
+        await logEvent(project, action, actor, "Supervisor reminded to add today's progress");
+        return NextResponse.json({ ok: true, message: "Reminder sent to the supervisor's app." });
+      }
+
       case "report_work_completion": {
         // PDF order (slice15 P0-3): supervisor reports finished work
         // first; PM/AM then gets WCC/MIR/DC signed and submits.

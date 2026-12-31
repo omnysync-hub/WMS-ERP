@@ -3,6 +3,7 @@
 import React, { useEffect, useRef, useState, useMemo } from "react";
 import ProjectsList from "@/components/projects/ProjectsList";
 import ProjectPageHeader, { ProjectMenuItem } from "@/components/projects/ProjectPageHeader";
+import RowMenu from "@/components/ui/RowMenu";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { pktDateString } from "@/lib/pktTime";
 import SideDrawer from "@/components/ui/SideDrawer";
@@ -1587,6 +1588,16 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               showMoney={canSeeFinance}
               createLabel={inquiryOnlyUi ? "New inquiry" : "New project"}
               onCreate={canCreateProject ? handleOpenCreateProject : undefined}
+              menuFor={(p) => [
+                ...([
+                  ["boq", "Open BOQ"], ["tasks", "Open tasks"], ["dailyProgress", "Open daily progress"],
+                  ["material", "Open material"], ["billing", "Open bills"], ["documents", "Open documents"],
+                ] as Array<[ProjectTabKey, string]>)
+                  .filter(([tab]) => PROJECT_SECTIONS.some((s) => s.tab === tab && canSeeProjectSection(s, hasPermission)))
+                  .map(([tab, label]) => ({ label, onClick: () => goToTab(tab, p.id) })),
+                canManageProjects && { label: "Edit project", onClick: () => handleOpenEditProject(p as any) },
+                canManageProjects && { label: "Delete project", danger: true, onClick: () => { setProjectToDelete(p as any); setShowDeleteProjectModal(true); } },
+              ]}
             />
           )}
         </>
@@ -1600,7 +1611,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 <dl className="bg-white rounded-xl border border-[#E4E4E7] grid grid-cols-2 lg:grid-cols-4 divide-[#E4E4E7] max-lg:gap-y-4 py-4 lg:divide-x">
                   {[
                     { label: "Contract", value: Number(selectedProject.contractValue) > 0 ? formatCurrency(Number(selectedProject.contractValue)) : "Not set", hint: scheduledBOQTotal > 0 ? `BOQ ${formatCurrency(scheduledBOQTotal)}` : "No BOQ items yet" },
-                    { label: "Budget", value: budgetHeadsTotal > 0 ? formatCurrency(budgetHeadsTotal) : "Not set", hint: budgetHeadsTotal > 0 ? (trackTotals!.budgetHeadsApproved ? "Approved" : "Not approved yet") : "Set it in Budget & team" },
+                    { label: "Budget", value: !trackTotals ? "…" : budgetHeadsTotal > 0 ? formatCurrency(budgetHeadsTotal) : "Not set", hint: !trackTotals ? "" : budgetHeadsTotal > 0 ? (trackTotals!.budgetHeadsApproved ? "Approved" : "Not approved yet") : "Set it in Budget & team" },
                     { label: "Spent", value: formatCurrency(actualCostTotal), hint: hasTrackTotals && trackTotals!.committed > 0 ? `${formatCurrency(trackTotals!.committed)} more committed` : trackFetchFailed ? "BOQ costs only" : "All costs so far" },
                     { label: costVariance >= 0 ? "Left to spend" : "Over budget", value: varianceBasis > 0 ? formatCurrency(Math.abs(costVariance)) : "—", hint: varianceBasis > 0 ? `Against ${varianceBasisLabel}` : "Needs a budget", bad: varianceBasis > 0 && costVariance < 0 },
                   ].map((f) => (
@@ -1978,54 +1989,18 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                 </td>
                                 <td className="py-3 px-2.5 text-right sticky right-0 bg-white">
                                   <div className="flex items-center justify-end gap-1.5">
-                                    {canManageProjects && (<>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setSelectedBoqForProgress(item);
-                                        setShowBoqProgressModal(true);
-                                      }}
-                                      className="h-8 w-8 flex items-center justify-center hover:bg-teal-50 rounded-lg text-teal-600 hover:text-teal-800 transition"
-                                      title="Update Actuals & Consumption"
-                                      aria-label="Update Actuals & Consumption"
-                                    >
-                                      <Calculator className="w-3.5 h-3.5" />
-                                    </button>
-                                    </>)}
-                                    {canTasks && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleOpenAddTask(item.id)}
-                                      className="h-8 w-8 flex items-center justify-center hover:bg-[#F4F4F5] rounded-lg text-[#71717A] hover:text-[#0D7A5F] transition"
-                                      title="Add Task for this BOQ Item"
-                                      aria-label="Add Task for this BOQ Item"
-                                    >
-                                      <Plus className="w-3.5 h-3.5" />
-                                    </button>
-                                    )}
-                                    {canEditBoq && (<>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleOpenEditBOQ(item)}
-                                      className="p-1 hover:bg-[#F4F4F5] rounded text-[#71717A] hover:text-[#18181B] transition"
-                                      title="Edit BOQ Item"
-                                      aria-label="Edit BOQ Item"
-                                    >
-                                      <Edit3 className="w-3.5 h-3.5" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setBoqToDelete(item);
-                                        setShowDeleteBoqModal(true);
-                                      }}
-                                      className="p-1 hover:bg-rose-50 rounded text-[#71717A] hover:text-rose-600 transition"
-                                      title="Delete BOQ Item"
-                                      aria-label="Delete BOQ Item"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-                                    </>)}
+                                    <RowMenu
+                                      label={`More actions for ${item.itemCode}`}
+                                      items={[
+                                        canManageProjects && {
+                                          label: "Update cost and quantity used",
+                                          onClick: () => { setSelectedBoqForProgress(item); setShowBoqProgressModal(true); },
+                                        },
+                                        canTasks && { label: "Add task", onClick: () => handleOpenAddTask(item.id) },
+                                        canEditBoq && { label: "Edit item", onClick: () => handleOpenEditBOQ(item) },
+                                        canEditBoq && { label: "Delete item", danger: true, onClick: () => { setBoqToDelete(item); setShowDeleteBoqModal(true); } },
+                                      ]}
+                                    />
                                     {!canManageProjects && !canTasks && <span className="text-[11px] text-[#A1A1AA]">View only</span>}
                                   </div>
                                 </td>
@@ -2437,6 +2412,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               {/* ============================================================= */}
               {!isOverview && activeTab === "documents" && (
                 <ProjectDocumentsTab
+                  project={selectedProject as any}
                   key={selectedProject.id}
                   projectId={selectedProject.id}
                   documents={selectedProject.documents || []}

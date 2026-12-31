@@ -384,48 +384,20 @@ export default function RealLeafletMap({
       <div ref={mapContainerRef} className="w-full h-full z-0" />
 
       {/* Layer Switcher (Streets, Satellite, Dark) */}
-      <div className="absolute top-4 left-4 z-10 flex items-center bg-[#18181B]/90 backdrop-blur-md p-1 rounded-xl border border-zinc-700 shadow-xl text-xs">
-        <button
-          type="button"
-          onClick={() => setActiveLayer("streets")}
-          className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 ${
-            activeLayer === "streets"
-              ? "bg-[#0D7A5F] text-white shadow-xs"
-              : "text-zinc-400 hover:text-white"
-          }`}
-        >
-          <span>🗺️ Street Map</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveLayer("satellite")}
-          className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 ${
-            activeLayer === "satellite"
-              ? "bg-[#0D7A5F] text-white shadow-xs"
-              : "text-zinc-400 hover:text-white"
-          }`}
-        >
-          <span>🛰️ Satellite</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveLayer("dark")}
-          className={`px-3 py-1.5 rounded-lg font-bold transition flex items-center gap-1.5 ${
-            activeLayer === "dark"
-              ? "bg-[#0D7A5F] text-white shadow-xs"
-              : "text-zinc-400 hover:text-white"
-          }`}
-        >
-          <span>🌙 Night Ops</span>
-        </button>
+      <div className="absolute left-4 top-4 z-10 flex rounded-[11px] bg-white p-[3px] shadow-md" role="group" aria-label="Map type">
+        {([["streets", "Street Map"], ["satellite", "Satellite"], ["dark", "Night Ops"]] as const).map(([layer, label]) => (
+          <button key={layer} type="button" aria-pressed={activeLayer === layer} onClick={() => setActiveLayer(layer)} className={`h-8 rounded-lg px-3 text-[13px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F] ${activeLayer === layer ? "bg-[#0D7A5F] text-white" : "text-[#52525B] hover:text-[#18181B]"}`}>
+            {label}
+          </button>
+        ))}
       </div>
 
       {/* Map Control Buttons (Zoom & Fit Bounds) */}
-      <div className="absolute bottom-6 right-4 z-10 flex flex-col gap-1.5 bg-[#18181B]/90 backdrop-blur-md p-1 rounded-xl border border-zinc-700 shadow-xl">
+      <div className="absolute bottom-6 right-4 z-10 flex flex-col gap-0.5 bg-white p-1 rounded-[11px] shadow-md">
         <button
           type="button"
           onClick={handleZoomIn}
-          className="p-2 text-zinc-300 hover:text-white hover:bg-zinc-800 rounded-lg transition"
+          className="p-2 text-[#52525B] hover:text-[#18181B] hover:bg-[#F1F2F5] rounded-lg transition"
           title="Zoom In"
         >
           <ZoomIn className="w-4 h-4" />
@@ -433,16 +405,16 @@ export default function RealLeafletMap({
         <button
           type="button"
           onClick={handleZoomOut}
-          className="p-2 text-zinc-300 hover:text-white hover:bg-zinc-800 rounded-lg transition"
+          className="p-2 text-[#52525B] hover:text-[#18181B] hover:bg-[#F1F2F5] rounded-lg transition"
           title="Zoom Out"
         >
           <ZoomOut className="w-4 h-4" />
         </button>
-        <div className="h-px bg-zinc-700 my-0.5" />
+        <div className="h-px bg-[#E9EAEE] my-0.5" />
         <button
           type="button"
           onClick={handleFitBounds}
-          className="p-2 text-emerald-400 hover:text-emerald-300 hover:bg-zinc-800 rounded-lg transition"
+          className="p-2 text-[#0B6B53] hover:bg-[#F1F2F5] rounded-lg transition"
           title="Fit All Units on Screen"
         >
           <Maximize2 className="w-4 h-4" />
@@ -450,10 +422,7 @@ export default function RealLeafletMap({
       </div>
 
       {/* Proximity Dispatch Hint Pill */}
-      <div className="absolute top-4 right-4 z-10 hidden sm:flex items-center gap-2 bg-[#18181B]/90 backdrop-blur-md px-3 py-1.5 rounded-xl border border-zinc-700 text-xs text-zinc-200 shadow-xl">
-        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-        <span>Click technician pin to slide open dispatch drawer</span>
-      </div>
+      <p className="absolute right-4 top-4 z-10 hidden rounded-[10px] bg-white px-3 py-2 text-[13px] text-[#27272A] shadow-md md:block">Click a technician pin to open the dispatch panel</p>
     </div>
   );
 }

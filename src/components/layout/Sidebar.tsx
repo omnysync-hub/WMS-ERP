@@ -12,6 +12,7 @@ import {
   UserCheck,
   Package,
   FolderKanban,
+  ClipboardCheck,
   Headphones,
   BarChart3,
   ChevronLeft,
@@ -112,6 +113,7 @@ export default function Sidebar({
 
   const [searchQuery, setSearchQuery] = useState("");
   const [verificationPendingCount, setVerificationPendingCount] = useState(0);
+  const [projectsWaiting, setProjectsWaiting] = useState(0);
   const [procurementCounts, setProcurementCounts] = useState<Record<string, number>>({});
 
   useEffect(() => {
@@ -137,6 +139,32 @@ export default function Sidebar({
     return () => {
       cancelled = true;
       clearInterval(timer);
+    };
+  }, [activeRole, hasPermission, pathname]);
+
+  // Project approvals this person can decide: the number beside "Waiting for you".
+  useEffect(() => {
+    let cancelled = false;
+    if (!hasPermission("projects.view")) {
+      setProjectsWaiting(0);
+      return;
+    }
+    const load = async () => {
+      try {
+        const res = await fetch("/api/projects/flow?queue=1&countOnly=1");
+        const data = res.ok ? await res.json() : null;
+        if (!cancelled) setProjectsWaiting(Number(data?.count) || 0);
+      } catch {
+        /* ignore badge errors */
+      }
+    };
+    load();
+    const timer = setInterval(load, 60000);
+    window.addEventListener("projects-waiting-changed", load);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener("projects-waiting-changed", load);
     };
   }, [activeRole, hasPermission, pathname]);
 
@@ -468,6 +496,7 @@ export default function Sidebar({
   // listed but is filtered out while POS_NAV_VISIBLE is false.
   const allOperationsItems = [
     { label: "Projects", href: "/projects", icon: FolderKanban, roles: ["admin", "accountant", "dispatcher", "storekeeper", "cashier", "manager", "auditor", "purchasing"], perm: "projects.view" },
+    { label: "Waiting for you", href: "/projects/waiting", icon: ClipboardCheck, roles: [] as string[], perm: "projects.view", count: projectsWaiting },
     { label: "Estimates & Quotations", href: "/estimates", icon: Calculator, roles: ["admin", "manager", "accountant", "salesman", "head_accounts"], perm: "estimates.view" },
     { label: "Customer 360°", href: "/customers", icon: Users, roles: ["admin", "accountant", "dispatcher", "call_center", "cashier", "auditor", "manager", "purchasing", "salesman", "engineer", "head_accounts", "feedback"] },
     { label: "Petty Cash", href: "/petty-cash", icon: Wallet, roles: ["admin", "accountant", "manager", "head_accounts"], perm: "petty.request|petty.approve|petty.release|petty.clear|projects.petty_cash|accounts.post_entries" },
@@ -481,6 +510,8 @@ export default function Sidebar({
     : allOperationsItems.filter((item) => {
         if (!POS_NAV_VISIBLE && item.href === "/pos") return false;
         if (isStorekeeper && item.href === "/customers") return false;
+        // Shown while something waits, or while you are on it.
+        if (item.href === "/projects/waiting" && !projectsWaiting && pathname !== item.href) return false;
         // Check role inclusion or granular permission
         if (item.perm) return item.perm.split("|").some((p: string) => hasPermission(p));
         return item.roles.includes(activeRole);
@@ -528,7 +559,7 @@ export default function Sidebar({
   // & Billing (the sales pipeline) and Projects & BOQ. "/pos" stays in the
   // list so flipping POS_NAV_VISIBLE restores POS in this group.
   const commercialOperations = operationsItems.filter((item) =>
-    ["/projects", "/estimates", "/customers", "/petty-cash", "/pos"].includes(item.href)
+    ["/projects", "/projects/waiting", "/estimates", "/customers", "/petty-cash", "/pos"].includes(item.href)
   );
 
   const inventoryOperations = operationsItems.filter((item) =>
@@ -1105,7 +1136,7 @@ export default function Sidebar({
               );
             }
             const Icon = item.icon;
-            const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const isActive = pathname === item.href || (pathname.startsWith(`${item.href}/`) && pathname !== "/projects/waiting");
             const isPrimary = isModulePrimary(item.label);
 
             return (
@@ -1129,6 +1160,11 @@ export default function Sidebar({
                 {!isCollapsed && (
                   <div className="flex items-center justify-between flex-1 overflow-hidden">
                     <span className="truncate" title={item.label}>{item.label}</span>
+                    {(item as { count?: number }).count ? (
+                      <span className="min-w-5 h-5 px-1.5 rounded-full bg-amber-400 text-[#18181B] text-[11px] font-bold tabular-nums inline-flex items-center justify-center shrink-0">
+                        {(item as { count?: number }).count}
+                      </span>
+                    ) : null}
                     {isPrimary && activeRole !== "admin" && (
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="Primary Module for Active Role" />
                     )}
@@ -1263,7 +1299,7 @@ export default function Sidebar({
 
           {inventoryOperations.map((item) => {
             const Icon = item.icon;
-            const isActive = pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const isActive = pathname === item.href || (pathname.startsWith(`${item.href}/`) && pathname !== "/projects/waiting");
             const isPrimary = isModulePrimary(item.label);
 
             return (

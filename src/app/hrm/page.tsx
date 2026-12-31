@@ -4,6 +4,7 @@ import React, { useEffect, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
 import PageHeader from "@/components/layout/PageHeader";
+import { Count, Dot, Empty, Kpi, look, Meter, Ring, Split } from "@/components/ui/Look";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { useRole } from "@/contexts/RoleContext";
 import { formatCurrency, formatDateTime } from "@/lib/utils";
@@ -805,6 +806,11 @@ function HrmPayrollContent() {
     );
   }
 
+  const pendingHr =
+    (analytics?.pendingActions?.pendingLeavesCount || 0) +
+    (analytics?.pendingActions?.pendingAdvancesCount || 0) +
+    (analytics?.probationEndingSoon?.length || 0);
+
   return (
     <div className="space-y-6 max-w-7xl mx-auto pb-12">
       <ConfirmDialog
@@ -851,14 +857,20 @@ function HrmPayrollContent() {
       )}
       {/* Page Header */}
       <PageHeader
-        breadcrumbs={[
-          { label: "HRM & Workforce" },
-          ...(activeTab !== "analytics" ? [{ label: currentTabInfo.label }] : []),
-        ]}
-        title={currentTabInfo.title}
-        subtitle={currentTabInfo.subtitle}
+        clean={activeTab === "analytics"}
+        breadcrumbs={activeTab === "analytics" ? [] : [{ label: "HRM & Workforce" }, { label: currentTabInfo.label }]}
+        title={activeTab === "analytics" ? "Human Resources" : currentTabInfo.title}
+        subtitle={activeTab === "analytics" ? undefined : currentTabInfo.subtitle}
         actions={
-          activeTab === "employees" && canManageEmployees ? (
+          activeTab === "analytics" ? (
+            <>
+              <button type="button" onClick={() => setShowLeaveDrawer(true)} className={look.btn}><Calendar className="h-4 w-4" /> Log Leave</button>
+              {canManageEmployees && <button type="button" onClick={() => setShowAddAssetDrawer(true)} className={look.btn}><Package className="h-4 w-4" /> Issue Asset</button>}
+              {canManageEmployees && <button type="button" onClick={() => setShowNewRequisitionDrawer(true)} className={look.btn}><Briefcase className="h-4 w-4" /> Post Requisition</button>}
+              {canAttendance && <button type="button" onClick={() => setActiveTab("attendance")} className={look.btn}><Clock className="h-4 w-4" /> Live Terminal</button>}
+              {canManageEmployees && <button type="button" onClick={() => setShowAddEmployeeDrawer(true)} className={look.primary}><Plus className="h-4 w-4" /> Add Employee</button>}
+            </>
+          ) : activeTab === "employees" && canManageEmployees ? (
             <button
               onClick={() => setShowAddEmployeeDrawer(true)}
               className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
@@ -959,232 +971,50 @@ function HrmPayrollContent() {
       {/* ========================================================================= */}
       {activeTab === "analytics" && (
         <div className="space-y-6">
-          {/* 1. Quick HR Action Toolbar */}
-          <div className="bg-white p-4 rounded-xl border border-[#EDEDED] shadow-xs flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-[#0D7A5F]/10 text-[#0D7A5F] flex items-center justify-center font-bold">
-                <Sparkles className="w-4 h-4" />
-              </div>
-              <div>
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  HR Management Operations Hub
-                </h3>
-                <p className="text-[11px] text-[#71717A]">
-                  Executive workforce command, daily approvals, live attendance, and roster tracking.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              {canManageEmployees && (
-                <button
-                  type="button"
-                  onClick={() => setShowAddEmployeeDrawer(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0D7A5F] hover:bg-[#0A614B] rounded-lg transition shadow-xs cursor-pointer"
-                >
-                  <UserPlus className="w-3.5 h-3.5" />
-                  <span>+ Add Employee</span>
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setShowLeaveDrawer(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#18181B] bg-[#F4F4F5] hover:bg-[#E4E4E7] border border-[#D4D4D8] rounded-lg transition cursor-pointer"
-              >
-                <Calendar className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                <span>Log Leave</span>
-              </button>
-              {canManageEmployees && (
-                <button
-                  type="button"
-                  onClick={() => setShowAddAssetDrawer(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#18181B] bg-[#F4F4F5] hover:bg-[#E4E4E7] border border-[#D4D4D8] rounded-lg transition cursor-pointer"
-                >
-                  <Package className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Issue Asset</span>
-                </button>
-              )}
-              {canManageEmployees && (
-                <button
-                  type="button"
-                  onClick={() => setShowNewRequisitionDrawer(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#18181B] bg-[#F4F4F5] hover:bg-[#E4E4E7] border border-[#D4D4D8] rounded-lg transition cursor-pointer"
-                >
-                  <Briefcase className="w-3.5 h-3.5 text-purple-600" />
-                  <span>Post Requisition</span>
-                </button>
-              )}
-              {canAttendance && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("attendance")}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-lg transition cursor-pointer"
-                >
-                  <Clock className="w-3.5 h-3.5 text-sky-600" />
-                  <span>Live Terminal</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* 2. Top Executive KPI Metric Cards (4 Cards) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* Card 1: Total Workforce */}
-            <div
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <Kpi
+              label="Active staff"
+              title="Including people on leave"
+              value={analytics ? analytics.headcount?.total || 0 : "\u2026"}
+              visual={analytics && <Split className="max-w-28" label="Working and on leave" parts={[{ value: analytics.headcount?.active || 0, tone: "green" }, { value: analytics.headcount?.onLeave || 0, tone: "amber" }]} />}
+              note={analytics ? `${analytics.headcount?.active || 0} working, ${analytics.headcount?.onLeave || 0} on leave, turnover ${analytics.turnoverRate || 0}%` : "Loading"}
               onClick={() => setActiveTab("employees")}
-              className="bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs hover:border-[#0D7A5F]/60 transition cursor-pointer group flex flex-col justify-between"
-            >
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider">
-                    Total Active Staff (incl. On Leave)
-                  </span>
-                  <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center group-hover:scale-110 transition-transform">
-                    <Users className="w-4 h-4" />
-                  </div>
-                </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-2xl font-bold font-mono text-[#18181B]">
-                    {analytics ? analytics?.headcount?.total || 0 : "…"}
-                  </span>
-                  <span className="text-xs font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                    {analytics ? `${analytics?.headcount?.active || 0} Currently Active (excl. On Leave)` : "Loading…"}
-                  </span>
-                </div>
-              </div>
-              <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
-                <span>{analytics ? `${analytics?.headcount?.onLeave || 0} on leave today` : "Loading…"}</span>
-                <span className="font-semibold text-emerald-700 font-mono">
-                  Turnover: {analytics ? `${analytics?.turnoverRate || 0}%` : "…"}
-                </span>
-              </div>
-            </div>
-
-            {/* Card 2: Live Shift Attendance Today */}
-            <div
+            />
+            <Kpi
+              label="Attendance today"
+              value={analytics ? analytics.attendance?.present || 0 : "\u2026"}
+              unit="present"
+              visual={analytics && <Ring size={44} label="Attendance today" value={analytics.attendance?.rate || 0} />}
+              note={analytics ? `${analytics.attendance?.absent || 0} absent, ${analytics.attendance?.geofenceVerifiedCount || 0} GPS punches` : "Loading"}
               onClick={() => setActiveTab("attendance")}
-              className="bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs hover:border-sky-500/60 transition cursor-pointer group flex flex-col justify-between"
-            >
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider">
-                    Shift Attendance Today
-                  </span>
-                  <div className="w-7 h-7 rounded-lg bg-sky-50 text-sky-700 flex items-center justify-center group-hover:scale-110 transition-transform">
-                    <Clock className="w-4 h-4" />
-                  </div>
-                </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-2xl font-bold font-mono text-[#18181B]">
-                    {analytics ? `${analytics?.attendance?.present || 0} Present` : "…"}
-                  </span>
-                  <span className="text-xs font-semibold text-sky-800 bg-sky-50 px-2 py-0.5 rounded-full border border-sky-200">
-                    {analytics ? `${analytics?.attendance?.rate || 0}% Attendance` : "Loading…"}
-                  </span>
-                </div>
-              </div>
-              <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
-                <span>{analytics ? `${analytics?.attendance?.absent || 0} absent / pending` : "Loading…"}</span>
-                <span className="font-semibold text-sky-700 font-mono">
-                  {analytics ? `${analytics?.attendance?.geofenceVerifiedCount || 0} GPS punches` : "…"}
-                </span>
-              </div>
-            </div>
-
-            {/* Card 3: Monthly Wage & Payroll Liability */}
-            <div
+            />
+            <Kpi
+              label="Monthly wages"
+              title={analytics?.payroll?.latest?.period || "Current month"}
+              value={analytics ? formatCurrency(analytics.payroll?.monthlyWageLiability || 0) : "\u2026"}
+              note={analytics ? `Active advances ${formatCurrency(analytics.payroll?.activeAdvancesTotal || 0)}` : "Loading"}
               onClick={() => setActiveTab("payroll")}
-              className="bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs hover:border-purple-500/60 transition cursor-pointer group flex flex-col justify-between"
-            >
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider">
-                    Monthly Wage & Payroll
-                  </span>
-                  <div className="w-7 h-7 rounded-lg bg-purple-50 text-purple-700 flex items-center justify-center group-hover:scale-110 transition-transform">
-                    <DollarSign className="w-4 h-4" />
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
-                  <span className="text-lg xl:text-2xl font-bold font-mono text-[#18181B] break-all" title={analytics ? formatCurrency(analytics?.payroll?.monthlyWageLiability || 0) : undefined}>
-                    {analytics ? formatCurrency(analytics?.payroll?.monthlyWageLiability || 0) : "…"}
-                  </span>
-                  <span className="text-[10px] font-bold text-purple-800 bg-purple-50 px-2 py-0.5 rounded border border-purple-200 shrink-0">
-                    {analytics?.payroll?.latest?.period || "Current Month"}
-                  </span>
-                </div>
-              </div>
-              <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
-                <span>Active Advances:</span>
-                <span className="font-semibold text-amber-700 font-mono">
-                  {analytics ? formatCurrency(analytics?.payroll?.activeAdvancesTotal || 0) : "…"}
-                </span>
-              </div>
-            </div>
-
-            {/* Card 4: Equipment Assets & Talent ATS */}
-            <div
+            />
+            <Kpi
+              label="Assets & recruitment"
+              value={analytics ? analytics.assets?.assigned || 0 : "\u2026"}
+              unit={`/ ${analytics?.assets?.total || 0} assets`}
+              visual={analytics?.assets?.total > 0 && <Ring size={44} tone="blue" label="Assets handed to staff" value={((analytics.assets.assigned || 0) / analytics.assets.total) * 100} />}
+              note={analytics ? `${analytics.assets?.inStorage || 0} in store, ${analytics.openRequisitions || 0} roles, ${analytics.pendingGrievances || 0} tickets` : "Loading"}
               onClick={() => setActiveTab("assets")}
-              className="bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs hover:border-amber-500/60 transition cursor-pointer group flex flex-col justify-between"
-            >
-              <div>
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider">
-                    Assets & Recruitment
-                  </span>
-                  <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-700 flex items-center justify-center group-hover:scale-110 transition-transform">
-                    <ShieldCheck className="w-4 h-4" />
-                  </div>
-                </div>
-                <div className="flex items-baseline justify-between">
-                  <span className="text-2xl font-bold font-mono text-[#18181B]">
-                    {analytics ? analytics?.assets?.assigned || 0 : "…"}
-                    <span className="text-sm text-[#71717A] font-normal font-sans">
-                      /{analytics ? analytics?.assets?.total || 0 : "…"} Assets
-                    </span>
-                  </span>
-                  <span className="text-xs font-semibold text-amber-800 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                    {analytics ? `${analytics?.openRequisitions || 0} ATS Roles` : "Loading…"}
-                  </span>
-                </div>
-              </div>
-              <div className="pt-3 mt-3 border-t border-[#F4F4F5] flex items-center justify-between text-[11px] text-[#71717A]">
-                <span>{analytics ? `${analytics?.assets?.inStorage || 0} assets in store` : "Loading…"}</span>
-                <span className="font-semibold text-purple-700 font-mono">
-                  {analytics ? `${analytics?.pendingGrievances || 0} tickets` : "…"}
-                </span>
-              </div>
-            </div>
+            />
           </div>
 
           {/* 3. Operational Hub: Pending HR Approvals vs Live Shift Geofence Terminal */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 [&>*]:!self-stretch">
             {/* Left: Action Required & Pending Approvals Hub (Col span 7) */}
-            <div className="lg:col-span-7 bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-[#F4F4F5]">
-                <div className="flex items-center gap-2">
-                  <div className="w-6 h-6 rounded-md bg-amber-500 text-white flex items-center justify-center shadow-xs">
-                    <AlertCircle className="w-3.5 h-3.5" />
-                  </div>
-                  <div>
-                    <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                      Priority Actions & Pending HR Approvals
-                    </h3>
-                    <p className="text-[11px] text-[#71717A]">
-                      Leave applications, salary advance authorizations, and probation reviews.
-                    </p>
-                  </div>
+            <div className="lg:col-span-7 self-start bg-white p-5 rounded-[14px] border border-[#E9EAEE] space-y-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 className={look.title}>Pending HR approvals</h3>
+                  <p className={look.sub}>Leave, salary advances and probation reviews</p>
                 </div>
-                {((analytics?.pendingActions?.pendingLeavesCount || 0) +
-                  (analytics?.pendingActions?.pendingAdvancesCount || 0) +
-                  (analytics?.probationEndingSoon?.length || 0)) > 0 && (
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-amber-900 bg-amber-100 px-2 py-0.5 rounded-full">
-                    {((analytics?.pendingActions?.pendingLeavesCount || 0) +
-                      (analytics?.pendingActions?.pendingAdvancesCount || 0) +
-                      (analytics?.probationEndingSoon?.length || 0))}{" "}
-                    Action Required
-                  </span>
-                )}
+                {pendingHr > 0 && <Count tone="amber">{pendingHr} waiting</Count>}
               </div>
 
               {/* Pending Items List */}
@@ -1192,34 +1022,34 @@ function HrmPayrollContent() {
                 {/* 1. Pending Leaves */}
                 {analytics?.pendingActions?.pendingLeaves && analytics.pendingActions.pendingLeaves.length > 0 ? (
                   <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs font-semibold text-amber-900">
+                    <div className="flex items-center justify-between text-[13px] font-semibold text-[#18181B]">
                       <span className="flex items-center gap-1.5">
-                        <Calendar className="w-3.5 h-3.5 text-amber-600" />
+                        <Calendar className="w-3.5 h-3.5 text-[#8A5200]" />
                         <span>Pending Leave Requests ({analytics.pendingActions.pendingLeavesCount})</span>
                       </span>
                       <button
                         type="button"
                         onClick={() => setActiveTab("leave")}
-                        className="text-[11px] text-[#0D7A5F] hover:underline font-semibold cursor-pointer"
+                        className="text-[13px] font-medium text-[#0B6B53] hover:underline"
                       >
-                        Review all leaves &rarr;
+                        Review all leaves
                       </button>
                     </div>
                     {analytics.pendingActions.pendingLeaves.map((lv: any) => (
                       <div
                         key={lv.id}
-                        className="flex items-center justify-between p-2.5 bg-amber-50/40 hover:bg-amber-50 rounded-lg border border-amber-200/80 text-xs transition"
+                        className="flex items-center justify-between p-2.5 bg-white hover:bg-[#FAFBFB] rounded-lg border border-[#E9EAEE] text-[13px] transition"
                       >
                         <div>
-                          <span className="font-bold text-[#18181B]">{lv.employee?.name || "Employee"}</span>
-                          <span className="text-[#71717A] text-[11px] ml-2">
-                            {lv.employee?.department} • {lv.leaveType?.name || "Leave"} ({lv.daysCount} days)
+                          <span className="font-medium text-[#18181B]">{lv.employee?.name || "Employee"}</span>
+                          <span className="text-[#63636B] text-[13px] ml-2">
+                            {lv.employee?.department}, {lv.leaveType?.name || "Leave"} ({lv.daysCount} days)
                           </span>
                         </div>
                         <button
                           type="button"
                           onClick={() => setActiveTab("leave")}
-                          className="text-[10px] font-bold text-amber-900 bg-white hover:bg-amber-100 border border-amber-300 px-2 py-1 rounded transition cursor-pointer"
+                          className={look.btn}
                         >
                           Review Request
                         </button>
@@ -1231,7 +1061,7 @@ function HrmPayrollContent() {
                 {/* 2. Pending Salary Advances */}
                 {analytics?.pendingActions?.pendingAdvances && analytics.pendingActions.pendingAdvances.length > 0 ? (
                   <div className="space-y-1.5 pt-2 border-t border-[#F4F4F5]">
-                    <div className="flex items-center justify-between text-xs font-semibold text-purple-900">
+                    <div className="flex items-center justify-between text-[13px] font-semibold text-[#18181B]">
                       <span className="flex items-center gap-1.5">
                         <DollarSign className="w-3.5 h-3.5 text-purple-600" />
                         <span>Salary Advance Requests ({analytics.pendingActions.pendingAdvancesCount})</span>
@@ -1239,26 +1069,26 @@ function HrmPayrollContent() {
                       <button
                         type="button"
                         onClick={() => setActiveTab("advances")}
-                        className="text-[11px] text-[#0D7A5F] hover:underline font-semibold cursor-pointer"
+                        className="text-[13px] font-medium text-[#0B6B53] hover:underline"
                       >
-                        Open Advance Portal &rarr;
+                        Open Advance Portal
                       </button>
                     </div>
                     {analytics.pendingActions.pendingAdvances.map((adv: any) => (
                       <div
                         key={adv.id}
-                        className="flex items-center justify-between p-2.5 bg-purple-50/40 hover:bg-purple-50 rounded-lg border border-purple-200/80 text-xs transition"
+                        className="flex items-center justify-between p-2.5 bg-white hover:bg-[#FAFBFB] rounded-lg border border-[#E9EAEE] text-[13px] transition"
                       >
                         <div>
-                          <span className="font-bold text-[#18181B]">{adv.employee?.name || "Employee"}</span>
-                          <span className="text-[#71717A] text-[11px] ml-2 font-mono">
+                          <span className="font-medium text-[#18181B]">{adv.employee?.name || "Employee"}</span>
+                          <span className="text-[#63636B] text-[13px] ml-2 tabular-nums">
                             Requested: {formatCurrency(adv.amount)}
                           </span>
                         </div>
                         <button
                           type="button"
                           onClick={() => setActiveTab("advances")}
-                          className="text-[10px] font-bold text-purple-900 bg-white hover:bg-purple-100 border border-purple-300 px-2 py-1 rounded transition cursor-pointer"
+                          className={look.btn}
                         >
                           Authorize
                         </button>
@@ -1270,26 +1100,26 @@ function HrmPayrollContent() {
                 {/* 3. Probation Ending Soon */}
                 {analytics?.probationEndingSoon && analytics.probationEndingSoon.length > 0 ? (
                   <div className="space-y-1.5 pt-2 border-t border-[#F4F4F5]">
-                    <div className="flex items-center justify-between text-xs font-semibold text-[#18181B]">
+                    <div className="flex items-center justify-between text-[13px] font-semibold text-[#18181B]">
                       <span className="flex items-center gap-1.5">
-                        <UserCheck className="w-3.5 h-3.5 text-amber-600" />
+                        <UserCheck className="w-3.5 h-3.5 text-[#8A5200]" />
                         <span>Probation Expiring Within 30 Days ({analytics.probationEndingSoon.length})</span>
                       </span>
-                      <span className="text-[10px] text-amber-700 font-mono font-semibold">Evaluation Due</span>
+                      <span className="text-[13px] text-[#8A5200] tabular-nums font-semibold">Evaluation Due</span>
                     </div>
                     {analytics.probationEndingSoon.slice(0, 3).map((emp: any) => (
                       <Link
                         key={emp.id}
                         href={`/hrm/employees/${emp.id}`}
-                        className="flex items-center justify-between p-2.5 bg-[#FAFAFA] hover:bg-zinc-100 rounded-lg border border-[#E4E4E7] text-xs transition"
+                        className="flex items-center justify-between p-2.5 bg-[#FBFBFC] hover:bg-zinc-100 rounded-lg border border-[#E9EAEE] text-[13px] transition"
                       >
                         <div>
-                          <span className="font-bold text-[#18181B]">{emp.name}</span>
-                          <span className="text-[#71717A] text-[11px] ml-2">
-                            {emp.designation} • {emp.department}
+                          <span className="font-medium text-[#18181B]">{emp.name}</span>
+                          <span className="text-[#63636B] text-[13px] ml-2">
+                            {emp.designation}, {emp.department}
                           </span>
                         </div>
-                        <span className="text-[10px] font-mono text-amber-800 font-bold bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                        <span className="text-[13px] tabular-nums text-amber-800 font-medium bg-amber-50 px-2 py-0.5 rounded border border-[#E9EAEE]">
                           Due {formatDateTime(emp.probationEndDate)}
                         </span>
                       </Link>
@@ -1301,120 +1131,47 @@ function HrmPayrollContent() {
                 {(!analytics?.pendingActions?.pendingLeaves || analytics.pendingActions.pendingLeaves.length === 0) &&
                   (!analytics?.pendingActions?.pendingAdvances || analytics.pendingActions.pendingAdvances.length === 0) &&
                   (!analytics?.probationEndingSoon || analytics.probationEndingSoon.length === 0) && (
-                    <div className="p-6 text-center bg-[#F9FAFB] rounded-lg border border-[#EDEDED] space-y-1.5">
-                      <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
-                      <p className="text-xs font-bold text-[#18181B]">All Clear! No Pending Approvals</p>
-                      <p className="text-[11px] text-[#71717A]">
-                        All employee leave requests, salary advances, and probation reviews are up to date.
-                      </p>
-                    </div>
+                    <Empty icon={<CheckCircle2 className="!text-[#0D9A75]" />} title={analytics ? "All clear" : "Loading"}>{analytics && "Leave, advances and probation reviews are up to date."}</Empty>
                   )}
               </div>
             </div>
 
-            {/* Right: Live Shift & Geofence Verification Terminal (Col span 5) */}
-            <div className="lg:col-span-5 bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs space-y-4 flex flex-col justify-between">
-              <div className="space-y-3">
-                <div className="flex items-center justify-between pb-3 border-b border-[#F4F4F5]">
-                  <div className="flex items-center gap-2">
-                    <div className="w-6 h-6 rounded-md bg-sky-500 text-white flex items-center justify-center shadow-xs">
-                      <Clock className="w-3.5 h-3.5" />
-                    </div>
-                    <div>
-                      <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                        Live Attendance & Geofence
-                      </h3>
-                      <p className="text-[11px] text-[#71717A]">
-                        Real-time GPS geofence checks and shift progress today.
-                      </p>
-                    </div>
-                  </div>
-                  <span className="text-[10px] font-mono font-bold text-sky-800 bg-sky-50 px-2 py-0.5 rounded border border-sky-200">
-                    {analytics?.attendance?.rate || 0}% Present
-                  </span>
-                </div>
-
-                {/* Progress Bar */}
-                <div className="space-y-1.5">
-                  <div className="flex justify-between text-xs text-[#71717A] font-medium">
-                    <span>Shift Attendance Rate</span>
-                    <span className="font-bold text-[#18181B]">
-                      {analytics?.attendance?.present || 0} of {analytics?.headcount?.active || 0} checked in
-                    </span>
-                  </div>
-                  <div className="w-full bg-[#E4E4E7] h-2.5 rounded-full overflow-hidden flex">
-                    <div
-                      className="bg-emerald-500 h-full transition-all duration-500"
-                      style={{ width: `${Math.min(100, analytics?.attendance?.rate || 0)}%` }}
-                    />
-                    <div
-                      className="bg-amber-400 h-full transition-all duration-500"
-                      style={{
-                        width: `${Math.min(
-                          100,
-                          analytics?.headcount?.active
-                            ? ((analytics?.headcount?.onLeave || 0) / analytics.headcount.active) * 100
-                            : 0
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between text-[10px] text-[#71717A] pt-1">
-                    <span className="flex items-center gap-1">
-                      <span className="w-2 h-2 rounded-full bg-emerald-500" /> Present (
-                      {analytics?.attendance?.present || 0})
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <span className="w-2 h-2 rounded-full bg-amber-400" /> On Leave (
-                      {analytics?.attendance?.onLeave || 0})
-                    </span>
-                    <span className="flex items-center gap-1">
-                      <span className="w-2 h-2 rounded-full bg-rose-400" /> Absent (
-                      {analytics?.attendance?.absent || 0})
-                    </span>
-                  </div>
-                </div>
-
-                {/* Geofence verification callout */}
-                <div className="p-3 bg-sky-50/60 rounded-lg border border-sky-200 text-xs text-sky-950 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <MapPin className="w-4 h-4 text-sky-600 shrink-0" />
-                    <span>
-                      <strong>{analytics?.attendance?.geofenceVerifiedCount || 0} punches</strong> verified inside
-                      active geofenced boundaries.
-                    </span>
-                  </div>
+            <section className={`${look.panel} px-5 py-4 lg:col-span-5`}>
+              <div className="flex items-center justify-between gap-3">
+                <h3 className={look.title}>Live attendance</h3>
+                <span className={look.sub}>{analytics?.attendance?.present || 0} of {analytics?.headcount?.active || 0} checked in</span>
+              </div>
+              <div className="py-4 text-center">
+                <Ring size={140} stroke={16} label="Present now" value={analytics?.attendance?.rate || 0}>
+                  <span className="block text-2xl font-semibold leading-7 tabular-nums text-[#18181B]">{analytics?.attendance?.rate || 0}%</span>
+                  <span className="block text-[13px] text-[#63636B]">present</span>
+                </Ring>
+                <div className="mt-4 flex flex-wrap justify-center gap-x-4 gap-y-1">
+                  <Dot tone="green">Present {analytics?.attendance?.present || 0}</Dot>
+                  <Dot tone="amber">On leave {analytics?.attendance?.onLeave || 0}</Dot>
+                  <Dot>Absent {analytics?.attendance?.absent || 0}</Dot>
                 </div>
               </div>
-
-              <div className="pt-3 border-t border-[#F4F4F5] flex items-center justify-between">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("attendance")}
-                  className="w-full py-2 bg-[#0D7A5F] hover:bg-[#0A614B] text-white text-xs font-semibold rounded-lg text-center transition flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
-                >
-                  <Clock className="w-3.5 h-3.5" />
-                  <span>Open Full Attendance Terminal & Log Punch</span>
-                </button>
+              <div className="flex items-center gap-3 rounded-[10px] border border-[#CFE7DE] bg-[#F1F9F6] px-3.5 py-2.5">
+                <MapPin className="h-4 w-4 shrink-0 text-[#0D7A5F]" aria-hidden />
+                <p className="text-[13px] text-[#52525B]"><span className="font-medium text-[#18181B]">{analytics?.attendance?.geofenceVerifiedCount || 0} punches</span> verified inside the work area</p>
               </div>
-            </div>
+              <button type="button" onClick={() => setActiveTab("attendance")} className={`${look.btn} mt-3 w-full`}><Clock className="h-4 w-4" /> Open attendance and log a punch</button>
+            </section>
           </div>
 
           {/* 4. Bottom 3-Column Grid: Departments, Assets & Calendar */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 [&>*]:!self-stretch">
             {/* Column 1: Headcount by Department */}
-            <div className="bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs space-y-3">
-              <div className="flex items-center justify-between pb-2 border-b border-[#F4F4F5]">
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-1.5">
-                  <FolderTree className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                  <span>Department Distribution</span>
-                </h3>
+            <div className="self-start bg-white p-5 rounded-[14px] border border-[#E9EAEE] space-y-3">
+              <div className="flex items-center justify-between ">
+                <h3 className={look.title}>Staff by department</h3>
                 <button
                   type="button"
                   onClick={() => setActiveTab("employees")}
-                  className="text-[11px] text-[#0D7A5F] hover:underline font-semibold cursor-pointer"
+                  className="text-[13px] font-medium text-[#0B6B53] hover:underline"
                 >
-                  Directory &rarr;
+                  Directory
                 </button>
               </div>
               <div className="space-y-2.5">
@@ -1424,75 +1181,66 @@ function HrmPayrollContent() {
                     const pct = Math.round((d.count / total) * 100);
                     return (
                       <div key={d.department} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs">
+                        <div className="flex items-center justify-between text-[13px]">
                           <span className="font-semibold text-[#18181B]">{d.department || "Unassigned"}</span>
-                          <span className="font-mono font-bold text-[#0D7A5F]">
-                            {d.count} staff <span className="text-[#71717A] font-normal text-[10px]">({pct}%)</span>
+                          <span className="tabular-nums text-[#52525B]">
+                            {d.count} staff <span className="text-[#63636B] font-normal text-[13px]">({pct}%)</span>
                           </span>
                         </div>
-                        <div className="w-full bg-[#F4F4F5] h-1.5 rounded-full overflow-hidden">
-                          <div className="bg-[#0D7A5F] h-full rounded-full" style={{ width: `${pct}%` }} />
-                        </div>
+                        <Meter value={pct} label={`${d.department || "Unassigned"} staff`} />
                       </div>
                     );
                   })
                 ) : (
-                  <p className="text-xs text-[#71717A] py-3 text-center">No departments configured yet.</p>
+                  <p className="text-[13px] text-[#63636B] py-3 text-center">No departments configured yet.</p>
                 )}
               </div>
             </div>
 
             {/* Column 2: Equipment & Assets Deployed */}
-            <div className="bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs space-y-3">
-              <div className="flex items-center justify-between pb-2 border-b border-[#F4F4F5]">
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-1.5">
-                  <Package className="w-3.5 h-3.5 text-blue-600" />
-                  <span>Company Equipment & Assets</span>
-                </h3>
+            <div className="self-start bg-white p-5 rounded-[14px] border border-[#E9EAEE] space-y-3">
+              <div className="flex items-center justify-between ">
+                <h3 className={look.title}>Equipment & assets</h3>
                 <button
                   type="button"
                   onClick={() => setActiveTab("assets")}
-                  className="text-[11px] text-blue-600 hover:underline font-semibold cursor-pointer"
+                  className="text-[13px] font-medium text-[#0B6B53] hover:underline"
                 >
-                  View All &rarr;
+                  View All
                 </button>
               </div>
               <div className="space-y-3">
                 <div className="grid grid-cols-2 gap-2 text-center">
-                  <div className="p-3 bg-blue-50/60 rounded-lg border border-blue-200">
-                    <span className="text-xl font-bold font-mono text-blue-900 block">
+                  <div className="p-3 bg-white rounded-lg border border-[#E9EAEE]">
+                    <span className="text-xl font-medium tabular-nums text-[#18181B] block">
                       {analytics?.assets?.assigned || 0}
                     </span>
-                    <span className="text-[10px] text-blue-700 font-semibold uppercase">Assigned to Staff</span>
+                    <span className="text-[13px] text-blue-700 font-semibold">With staff</span>
                   </div>
-                  <div className="p-3 bg-[#F9FAFB] rounded-lg border border-[#EDEDED]">
-                    <span className="text-xl font-bold font-mono text-[#18181B] block">
+                  <div className="p-3 bg-[#F9FAFB] rounded-lg border border-[#E9EAEE]">
+                    <span className="text-xl font-medium tabular-nums text-[#18181B] block">
                       {analytics?.assets?.inStorage || 0}
                     </span>
-                    <span className="text-[10px] text-[#71717A] font-semibold uppercase">In Storage Store</span>
+                    <span className="text-[13px] text-[#63636B] font-semibold">In store</span>
                   </div>
                 </div>
                 {canManageEmployees && (
                 <button
                   type="button"
                   onClick={() => setShowAddAssetDrawer(true)}
-                  className="w-full py-1.5 bg-[#F4F4F5] hover:bg-[#E4E4E7] border border-[#D4D4D8] text-xs font-semibold rounded-lg text-[#18181B] transition flex items-center justify-center gap-1 cursor-pointer"
+                  className={`${look.btn} w-full`}
                 >
                   <Plus className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                  <span>+ Register New Asset</span>
+                  <span>Register New Asset</span>
                 </button>
                 )}
               </div>
             </div>
 
             {/* Column 3: Upcoming Holidays & Recent Joiners */}
-            <div className="bg-white p-5 rounded-xl border border-[#EDEDED] shadow-xs space-y-3">
-              <div className="flex items-center justify-between pb-2 border-b border-[#F4F4F5]">
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-1.5">
-                  <CalendarDays className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Calendar & Recent Hires</span>
-                </h3>
-                <span className="text-[10px] font-mono text-[#71717A]">Workforce Pulse</span>
+            <div className="self-start bg-white p-5 rounded-[14px] border border-[#E9EAEE] space-y-3">
+              <div className="flex items-center justify-between ">
+                <h3 className={look.title}>Holidays & recent joiners</h3>
               </div>
               <div className="space-y-2">
                 {/* Upcoming Holidays */}
@@ -1500,32 +1248,32 @@ function HrmPayrollContent() {
                   analytics.upcomingHolidays.map((h: any) => (
                     <div
                       key={h.id}
-                      className="flex items-center justify-between p-2 bg-emerald-50/50 rounded-lg border border-emerald-200 text-xs"
+                      className="flex items-center justify-between p-2 bg-white rounded-lg border border-[#E9EAEE] text-[13px]"
                     >
-                      <span className="font-semibold text-emerald-950">{h.name}</span>
-                      <span className="text-[10px] font-mono text-emerald-800 font-bold bg-white px-2 py-0.5 rounded border border-emerald-200">
+                      <span className="font-semibold text-[#18181B]">{h.name}</span>
+                      <span className="text-[13px] tabular-nums text-emerald-800 font-medium bg-white px-2 py-0.5 rounded border border-[#E9EAEE]">
                         {formatDateTime(h.date)}
                       </span>
                     </div>
                   ))
                 ) : (
-                  <p className="text-[11px] text-[#71717A]">No upcoming holidays scheduled this month.</p>
+                  <p className="text-[13px] text-[#63636B]">No upcoming holidays scheduled this month.</p>
                 )}
 
                 {/* Recent Joiners */}
                 {analytics?.recentJoiners && analytics.recentJoiners.length > 0 && (
                   <div className="pt-2 border-t border-[#F4F4F5] space-y-1">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
+                    <span className="text-[13px] font-medium text-[#63636B] block">
                       Recent Joiners
                     </span>
                     {analytics.recentJoiners.slice(0, 2).map((emp: any) => (
                       <Link
                         key={emp.id}
                         href={`/hrm/employees/${emp.id}`}
-                        className="flex items-center justify-between text-xs py-1 hover:text-[#0D7A5F] transition"
+                        className="flex items-center justify-between text-[13px] py-1 hover:text-[#0D7A5F] transition"
                       >
                         <span className="font-semibold truncate">{emp.name}</span>
-                        <span className="text-[10px] text-[#71717A] shrink-0 font-mono">
+                        <span className="text-[13px] text-[#63636B] shrink-0 tabular-nums">
                           Joined {formatDateTime(emp.joinDate)}
                         </span>
                       </Link>

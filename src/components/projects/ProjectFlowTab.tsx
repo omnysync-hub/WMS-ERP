@@ -11,6 +11,9 @@
  * chaining) so a partial/legacy payload renders instead of crashing.
  */
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
+import WaitingForYou from "@/components/projects/WaitingForYou";
+import SearchPick from "@/components/ui/SearchPick";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -86,6 +89,14 @@ const STEPS: FlowStep[] = [
   { n: 12, label: "Audit", hint: "The auditor clears the project or sends it back with points.", who: "Auditor", go: [{ slug: "completion-audit", label: "Open close-out" }] },
   { n: 13, label: "Final bill", hint: "Accounts makes the final bill and collects the payment.", who: "Accounts", go: [{ slug: "completion-audit", label: "Final bill" }, { slug: "billing", label: "All bills" }] },
   { n: 14, label: "Warranty & retention", hint: "Client feedback, warranty visits, and releasing the retention.", who: "Manager and accounts" },
+];
+
+/** The 14 steps in four parts, so the page shows a few at a time. */
+const PHASES = [
+  { label: "Quote", from: 1, to: 5 },
+  { label: "Set up", from: 6, to: 7 },
+  { label: "Site work", from: 8, to: 10 },
+  { label: "Close", from: 11, to: 14 },
 ];
 
 const BUDGET_HEADS = [
@@ -217,7 +228,8 @@ export default function ProjectFlowTab({
 
   const [flow, setFlow] = useState<AnyRecord | null>(null);
   // Step the user clicked; null follows the project's current step.
-  const [picked, setPicked] = useState<number | null>(null);
+  const wanted = Number(useSearchParams().get("step"));
+  const [picked, setPicked] = useState<number | null>(wanted >= 1 && wanted <= 14 ? wanted : null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -231,7 +243,7 @@ export default function ProjectFlowTab({
   const [budget, setBudget] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState({ rating: 0, notes: "", clientRep: "", formUrl: "" });
   const [zones, setZones] = useState<Array<{ id: string; name: string }>>([]);
-  const [approvalQueue, setApprovalQueue] = useState<AnyRecord[]>([]);
+  const [allStuck, setAllStuck] = useState(false);
   const [zoneId, setZoneId] = useState("");
   const [warranty, setWarranty] = useState({ title: "", description: "" });
   const [retention, setRetention] = useState({ retentionAmount: "", defectPeriodEnd: "", warrantyUntil: "" });
@@ -328,20 +340,6 @@ export default function ProjectFlowTab({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
-
-  // Approvals waiting on this user for this project (all projects are on the list page).
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`/api/projects/flow?queue=1&projectId=${encodeURIComponent(projectId)}`)
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => {
-        if (cancelled || !d) return;
-        const items: AnyRecord[] = Array.isArray(d.queue) ? d.queue : [];
-        setApprovalQueue(items.filter((q) => str(q.projectId) === projectId && str(q.type) !== "inquiry"));
-      })
-      .catch(() => { if (!cancelled) setApprovalQueue([]); });
-    return () => { cancelled = true; };
-  }, [projectId, flow?.project?.budgetStatus]);
 
   useEffect(() => {
     fetch("/api/geofence-zones")
@@ -495,13 +493,47 @@ export default function ProjectFlowTab({
     return n < step ? "done" : n === step ? "now" : "later";
   };
   const viewState = stepState(view);
-  const nextStep = STEPS.find((s) => s.n > view && stepState(s.n) !== "skipped");
   const href = (slug: string) => `/projects/${slug}?project=${encodeURIComponent(projectId)}`;
   const latestRevision = [...revisions].sort((a, b) => num(b.revisionNo) - num(a.revisionNo))[0];
   const boqRejected = str(latestRevision?.status).toLowerCase() === "rejected";
   const viewStep = view === 2 && boqRejected
     ? { ...STEPS[1], go: [{ slug: "boq-revisions", label: "Make a new revision" }, { slug: "boq", label: "Open BOQ" }] }
     : STEPS[view - 1];
+  const phase = PHASES.find((p) => view >= p.from && view <= p.to) || PHASES[0];
+
+  const listOf = (key: string): AnyRecord[] => (Array.isArray(flow?.[key]) ? flow[key] : []);
+  const supervisorName =
+    str(listOf("siteAttendance").length ? "" : (flow?.siteAttendance?.members || []).find((m: AnyRecord) => m.employeeId === flowProject.supervisorId)?.name) ||
+    staffOptions.find((e) => e.id === flowProject.supervisorId)?.name || "The supervisor";
+  const reportMissing = view === 10 && step === 10 && !listOf("dailyProgress").some((r) => isoDay(r.date || r.createdAt) === todayPkt);
+  const canRemind = canManagePmAm && Boolean(flowProject.supervisorId);
+
+  /** Open problems on this project: what it is, and who has it now. */
+  const stuck: Array<{ key: string; title: string; text: string; slug: string }> = [];
+  const rev = [...revisions].sort((a, b) => num(b.revisionNo) - num(a.revisionNo))[0];
+  const revStatus = str(rev?.status).toLowerCase();
+  if (revStatus === "waiting_approval") stuck.push({ key: "boq", title: `BOQ revision R${num(rev.revisionNo)}`, text: "With the manager for approval", slug: "boq-revisions" });
+  if (revStatus === "manager_approved") stuck.push({ key: "boq", title: `BOQ revision R${num(rev.revisionNo)}`, text: "With the client for approval", slug: "boq-revisions" });
+  if (budgetStatus === "waiting_approval") stuck.push({ key: "budget", title: "Budget", text: "With the Project Manager for approval", slug: "flow" });
+  if (flow?.teamAllocation?.status === "pending_approval") stuck.push({ key: "team", title: "Site team", text: "With the Project Manager for approval", slug: "team" });
+  pendingDrawings.forEach((d) => stuck.push({ key: `d-${str(d.id)}`, title: `Drawing ${str(d.drawingNo) || str(d.title)} R${num(d.revisionNo)}`, text: d.status === "pending_approval" ? "With the Assistant Manager" : d.status === "am_approved" ? "With the Project Manager" : "With the client", slug: "documents" }));
+  listOf("materialRequests").forEach((m) => {
+    const status = str(m.status);
+    const text =
+      ["pending_am", "pending_pm"].includes(status) ? "With the Assistant Manager to accept"
+      : ["am_accepted", "pm_approved"].includes(status) ? "With the store to send"
+      : status === "awaiting_pr" ? "With Purchasing"
+      : status === "partially_issued" ? "The store has sent part of it"
+      : ["issued", "purchased"].includes(status) ? "On the way. Needs the signed delivery challan"
+      : status === "delivered" && m.mirStatus === "rejected" ? "Inspection was rejected. With the supervisor"
+      : "";
+    if (text) stuck.push({ key: `m-${str(m.id)}`, title: `${str(m.title)}, ${num(m.qty)} ${str(m.unit)}`.trim(), text, slug: "material-requests" });
+  });
+  listOf("dailyProgress").filter((r) => ["requested", "rejected"].includes(str(r.wirStatus))).forEach((r) =>
+    stuck.push({ key: `w-${str(r.id)}`, title: `Inspection: ${str(r.workDone).slice(0, 60)}`, text: r.wirStatus === "requested" ? "With the Project Manager" : "Rejected. The site must fix it and ask again", slug: "daily-progress" }));
+  listOf("assetRequests").filter((r) => ["requested", "approved"].includes(str(r.status))).forEach((r) =>
+    stuck.push({ key: `t-${str(r.id)}`, title: `Tool: ${str(r.assetName)}`, text: r.status === "requested" ? "With the manager for approval" : "With the store to hand over", slug: "tools" }));
+  if (listOf("openPettySlips").length > 0) stuck.push({ key: "petty", title: `Petty cash: ${listOf("openPettySlips").length} open`, text: "Must be cleared before the project can close", slug: "petty-cash" });
   const REVISION_TEXT: Record<string, string> = {
     draft: "is a draft. Submit it to the manager.",
     waiting_approval: "is waiting for the manager.",
@@ -539,83 +571,118 @@ export default function ProjectFlowTab({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[15rem_minmax(0,1fr)] gap-5 items-start min-w-0 max-w-full">
-      {/* ------------------------------------------------ steps */}
-      <div className="lg:hidden">
-        <label className={labelCls} htmlFor="project-step">Step</label>
-        <select id="project-step" className={inputCls} value={view} onChange={(e) => setPicked(Number(e.target.value))}>
-          {STEPS.map((s) => (
-            <option key={s.n} value={s.n}>{s.n}. {s.label}{stepState(s.n) === "now" ? " (now)" : stepState(s.n) === "done" ? " (done)" : ""}</option>
-          ))}
-        </select>
-      </div>
-      <ol className="hidden lg:block bg-white rounded-xl border border-[#E4E4E7] p-2" aria-label="Project steps">
-        {STEPS.map((s) => {
-          const state = stepState(s.n);
-          return (
-            <li key={s.n}>
-              <button
-                type="button"
-                aria-current={view === s.n ? "step" : undefined}
-                onClick={() => setPicked(s.n)}
-                className={cn(
-                  "w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]",
-                  view === s.n ? "bg-[#F4F4F5]" : "hover:bg-[#FAFAFA]"
-                )}
-              >
-                <span
+    <div className="space-y-4 min-w-0 max-w-full">
+      {/* ------------------------------------------------ phases and their steps */}
+      <nav aria-label="Project steps" className="bg-white rounded-xl border border-[#E4E4E7] p-4 space-y-4">
+        <ol className="grid grid-cols-4 gap-1.5 sm:gap-2">
+          {PHASES.map((p) => {
+            const state = step > p.to ? "done" : step >= p.from ? "now" : "later";
+            const selected = view >= p.from && view <= p.to;
+            return (
+              <li key={p.label}>
+                <button
+                  type="button"
+                  aria-current={state === "now" ? "step" : undefined}
+                  onClick={() => setPicked(state === "now" ? step : p.from)}
+                  className="w-full text-left rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#0D7A5F] group"
+                >
+                  <span className={cn("block h-1.5 rounded-full", state === "done" ? "bg-[#0D7A5F]" : state === "now" ? "bg-amber-400" : "bg-[#E4E4E7]")} />
+                  <span className={cn("mt-2 flex items-center gap-1 text-sm group-hover:text-[#0D7A5F]", selected ? "font-semibold text-[#18181B]" : "text-[#52525B]")}>
+                    {state === "done" && <Check className="w-3.5 h-3.5 text-[#0D7A5F] shrink-0" aria-label="Done" />}
+                    {p.label}
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+        <ol className="flex flex-wrap gap-1.5">
+          {STEPS.filter((s) => s.n >= phase.from && s.n <= phase.to).map((s) => {
+            const state = stepState(s.n);
+            return (
+              <li key={s.n}>
+                <button
+                  type="button"
+                  aria-pressed={view === s.n}
+                  onClick={() => setPicked(s.n)}
                   className={cn(
-                    "w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-xs font-semibold tabular-nums",
-                    state === "done" && "bg-emerald-50 text-[#0D7A5F]",
-                    state === "now" && "bg-[#0D7A5F] text-white",
-                    (state === "later" || state === "skipped") && "bg-[#F4F4F5] text-[#71717A]"
+                    "h-9 px-3 rounded-lg text-sm inline-flex items-center gap-1.5 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]",
+                    view === s.n ? "bg-[#18181B] text-white font-semibold" : "text-[#52525B] hover:bg-[#F4F4F5]"
                   )}
                 >
-                  {state === "done" ? <Check className="w-3.5 h-3.5" aria-label="Done" /> : s.n}
-                </span>
-                <span className={cn("min-w-0 flex-1", state === "now" ? "font-semibold text-[#18181B]" : state === "done" ? "text-[#18181B]" : "text-[#71717A]")}>
+                  {state === "done" && <Check className={cn("w-3.5 h-3.5", view === s.n ? "text-emerald-300" : "text-[#0D7A5F]")} aria-label="Done" />}
                   {s.label}
-                </span>
-                {state === "now" && <span className="text-xs font-semibold text-[#0D7A5F]">Now</span>}
-                {state === "skipped" && <span className="text-xs text-[#71717A]">Not needed</span>}
-              </button>
-            </li>
-          );
-        })}
-      </ol>
+                  {state === "now" && <span className={cn("text-xs font-semibold", view === s.n ? "text-amber-300" : "text-amber-700")}>Now</span>}
+                  {state === "skipped" && <span className={cn("text-xs", view === s.n ? "text-zinc-300" : "text-[#71717A]")}>Not needed</span>}
+                </button>
+              </li>
+            );
+          })}
+        </ol>
+      </nav>
 
-      <div className="space-y-5 min-w-0">
+      <div className="space-y-4 min-w-0">
         {/* ------------------------------------------------ this step */}
         <section className={cardCls}>
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h2 className="text-lg font-bold text-[#18181B]">{viewStep.label}</h2>
-              <p className="text-sm text-[#52525B] mt-1 max-w-prose">{viewStep.hint}</p>
-              <p className="text-sm text-[#71717A] mt-1">Done by: {viewStep.who}</p>
+          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
+            <div className="min-w-0 flex-1 basis-72">
+              <h2 className="text-lg font-bold text-[#18181B]">{reportMissing ? "Today's progress is missing" : viewStep.label}</h2>
+              <p className="text-sm text-[#52525B] mt-1 max-w-prose">
+                {reportMissing ? `${supervisorName} has not sent today's report yet.` : viewStep.hint}
+              </p>
+              <p className="text-sm text-[#71717A] mt-1">
+                {stepFact[view] ? `${stepFact[view]} ` : ""}{reportMissing ? "" : `Done by: ${viewStep.who}`}
+              </p>
             </div>
-            {picked !== null && picked !== step && (
-              <button type="button" className="text-sm font-semibold text-[#0D7A5F] hover:underline" onClick={() => setPicked(null)}>
-                Go to current step
-              </button>
-            )}
-          </div>
-          {stepFact[view] && <p className="text-sm font-medium text-[#18181B]">{stepFact[view]}</p>}
-          {viewStep.go && (
             <div className="flex flex-wrap gap-2">
-              {viewStep.go.map((g, i) => (
-                <Link key={g.slug} href={href(g.slug)} className={i === 0 && ![4, 5, 6, 7].includes(view) && viewState !== "later" ? btnPrimary : btnGhost}>
+              {reportMissing && canRemind && (
+                <button type="button" className={btnPrimary} disabled={busy !== null}
+                  onClick={() => post("remind_daily_progress", {}, "Reminder sent.")}>
+                  Remind {supervisorName.split(" ")[0]}
+                </button>
+              )}
+              {(viewStep.go || []).map((g, i) => (
+                <Link key={g.slug} href={href(g.slug)} className={i === 0 && !(reportMissing && canRemind) && ![4, 5, 6, 7].includes(view) && viewState !== "later" ? btnPrimary : btnGhost}>
                   {g.label}
                 </Link>
               ))}
             </div>
-          )}
-          {viewState === "done" && nextStep && (
-            <p className="text-sm text-[#71717A]">
-              This step is finished. Next is{" "}
-              <button type="button" className="font-semibold text-[#0D7A5F] hover:underline" onClick={() => setPicked(nextStep.n)}>{nextStep.label}</button>.
-            </p>
+          </div>
+          {view !== step && (
+            <button type="button" className="text-sm font-semibold text-[#0D7A5F] hover:underline" onClick={() => setPicked(null)}>
+              Go to the current step: {STEPS[step - 1].label}
+            </button>
           )}
         </section>
+
+        <WaitingForYou projectId={projectId} compact onChanged={() => { load(); onRefresh?.(); }} />
+
+        {/* ------------------------------------------------ what is stuck, and with whom */}
+        {view === step && (stuck.length > 0 ? (
+          <section className="bg-white rounded-xl border border-[#E4E4E7]">
+            <h3 className="px-5 pt-4 text-sm font-bold text-[#18181B]">Needs attention</h3>
+            <ul className="divide-y divide-[#F4F4F5]">
+              {(allStuck ? stuck : stuck.slice(0, 5)).map((x) => (
+                <li key={x.key} className="px-5 py-3 flex items-center gap-4">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-semibold text-[#18181B] break-words">{x.title}</p>
+                    <p className="text-sm text-[#71717A] break-words">{x.text}</p>
+                  </div>
+                  <Link href={href(x.slug)} className={cn(btnGhost, "shrink-0")}>Open</Link>
+                </li>
+              ))}
+            </ul>
+            {stuck.length > 5 && (
+              <button type="button" className="px-5 pb-4 text-sm font-semibold text-[#0D7A5F] hover:underline" onClick={() => setAllStuck(!allStuck)}>
+                {allStuck ? "Show fewer" : `Show all ${stuck.length}`}
+              </button>
+            )}
+          </section>
+        ) : stage === "in_execution" && !reportMissing ? (
+          <p className="bg-white rounded-xl border border-[#E4E4E7] px-5 py-4 text-sm font-medium text-[#0A624C] flex items-center gap-2">
+            <Check className="w-4 h-4" aria-hidden /> All good. Nothing is stuck on this project.
+          </p>
+        ) : null)}
 
         {/* ------------------------------------------------ inquiry + survey */}
         {view === 1 && (
@@ -786,15 +853,9 @@ export default function ProjectFlowTab({
             </div>
             <div>
               <label className={labelCls}>Project Manager (required at award)</label>
-              <select className={inputCls} value={roles.pmId} disabled={!canAward && !canAssign}
-                onChange={(e) => setRoles({ ...roles, pmId: e.target.value })}>
-                <option value="">— Pick the Project Manager —</option>
-                {staffOptions.map((e) => (
-                  <option key={e.id} value={e.id}>
-                    {e.name}{e.designation ? ` (${e.designation})` : ""}
-                  </option>
-                ))}
-              </select>
+              <SearchPick label="Project Manager" placeholder="Search by name or job" value={roles.pmId} disabled={!canAward && !canAssign}
+                onChange={(v) => setRoles({ ...roles, pmId: v })}
+                options={staffOptions.map((e) => ({ value: e.id, label: e.name, hint: e.designation || undefined }))} />
             </div>
           </div>
           {!poDocumentUploaded && !awardedStage && (
@@ -856,31 +917,6 @@ export default function ProjectFlowTab({
         </section>
         )}
 
-        {/* ------------------------------------------------ approval queue */}
-        {approvalQueue.length > 0 && (
-          <section className={cardCls}>
-            <h4 className="text-sm font-bold text-[#18181B]">Waiting for your approval</h4>
-            <ul className="divide-y divide-[#F4F4F5]">
-              {approvalQueue.slice(0, 20).map((q: AnyRecord, i: number) => {
-                const type = str(q.type);
-                const slug = type.includes("boq") ? "boq-revisions" : type.includes("team") ? "team" : type.includes("draw") ? "documents" : null;
-                return (
-                  <li key={`${type}-${str(q.documentId)}-${i}`} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-sm">
-                    <span className="min-w-0">
-                      <span className="font-medium text-[#18181B]">{str(q.title)}</span>
-                      {q.submittedBy ? <span className="text-[#71717A]"> · from {str(q.submittedBy)}</span> : null}
-                    </span>
-                    {slug ? (
-                      <Link href={href(slug)} className="font-semibold text-[#0D7A5F] hover:underline">Review</Link>
-                    ) : (
-                      <button type="button" className="font-semibold text-[#0D7A5F] hover:underline" onClick={() => setPicked(6)}>Review</button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        )}
         {/* ------------------------------------------------ roles */}
         {view === 6 && (
         <section className={cardCls}>
@@ -903,25 +939,15 @@ export default function ProjectFlowTab({
               return (
                 <div key={key} className="min-w-0">
                   <label className={labelCls}>{label}</label>
-                  <select
-                    className={cn(inputCls, "min-w-0 max-w-full")}
+                  <SearchPick
+                    label={label}
+                    placeholder="Not chosen"
+                    emptyLabel="Not chosen"
                     value={roles[key]}
                     disabled={!canAssignRoles || ((isPmIdentity || isAmIdentity) && !canAssign && (key === "pmId" || key === "assistantManagerId"))}
-                    title={selectedLabel}
-                    aria-label={`${label}: ${selectedLabel}`}
-                    onChange={(e) => setRoles({ ...roles, [key]: e.target.value })}
-                  >
-                    <option value="">— Not assigned —</option>
-                    {staffOptions.map((e) => (
-                      <option
-                        key={e.id}
-                        value={e.id}
-                        title={`${e.name}${e.designation ? ` (${e.designation})` : ""}`}
-                      >
-                        {e.name}{e.designation ? ` (${e.designation})` : ""}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(v) => setRoles({ ...roles, [key]: v })}
+                    options={staffOptions.map((e) => ({ value: e.id, label: e.name, hint: e.designation || undefined }))}
+                  />
                 </div>
               );
             })}
@@ -933,11 +959,9 @@ export default function ProjectFlowTab({
           </p>
           <div>
             <label className={labelCls}>Site attendance zone (geofence)</label>
-            <select className={inputCls} value={zoneId} disabled={!canManagePmAm}
-              onChange={(e) => setZoneId(e.target.value)}>
-              <option value="">No site zone (employee zones apply)</option>
-              {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
-            </select>
+            <SearchPick label="Site zone" value={zoneId} disabled={!canManagePmAm} onChange={setZoneId}
+              emptyLabel="No site zone (each person's own zone applies)" placeholder="No site zone (each person's own zone applies)"
+              options={zones.map((z) => ({ value: z.id, label: z.name }))} />
             <p className="text-xs text-[#71717A] mt-1">Team punches from the app link to this project and are checked against this zone.</p>
           </div>
           {canAssignRoles && (

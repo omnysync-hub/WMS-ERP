@@ -6,6 +6,8 @@ import PageHeader from "@/components/layout/PageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { cn, formatCurrency, formatDateTime, formatStockUnitName } from "@/lib/utils";
 import SideDrawer from "@/components/ui/SideDrawer";
+import RowMenu from "@/components/ui/RowMenu";
+import { Count, Dot, Empty, Kpi, look, Meter, Ring, seg, segGroup, tab as tabCls, tabRow } from "@/components/ui/Look";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import {
   FormField,
@@ -1397,7 +1399,7 @@ export default function InventoryPurchasingPage() {
   };
 
   const tabs: Array<{ id: string; label: string; icon: React.ReactNode; badge?: string; count?: number }> = [
-    { id: "stock", label: "Stock Levels", icon: <Package className="w-3.5 h-3.5" />, badge: lowStockCount > 0 ? `${lowStockCount} Low` : undefined },
+    { id: "stock", label: "Stock Levels", icon: <Package className="w-3.5 h-3.5" />, badge: lowStockCount > 0 ? `${lowStockCount} low` : undefined },
     // The Storekeeper Queue tab is only offered to roles holding one of the
     // queue action keys (its section below is gated the same way).
     ...(canUseStorekeeperQueue
@@ -1407,7 +1409,7 @@ export default function InventoryPurchasingPage() {
   ];
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
+    <div className="space-y-5 max-w-7xl mx-auto">
       <ConfirmDialog
         open={!!pendingConfirm}
         title={pendingConfirm?.title || ""}
@@ -1440,11 +1442,10 @@ export default function InventoryPurchasingPage() {
       )}
       {/* Enterprise Page Header */}
       <PageHeader
-        breadcrumbs={[{ label: "Warehouse & Stock" }]}
-        title="Warehouse & Stock Management"
-        subtitle="Comprehensive inventory levels, parts tracking, on-job field allocations, and multi-branch movements"
+        clean
+        title="Warehouse & Stock"
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {canCreateProduct && (
               <button
                 type="button"
@@ -1453,10 +1454,10 @@ export default function InventoryPurchasingPage() {
                   setNewServiceSku(generateServiceSku(products));
                   setShowAddStockModal(true);
                 }}
-                className="h-8 px-3.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+                className={look.btn}
               >
-                <Wrench className="w-3.5 h-3.5" />
-                + Add Service
+                <Wrench className="h-4 w-4" />
+                Add Service
               </button>
             )}
             {canCreateProduct && (
@@ -1466,9 +1467,9 @@ export default function InventoryPurchasingPage() {
                   setStockModalTab("new_product");
                   setShowAddStockModal(true);
                 }}
-                className="h-8 px-3 rounded-lg border border-[#D4D4D8] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none"
+                className={look.btn}
               >
-                <Package className="w-3.5 h-3.5 text-[#71717A]" />
+                <Package className="h-4 w-4" />
                 New Material
               </button>
             )}
@@ -1483,10 +1484,10 @@ export default function InventoryPurchasingPage() {
                   setStockModalTab("restock");
                   setShowAddStockModal(true);
                 }}
-                className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
+                className={look.primary}
               >
-                <Plus className="w-3.5 h-3.5" />
-                + Restock Item
+                <Plus className="h-4 w-4" />
+                Restock Item
               </button>
             )}
           </div>
@@ -1509,593 +1510,165 @@ export default function InventoryPurchasingPage() {
         </div>
       )}
 
-      {/* Enterprise Saved-View Tab Navigation */}
-      <div className="flex items-center border-b border-[#E4E4E7] gap-2 overflow-x-auto bg-white px-4 rounded-xl border shadow-xs">
-        {tabs.map((tab) => {
-          const isActive = activeTab === tab.id;
-          return (
-            <button
-              key={tab.id}
-              onClick={() => {
-                setActiveTab(tab.id as any);
-                setSelectedProduct(null);
-              }}
-              className={`h-11 px-3.5 text-xs font-semibold inline-flex items-center gap-2 border-b-2 transition whitespace-nowrap focus-visible:outline-none ${
-                isActive
-                  ? "border-[#0D7A5F] text-[#0D7A5F]"
-                  : "border-transparent text-[#71717A] hover:text-[#18181B] hover:border-[#D4D4D8]"
-              }`}
-            >
-              {tab.icon}
-              <span>{tab.label}</span>
-              {tab.badge && (
-                <span className="text-[10px] px-1.5 py-0.2 rounded-full font-bold bg-amber-100 text-amber-800">
-                  {tab.badge}
-                </span>
-              )}
-              {tab.count !== undefined && tab.count > 0 && (
-                <span className="text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold bg-rose-100 text-rose-800">
-                  {tab.count}
-                </span>
-              )}
-            </button>
-          );
-        })}
+      <div className={tabRow}>
+        {tabs.map((t) => (
+          <button key={t.id} type="button" aria-current={activeTab === t.id ? "page" : undefined} onClick={() => { setActiveTab(t.id as any); setSelectedProduct(null); }} className={tabCls(activeTab === t.id)}>
+            {t.label}
+            {t.badge && <Count tone="amber">{t.badge}</Count>}
+            {t.count !== undefined && t.count > 0 && <Count tone="red">{t.count}</Count>}
+          </button>
+        ))}
       </div>
 
       {/* TAB 1: STOCK LEVELS */}
       {activeTab === "stock" && (
         <div className="space-y-6">
-          {/* Stock Metrics Overview Cards */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
-            <div className="bg-white p-4 rounded-xl border border-[#E4E4E7] shadow-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#71717A]">
-                  Warehouse Stock
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center">
-                  <Package className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold font-mono text-[#18181B]">
-                  {totalWarehouseUnits.toLocaleString()}
-                </span>
-                <span className="text-xs text-[#71717A]">units in storage</span>
-              </div>
-              <p className="text-[11px] text-[#71717A] mt-1">Available physical materials & parts</p>
-            </div>
-
-            <div className="bg-white p-4 rounded-xl border border-blue-200/80 bg-blue-50/20 shadow-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-blue-900">
-                  Stock on Job / Field
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-blue-100 text-blue-700 flex items-center justify-center">
-                  <Truck className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold font-mono text-blue-900">
-                  {totalStockOnJobUnits.toLocaleString()}
-                </span>
-                <span className="text-xs text-blue-700">units issued</span>
-              </div>
-              <p className="text-[11px] text-blue-800/80 mt-1">
-                Active parts held by field technicians
-              </p>
-            </div>
-
-            <div className="bg-white p-4 rounded-xl border border-[#E4E4E7] shadow-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#71717A]">
-                  Total Material Stock
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-zinc-100 text-zinc-700 flex items-center justify-center">
-                  <Layers className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold font-mono text-[#18181B]">
-                  {totalEnterpriseUnits.toLocaleString()}
-                </span>
-                <span className="text-xs text-[#71717A]">combined units</span>
-              </div>
-              <p className="text-[11px] text-[#71717A] mt-1">Warehouse + Field technician holdings</p>
-            </div>
-
-            <div className="bg-white p-4 rounded-xl border border-purple-200/80 bg-purple-50/20 shadow-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-purple-900">
-                  Predefined Services
-                </span>
-                <div className="w-7 h-7 rounded-lg bg-purple-100 text-purple-700 flex items-center justify-center">
-                  <Wrench className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span className="text-2xl font-bold font-mono text-purple-900">
-                  {serviceProducts.length}
-                </span>
-                <span className="text-xs text-purple-700">active packages</span>
-              </div>
-              <p className="text-[11px] text-purple-800/80 mt-1">
-                On-demand labor, wash & repairs
-              </p>
-            </div>
-
-            <div className="bg-white p-4 rounded-xl border border-[#E4E4E7] shadow-xs">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#71717A]">
-                  Reorder Alerts
-                </span>
-                <div
-                  className={`w-7 h-7 rounded-lg flex items-center justify-center ${
-                    lowStockCount > 0 ? "bg-amber-100 text-amber-800" : "bg-zinc-100 text-zinc-600"
-                  }`}
-                >
-                  <AlertTriangle className="w-4 h-4" />
-                </div>
-              </div>
-              <div className="mt-2 flex items-baseline gap-2">
-                <span
-                  className={`text-2xl font-bold font-mono ${
-                    lowStockCount > 0 ? "text-amber-700" : "text-[#18181B]"
-                  }`}
-                >
-                  {lowStockCount}
-                </span>
-                <span className="text-xs text-[#71717A]">materials low</span>
-              </div>
-              <p className="text-[11px] text-[#71717A] mt-1">Parts requiring procurement PR</p>
-            </div>
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3 xl:grid-cols-5">
+            <Kpi label="In warehouse" value={totalWarehouseUnits.toLocaleString()} note="Units in storage" />
+            <Kpi label="On job / field" value={totalStockOnJobUnits.toLocaleString()} note="Units with technicians" />
+            <Kpi label="Total stock" value={totalEnterpriseUnits.toLocaleString()} note="Warehouse and field" />
+            <Kpi label="Services" value={serviceProducts.length} note="Active packages" />
+            <Kpi
+              label="Reorder alerts"
+              value={lowStockCount}
+              tone={lowStockCount > 0 ? "amber" : undefined}
+              visual={physicalProducts.length > 0 ? <Ring size={44} tone={lowStockCount > 0 ? "amber" : "green"} label="Items running low" value={(lowStockCount / physicalProducts.length) * 100} /> : undefined}
+              note={`of ${physicalProducts.length} items are low`}
+            />
           </div>
 
-          <div className="bg-white rounded-2xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-            {/* Header & Controls Toolbar */}
-            <div className="px-5 py-4 bg-gradient-to-r from-zinc-50/80 to-white border-b border-[#E4E4E7] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                    Catalog Inventory & Predefined Services
-                  </h3>
-                  <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-600 font-semibold border border-zinc-200">
-                    {filteredProducts.length} {filteredProducts.length === 1 ? "item" : "items"}
-                  </span>
-                </div>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  Physical warehouse stock, live job dispatches, and predefined billable technician service packages.
-                </p>
+          <section className={`${look.panel} overflow-hidden`}>
+            <div className="flex flex-col gap-3 px-5 py-4 xl:flex-row xl:items-center">
+              <h2 className={look.title}>Catalog</h2>
+              <div className={`${segGroup} w-fit`} role="group" aria-label="Items to show">
+                {([["all", "All", products.length], ["physical", "Physical", physicalProducts.length], ["services", "Services", serviceProducts.length], ["field", "On job", productsOnJobCount], ["low", "Low", lowStockCount]] as const).map(([key, label, count]) => (
+                  <button key={key} type="button" aria-pressed={stockFilter === key} onClick={() => setStockFilter(key)} className={seg(stockFilter === key)}>{label} {count}</button>
+                ))}
               </div>
-
-              <div className="flex flex-wrap items-center gap-2.5">
-                {/* Filter chips */}
-                <div className="inline-flex rounded-xl p-1 bg-[#F4F4F5] border border-[#E4E4E7] text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setStockFilter("all")}
-                    className={`px-3 py-1 rounded-lg font-semibold transition ${
-                      stockFilter === "all"
-                        ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                        : "text-[#71717A] hover:text-[#18181B]"
-                    }`}
-                  >
-                    All ({products.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStockFilter("physical")}
-                    className={`px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1.5 transition ${
-                      stockFilter === "physical"
-                        ? "bg-[#0D7A5F] text-white shadow-2xs font-bold"
-                        : "text-[#71717A] hover:text-[#0D7A5F]"
-                    }`}
-                  >
-                    <Package className="w-3 h-3" />
-                    Physical ({physicalProducts.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStockFilter("services")}
-                    className={`px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1.5 transition ${
-                      stockFilter === "services"
-                        ? "bg-indigo-600 text-white shadow-2xs font-bold"
-                        : "text-[#71717A] hover:text-indigo-700"
-                    }`}
-                  >
-                    <Wrench className="w-3 h-3" />
-                    Services ({serviceProducts.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStockFilter("field")}
-                    className={`px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1.5 transition ${
-                      stockFilter === "field"
-                        ? "bg-blue-600 text-white shadow-2xs font-bold"
-                        : "text-[#71717A] hover:text-blue-700"
-                    }`}
-                  >
-                    <Truck className="w-3 h-3" />
-                    On Job ({productsOnJobCount})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStockFilter("low")}
-                    className={`px-2.5 py-1 rounded-lg font-semibold inline-flex items-center gap-1.5 transition ${
-                      stockFilter === "low"
-                        ? "bg-amber-600 text-white shadow-2xs font-bold"
-                        : "text-[#71717A] hover:text-amber-700"
-                    }`}
-                  >
-                    <AlertTriangle className="w-3 h-3" />
-                    Low ({lowStockCount})
-                  </button>
-                </div>
-
-                {/* Search Bar */}
-                <div className="relative w-64">
-                  <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="text"
-                    placeholder="Search SKU, part, or service..."
-                    value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
-                    className="w-full pl-9 pr-7 py-1.5 rounded-xl border border-[#D4D4D8] text-xs bg-white focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] placeholder:text-zinc-400"
-                  />
-                  {searchTerm && (
-                    <button
-                      type="button"
-                      onClick={() => setSearchTerm("")}
-                      className="absolute right-2.5 top-2 text-zinc-400 hover:text-zinc-600 text-xs"
-                      title="Clear search"
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
+              <div className="relative w-full xl:ml-auto xl:w-64">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#71717A]" />
+                <input type="search" aria-label="Search the catalog" placeholder="Search SKU, part or service" value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} className={`${look.input} !h-9 !pl-9`} />
               </div>
             </div>
 
-            {/* Table or Empty State */}
             {filteredProducts.length === 0 ? (
-              <div className="py-14 px-4 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-zinc-100 text-zinc-400 flex items-center justify-center mx-auto mb-3">
-                  <Package className="w-6 h-6" />
-                </div>
-                <h4 className="text-sm font-bold text-zinc-800">No inventory items or services found</h4>
-                <p className="text-xs text-zinc-500 mt-1 max-w-sm mx-auto">
-                  {searchTerm
-                    ? `No results match "${searchTerm}". Try checking your spelling or clearing filters.`
-                    : "No items match the selected category filter."}
-                </p>
+              <Empty icon={<Package />} title="No items or services found">
+                {searchTerm ? `Nothing matches "${searchTerm}".` : "Nothing in this group."}
                 {(searchTerm || stockFilter !== "all") && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchTerm("");
-                      setStockFilter("all");
-                    }}
-                    className="mt-3.5 px-3 py-1.5 rounded-lg border border-zinc-300 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 transition"
-                  >
-                    Reset Filters & Search
-                  </button>
+                  <button type="button" onClick={() => { setSearchTerm(""); setStockFilter("all"); }} className={`${look.btn} mx-auto mt-3 !flex`}>Reset filters and search</button>
                 )}
-              </div>
+              </Empty>
             ) : (
               <>
-                <div className="overflow-x-auto max-h-[640px]">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="sticky top-0 bg-[#F8FAFC] z-10 border-b border-[#E4E4E7]">
-                    <tr className="text-[11px] font-semibold text-[#71717A] uppercase tracking-wider">
-                      <th className="py-3 px-4">Item Code & Type</th>
-                      <th className="py-3 px-4">Description / Service</th>
-                      <th className="py-3 px-3 text-center">Stock Unit (UOM)</th>
-                      <th className="py-3 px-4 text-center">In Warehouse</th>
-                      <th className="py-3 px-4 text-center">Stock on Job</th>
-                      <th className="py-3 px-4 text-center">Total Stock</th>
-                      <th className="py-3 px-4 text-center">Reorder Point</th>
-                      {!isStorekeeper && (
-                        <th className="py-3 px-4 text-right">Billable Rate</th>
-                      )}
-                      <th className="py-3 px-4 text-center">Classification</th>
-                      <th className="py-3 px-4 text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {paginatedProducts.map((p) => {
-                      const isService = isServiceProduct(p);
-                      const isLow = !isService && p.stockQuantity <= (p.reorderLevel || 5);
-                      const isOut = !isService && p.stockQuantity <= 0;
-                      const onJobQty = p.stockOnJob || 0;
-                      const totalQty = (p.stockQuantity || 0) + onJobQty;
-
-                      return (
-                        <tr
-                          key={p.id}
-                          className={`transition-colors hover:bg-zinc-50/80 ${
-                            isService
-                              ? "bg-purple-50/15"
-                              : isLow
-                              ? "bg-amber-50/25"
-                              : ""
-                          }`}
-                        >
-                          <td className="py-3 px-4">
-                            <div className="flex items-center gap-2">
-                              <span className="font-mono font-bold text-xs text-[#18181B] bg-zinc-100 border border-zinc-200 px-2 py-0.5 rounded-md shadow-2xs">
-                                {p.sku}
-                              </span>
-                              {isService ? (
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-purple-100 text-purple-800 border border-purple-200 shrink-0">
-                                  <Wrench className="w-2.5 h-2.5 text-purple-700" />
-                                  Service
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wider bg-emerald-50 text-emerald-800 border border-emerald-200 shrink-0">
-                                  <Package className="w-2.5 h-2.5 text-emerald-700" />
-                                  Material
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="py-3 px-4 max-w-xs">
-                            <div className="font-semibold text-xs text-[#18181B]">{p.name}</div>
-                          </td>
-                          <td className="py-3 px-3 text-center">
-                            {isService ? (
-                              <span className="text-[10px] font-semibold text-purple-700 bg-purple-50 border border-purple-200/80 px-2 py-0.5 rounded-md capitalize font-mono">
-                                {p.unit || "Service"}
-                              </span>
-                            ) : (
-                              <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-md font-mono shadow-2xs">
-                                {formatStockUnitName(p.unit)}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-center font-mono">
-                            {isService ? (
-                              <span className="text-xs text-zinc-300 font-mono">—</span>
-                            ) : isOut ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200 shadow-2xs">
-                                <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
-                                0 <span className="font-normal text-[10px] text-rose-600">{formatStockUnitName(p.unit)}</span>
-                              </span>
-                            ) : isLow ? (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200 shadow-2xs">
-                                <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
-                                {p.stockQuantity} <span className="font-normal text-[10px] text-amber-700">{formatStockUnitName(p.unit)}</span>
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 shadow-2xs">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                                {p.stockQuantity} <span className="font-normal text-[10px] text-emerald-700">{formatStockUnitName(p.unit)}</span>
-                              </span>
-                            )}
-                            {!isService && typeof p.stockVariance === "number" && Math.abs(p.stockVariance) > 0.0005 && (
-                              <span
-                                title="Product counter vs stock ledger variance"
-                                className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200"
-                              >
-                                counter differs by {p.stockVariance > 0 ? "+" : ""}
-                                {p.stockVariance}
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            {isService ? (
-                              <span className="text-xs text-zinc-300 font-mono">—</span>
-                            ) : onJobQty > 0 ? (
-                              <button
-                                type="button"
-                                onClick={() => setActiveAllocationProduct(p)}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 hover:border-blue-300 transition shadow-2xs cursor-pointer group"
-                                title="Click to view technician allocations across active jobs"
-                              >
-                                <Truck className="w-3.5 h-3.5 text-blue-600 shrink-0 group-hover:scale-105 transition-transform" />
-                                <span>{onJobQty} <span className="text-[10px] font-normal">{formatStockUnitName(p.unit)}</span></span>
-                                <span className="text-[10px] px-1.5 py-0.2 bg-blue-200/80 rounded-full font-mono text-blue-900 font-semibold">
-                                  {p.jobAllocations?.length || 1} {p.jobAllocations?.length === 1 ? "job" : "jobs"}
-                                </span>
-                              </button>
-                            ) : (
-                              <span className="text-xs text-zinc-300 font-mono">—</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-center">
-                            {isService ? (
-                              <span className="text-xs text-zinc-300 font-mono">—</span>
-                            ) : (
-                              <div className="font-mono font-bold text-xs text-[#18181B]">
-                                {totalQty} <span className="text-[10px] font-normal text-zinc-500">{formatStockUnitName(p.unit)}</span>
-                              </div>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-center font-mono">
-                            {isService ? (
-                              <span className="text-xs text-zinc-300 font-mono">—</span>
-                            ) : (
-                              <span className="text-xs text-zinc-600 font-medium">
-                                {p.reorderLevel || 5} <span className="text-[10px] text-zinc-400 font-normal">{formatStockUnitName(p.unit)}</span>
-                              </span>
-                            )}
-                          </td>
-                          {!isStorekeeper && (
-                            <td className="py-3 px-4 text-right">
-                              <div className="font-mono text-xs font-bold text-[#18181B]">
-                                <span>{formatCurrency(p.unitPrice || p.costPrice || 0)}</span>
-                                {!isService && (
-                                  <span className="text-[10px] font-normal text-zinc-500 ml-1">/{formatStockUnitName(p.unit)}</span>
-                                )}
-                              </div>
+                <div className="max-h-[640px] overflow-auto">
+                  <table className="w-full min-w-[900px] border-collapse text-left">
+                    <thead className="sticky top-0 z-10">
+                      <tr>
+                        <th className={look.th}>Item</th>
+                        <th className={look.th}>Type</th>
+                        <th className={look.th}>Unit</th>
+                        <th className={look.th}>Stock level</th>
+                        <th className={look.th}>On job</th>
+                        <th className={`${look.th} text-right`}>Total</th>
+                        <th className={`${look.th} text-right`}>Reorder at</th>
+                        {!isStorekeeper && <th className={`${look.th} text-right`}>Rate</th>}
+                        <th className={look.th}>Status</th>
+                        <th className={look.th}><span className="sr-only">Actions</span></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {paginatedProducts.map((p) => {
+                        const isService = isServiceProduct(p);
+                        const isLow = !isService && p.stockQuantity <= (p.reorderLevel || 5);
+                        const isOut = !isService && p.stockQuantity <= 0;
+                        const onJobQty = p.stockOnJob || 0;
+                        const reorderAt = p.reorderLevel || 5;
+                        const unit = isService ? p.unit || "Service" : formatStockUnitName(p.unit);
+                        const none = <span className="text-[#71717A]">—</span>;
+                        const openEdit = () => {
+                          setEditingProduct(p);
+                          setEditPrice(String(p.unitPrice || 0));
+                          setEditCost(String(p.costPrice || 0));
+                          setEditUnit(isService ? p.unit || "service" : formatStockUnitName(p.unit));
+                        };
+                        return (
+                          <tr key={p.id} className={look.row}>
+                            <td className={look.td}>
+                              <span className="block max-w-[230px] truncate font-medium text-[#18181B]" title={p.name}>{p.name}</span>
+                              <span className="block max-w-[230px] truncate text-[13px] text-[#63636B]" title={p.sku}>{p.sku}</span>
                             </td>
-                          )}
-                          <td className="py-3 px-4 text-center">
-                            {isService ? (
-                              <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-purple-50 text-purple-800 border border-purple-200 whitespace-nowrap inline-flex items-center gap-1.5 shadow-2xs">
-                                <Sparkles className="w-3 h-3 text-purple-600 shrink-0" />
-                                Service
-                              </span>
-                            ) : isOut ? (
-                              <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-50 text-rose-800 border border-rose-200 whitespace-nowrap inline-flex items-center gap-1.5 shadow-2xs">
-                                <XCircle className="w-3 h-3 text-rose-600 shrink-0" />
-                                Out of Stock
-                              </span>
-                            ) : isLow ? (
-                              <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-800 border border-amber-200 whitespace-nowrap inline-flex items-center gap-1.5 shadow-2xs">
-                                <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
-                                Low Stock
-                              </span>
-                            ) : (
-                              <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap inline-flex items-center gap-1.5 shadow-2xs">
-                                <CheckCircle2 className="w-3 h-3 text-emerald-600 shrink-0" />
-                                In Stock
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-3 px-4 text-right">
-                            <div className="flex items-center justify-end gap-1.5">
-                              {isService ? (
-                                <>
-                                  {canEditProduct && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setEditingProduct(p);
-                                        setEditPrice(String(p.unitPrice || 0));
-                                        setEditCost(String(p.costPrice || 0));
-                                        setEditUnit(p.unit || "service");
-                                      }}
-                                      className="h-7 px-2.5 rounded-lg bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs cursor-pointer focus-visible:outline-none"
-                                      title="Edit service billing rate or technician cost"
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                      Edit Cost
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleViewTimeline(p.id)}
-                                    className="h-7 px-2 rounded-lg text-zinc-500 hover:text-zinc-800 hover:bg-zinc-100 text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer focus-visible:outline-none"
-                                    title="View Stock Audit Log"
-                                  >
-                                    <History className="w-3.5 h-3.5" />
-                                    Log
-                                  </button>
-                                </>
-                              ) : (
-                                <>
-                                  {canEditProduct && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setEditingProduct(p);
-                                        setEditPrice(String(p.unitPrice || 0));
-                                        setEditCost(String(p.costPrice || 0));
-                                        setEditUnit(formatStockUnitName(p.unit));
-                                      }}
-                                      className="h-7 px-2.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-700 border border-zinc-200 text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs cursor-pointer focus-visible:outline-none"
-                                      title="Edit product unit of measure, billable rate or base cost"
-                                    >
-                                      <Pencil className="w-3 h-3" />
-                                      Edit
-                                    </button>
-                                  )}
-                                  {canOpeningStock && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setOpeningStockProduct(p);
-                                        setOpeningQty("");
-                                        setOpeningUnitCost(canSeeCosts ? String(p.costPrice || "") : "");
-                                        setOpeningNotes("");
-                                      }}
-                                      className="h-7 px-2.5 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs cursor-pointer focus-visible:outline-none"
-                                      title="Set opening stock for this item"
-                                    >
-                                      Opening Stock
-                                    </button>
-                                  )}
-                                  {canRestock && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setRestockProductId(p.id);
-                                        setRestockUnitCost(String(p.costPrice || ""));
-                                        setStockModalTab("restock");
-                                        setShowAddStockModal(true);
-                                      }}
-                                      className="h-7 px-2.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-semibold inline-flex items-center gap-1 transition shadow-xs cursor-pointer focus-visible:outline-none"
-                                      title="Inward / Restock item"
-                                    >
-                                      <Plus className="w-3.5 h-3.5" />
-                                      Restock
-                                    </button>
-                                  )}
-                                  <button
-                                    type="button"
-                                    onClick={() => handleViewTimeline(p.id)}
-                                    className="h-7 px-2 rounded-lg text-zinc-500 hover:text-zinc-800 hover:bg-zinc-100 text-xs font-semibold inline-flex items-center gap-1 transition cursor-pointer focus-visible:outline-none"
-                                    title="View Stock Audit Log"
-                                  >
-                                    <History className="w-3.5 h-3.5" />
-                                    Log
-                                  </button>
-                                </>
+                            <td className={look.td}>{isService ? "Service" : "Material"}</td>
+                            <td className={`${look.td} capitalize`}>{unit}</td>
+                            <td className={look.td}>
+                              {isService ? none : (
+                                <span className="flex items-center gap-2.5">
+                                  <span className="min-w-6 font-medium tabular-nums text-[#18181B]">{p.stockQuantity}</span>
+                                  {/* Full at twice the reorder point, so the middle of the bar is where to reorder. */}
+                                  <Meter className="!w-20" tone={isOut ? "red" : isLow ? "amber" : "green"} label="Stock against twice the reorder point" value={(p.stockQuantity / (reorderAt * 2)) * 100} />
+                                </span>
                               )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {/* Table Footer with Pagination Controls */}
-              <div className="px-4 py-3 bg-[#FAFAFA] border-t border-[#EDEDED] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#71717A]">
-                <div className="flex items-center gap-3">
-                  <span>
-                    Showing{" "}
-                    <strong className="text-[#18181B] font-mono">
-                      {invTotalItems === 0 ? 0 : invStartIndex + 1}–{invEndIndex}
-                    </strong>{" "}
-                    of <strong className="text-[#18181B] font-mono">{invTotalItems}</strong> catalog items
-                  </span>
+                              {!isService && typeof p.stockVariance === "number" && Math.abs(p.stockVariance) > 0.0005 && (
+                                <span title="The counter and the stock ledger do not agree" className="block whitespace-nowrap text-[13px] text-[#8A5200]">Counter differs by {p.stockVariance > 0 ? "+" : ""}{p.stockVariance}</span>
+                              )}
+                            </td>
+                            <td className={look.td}>
+                              {isService || onJobQty <= 0 ? none : (
+                                <button type="button" onClick={() => setActiveAllocationProduct(p)} className={`${look.link} whitespace-nowrap`} title="See which technicians hold it">
+                                  {onJobQty} on {p.jobAllocations?.length || 1} {(p.jobAllocations?.length || 1) === 1 ? "job" : "jobs"}
+                                </button>
+                              )}
+                            </td>
+                            <td className={`${look.td} text-right tabular-nums`}>{isService ? none : (p.stockQuantity || 0) + onJobQty}</td>
+                            <td className={`${look.td} text-right tabular-nums`}>{isService ? none : reorderAt}</td>
+                            {!isStorekeeper && <td className={`${look.td} whitespace-nowrap text-right font-medium tabular-nums`}>{formatCurrency(p.unitPrice || p.costPrice || 0)}</td>}
+                            <td className={look.td}>
+                              <Dot className="whitespace-nowrap" tone={isService ? "violet" : isOut ? "red" : isLow ? "amber" : "green"}>{isService ? "Service" : isOut ? "Out of stock" : isLow ? "Low stock" : "In stock"}</Dot>
+                            </td>
+                            <td className={`${look.td} text-right`}>
+                              <RowMenu
+                                label={`Actions for ${p.name}`}
+                                items={[
+                                  !isService && canRestock && {
+                                    label: "Restock",
+                                    onClick: () => {
+                                      setRestockProductId(p.id);
+                                      setRestockUnitCost(String(p.costPrice || ""));
+                                      setStockModalTab("restock");
+                                      setShowAddStockModal(true);
+                                    },
+                                  },
+                                  canEditProduct && { label: isService ? "Edit cost" : "Edit", hint: isService ? "Billing rate or technician cost" : "Unit, billable rate or base cost", onClick: openEdit },
+                                  !isService && canOpeningStock && {
+                                    label: "Opening stock",
+                                    onClick: () => {
+                                      setOpeningStockProduct(p);
+                                      setOpeningQty("");
+                                      setOpeningUnitCost(canSeeCosts ? String(p.costPrice || "") : "");
+                                      setOpeningNotes("");
+                                    },
+                                  },
+                                  { label: "Stock log", hint: "Every movement of this item", onClick: () => handleViewTimeline(p.id) },
+                                ]}
+                              />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <span className="text-xs font-mono text-[#71717A]">
-                    Page <strong className="text-[#18181B]">{validInvPage}</strong> of{" "}
-                    <strong className="text-[#18181B]">{invTotalPages}</strong>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#F0F1F4] px-5 py-3 text-[13px] text-[#52525B]">
+                  <span>{invTotalItems === 0 ? 0 : invStartIndex + 1} to {invEndIndex} of {invTotalItems} items</span>
+                  <span className="flex items-center gap-2">
+                    Page {validInvPage} of {invTotalPages}
+                    <button type="button" onClick={() => setInventoryPage((p) => Math.max(1, p - 1))} disabled={validInvPage <= 1} className={look.icon} aria-label="Previous page"><ChevronLeft className="h-4 w-4" /></button>
+                    <button type="button" onClick={() => setInventoryPage((p) => Math.min(invTotalPages, p + 1))} disabled={validInvPage >= invTotalPages} className={look.icon} aria-label="Next page"><ChevronRight className="h-4 w-4" /></button>
                   </span>
-
-                  <div className="inline-flex items-center rounded-lg border border-[#D4D4D8] bg-white shadow-2xs overflow-hidden">
-                    <button
-                      type="button"
-                      onClick={() => setInventoryPage((p) => Math.max(1, p - 1))}
-                      disabled={validInvPage <= 1}
-                      className="px-3 py-1.5 text-xs font-semibold text-[#18181B] hover:bg-[#F4F4F5] disabled:opacity-40 disabled:cursor-not-allowed transition border-r border-[#E4E4E7] flex items-center gap-1 cursor-pointer disabled:pointer-events-none"
-                      aria-label="Previous page"
-                    >
-                      <ChevronLeft className="w-3.5 h-3.5" />
-                      Previous
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setInventoryPage((p) => Math.min(invTotalPages, p + 1))}
-                      disabled={validInvPage >= invTotalPages}
-                      className="px-3 py-1.5 text-xs font-semibold text-[#18181B] hover:bg-[#F4F4F5] disabled:opacity-40 disabled:cursor-not-allowed transition flex items-center gap-1 cursor-pointer disabled:pointer-events-none"
-                      aria-label="Next page"
-                    >
-                      Next
-                      <ChevronRight className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
                 </div>
-              </div>
-            </>
-          )}
-          </div>
+              </>
+            )}
+          </section>
 
           {/* Product Movement Timeline & Allocations Drawer */}
           {selectedProduct && (

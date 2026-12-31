@@ -3,6 +3,7 @@
 import React, { useState, useEffect, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
+import { Count, Dot, IconChip, Kpi, look, Ring, Spark, Split, tab, tabRow, TrendChart } from "@/components/ui/Look";
 import PageHeader from "@/components/layout/PageHeader";
 import ProgressRing from "@/components/ui/ProgressRing";
 import MiniBarChart from "@/components/ui/MiniBarChart";
@@ -43,6 +44,7 @@ import {
   Gauge,
   FileText,
   ExternalLink,
+  Star,
 } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
 
@@ -153,16 +155,16 @@ function DashboardsContent() {
   const projects = stats?.projects || {};
 
   const servedSections: string[] = stats?.sections || (canViewStats ? ["overview","workshops","technicians","finance","inventory","hrm","feedback","projects"] : []);
-  const allTabs: { id: TabKey; label: string; icon: any; count?: number | string; badgeColor?: string }[] = [
-    { id: "approvals", label: "My Approvals", icon: CheckCircle2, count: approvals ? `${approvals.totalPending || 0} pending` : undefined },
-    { id: "overview", label: "Executive Overview", icon: TrendingUp },
-    { id: "workshops", label: "Workshop Ops & Activity", icon: Wrench, count: `${workshops.active || 0} active` },
-    { id: "technicians", label: "Technicians & Ops", icon: Users, count: technicians.total || 0 },
-    { id: "finance", label: "Finance & Accounts", icon: CreditCard, count: formatCurrency(finance.totalInvoiced || 0) },
-    { id: "inventory", label: "Purchasing & Stock", icon: Package, count: `${inventory.lowStockCount || 0} alerts` },
-    { id: "hrm", label: "HRM & Workforce", icon: UserCheck, count: `${hrm.presentToday || 0}/${hrm.totalStaff || 0}` },
-    { id: "feedback", label: "Customer Care", icon: Headphones, count: feedback.csatScore != null ? `${feedback.csatScore}★` : "no calls" },
-    { id: "projects", label: "Commercial BOQ", icon: FolderKanban, count: `${projects.activeProjects || 0} active` },
+  const allTabs: { id: TabKey; label: string; count?: number | string; note?: string; alert?: boolean }[] = [
+    { id: "approvals", label: "Approvals", count: approvals ? approvals.totalPending || 0 : undefined, note: "Waiting for you", alert: (approvals?.totalPending || 0) > 0 },
+    { id: "overview", label: "Overview" },
+    { id: "workshops", label: "Workshop", count: workshops.active || 0, note: "Active workshop jobs" },
+    { id: "technicians", label: "Technicians", count: technicians.total || 0 },
+    { id: "finance", label: "Finance", note: `Invoiced ${formatCurrency(finance.totalInvoiced || 0)}` },
+    { id: "inventory", label: "Purchasing", count: inventory.lowStockCount || 0, note: "Low stock items", alert: (inventory.lowStockCount || 0) > 0 },
+    { id: "hrm", label: "HRM", count: `${hrm.presentToday || 0}/${hrm.totalStaff || 0}`, note: "Present today" },
+    { id: "feedback", label: "Customer care", count: feedback.csatScore != null ? `${feedback.csatScore}\u2605` : undefined },
+    { id: "projects", label: "Commercial BOQ", count: projects.activeProjects || 0, note: "Active projects" },
   ];
   const tabs = allTabs.filter((tb) => tb.id === "approvals" || servedSections.includes(tb.id));
   useEffect(() => {
@@ -171,29 +173,34 @@ function DashboardsContent() {
   }, [stats, activeTab]);
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto pb-16 animate-in fade-in">
+    <div className="space-y-5 max-w-7xl mx-auto pb-16 animate-in fade-in">
       {/* Executive Command Header */}
       <PageHeader
-        breadcrumbs={[{ label: "Analytics & Dashboards" }]}
+        clean
         title={canViewStats ? "Operations & Financial Command Center" : "My Work & Approvals"}
-        subtitle="Holistic performance metrics across field operations, GAAP accounting, warehouse stock, and workforce."
         badge={
           statsError ? (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-50 text-rose-800 border border-rose-200">
-              <span className="w-2 h-2 rounded-full bg-rose-500" />
-              Metrics failed to load
-            </span>
+            <Dot tone="red">Numbers did not load</Dot>
           ) : (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-              Live ERP Synchronization
-            </span>
+            <Dot tone="green">Live</Dot>
           )
         }
-        primaryAction={{
-          label: "Live Dispatch Map",
-          href: "/dispatch",
-        }}
+        actions={
+          <>
+            <select value={timeRange} onChange={(e) => setTimeRange(e.target.value)} aria-label="Dates to show" className={`${look.input} !h-9 !w-auto pr-8`}>
+              <option value="today">Today</option>
+              <option value="this_week">Past 7 Days</option>
+              <option value="this_month">This Month</option>
+              <option value="this_quarter">This Quarter</option>
+              <option value="this_year">Year to Date</option>
+              <option value="all">All-Time History</option>
+            </select>
+            <button type="button" onClick={() => loadStats(timeRange)} className={look.icon} title="Refresh" aria-label="Refresh">
+              <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin text-[#0D7A5F]" : ""}`} />
+            </button>
+          </>
+        }
+        primaryAction={{ label: "Live Dispatch Map", href: "/dispatch", icon: <MapPin className="h-4 w-4" /> }}
       />
 
       {statsError && (
@@ -209,65 +216,14 @@ function DashboardsContent() {
         </div>
       )}
 
-      {/* Top Filter Controls: Domain Switcher & Time Range Picker */}
-      <div className="flex flex-col items-start justify-between gap-3 bg-white p-3.5 rounded-2xl border border-[#EDEDED] shadow-2xs">
-        {/* Domain Navigation Pills */}
-        <div className="flex flex-wrap items-center gap-1.5 w-full pb-1 sm:pb-0">
-          {tabs.map((tab) => {
-            const Icon = tab.icon;
-            const isActive = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => handleTabSelect(tab.id)}
-                className={`px-3 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 whitespace-nowrap shadow-2xs ${
-                  isActive
-                    ? "bg-[#0D7A5F] text-white shadow-xs"
-                    : "bg-[#F9FAFB] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 border border-[#EDEDED]"
-                }`}
-              >
-                <Icon className={`w-3.5 h-3.5 ${isActive ? "text-emerald-200" : "text-zinc-500"}`} />
-                <span>{tab.label}</span>
-                {tab.count !== undefined && (
-                  <span
-                    className={`text-[10px] font-mono px-1.5 py-0.2 rounded-full font-black ${
-                      isActive ? "bg-white/20 text-white" : "bg-zinc-200/80 text-zinc-700"
-                    }`}
-                  >
-                    {tab.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Time-Range Select Filter */}
-        <div className="flex items-center gap-2 shrink-0 text-xs">
-          <Calendar className="w-3.5 h-3.5 text-zinc-500" />
-          <select
-            value={timeRange}
-            onChange={(e) => setTimeRange(e.target.value)}
-            className="bg-[#F4F4F5] hover:bg-white text-zinc-900 font-bold p-2 rounded-xl border border-[#EDEDED] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
-          >
-            <option value="today">Today</option>
-            <option value="this_week">Past 7 Days</option>
-            <option value="this_month">This Month</option>
-            <option value="this_quarter">This Quarter</option>
-            <option value="this_year">Year to Date (2026)</option>
-            <option value="all">All-Time History</option>
-          </select>
-          <button
-            type="button"
-            onClick={() => loadStats(timeRange)}
-            className="p-2 rounded-xl border border-[#EDEDED] hover:bg-[#F4F4F5] text-zinc-600 transition"
-            title="Refresh Metrics"
-            aria-label="Refresh Metrics"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin text-[#0D7A5F]" : ""}`} />
+      {/* The sections, on one line */}
+      <div className={tabRow}>
+        {tabs.map((t) => (
+          <button key={t.id} type="button" onClick={() => handleTabSelect(t.id)} aria-current={activeTab === t.id ? "page" : undefined} title={t.note} className={tab(activeTab === t.id)}>
+            {t.label}
+            {t.count !== undefined && <Count tone={t.alert ? "amber" : "grey"}>{t.count}</Count>}
           </button>
-        </div>
+        ))}
       </div>
 
       {/* ========================================================================= */}
@@ -376,195 +332,79 @@ function DashboardsContent() {
       {/* ========================================================================= */}
       {/* TAB 1: EXECUTIVE BUSINESS OVERVIEW                                         */}
       {/* ========================================================================= */}
-      {activeTab === "overview" && (
-        <div className="space-y-6">
-          {/* Executive KPI Ribbon */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            {/* Total Net Revenue */}
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs space-y-2">
-              <div className="flex items-center justify-between text-xs text-zinc-500 font-semibold">
-                <span>Net Billed Revenue</span>
-                {typeof overview.revenueMomPct === "number" ? (
-                  <span
-                    className={`${overview.revenueMomPct >= 0 ? "text-emerald-700 bg-emerald-50" : "text-red-700 bg-red-50"} px-2 py-0.5 rounded-full text-[10px] font-bold`}
-                  >
-                    {overview.revenueMomPct >= 0 ? "+" : ""}
-                    {overview.revenueMomPct}% MoM
-                  </span>
-                ) : (
-                  <span className="text-zinc-500 bg-zinc-100 px-2 py-0.5 rounded-full text-[10px] font-bold">— MoM</span>
-                )}
-              </div>
-              <p className="text-2xl font-black font-mono text-[#0D7A5F]">
-                {formatCurrency(overview.totalRevenue || 0)}
-              </p>
-              <p className="text-[11px] text-zinc-500">
-                Gross Margin: <strong className="text-zinc-800">{overview.grossMarginPct || 0}%</strong> ({formatCurrency(overview.grossProfit || 0)})
-              </p>
-            </div>
-
-            {/* Total Work Orders */}
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs space-y-2">
-              <div className="flex items-center justify-between text-xs text-zinc-500 font-semibold">
-                <span>Total Work Orders</span>
-                <span className="text-zinc-700 bg-zinc-100 px-2 py-0.5 rounded-full text-[10px] font-bold">
-                  {overview.completionRate || 0}% Completion
+      {activeTab === "overview" && !stats && loading && (
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" role="status" aria-label="Loading the numbers">
+          {[1, 2, 3, 4].map((n) => <div key={n} className="h-[118px] animate-pulse rounded-[14px] border border-[#E9EAEE] bg-white" />)}
+          <div className="h-72 animate-pulse rounded-[14px] border border-[#E9EAEE] bg-white sm:col-span-2 xl:col-span-4" />
+        </div>
+      )}
+      {activeTab === "overview" && (stats || !loading) && (
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <Kpi
+              label="Net billed revenue"
+              value={formatCurrency(overview.totalRevenue || 0)}
+              visual={<Spark values={(overview.revenueTrend || []).map((b: any) => b.revenue || 0)} label="Revenue over the last 6 months" />}
+              note={<>Gross margin {overview.grossMarginPct || 0}% ({formatCurrency(overview.grossProfit || 0)}){typeof overview.revenueMomPct === "number" && <Dot tone={overview.revenueMomPct >= 0 ? "green" : "red"} className="ml-2">{overview.revenueMomPct >= 0 ? "+" : ""}{overview.revenueMomPct}% on last month</Dot>}</>}
+            />
+            <Kpi
+              label="Total work orders"
+              title={`${overview.completionRate || 0}% completed`}
+              value={overview.totalJobsCount || 0}
+              visual={<Split className="max-w-32" label="Finished, active and unassigned jobs" parts={[{ value: overview.completedJobs || 0, tone: "green" }, { value: overview.inProgressJobs || 0, tone: "amber" }, { value: overview.unassignedJobs || 0, tone: "red" }]} />}
+              note={
+                <span className="flex flex-wrap gap-x-2.5">
+                  <Dot tone="green">{overview.completedJobs || 0} done</Dot>
+                  <Dot tone="amber">{overview.inProgressJobs || 0} active</Dot>
+                  <Dot tone="red">{overview.unassignedJobs || 0} unassigned</Dot>
                 </span>
-              </div>
-              <p className="text-2xl font-black font-mono text-zinc-900">
-                {overview.totalJobsCount || 0}
-              </p>
-              <div className="flex items-center gap-2 text-[11px] text-zinc-500 font-medium">
-                <span className="text-emerald-700 font-bold">{overview.completedJobs || 0} Finished</span>
-                <span>•</span>
-                <span className="text-amber-700 font-bold">{overview.inProgressJobs || 0} Active</span>
-                <span>•</span>
-                <span className="text-rose-700 font-bold">{overview.unassignedJobs || 0} Unassigned</span>
-              </div>
-            </div>
-
-            {/* Workforce Attendance */}
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs space-y-2">
-              <div className="flex items-center justify-between text-xs text-zinc-500 font-semibold">
-                <span>Staff Biometric Check-In</span>
-                <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full text-[10px] font-bold">
-                  Verified Geofence
+              }
+            />
+            <Kpi
+              label="Staff check-in today"
+              value={`${overview.attendancePct || 0}%`}
+              visual={<Ring value={overview.attendancePct || 0} size={44} label="Staff checked in today" />}
+              note={`${hrm.presentToday || 0} present of ${hrm.totalStaff || 0} active staff`}
+            />
+            <Kpi
+              label="Customer satisfaction"
+              value={overview.csatScore ?? "\u2014"}
+              unit="/ 5.0"
+              visual={
+                <span className="flex gap-0.5" aria-hidden>
+                  {[1, 2, 3, 4, 5].map((n) => <Star key={n} className={`h-4 w-4 ${n <= Math.round(overview.csatScore || 0) ? "fill-[#E59A1C] text-[#E59A1C]" : "text-[#C9CCD4]"}`} />)}
                 </span>
-              </div>
-              <p className="text-2xl font-black font-mono text-zinc-900">
-                {overview.attendancePct || 0}%
-              </p>
-              <p className="text-[11px] text-zinc-500">
-                <strong className="text-zinc-800">{hrm.presentToday || 0}</strong> present of {hrm.totalStaff || 0} active staff today
-              </p>
-            </div>
-
-            {/* Customer Satisfaction Score */}
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs space-y-2">
-              <div className="flex items-center justify-between text-xs text-zinc-500 font-semibold">
-                <span>Customer Satisfaction (CSAT)</span>
-                <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap shrink-0">
-                  Call Center QA
-                </span>
-              </div>
-              <div className="flex items-baseline gap-1.5">
-                <p className="text-2xl font-black font-mono text-zinc-900">
-                  {overview.csatScore ?? "—"}
-                </p>
-                <span className="text-xs text-amber-600 font-bold">/ 5.0 ★</span>
-              </div>
-              <p className="text-[11px] text-zinc-500">
-                {overview.disputedJobs === 0
-                  ? "Zero quality disputes registered"
-                  : `${overview.disputedJobs} disputed jobs in review queue`}
-              </p>
-            </div>
+              }
+              note={overview.disputedJobs ? `${overview.disputedJobs} disputed jobs to review` : "No disputes registered"}
+            />
           </div>
 
-          {/* Revenue Velocity & Departmental Summary */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* 6-Month Revenue & Job Trend */}
-            <div className="lg:col-span-2 bg-white rounded-2xl p-6 border border-[#EDEDED] shadow-2xs space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-[#EDEDED]">
-                <div>
-                  <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
-                    Revenue & Job Volume Velocity
-                  </h3>
-                  <p className="text-[11px] text-zinc-500">
-                    Historical progression of monthly billing recognitions and service executions.
-                  </p>
-                </div>
-                <span className="text-xs font-bold text-[#0D7A5F] bg-emerald-50 px-3 py-1 rounded-lg border border-emerald-200">
-                  {typeof overview.revenueMomPct === "number" ? `MoM ${overview.revenueMomPct >= 0 ? "+" : ""}${overview.revenueMomPct}%` : "MoM —"}
-                </span>
+          <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+            <div className={`${look.panel} px-5 py-4`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className={look.title}>Revenue & job volume</h3>
+                <span className="flex gap-4"><Dot tone="green">Revenue</Dot><Dot tone="blue">Jobs</Dot></span>
               </div>
-
-              {/* Visual Bars Chart */}
-              <div className="pt-2">
-                <div className="grid grid-cols-6 gap-3 items-end h-48 border-b border-zinc-200 pb-2">
-                  {(overview.revenueTrend || []).map((bar: any, idx: number) => {
-                    const maxVal = Math.max(...(overview.revenueTrend || []).map((b: any) => b.revenue || 1));
-                    const heightPct = Math.max(15, Math.round(((bar.revenue || 0) / maxVal) * 100));
-
-                    return (
-                      <div key={idx} className="flex flex-col items-center gap-2 h-full justify-end group">
-                        <span className="text-[10px] font-mono font-bold text-zinc-700 opacity-0 group-hover:opacity-100 transition">
-                          PKR {(bar.revenue / 1000).toFixed(1)}k
-                        </span>
-                        <div
-                          style={{ height: `${heightPct}%` }}
-                          className={`w-full max-w-[42px] rounded-t-xl transition-all duration-300 group-hover:scale-105 shadow-xs ${
-                            idx === (overview.revenueTrend?.length || 1) - 1
-                              ? "bg-[#0D7A5F]"
-                              : "bg-[#0D7A5F]/40 hover:bg-[#0D7A5F]/70"
-                          }`}
-                        />
-                        <span className="text-xs font-bold text-zinc-600">{bar.name}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-zinc-500 pt-2">
-                  <span>Revenue Recognition (PKR)</span>
-                  <span>Calculated via GAAP Posting Engine</span>
-                </div>
-              </div>
+              <TrendChart data={overview.revenueTrend || []} />
             </div>
 
-            {/* Quick Operational Shortcuts Card */}
-            <div className="bg-white rounded-2xl p-6 border border-[#EDEDED] shadow-2xs space-y-4 flex flex-col justify-between">
-              <div className="space-y-3">
-                <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider pb-2 border-b border-[#EDEDED]">
-                  Direct Operational Actions
-                </h3>
-                <div className="space-y-2 text-xs">
-                  <Link
-                    href="/dispatch"
-                    className="p-3 bg-[#F9FAFB] hover:bg-emerald-50 rounded-xl border border-[#EDEDED] hover:border-emerald-200 transition flex items-center justify-between group"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <MapPin className="w-4 h-4 text-[#0D7A5F]" />
-                      <div>
-                        <p className="font-bold text-zinc-900 group-hover:text-[#0D7A5F]">GPS Dispatch Map</p>
-                        <p className="text-[10px] text-zinc-500">{overview.unassignedJobs || 0} unassigned tickets awaiting dispatch</p>
-                      </div>
-                    </div>
-                    <ArrowRight className="w-3.5 h-3.5 text-zinc-400 group-hover:text-[#0D7A5F]" />
+            <div className={`${look.panel} px-5 py-4`}>
+              <h3 className={look.title}>Direct actions</h3>
+              <div className="mt-2 divide-y divide-[#F0F1F4]">
+                {[
+                  { href: "/dispatch", icon: <MapPin />, label: "GPS Dispatch Map", note: `${overview.unassignedJobs || 0} unassigned tickets` },
+                  { href: "/jobs/new", icon: <Briefcase />, label: "New Job Intake", note: "Book a customer order" },
+                  { href: "/accounts", icon: <Receipt />, label: "Accounts & Receivables", note: `${formatCurrency(finance.totalUnpaid || 0)} to collect` },
+                ].map((a) => (
+                  <Link key={a.href} href={a.href} className="group flex items-center gap-3 py-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]">
+                    <IconChip>{a.icon}</IconChip>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-medium text-[#18181B] group-hover:text-[#0B6B53]">{a.label}</span>
+                      <span className="block text-[13px] text-[#63636B]">{a.note}</span>
+                    </span>
+                    <ChevronRight className="h-4 w-4 text-[#71717A]" aria-hidden />
                   </Link>
-
-                  <Link
-                    href="/jobs/new"
-                    className="p-3 bg-[#F9FAFB] hover:bg-emerald-50 rounded-xl border border-[#EDEDED] hover:border-emerald-200 transition flex items-center justify-between group"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <Briefcase className="w-4 h-4 text-[#0D7A5F]" />
-                      <div>
-                        <p className="font-bold text-zinc-900 group-hover:text-[#0D7A5F]">New Job Intake</p>
-                        <p className="text-[10px] text-zinc-500">Book customer order & assign equipment specs</p>
-                      </div>
-                    </div>
-                    <ArrowRight className="w-3.5 h-3.5 text-zinc-400 group-hover:text-[#0D7A5F]" />
-                  </Link>
-
-                  <Link
-                    href="/accounts"
-                    className="p-3 bg-[#F9FAFB] hover:bg-emerald-50 rounded-xl border border-[#EDEDED] hover:border-emerald-200 transition flex items-center justify-between group"
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <Receipt className="w-4 h-4 text-[#0D7A5F]" />
-                      <div>
-                        <p className="font-bold text-zinc-900 group-hover:text-[#0D7A5F]">Accounts & Receivables</p>
-                        <p className="text-[10px] text-zinc-500">{formatCurrency(finance.totalUnpaid || 0)} pending invoice collections</p>
-                      </div>
-                    </div>
-                    <ArrowRight className="w-3.5 h-3.5 text-zinc-400 group-hover:text-[#0D7A5F]" />
-                  </Link>
-                </div>
-              </div>
-
-              <div className="p-3 bg-emerald-50/70 rounded-xl border border-emerald-200 text-xs text-emerald-950 flex items-center gap-2 mt-2">
-                <Sparkles className="w-4 h-4 text-[#0D7A5F] shrink-0" />
-                <span>All company modules synchronized in real-time across Web, Dispatch, and Mobile.</span>
+                ))}
               </div>
             </div>
           </div>

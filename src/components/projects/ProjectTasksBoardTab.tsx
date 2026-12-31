@@ -29,6 +29,8 @@ import {
   X,
 } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
+import { Dot, Initials, look, Ring, Split, type Tone } from "@/components/ui/Look";
+import RowMenu from "@/components/ui/RowMenu";
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
 import { askConfirm } from "@/lib/dialog";
@@ -72,6 +74,8 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
   Verified: { label: "Checked", cls: "bg-emerald-100 text-emerald-800" },
   Cancelled: { label: "Cancelled", cls: "bg-rose-100 text-rose-700" },
 };
+
+const TASK_TONE: Record<string, Tone> = { Assigned: "amber", Accepted: "blue", InProgress: "blue", Completed: "violet", Verified: "green", Cancelled: "red" };
 
 const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
@@ -126,6 +130,9 @@ export default function ProjectTasksBoardTab({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusFilter, setStatusFilter] = useState("ALL");
+  const [teamQuery, setTeamQuery] = useState("");
+  const [boqQuery, setBoqQuery] = useState("");
+  const matches = (query: string, text: string) => query.toLowerCase().split(/\s+/).every((w) => text.toLowerCase().includes(w));
 
   // Create grouped task form
   const [showCreate, setShowCreate] = useState(false);
@@ -297,13 +304,12 @@ export default function ProjectTasksBoardTab({
   const budgetTotal = budgeted.reduce((s, t) => s + num(t.labourBudget) + num(t.materialBudget), 0);
 
   return (
-    <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden min-w-0 max-w-full">
-      <div className="px-5 py-4 border-b border-[#E4E4E7] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+    <div className="min-w-0 max-w-full space-y-4">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-bold text-[#18181B]">Tasks</h2>
-          <p className="text-sm text-[#71717A] mt-0.5">
-            Pick BOQ items, give them to the team and set the days and budget.
-            {canBudget && budgetTotal > 0 ? ` Budgeted so far: ${formatCurrency(budgetTotal)}.` : ""}
+          <h2 className="text-lg font-semibold text-[#18181B]">Tasks</h2>
+          <p className="text-sm text-[#63636B] mt-0.5">
+            {canBudget && budgetTotal > 0 ? `Budgeted so far: ${formatCurrency(budgetTotal)}` : "Give BOQ items to the team with days and a budget."}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
@@ -338,13 +344,13 @@ export default function ProjectTasksBoardTab({
       </div>
 
       {loadError && (
-        <div className="m-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 inline-flex items-start gap-2">
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 inline-flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" /> {loadError}
         </div>
       )}
 
       {accessDenied && (
-        <div className="m-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex items-start gap-2" role="status">
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 flex items-start gap-2" role="status">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
           <span>{board?.message || "Grouped tasks are only visible to the project team (PM/AM/supervisor/team). Ask the PM to add you to the team if you need task access."}</span>
         </div>
@@ -352,14 +358,14 @@ export default function ProjectTasksBoardTab({
 
       {!loadError && !accessDenied && (
         alerts.length > 0 && (
-          <p className="px-5 pt-4 text-sm text-amber-800">
+          <p className="text-sm text-amber-800">
             {alerts.map(([n, text]) => `${n} ${text}`).join(", ")}.
           </p>
         )
       )}
 
       {showDashboard && dashboard && (
-        <div className="m-4 rounded-xl border border-[#E4E4E7] overflow-hidden">
+        <div className="rounded-[14px] border border-[#E9EAEE] bg-white overflow-hidden">
           <div className="px-4 py-2.5 bg-[#FAFAFA] border-b border-[#E4E4E7] text-xs font-bold text-[#18181B]">
             PM Dashboard — all projects: {num(dashboard.summary?.openTasks)} open tasks,{" "}
             {num(dashboard.summary?.pendingAcceptance)} pending acceptance
@@ -416,10 +422,13 @@ export default function ProjectTasksBoardTab({
       )}
 
       {canWrite && suggestions.length > 0 && !showCreate && (
-        <div className="px-4 pt-3 flex flex-wrap items-center gap-2">
-          <span className="text-xs font-semibold text-[#71717A]">BOQ items without a task:</span>
+        <div className="flex flex-wrap items-center gap-3 rounded-[14px] border border-[#F2E1B8] bg-[#FFF9EC] px-5 py-3">
+          <ListTodo className="h-[18px] w-[18px] shrink-0 text-[#8A5200]" aria-hidden />
+          <p className="min-w-0 flex-1 text-sm font-medium text-[#18181B]">
+            {suggestions.reduce((n, g) => n + g.lines.length, 0)} BOQ {suggestions.reduce((n, g) => n + g.lines.length, 0) === 1 ? "item has" : "items have"} no task yet
+          </p>
           {suggestions.map((group) => (
-            <button key={group.category} type="button" className={btnGhost} onClick={() => applySuggestion(group)}>
+            <button key={group.category} type="button" className={look.btn} onClick={() => applySuggestion(group)}>
               {group.suggestedTitle} ({group.lines.length})
             </button>
           ))}
@@ -427,7 +436,7 @@ export default function ProjectTasksBoardTab({
       )}
 
       {canWrite && showCreate && (
-        <div className="p-5 border-b border-[#E4E4E7] bg-[#FAFAFA] space-y-4">
+        <div className={cn(look.panel, "p-5 space-y-4")}>
           <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <label className="sm:col-span-2">
               <span className={labelCls}>Task name</span>
@@ -474,8 +483,11 @@ export default function ProjectTasksBoardTab({
           {team.length > 0 && (
             <fieldset>
               <legend className={labelCls}>Team (the supervisor is always included)</legend>
+              {team.length > 6 && (
+                <input type="search" className={cn(inputCls, "sm:max-w-72 mb-2")} value={teamQuery} onChange={(e) => setTeamQuery(e.target.value)} placeholder="Search people" aria-label="Search people" />
+              )}
               <div className="flex flex-wrap gap-x-5 gap-y-2">
-                {team.map((m) => {
+                {team.filter((m) => matches(teamQuery, m.name)).map((m) => {
                   const chosen = people ?? team.map((x) => x.employeeId);
                   const on = chosen.includes(m.employeeId);
                   return (
@@ -489,12 +501,15 @@ export default function ProjectTasksBoardTab({
               </div>
             </fieldset>
           )}
-          <p className={cn(labelCls, "mb-0")}>BOQ items in this task</p>
+          <p className={cn(labelCls, "mb-0")}>BOQ items in this task{Object.keys(selected).length > 0 ? ` (${Object.keys(selected).length} chosen)` : ""}</p>
+          {contractBoq.length > 5 && (
+            <input type="search" className={cn(inputCls, "sm:max-w-72")} value={boqQuery} onChange={(e) => setBoqQuery(e.target.value)} placeholder="Search BOQ items" aria-label="Search BOQ items" />
+          )}
           <div className="max-h-64 overflow-auto rounded-lg border border-[#E4E4E7] bg-white divide-y divide-[#F4F4F5]">
             {contractBoq.length === 0 && (
               <p className="p-3 text-xs text-[#71717A]">This project has no approved BOQ items yet. Approve the BOQ first.</p>
             )}
-            {contractBoq.map((b) => {
+            {contractBoq.filter((b) => matches(boqQuery, `${b.itemCode || ""} ${b.description || ""}`)).map((b) => {
               const ungrouped = ungroupedByBoq.get(b.id);
               const checked = b.id in selected;
               return (
@@ -549,11 +564,11 @@ export default function ProjectTasksBoardTab({
       )}
 
       {!accessDenied && (
-      <div className="divide-y divide-[#E4E4E7] mt-2">
+      <div className="space-y-4">
         {loading && tasks.length === 0 ? (
           <p className="py-10 text-center text-xs text-[#71717A]">Loading tasks…</p>
         ) : visibleTasks.length === 0 ? (
-          <div className="py-10 text-center text-xs text-[#71717A]">
+          <div className={cn(look.panel, "py-10 text-center text-sm text-[#63636B]")}>
             <ListTodo className="w-8 h-8 text-[#A1A1AA] mx-auto mb-2 opacity-50" />
             <p className="font-semibold text-[#18181B]">No tasks{statusFilter !== "ALL" ? " with this status" : " yet"}</p>
             <p className="mt-0.5">
@@ -567,114 +582,33 @@ export default function ProjectTasksBoardTab({
             const meta = STATUS_META[task.status] || STATUS_META.Created;
             const progress = task.derivedProgressPercent ?? task.progressPercent ?? 0;
             return (
-              <div key={task.id} className="p-4 hover:bg-[#FAFAFA] transition">
-                <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-bold text-[#18181B]">{task.title}</span>
-                      <span className={cn("rounded-full px-2 py-0.5 text-[11px] font-bold", meta.cls)}>{meta.label}</span>
-                      {task.overdue && (
-                        <span className="rounded-full px-2 py-0.5 text-[11px] font-bold bg-rose-100 text-rose-800 inline-flex items-center gap-1">
-                          <Clock className="w-3 h-3" /> Overdue
-                        </span>
-                      )}
-                      {["high", "critical"].includes(task.priority) && <span className="text-xs font-semibold text-rose-700 capitalize">{task.priority} priority</span>}
-                      {task.dueDate && (
-                        <span className="text-sm text-[#71717A]">
-                          {task.startDate ? `${formatDate(task.startDate)} to ${formatDate(task.dueDate)}, ${daysBetween(task.startDate, task.dueDate)} days` : `Finish by ${formatDate(task.dueDate)}`}
-                        </span>
-                      )}
-                    </div>
-                    {task.description && <p className="text-xs text-[#52525B]">{task.description}</p>}
-
-                    {canBudget && (
-                      budgetFor === task.id ? (
-                        <BudgetForm
-                          task={task}
-                          busy={busy}
-                          onCancel={() => setBudgetFor(null)}
-                          onSave={async (values) => {
-                            if (await postTask("set_task_budget", { taskId: task.id, ...values }, "Budget saved.")) setBudgetFor(null);
-                          }}
-                        />
-                      ) : (
-                        <p className="text-sm text-[#3F3F46]">
-                          {num(task.labourBudget) + num(task.materialBudget) > 0
-                            ? <>Budget <b className="tabular-nums">{formatCurrency(num(task.labourBudget) + num(task.materialBudget))}</b> (labour {formatCurrency(num(task.labourBudget))}, material {formatCurrency(num(task.materialBudget))})</>
-                            : "No budget set"}
-                          {canWrite && !["Verified", "Cancelled"].includes(task.status) && (
-                            <button type="button" onClick={() => setBudgetFor(task.id)} className="ml-2 font-medium text-[#0D7A5F] hover:underline">
-                              {num(task.labourBudget) + num(task.materialBudget) > 0 ? "Change" : "Set budget"}
-                            </button>
-                          )}
-                        </p>
-                      )
-                    )}
-                    {task.boqLines.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {task.boqLines.map((line: any) => (
-                          <span key={line.boqItemId} className="rounded-md bg-[#F4F4F5] border border-[#E4E4E7] px-2 py-1 text-xs text-[#3F3F46]">
-                            <span className="font-bold">{line.itemCode}</span> {line.description}
-                            <span className="text-[#71717A]"> · {line.qtySlice} {line.unit}</span>
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-[#A1A1AA]">Not linked to the BOQ.</p>
-                    )}
-
-                    <div className="flex items-center gap-2 max-w-md">
-                      <div className="h-2 flex-1 rounded-full bg-[#E4E4E7] overflow-hidden">
-                        <div className="h-full bg-[#0D7A5F] rounded-full transition-all" style={{ width: `${Math.min(100, Math.max(0, progress))}%` }} />
-                      </div>
-                      <span className="text-xs font-bold text-[#3F3F46]">{progress}%</span>
-                    </div>
-
-                    {task.assignments.length > 0 ? (
-                      <div className="flex flex-wrap gap-1.5">
-                        {task.assignments.map((a: any) => (
-                          <span
-                            key={a.id}
-                            title={a.issueNote ? `Issue: ${a.issueNote}` : a.acceptedAt ? `Accepted ${formatDate(a.acceptedAt)}` : "Not accepted yet"}
-                            className={cn(
-                              "rounded-full px-2 py-1 text-xs font-semibold inline-flex items-center gap-1 border",
-                              a.status === "Accepted"
-                                ? "bg-emerald-50 border-emerald-200 text-emerald-800"
-                                : "bg-amber-50 border-amber-200 text-amber-800"
-                            )}
-                          >
-                            {a.status === "Accepted" ? <Check className="w-3 h-3" /> : <Clock className="w-3 h-3" />}
-                            {a.name} ({a.role})
-                            {a.status !== "Accepted" && a.daysPending > 0 && <> · {a.daysPending}d</>}
-                            {a.issueNote && <AlertTriangle className="w-3 h-3 text-rose-600" />}
-                          </span>
-                        ))}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-[#A1A1AA]">Not sent to anyone yet.</p>
-                    )}
-                    {task.assignments.filter((a: any) => a.issueNote).map((a: any) => (
-                      <p key={`issue-${a.id}`} className="text-xs text-rose-700">
-                        Issue from {a.name}: {a.issueNote}
-                      </p>
-                    ))}
+              <div key={task.id} className={cn(look.panel, "px-5 py-4")}>
+                <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+                  <div className="min-w-0">
+                    <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="break-words text-[15px] font-semibold text-[#18181B]">{task.title}</span>
+                      <Dot tone={TASK_TONE[task.status] || "grey"}>{meta.label}</Dot>
+                      {task.overdue && <Dot tone="red">Overdue</Dot>}
+                      {["high", "critical"].includes(task.priority) && <Dot tone="red" className="capitalize">{task.priority} priority</Dot>}
+                    </p>
+                    {task.description && <p className="mt-1 text-sm text-[#52525B]">{task.description}</p>}
                   </div>
-
+                  <div className="flex flex-wrap items-center gap-2">
+                    {task.dueDate && (
+                      <span className="text-[13px] text-[#63636B]">
+                        {task.startDate ? `${formatDate(task.startDate)} to ${formatDate(task.dueDate)}, ${daysBetween(task.startDate, task.dueDate)} ${daysBetween(task.startDate, task.dueDate) === 1 ? "day" : "days"}` : `Finish by ${formatDate(task.dueDate)}`}
+                      </span>
+                    )}
                   {canWrite && (
-                    <div className="flex lg:flex-col flex-wrap gap-2 shrink-0">
-                      {["Created", "Assigned", "Accepted", "InProgress"].includes(task.status) && (
+                    <div className="flex items-start flex-wrap gap-2 shrink-0">
+                      {task.status === "Created" && (
                         <button
                           type="button"
-                          className={btnGhost}
+                          className={btnPrimary}
                           disabled={busy}
-                          onClick={() =>
-                            postTask("dispatch_task", { taskId: task.id },
-                              task.status === "Created"
-                                ? "Task sent. The team can accept it in the app."
-                                : "New team members were added to this task.")
-                          }
+                          onClick={() => postTask("dispatch_task", { taskId: task.id }, "Task sent. The team can accept it in the app.")}
                         >
-                          <Send className="w-3.5 h-3.5" /> {task.status === "Created" ? "Send to team" : "Add new team members"}
+                          <Send className="w-3.5 h-3.5" /> Send to team
                         </button>
                       )}
                       {task.status === "Completed" && (
@@ -688,21 +622,116 @@ export default function ProjectTasksBoardTab({
                         </button>
                       )}
                       {!["Verified", "Cancelled"].includes(task.status) && (
-                        <button
-                          type="button"
-                          className={cn(btnGhost, "text-rose-700 border-rose-200 hover:bg-rose-50")}
-                          disabled={busy}
-                          onClick={async () => {
-                            if ((await askConfirm(`Cancel task "${task.title}"? Its BOQ items can then go into another task.`, { confirmLabel: "Cancel task", danger: true }))) {
-                              postTask("cancel_task", { taskId: task.id }, "Task cancelled.");
-                            }
-                          }}
-                        >
-                          <X className="w-3.5 h-3.5" /> Cancel task
-                        </button>
+                        <RowMenu
+                          label={`More actions for ${task.title}`}
+                          items={[
+                            ["Assigned", "Accepted", "InProgress"].includes(task.status) && {
+                              label: "Send to new team members",
+                              hint: "For people added after it was sent",
+                              disabled: busy,
+                              onClick: () => { postTask("dispatch_task", { taskId: task.id }, "New team members were added to this task."); },
+                            },
+                            {
+                              label: "Cancel task",
+                              danger: true,
+                              disabled: busy,
+                              onClick: async () => {
+                                if ((await askConfirm(`Cancel task "${task.title}"? Its BOQ items can then go into another task.`, { confirmLabel: "Cancel task", danger: true }))) {
+                                  postTask("cancel_task", { taskId: task.id }, "Task cancelled.");
+                                }
+                              },
+                            },
+                          ]}
+                        />
                       )}
                     </div>
                   )}
+                  </div>
+                </div>
+
+                <div className={cn("mt-3 grid gap-x-8 gap-y-5 sm:grid-cols-[auto_minmax(0,1fr)]", canBudget ? "xl:grid-cols-[auto_minmax(0,1.2fr)_minmax(0,1.2fr)_minmax(0,1fr)]" : "xl:grid-cols-[auto_minmax(0,1.3fr)_minmax(0,1fr)]")}>
+                  <Ring value={Number(progress)} size={76} stroke={9} label="Work done" className={canBudget ? "" : "sm:row-span-2 xl:row-span-1"}>
+                    <b className="block text-base font-semibold leading-5 tabular-nums">{progress}%</b>
+                    <span className="block text-xs text-[#63636B]">done</span>
+                  </Ring>
+
+                  {canBudget && (
+                    <div className="min-w-0">
+                      <p className={look.sub}>Budget</p>
+                      {budgetFor === task.id ? (
+                        <BudgetForm
+                          task={task}
+                          busy={busy}
+                          onCancel={() => setBudgetFor(null)}
+                          onSave={async (values) => {
+                            if (await postTask("set_task_budget", { taskId: task.id, ...values }, "Budget saved.")) setBudgetFor(null);
+                          }}
+                        />
+                      ) : (
+                        <>
+                          <p className="mt-0.5 flex flex-wrap items-baseline gap-x-2 text-lg font-semibold tabular-nums text-[#18181B]">
+                            {num(task.labourBudget) + num(task.materialBudget) > 0 ? formatCurrency(num(task.labourBudget) + num(task.materialBudget)) : <span className="text-sm font-normal text-[#63636B]">No budget set</span>}
+                            {canWrite && !["Verified", "Cancelled"].includes(task.status) && (
+                              <button type="button" onClick={() => setBudgetFor(task.id)} className="text-sm font-medium text-[#0B6B53] hover:underline">
+                                {num(task.labourBudget) + num(task.materialBudget) > 0 ? "Change" : "Set budget"}
+                              </button>
+                            )}
+                          </p>
+                          {num(task.labourBudget) + num(task.materialBudget) > 0 && (
+                            <>
+                              <Split className="mt-2 max-w-64" label="Budget split into labour and material" parts={[{ value: num(task.labourBudget), tone: "blue" }, { value: num(task.materialBudget), tone: "green" }]} />
+                              <p className="mt-2 flex flex-wrap gap-x-4 tabular-nums">
+                                <Dot tone="blue">Labour {num(task.labourBudget).toLocaleString()}</Dot>
+                                <Dot tone="green">Material {num(task.materialBudget).toLocaleString()}</Dot>
+                              </p>
+                            </>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  <div className="min-w-0 sm:col-start-2 xl:col-start-auto">
+                    <p className={look.sub}>BOQ items</p>
+                    {task.boqLines.length > 0 ? (
+                      <ul className="mt-1 divide-y divide-[#F0F1F4]">
+                        {task.boqLines.map((line: any) => (
+                          <li key={line.boqItemId} className="flex gap-2.5 py-1.5 text-sm text-[#27272A]">
+                            <b className="shrink-0 font-semibold">{line.itemCode}</b>
+                            <span className="min-w-0 flex-1 break-words">{line.description}</span>
+                            <span className="shrink-0 tabular-nums text-[#52525B]">{line.qtySlice} {line.unit}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="mt-1 text-sm text-[#63636B]">Not linked to the BOQ.</p>
+                    )}
+                  </div>
+
+                  <div className="min-w-0 sm:col-start-2 xl:col-start-auto">
+                    <p className={look.sub}>Team</p>
+                    {task.assignments.length > 0 ? (
+                      <ul className="mt-1 divide-y divide-[#F0F1F4]">
+                        {task.assignments.map((a: any) => (
+                          <li key={a.id} className="flex items-center gap-2.5 py-1.5">
+                            <Initials name={a.name} size={28} />
+                            <span className="min-w-0 flex-1 text-sm leading-[18px]">
+                              <span className="block truncate font-medium text-[#18181B]">{a.name}</span>
+                              <span className="block text-[13px] capitalize text-[#63636B]">{String(a.role || "").replace(/_/g, " ")}</span>
+                            </span>
+                            {a.status === "Accepted"
+                              ? <span title={a.acceptedAt ? `Accepted ${formatDate(a.acceptedAt)}` : "Accepted"} className="text-[#0D9A75]"><Check className="h-4 w-4" aria-label="Accepted" /></span>
+                              : <Dot tone="amber">{a.daysPending > 0 ? `Waiting ${a.daysPending}d` : "Waiting"}</Dot>}
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <p className="mt-1 text-sm text-[#63636B]">Not sent to anyone yet.</p>
+                    )}
+                    {task.assignments.filter((a: any) => a.issueNote).map((a: any) => (
+                      <p key={`issue-${a.id}`} className="mt-1 text-[13px] text-rose-700">Issue from {a.name}: {a.issueNote}</p>
+                    ))}
+                  </div>
                 </div>
               </div>
             );

@@ -5,6 +5,7 @@ import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, MoreHorizontal } from "lucide-react";
 import { cn, formatDate } from "@/lib/utils";
+import { seg, segGroup } from "@/components/ui/Look";
 import {
   PROJECT_PAGE_TABS,
   PROJECT_SECTIONS,
@@ -148,18 +149,13 @@ export default function ProjectPageHeader({
         ))}
       </nav>
       {activeTab && activeTab.sections.length > 1 && (
-        <nav aria-label={activeTab.label} className="mt-3 flex flex-wrap gap-1">
+        <nav aria-label={activeTab.label} className={cn(segGroup, "mt-3 w-fit max-w-full flex-wrap")}>
           {activeTab.sections.map((s) => (
             <Link
               key={s.slug}
               href={href(s.slug)}
               aria-current={s.slug === section.slug ? "page" : undefined}
-              className={cn(
-                "h-9 px-3 inline-flex items-center rounded-lg text-sm transition",
-                s.slug === section.slug
-                  ? "bg-[#18181B] text-white font-semibold"
-                  : "text-[#52525B] font-medium hover:bg-[#F4F4F5]"
-              )}
+              className={cn(seg(s.slug === section.slug), "inline-flex items-center")}
             >
               {s.label}
             </Link>

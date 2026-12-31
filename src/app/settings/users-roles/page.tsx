@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import PageHeader from "@/components/layout/PageHeader";
+import { Count, Dot, Initials, look, tab, tabRow } from "@/components/ui/Look";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { notify as notifyToast } from "@/lib/notify";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -427,7 +428,7 @@ export default function UsersAndRolesSettingsPage() {
   }
 
   return (
-    <div className="space-y-6 max-w-7xl mx-auto">
+    <div className="space-y-5 max-w-7xl mx-auto">
       <ConfirmDialog
         open={!!pendingConfirm}
         title={pendingConfirm?.title || ""}
@@ -438,33 +439,14 @@ export default function UsersAndRolesSettingsPage() {
         onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); a?.(); }}
       />
       <PageHeader
-        breadcrumbs={[
-          { label: "Settings", href: "/settings" },
-          { label: "Users & Granular Role Permissions" },
-        ]}
-        title="Software Settings: User Accounts & Granular Role Access"
-        subtitle="Manage user accounts, create custom ERP roles, toggle account statuses on/off, and toggle every single sub-action permission across all modules."
+        clean
+        title="Users & Roles"
+        subtitle={<>Signed in as {activeUser.name} ({roleDisplayName(activeRole)}, {activeUser.username}). Changes apply to people&apos;s menus and buttons right away.{activeUser.status === "suspended" && <strong className="ml-1 font-medium text-[#B01E42]">This account is suspended.</strong>}</>}
         actions={
-          <div className="flex items-center gap-2">
-            {canManageRoles && (
-            <button
-              onClick={() => setShowCreateRoleModal(true)}
-              className="h-8 px-3 rounded-lg border border-[#D4D4D8] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Plus className="w-3.5 h-3.5 text-[#71717A]" />
-              New User Role
-            </button>
-            )}
-            {canManageUsers && (
-            <button
-              onClick={handleOpenAddUser}
-              className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Create New User
-            </button>
-            )}
-          </div>
+          <>
+            {canManageRoles && <button type="button" onClick={() => setShowCreateRoleModal(true)} className={look.btn}><Plus className="h-4 w-4" /> New User Role</button>}
+            {canManageUsers && <button type="button" onClick={handleOpenAddUser} className={look.primary}><Plus className="h-4 w-4" /> Create New User</button>}
+          </>
         }
       />
 
@@ -483,118 +465,53 @@ export default function UsersAndRolesSettingsPage() {
         </div>
       )}
 
-      {/* Impersonation & Active Testing Banner */}
-      <div className="p-3.5 bg-slate-900 text-white rounded-xl shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="w-9 h-9 rounded-lg bg-white/10 flex items-center justify-center text-emerald-400 font-bold font-mono">
-            {activeUser.avatar || "ERP"}
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-bold">{activeUser.name}</span>
-              <span className="text-[10px] px-2 py-0.2 rounded-full font-mono font-bold bg-white/20 text-emerald-300">
-                Current Active Session: {activeRole.toUpperCase()}
-              </span>
-              {activeUser.status === "suspended" && (
-                <span className="text-[10px] px-2 py-0.2 rounded-full font-mono font-bold bg-rose-600 text-white">
-                  ACCOUNT SUSPENDED
-                </span>
-              )}
-            </div>
-            <p className="text-[11px] text-slate-400 mt-0.5">
-              Permission changes save to the server and take effect for the affected users' menus and buttons. Actions you do not hold permission for are hidden or disabled.
-            </p>
-          </div>
-        </div>
-
-        <div className="text-right">
-          <p className="text-[10px] uppercase tracking-wider text-slate-400">Signed in securely as</p>
-          <p className="text-xs font-bold text-emerald-300">{activeUser.username}</p>
-        </div>
-      </div>
-
-      {/* Main Tab Controls */}
-      <div className="flex items-center border-b border-[#E4E4E7] gap-2 overflow-x-auto bg-white px-4 rounded-xl border shadow-xs">
-        <button
-          onClick={() => setActiveTab("users")}
-          className={`h-11 px-4 text-xs font-semibold inline-flex items-center gap-2 border-b-2 transition ${
-            activeTab === "users"
-              ? "border-[#0D7A5F] text-[#0D7A5F]"
-              : "border-transparent text-[#71717A] hover:text-[#18181B]"
-          }`}
-        >
-          <Users className="w-3.5 h-3.5" />
-          <span>User Accounts & Status Controls ({users.length})</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab("roles")}
-          className={`h-11 px-4 text-xs font-semibold inline-flex items-center gap-2 border-b-2 transition ${
-            activeTab === "roles"
-              ? "border-[#0D7A5F] text-[#0D7A5F]"
-              : "border-transparent text-[#71717A] hover:text-[#18181B]"
-          }`}
-        >
-          <Sliders className="w-3.5 h-3.5" />
-          <span>Granular Sub-Part Permission Matrix</span>
-        </button>
+      <div className={tabRow}>
+        <button type="button" onClick={() => setActiveTab("users")} aria-current={activeTab === "users" ? "page" : undefined} className={tab(activeTab === "users")}>User accounts <Count>{users.length}</Count></button>
+        <button type="button" onClick={() => setActiveTab("roles")} aria-current={activeTab === "roles" ? "page" : undefined} className={tab(activeTab === "roles")}>Permission matrix</button>
       </div>
 
       {/* TAB 1: USER ACCOUNTS DIRECTORY */}
       {activeTab === "users" && (
-        <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden space-y-0">
-          {/* Filters Bar */}
-          <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[240px]">
-                <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  placeholder="Search user name, username, email..."
-                  value={userSearch}
-                  onChange={(e) => setUserSearch(e.target.value)}
-                  className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-[#D4D4D8] text-xs bg-white text-[#18181B] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
-                />
-              </div>
-
-              <div className="w-56">
-                <SearchableSelect
-                  value={roleFilter}
-                  onChange={setRoleFilter}
-                  placeholder="All Roles"
-                  searchPlaceholder="Filter role..."
-                  options={[
-                    { value: "all", label: `All Roles (${users.length} users)` },
-                    ...availablePersonas.map((p) => ({
-                      value: p.role,
-                      label: `${roleDisplayName(p.role, p.name)} (${users.filter((u) => u.role === p.role).length})`,
-                      subLabel: p.role,
-                    })),
-                  ]}
-                />
-              </div>
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-full sm:w-80">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#71717A]" />
+              <input type="search" aria-label="Search users" placeholder="Search name, username, email" value={userSearch} onChange={(e) => setUserSearch(e.target.value)} className={cn(look.input, "h-9 pl-9")} />
             </div>
-
-            <span className="text-xs font-mono text-[#71717A]">
-              {users.filter((u) => u.status === "active").length} active accounts •{" "}
-              {users.filter((u) => u.status === "suspended").length} suspended
+            <div className="w-full sm:w-60">
+              <SearchableSelect
+                value={roleFilter}
+                onChange={setRoleFilter}
+                placeholder="All Roles"
+                searchPlaceholder="Filter role..."
+                options={[
+                  { value: "all", label: `All Roles (${users.length} users)` },
+                  ...availablePersonas.map((p) => ({
+                    value: p.role,
+                    label: `${roleDisplayName(p.role, p.name)} (${users.filter((u) => u.role === p.role).length})`,
+                    subLabel: p.role,
+                  })),
+                ]}
+              />
+            </div>
+            <span className="flex gap-4 sm:ml-auto">
+              <Dot tone="green">{users.filter((u) => u.status === "active").length} active</Dot>
+              <Dot>{users.filter((u) => u.status === "suspended").length} suspended</Dot>
             </span>
           </div>
 
-          {/* Users Table */}
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
+          <div className={cn(look.panel, "overflow-x-auto")}>
+            <table className="w-full min-w-[960px] border-collapse text-left">
               <thead>
-                <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
-                  <th className="py-2.5 px-4">User & Credentials</th>
-                  <th className="py-2.5 px-4">Assigned Role</th>
-                  <th className="py-2.5 px-4">Designation & Department</th>
-                  <th className="py-2.5 px-4 text-center">Account Access</th>
-                  <th className="py-2.5 px-4 text-center">Status</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
+                <tr>
+                  <th className={look.th}>User</th>
+                  <th className={look.th}>Role</th>
+                  <th className={look.th}>Department</th>
+                  <th className={look.th}>Access</th>
+                  <th className={look.th}><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
+              <tbody>
                 {filteredUsers.map((u) => {
                   const isActive = u.status === "active";
                   const isSelf = u.id === activeUser.id;
@@ -615,131 +532,58 @@ export default function UsersAndRolesSettingsPage() {
                             : "Click to restore account access";
                   const canEditTarget = canManageUsers && (!isAdminTarget || isAdminActor);
                   return (
-                    <tr
-                      key={u.id}
-                      className={`hover:bg-[#FAFAFA] transition ${
-                        !isActive ? "bg-rose-50/20" : ""
-                      }`}
-                    >
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2.5">
-                          <div className={`w-8 h-8 rounded-lg flex items-center justify-center font-mono font-bold text-xs ${u.badgeColor}`}>
-                            {u.avatar || (u.name ? u.name[0] : u.username.slice(0, 2).toUpperCase())}
-                          </div>
-                          <div>
-                            <div className="font-bold text-[#18181B] flex items-center gap-1.5">
-                              {u.name || (
-                                <span className="text-[#71717A] font-normal italic">
-                                  {u.designation || "Staff User"}
-                                </span>
-                              )}
-                              {u.id === activeUser.id && (
-                                <span className="text-[9px] px-1.5 py-0.2 rounded font-mono font-bold bg-[#0D7A5F]/10 text-[#0D7A5F]">
-                                  YOU
-                                </span>
-                              )}
-                            </div>
-                            <div className="text-[11px] text-[#71717A] font-mono">
-                              @{u.username} • {u.email}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-
-                      <td className="py-3 px-4">
-                        <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider bg-slate-100 text-slate-800 border border-slate-200">
-                          {u.role.replace(/_/g, " ")}
+                    <tr key={u.id} className={look.row}>
+                      <td className={look.td}>
+                        <span className="flex items-center gap-3">
+                          <Initials name={u.name || u.username} size={34} />
+                          <span className="min-w-0">
+                            <span className="block whitespace-nowrap font-medium text-[#18181B]">
+                              {u.name || u.designation || "Staff user"}
+                              {isSelf && <span className="ml-1.5 text-[13px] font-normal text-[#0B6B53]">You</span>}
+                            </span>
+                            <span className="block max-w-[230px] truncate text-[13px] text-[#63636B]" title={u.email}>@{u.username}, {u.email}</span>
+                          </span>
                         </span>
                       </td>
-
-                      <td className="py-3 px-4">
-                        <div className="font-medium text-[#18181B]">{u.linkedEmployee?.designation || u.designation}</div>
-                        <div className="text-[10px] text-[#71717A]">{u.linkedEmployee?.department || u.department}</div>
+                      <td className={look.td}>
+                        <span className="block font-medium capitalize text-[#18181B]">{roleDisplayName(u.role)}</span>
+                        <span className="block text-[13px] text-[#63636B]">Reports to {u.reportingManager ? u.reportingManager.name : "\u2014"}</span>
+                      </td>
+                      <td className={look.td}>
+                        <span className="block font-medium text-[#18181B]">{u.linkedEmployee?.department || u.department}</span>
+                        <span className="block text-[13px] text-[#63636B]">{u.linkedEmployee?.designation || u.designation}</span>
                         {u.linkedEmployee ? (
-                          <a href={`/hrm/employees/${u.linkedEmployee.id}`} className="block text-[10px] text-[#0D7A5F] hover:underline">
-                            HR: {u.linkedEmployee.name}{u.linkedEmployee.active ? "" : " (inactive)"}
-                          </a>
+                          <a href={`/hrm/employees/${u.linkedEmployee.id}`} className="block text-[13px] text-[#0B6B53] hover:underline">HR: {u.linkedEmployee.name}{u.linkedEmployee.active ? "" : " (inactive)"}</a>
                         ) : (
-                          <div className="text-[10px] text-amber-700">No HR employee linked</div>
+                          <span className="block text-[13px] text-[#8A5200]">No HR employee linked</span>
                         )}
-                        <div className="text-[10px] text-[#71717A]">
-                          Reports to: {u.reportingManager ? u.reportingManager.name : "—"}
-                        </div>
                       </td>
-
-                      {/* Instant Toggle Button */}
-                      <td className="py-3 px-4 text-center">
-                        <button
-                          type="button"
-                          disabled={!canToggleAccess}
-                          onClick={() => toggleUserStatus(u.id).catch((error) => notifyToast.error(error.message))}
-                          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold transition shadow-2xs border ${
-                            isActive
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-300 hover:bg-emerald-100"
-                              : "bg-rose-50 text-rose-700 border-rose-300 hover:bg-rose-100"
-                          }`}
-                          title={toggleTitle}
-                        >
-                          {isActive ? (
-                            <>
-                              <Unlock className="w-3 h-3 text-emerald-600" />
-                              <span>Access Granted</span>
-                            </>
-                          ) : (
-                            <>
-                              <Lock className="w-3 h-3 text-rose-600" />
-                              <span>Suspended</span>
-                            </>
-                          )}
-                        </button>
-                      </td>
-
-                      <td className="py-3 px-4 text-center">
-                        <span
-                          className={`text-[10px] px-2 py-0.5 rounded-full font-bold border font-mono ${
-                            isActive
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                              : "bg-rose-100 text-rose-800 border-rose-300"
-                          }`}
-                        >
-                          {isActive ? "ACTIVE" : "LOCKED"}
-                        </span>
-                      </td>
-
-                      <td className="py-3 px-4 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          {canEditTarget && (
+                      <td className={look.td}>
+                        <span className="flex items-center gap-2.5">
                           <button
                             type="button"
-                            onClick={() => handleOpenResetPassword(u)}
-                            className="px-2.5 py-1 rounded-md bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-300 transition text-[11px] font-bold inline-flex items-center gap-1 shadow-2xs"
-                            title={`Reset password for @${u.username}`}
+                            role="switch"
+                            aria-checked={isActive}
+                            aria-label={`Access for ${u.name || u.username}`}
+                            disabled={!canToggleAccess}
+                            onClick={() => toggleUserStatus(u.id).catch((error) => notifyToast.error(error.message))}
+                            title={toggleTitle}
+                            className={cn("relative h-5 w-9 shrink-0 rounded-full transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50", isActive ? "bg-[#0D7A5F]" : "bg-[#8A8F99]")}
                           >
-                            <KeyRound className="w-3 h-3 text-amber-600" />
-                            <span>Reset Password</span>
+                            <span aria-hidden className={cn("absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all", isActive ? "left-[18px]" : "left-0.5")} />
                           </button>
-                          )}
+                          <Dot tone={isActive ? "green" : "red"}>{isActive ? "Active" : "Suspended"}</Dot>
+                        </span>
+                      </td>
+                      <td className={look.td}>
+                        <div className="flex items-center justify-end gap-1.5">
+                          {canEditTarget && <button type="button" onClick={() => handleOpenResetPassword(u)} className={look.btn} title={`Reset password for @${u.username}`}>Reset Password</button>}
                           {canManageUsers && !(isSelf && !isAdminActor) && (
-                            <button
-                              type="button"
-                              onClick={() => openOverrides(u)}
-                              className="px-2.5 py-1 rounded-md bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-300 transition text-[11px] font-bold inline-flex items-center gap-1"
-                              title={`Per-user permission overrides for @${u.username}`}
-                            >
-                              <Sliders className="w-3 h-3" />
-                              <span>Permissions{u.permissionOverrides && Object.keys(u.permissionOverrides).length ? ` (${Object.keys(u.permissionOverrides).length})` : ""}</span>
+                            <button type="button" onClick={() => openOverrides(u)} className={look.btn} title={`Permissions for @${u.username} only`}>
+                              Permissions{u.permissionOverrides && Object.keys(u.permissionOverrides).length ? ` (${Object.keys(u.permissionOverrides).length})` : ""}
                             </button>
                           )}
-                          {canEditTarget && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditUser(u)}
-                            className="p-1.5 rounded-md text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5] border border-[#E4E4E7] transition"
-                            title="Edit User Profile & Credentials"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                          )}
+                          {canEditTarget && <button type="button" onClick={() => handleOpenEditUser(u)} className={look.icon} title="Edit user" aria-label={`Edit ${u.name || u.username}`}><Edit2 className="h-4 w-4" /></button>}
                           {canManageUsers && u.role !== "admin" && !isSelf && (
                             <button
                               type="button"
@@ -752,10 +596,11 @@ export default function UsersAndRolesSettingsPage() {
                                   action: () => deleteUser(u.id).catch((error) => notifyToast.error(error.message)),
                                 })
                               }
-                              className="p-1.5 rounded-md text-[#71717A] hover:text-rose-600 hover:bg-rose-50 border border-[#E4E4E7] hover:border-rose-200 transition"
-                              title="Delete User"
+                              className={cn(look.icon, "hover:text-[#B01E42]")}
+                              title="Delete user"
+                              aria-label={`Delete ${u.name || u.username}`}
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              <Trash2 className="h-4 w-4" />
                             </button>
                           )}
                         </div>
@@ -773,21 +618,21 @@ export default function UsersAndRolesSettingsPage() {
       {activeTab === "roles" && (
         <div className="space-y-6">
           {/* Role Selector Header */}
-          <div className="bg-white p-4 rounded-xl border border-[#E4E4E7] shadow-xs">
-            <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#E4E4E7]">
+          <div className="bg-white p-4 rounded-[10px] border border-[#E9EAEE]">
+            <div className="flex items-center justify-between pb-3 mb-3 border-b border-[#E9EAEE]">
               <div>
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  Select Role to Configure Granular Permissions
+                <h3 className="text-[13px] font-medium text-[#18181B]">
+                  Role to set up
                 </h3>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  Toggle on/off every single sub-action, button, and financial column for this role
+                <p className="text-[13px] text-[#63636B] mt-0.5">
+                  Switch each action on or off for this role
                 </p>
               </div>
 
               {canManageRoles && (
                 <button
                   onClick={() => setShowCreateRoleModal(true)}
-                  className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold rounded-lg transition inline-flex items-center gap-1.5 shadow-2xs"
+                  className="px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-[13px] font-medium rounded-lg transition inline-flex items-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" /> Create Custom Role
                 </button>
@@ -804,13 +649,13 @@ export default function UsersAndRolesSettingsPage() {
                     onClick={() => setSelectedRoleKey(p.role)}
                     className={`py-2 px-3.5 rounded-xl border text-xs font-bold transition whitespace-nowrap flex items-center gap-2 ${
                       isSelected
-                        ? "bg-[#0D7A5F]/10 border-[#0D7A5F] text-[#0D7A5F] shadow-xs"
-                        : "bg-[#FAFAFA] border-[#E4E4E7] text-[#71717A] hover:border-slate-300"
+                        ? "bg-[#0D7A5F]/10 border-[#0D7A5F] text-[#0D7A5F]"
+                        : "bg-[#FBFBFC] border-[#E9EAEE] text-[#63636B] hover:border-slate-300"
                     }`}
                   >
                     <span className="w-2 h-2 rounded-full bg-current" />
                     <span>{roleDisplayName(p.role, p.name)}</span>
-                    <span className="text-[10px] font-mono font-normal opacity-70">({p.role})</span>
+                    <span className="text-[13px] tabular-nums font-normal opacity-70">({p.role})</span>
                   </button>
                 );
               })}
@@ -825,17 +670,17 @@ export default function UsersAndRolesSettingsPage() {
             const enabledCount = ALL_PERMISSION_KEYS.filter((k) => currentPerms[k]).length;
 
             return (
-              <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-[10px] flex flex-col md:flex-row md:items-center justify-between gap-3">
                 <div>
                   <div className="flex items-center gap-2">
-                    <span className="text-sm font-bold text-[#18181B]">{persona?.name || selectedRoleKey}</span>
-                    <span className="text-[10px] px-2 py-0.2 rounded-full font-mono font-bold bg-white text-slate-800 border border-slate-300">
-                      KEY: {selectedRoleKey}
+                    <span className="text-sm font-medium text-[#18181B]">{persona?.name || selectedRoleKey}</span>
+                    <span className="text-[13px] px-2 py-0.2 rounded-full tabular-nums font-medium bg-white text-slate-800 border border-slate-300">
+                      {selectedRoleKey}
                     </span>
                   </div>
-                  <p className="text-xs text-[#71717A] mt-1">{persona?.description}</p>
+                  <p className="text-[13px] text-[#63636B] mt-1">{persona?.description}</p>
                   {selectedRoleKey === "admin" && (
-                    <p className="text-[11px] text-purple-800 mt-1 font-semibold">
+                    <p className="text-[13px] text-purple-800 mt-1 font-semibold">
                       Administrator always has every permission and cannot be edited.
                     </p>
                   )}
@@ -843,8 +688,8 @@ export default function UsersAndRolesSettingsPage() {
                     const def = roleDefinitions.find((r) => r.key === selectedRoleKey);
                     if (!def) return null;
                     return (
-                      <div className="flex items-center gap-2 mt-2 text-[11px]">
-                        <span className="text-[#71717A]">
+                      <div className="flex items-center gap-2 mt-2 text-[13px]">
+                        <span className="text-[#63636B]">
                           {def.userCount ?? 0} user(s){def.updatedBy ? ` · last changed by ${def.updatedBy}` : ""}
                         </span>
                         {def.isSystem && def.customized && canManageRoles && (
@@ -892,10 +737,10 @@ export default function UsersAndRolesSettingsPage() {
 
                 <div className="flex items-center gap-3">
                   <div className="text-right">
-                    <div className="text-xs font-bold font-mono text-[#18181B]">
+                    <div className="whitespace-nowrap text-[13px] font-medium tabular-nums text-[#18181B]">
                       {enabledCount} / {totalPermsCount} Enabled
                     </div>
-                    <div className="text-[10px] text-[#71717A]">Granular permissions</div>
+                    <div className="text-[13px] text-[#63636B]">Permissions</div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -903,7 +748,7 @@ export default function UsersAndRolesSettingsPage() {
                       onClick={() => handleEnableAllForGroup(selectedRoleKey, ALL_PERMISSION_KEYS)}
                       disabled={!canManageRoles || selectedRoleKey === "admin"}
                       title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
-                      className="text-[11px] font-bold px-2.5 py-1 rounded border border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 transition"
+                      className={look.btn}
                     >
                       Enable All
                     </button>
@@ -912,7 +757,7 @@ export default function UsersAndRolesSettingsPage() {
                       onClick={() => handleDisableAllForGroup(selectedRoleKey, ALL_PERMISSION_KEYS)}
                       disabled={!canManageRoles || selectedRoleKey === "admin"}
                       title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
-                      className="text-[11px] font-bold px-2.5 py-1 rounded border border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100 transition"
+                      className={look.btn}
                     >
                       Disable All
                     </button>
@@ -932,22 +777,22 @@ export default function UsersAndRolesSettingsPage() {
               return (
                 <div
                   key={group.id}
-                  className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden"
+                  className="bg-white rounded-[10px] border border-[#E9EAEE] overflow-hidden"
                 >
                   {/* Module Header */}
-                  <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="px-5 py-3.5 bg-[#FBFBFC] border-b border-[#E9EAEE] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5">
-                      <div className="p-1.5 rounded-lg bg-white border border-[#E4E4E7]">
+                      <div className="p-1.5 rounded-lg bg-white border border-[#E9EAEE]">
                         {getModuleIcon(group.iconName)}
                       </div>
                       <div>
-                        <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+                        <h4 className="text-[13px] font-medium text-[#18181B] flex items-center gap-2">
                           <span>{group.name}</span>
-                          <span className="text-[10px] font-mono px-2 py-0.2 rounded-full bg-slate-100 text-slate-700">
-                            {groupEnabledCount}/{group.permissions.length} ON
+                          <span className="text-[13px] tabular-nums px-2 py-0.2 rounded-full bg-slate-100 text-slate-700">
+                            {groupEnabledCount}/{group.permissions.length} on
                           </span>
                         </h4>
-                        <p className="text-[11px] text-[#71717A] mt-0.5">{group.description}</p>
+                        <p className="text-[13px] text-[#63636B] mt-0.5">{group.description}</p>
                       </div>
                     </div>
 
@@ -957,49 +802,48 @@ export default function UsersAndRolesSettingsPage() {
                         onClick={() => handleEnableAllForGroup(selectedRoleKey, groupKeys)}
                       disabled={!canManageRoles || selectedRoleKey === "admin"}
                       title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
-                        className="text-[10px] font-semibold text-emerald-700 hover:underline px-2 py-0.5 rounded hover:bg-emerald-50"
+                        className="text-[13px] font-semibold text-emerald-700 hover:underline px-2 py-0.5 rounded hover:bg-emerald-50"
                       >
-                        All ON
+                        All on
                       </button>
-                      <span>•</span>
                       <button
                         type="button"
                         onClick={() => handleDisableAllForGroup(selectedRoleKey, groupKeys)}
                       disabled={!canManageRoles || selectedRoleKey === "admin"}
                       title={selectedRoleKey === "admin" ? "Administrator always has every permission" : !canManageRoles ? "Needs settings.manage_roles" : undefined}
-                        className="text-[10px] font-semibold text-rose-600 hover:underline px-2 py-0.5 rounded hover:bg-rose-50"
+                        className="text-[13px] font-semibold text-rose-600 hover:underline px-2 py-0.5 rounded hover:bg-rose-50"
                       >
-                        All OFF
+                        All off
                       </button>
                     </div>
                   </div>
 
                   {/* Sub-Parts Grid */}
-                  <div className="divide-y divide-[#E4E4E7]">
+                  <div className="divide-y divide-[#F0F1F4]">
                     {group.permissions.map((perm) => {
                       const isGranted = Boolean(currentPerms[perm.key]);
 
                       return (
                         <div
                           key={perm.key}
-                          className="p-4 flex items-center justify-between hover:bg-[#FAFAFA] transition gap-4 text-xs"
+                          className="p-4 flex items-center justify-between hover:bg-[#FBFBFC] transition gap-4 text-[13px]"
                         >
                           <div className="max-w-2xl">
                             <div className="flex items-center gap-2">
-                              <span className="font-bold text-[#18181B]">{perm.label}</span>
-                              <span className="text-[10px] font-mono text-[#A1A1AA]">({perm.key})</span>
+                              <span className="font-medium text-[#18181B]">{perm.label}</span>
+                              <span className="text-[13px] tabular-nums text-[#63636B]">({perm.key})</span>
                             </div>
-                            <p className="text-[11px] text-[#71717A] mt-0.5">{perm.description}</p>
+                            <p className="text-[13px] text-[#63636B] mt-0.5">{perm.description}</p>
                           </div>
 
                           {/* Interactive Toggle Switch */}
                           <div className="flex items-center gap-2 shrink-0">
                             <span
-                              className={`text-[10px] font-mono font-bold ${
-                                isGranted ? "text-emerald-700" : "text-[#A1A1AA]"
+                              className={`text-[13px] font-medium ${
+                                isGranted ? "text-emerald-700" : "text-[#63636B]"
                               }`}
                             >
-                              {isGranted ? "ALLOWED" : "BLOCKED"}
+                              {isGranted ? "Allowed" : "Blocked"}
                             </span>
                             <button
                               type="button"
