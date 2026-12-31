@@ -519,10 +519,14 @@ export class UnifiedAttendanceService {
    */
   static mergeIntoHistoryLogs<T extends AppPunchInput>(
     appLogs: T[],
-    devicePunches: DevicePunchInput[]
+    devicePunches: DevicePunchInput[],
+    // The person's own phone: a punch waiting for office review must still
+    // show, or the app says "Off Duty" and never offers Check Out.
+    opts: { includePendingReview?: boolean } = {}
   ): any[] {
     appLogs = appLogs.filter(
-      (l) => l.result !== "superseded" && !(l.result === "flagged" && !l.flagResolvedAt)
+      (l) => l.result !== "superseded" &&
+        (opts.includePendingReview || !(l.result === "flagged" && !l.flagResolvedAt))
     );
     if (devicePunches.length === 0) {
       return appLogs.map((l) => ({

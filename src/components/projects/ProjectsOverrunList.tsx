@@ -33,7 +33,7 @@ export interface ProjectsOverrunListProps {
 type AnyRecord = Record<string, any>;
 
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
 const num = (v: unknown): number => {
   const n = Number(v);
@@ -161,6 +161,7 @@ export default function ProjectsOverrunList({
       const normalized = list
         .map(normalize)
         .filter((r): r is OverrunRow => r !== null)
+        .filter((r) => !["warranty", "closed"].includes(r.stage.toLowerCase()))
         .filter((r) => r.exceedingCount > 0 || r.approachingCount > 0 || r.openIssueCount > 0)
         .sort(
           (a, b) =>
@@ -181,157 +182,59 @@ export default function ProjectsOverrunList({
     load();
   }, [load]);
 
-  const summary = useMemo(() => {
-    const list = rows ?? [];
-    return {
-      projects: list.length,
-      exceeding: list.reduce((s, r) => s + r.exceedingCount, 0),
-      approaching: list.reduce((s, r) => s + r.approachingCount, 0),
-      openIssues: list.reduce((s, r) => s + r.openIssueCount, 0),
-    };
-  }, [rows]);
-
   if (!allowed) return null;
-  if (loading && rows === null) {
-    return <div className="h-28 rounded-xl bg-[#F4F4F5] animate-pulse" aria-busy="true" />;
+  // Nothing on screen until there is something to act on: the project list is what people came for.
+  if (!error && (rows?.length ?? 0) === 0) {
+    if (hideWhenEmpty || rows === null) return null;
+    return <p className="text-sm text-[#71717A]">Every project is within its budget.</p>;
   }
-  if (hideWhenEmpty && !error && (rows?.length ?? 0) === 0) return null;
+  if (error && !rows?.length) {
+    return (
+      <p className="text-sm text-[#71717A]">
+        Budget warnings could not be loaded.{" "}
+        <button type="button" onClick={load} className="font-semibold text-[#0D7A5F] hover:underline">Try again</button>
+      </p>
+    );
+  }
+
+  const list = rows ?? [];
+  const over = list.filter((r) => r.exceedingCount > 0).length;
+  const near = list.length - over;
+  const heading = [
+    over > 0 ? `${over} project${over === 1 ? " is" : "s are"} over budget` : "",
+    near > 0 ? `${near} ${over > 0 ? "" : near === 1 ? "project is " : "projects are "}close to the budget limit` : "",
+  ].filter(Boolean).join(", ");
 
   return (
-    <section className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-      <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-          <Gauge className="w-4 h-4 text-[#0D7A5F]" /> Track &amp; Control — Projects Needing Attention
-        </h3>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {summary.exceeding > 0 && (
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200 inline-flex items-center gap-1">
-              <AlertOctagon className="w-3 h-3" /> {summary.exceeding} exceeding
-            </span>
-          )}
-          {summary.approaching > 0 && (
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 inline-flex items-center gap-1">
-              <AlertTriangle className="w-3 h-3" /> {summary.approaching} approaching
-            </span>
-          )}
-          {summary.openIssues > 0 && (
-            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
-              {summary.openIssues} open issue{summary.openIssues === 1 ? "" : "s"}
-            </span>
-          )}
-          <button type="button" onClick={load} disabled={loading} className={btnGhost} aria-label="Refresh overruns">
-            <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
-          </button>
-        </div>
-      </div>
-
-      {error && rows !== null && rows.length > 0 && (
-        <div className="px-4 py-2.5 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center gap-2">
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-          <p className="text-[11px] text-amber-900 flex-1 min-w-0 break-words">Could not refresh — showing last loaded data. {error}</p>
-          <button type="button" onClick={load} className={btnGhost}><RefreshCw className="w-3.5 h-3.5" /> Retry</button>
-        </div>
-      )}
-      {error && rows === null ? (
-        <div className="p-6 text-center space-y-2">
-          <AlertTriangle className="w-6 h-6 text-red-500 mx-auto" />
-          <p className="text-xs text-[#71717A]">{error}</p>
-          <button type="button" onClick={load} className={btnGhost}>
-            <RefreshCw className="w-3.5 h-3.5" /> Retry
-          </button>
-        </div>
-      ) : (rows?.length ?? 0) === 0 ? (
-        <div className="p-8 text-center space-y-2">
-          <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
-          <div className="text-xs font-bold text-[#18181B]">All projects within quoted cost</div>
-          <p className="text-xs text-[#71717A]">
-            No BOQ item or budget head is approaching or exceeding its quoted amount, and no overrun
-            issue is waiting on approval.
-          </p>
-        </div>
-      ) : (
-        <div className="divide-y divide-[#F4F4F5]">
-          {(rows ?? []).map((row) => {
-            const erosion = row.marginQuoted - row.marginForecast;
-            const content = (
-              <>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    {row.projectNumber && (
-                      <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded-md bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
-                        {row.projectNumber}
-                      </span>
-                    )}
-                    <span className="text-xs font-bold text-[#18181B] truncate min-w-0 max-w-full">{row.name}</span>
-                    {row.stage && (
-                      <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#0D7A5F]/10 text-[#0D7A5F] border border-[#0D7A5F]/20">
-                        {titleCase(row.stage)}
-                      </span>
-                    )}
-                    {row.exceedingCount > 0 && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">
-                        {row.exceedingCount} exceeding
-                      </span>
-                    )}
-                    {row.approachingCount > 0 && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                        {row.approachingCount} approaching
-                      </span>
-                    )}
-                    {row.openIssueCount > 0 && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
-                        {row.openIssueCount} open issue{row.openIssueCount === 1 ? "" : "s"}
-                      </span>
-                    )}
-                  </div>
-                  {row.worstItems.length > 0 && (
-                    <p className="mt-1 text-[11px] text-[#71717A] truncate max-w-full">
-                      Worst:{" "}
-                      {row.worstItems
-                        .map((i) => `${i.itemCode || i.description} (${signedCurrency(i.variance)})`)
-                        .join(" · ")}
-                    </p>
-                  )}
-                </div>
-                <div className="flex items-center gap-5 shrink-0 text-xs">
-                  <span className="text-right">
-                    <span className="block text-[10px] uppercase font-bold text-[#71717A]">Variance</span>
-                    <strong className={row.variance < 0 ? "text-red-700" : "text-emerald-700"}>
-                      {signedCurrency(row.variance)}
-                      <span className="font-semibold text-[10px]"> ({row.variancePercent > 0 ? "+" : row.variancePercent < 0 ? "−" : ""}{Math.abs(row.variancePercent).toFixed(1)}%)</span>
-                    </strong>
-                  </span>
-                  <span className="text-right hidden sm:block">
-                    <span className="block text-[10px] uppercase font-bold text-[#71717A]">Forecast cost</span>
-                    <strong className="text-[#18181B]">{formatCurrency(row.forecastFinalCost)}</strong>
-                  </span>
-                  <span className="text-right hidden md:block">
-                    <span className="block text-[10px] uppercase font-bold text-[#71717A]">Margin erosion</span>
-                    <strong className={erosion > 0 ? "text-red-700" : erosion < 0 ? "text-emerald-700" : "text-[#18181B]"}>
-                      {erosion > 0 ? "−" : erosion < 0 ? "+" : ""}{formatCurrency(Math.abs(erosion))}
-                    </strong>
-                  </span>
-                  {onSelectProject && <ChevronRight className="w-4 h-4 text-[#A1A1AA]" />}
-                </div>
-              </>
-            );
-            return onSelectProject ? (
-              <button
-                key={row.projectId}
-                type="button"
-                onClick={() => onSelectProject(row.projectId)}
-                className="w-full p-4 flex items-center gap-3 text-left hover:bg-[#FAFAFA] transition"
-              >
-                {content}
-              </button>
-            ) : (
-              <div key={row.projectId} className="p-4 flex items-center gap-3">
-                {content}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </section>
+    <details className={cn("group rounded-xl border bg-white", over > 0 ? "border-rose-200" : "border-amber-200")}>
+      <summary className="flex min-h-[44px] cursor-pointer list-none items-center gap-2.5 px-4 py-2.5 text-sm font-medium text-[#18181B] [&::-webkit-details-marker]:hidden">
+        <AlertTriangle className={cn("h-4 w-4 shrink-0", over > 0 ? "text-rose-600" : "text-amber-600")} />
+        <span className="min-w-0 flex-1">{heading}</span>
+        <ChevronRight className="h-4 w-4 shrink-0 text-[#71717A] transition-transform group-open:rotate-90" />
+      </summary>
+      <ul className="divide-y divide-[#F4F4F5] border-t border-[#E4E4E7]">
+        {list.map((row) => (
+          <li key={row.projectId}>
+            <button
+              type="button"
+              onClick={() => onSelectProject?.(row.projectId)}
+              className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-[#FAFAFA]"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm font-medium text-[#18181B]">{row.name}</span>
+                <span className="block truncate text-xs text-[#71717A]">
+                  {row.projectNumber}
+                  {row.worstItems.length > 0 ? ` · ${row.worstItems.map((i) => i.description || i.itemCode).join(", ")}` : ""}
+                </span>
+              </span>
+              <span className={cn("shrink-0 text-right text-sm font-semibold tabular-nums", row.variance < 0 ? "text-rose-700" : "text-[#18181B]")}>
+                {formatCurrency(Math.abs(row.variance))}
+                <span className="block text-xs font-normal text-[#71717A]">{row.variance < 0 ? "over budget" : "left in budget"}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }

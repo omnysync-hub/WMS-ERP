@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from "react";
 import { usePathname } from "next/navigation";
 import Sidebar from "./Sidebar";
+import DialogHost from "@/components/ui/DialogHost";
 import Topbar from "./Topbar";
 import AddCustomerDrawer from "@/components/drawers/AddCustomerDrawer";
 import { ToastProvider } from "@/contexts/ToastContext";
@@ -158,6 +159,7 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <RoleProvider>
       <ToastProvider>
+      <DialogHost />
       <a
         href="#main-content"
         className="fixed left-3 top-3 z-[110] -translate-y-20 rounded-lg bg-white px-3 py-2 text-xs font-bold text-[#18181B] shadow-xl transition-transform focus:translate-y-0"

@@ -8,9 +8,10 @@
 // conversion flows are untouched.
 
 import React, { useEffect, useMemo, useState } from "react";
-import { Download, FileSpreadsheet, RefreshCw, Settings2, Upload, X, AlertCircle } from "lucide-react";
+import { FileSpreadsheet, MoreHorizontal, RefreshCw, Settings2, Upload, X, AlertCircle } from "lucide-react";
 import { formatCurrency, cn } from "@/lib/utils";
 import toastNotify from "@/lib/toast";
+import ActionMenu, { type ActionMenuItem } from "@/components/ui/ActionMenu";
 import {
   DEFAULT_BOQ_TEMPLATE,
   normalizeBoqTemplateSettings,
@@ -96,11 +97,14 @@ export default function BoqExcelTools({
   canSettings,
   onUseLines,
   onTemplateSaved,
+  extraItems = [],
 }: {
   canCreate: boolean;
   canSettings: boolean;
   onUseLines: (data: ImportedBoq) => void;
   onTemplateSaved?: (settings: BoqTemplateSettings) => void;
+  /** Other rarely used actions of the page, shown in the same menu. */
+  extraItems?: ActionMenuItem[];
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -167,6 +171,17 @@ export default function BoqExcelTools({
     }
   }
 
+  async function downloadTemplate() {
+    setBusy("template");
+    try {
+      await downloadXlsx("/api/estimates/excel?action=template&kind=boq", "boq-template.xlsx");
+    } catch (e: any) {
+      toastNotify.error(e?.message || "Template download failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function openSettings() {
     setSettingsError(null);
     setSettingsOpen(true);
@@ -213,40 +228,17 @@ export default function BoqExcelTools({
 
   return (
     <>
-      <button
-        type="button"
-        className={GHOST_BTN}
-        disabled={busy !== null}
-        title="Download the fixed-column BOQ / estimate / quotation Excel template"
-        onClick={async () => {
-          setBusy("template");
-          try {
-            await downloadXlsx("/api/estimates/excel?action=template&kind=boq", "boq-template.xlsx");
-          } catch (e: any) {
-            toastNotify.error(e?.message || "Template download failed");
-          } finally {
-            setBusy(null);
-          }
-        }}
-      >
-        {busy === "template" ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
-        Excel Template
-      </button>
-      {canCreate && (
-        <button
-          type="button"
-          className={GHOST_BTN}
-          title="Import a BOQ / quotation Excel or CSV with preview before saving"
-          onClick={() => { setImportOpen(true); setImportError(null); }}
-        >
-          <Upload className="w-3.5 h-3.5" /> Import Excel
-        </button>
-      )}
-      {canSettings && (
-        <button type="button" className={GHOST_BTN} title="Edit BOQ template terms, GST defaults and columns" onClick={openSettings}>
-          <Settings2 className="w-3.5 h-3.5" /> Template Settings
-        </button>
-      )}
+      <ActionMenu
+        label="More actions"
+        triggerClassName="h-10 w-10 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-[#52525B] inline-flex items-center justify-center"
+        trigger={<MoreHorizontal className="w-4 h-4" />}
+        items={[
+          ...(canCreate ? [{ label: "Import from Excel", onClick: () => { setImportOpen(true); setImportError(null); } }] : []),
+          { label: "Download Excel template", onClick: downloadTemplate, disabled: busy !== null },
+          ...(canSettings ? [{ label: "Default terms and tax", onClick: openSettings }] : []),
+          ...extraItems,
+        ]}
+      />
 
       {importOpen && (
         <Modal

@@ -26,6 +26,7 @@ import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import toastNotify from "@/lib/toast";
 import { printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
+import { askConfirm, askText } from "@/lib/dialog";
 
 export interface ProjectBoqRevisionsTabProps {
   projectId: string;
@@ -40,13 +41,13 @@ export interface ProjectBoqRevisionsTabProps {
 type AnyRecord = Record<string, any>;
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
+  "h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
 const btnDanger =
-  "h-8 px-2.5 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-xs font-semibold text-red-700 inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
+  "h-9 px-3 rounded-lg border border-red-300 bg-white hover:bg-red-50 text-sm font-semibold text-red-700 inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
 
 const num = (v: unknown): number => {
   const n = Number(v);
@@ -134,7 +135,7 @@ export default function ProjectBoqRevisionsTab({
       items.length
         ? items.map((it) => ({
             itemCode: str(it.itemCode), description: str(it.description), unit: str(it.unit) || "unit",
-            plannedQty: str(it.plannedQty ?? 1), costRate: str(it.costRate ?? ""), unitRate: str(it.unitRate ?? ""),
+            plannedQty: str(it.plannedQty ?? 1), costRate: num(it.costRate) > 0 ? str(it.costRate) : "", unitRate: str(it.unitRate ?? ""),
             marginPercent: "", category: str(it.category) || "material",
           }))
         : [blankLine()]
@@ -236,17 +237,15 @@ export default function ProjectBoqRevisionsTab({
         <div className="space-y-1">
           <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
             <GitBranch className="w-4 h-4 text-[#0D7A5F]" />
-            BOQ Revisions R0 · R1 · R2…
+            BOQ revisions
             {contractRevision && (
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 inline-flex items-center gap-1">
                 <Lock className="w-3 h-3" /> Contract: R{num(contractRevision.revisionNo)}
               </span>
             )}
           </h3>
           <p className="text-xs text-[#71717A] max-w-xl">
-            Estimator creates R0, Manager approves, then it goes to the client. Any discount or change
-            creates a new revision — earlier revisions stay saved and read-only, never edited.
-            The client-approved revision becomes the locked contract BOQ.
+            The manager approves first, then the client. For any change, make a new revision. Old ones are kept.
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -254,8 +253,8 @@ export default function ProjectBoqRevisionsTab({
             <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
           </button>
           {!canManage && (
-            <span className="text-[11px] text-[#71717A] italic">
-              View only — new revisions need the projects.manage permission.
+            <span className="text-xs text-[#71717A] italic">
+              View only
             </span>
           )}
           {canManage && (
@@ -292,19 +291,18 @@ export default function ProjectBoqRevisionsTab({
             Create revision R{nextRevisionNo} — edit the lines here
           </div>
           <p className="text-xs text-[#71717A]">
-            Lines are seeded from {contractRevision ? `contract R${num(contractRevision.revisionNo)}` : list.length ? "the latest revision" : "the BOQ tab items"}.
-            Change qty, cost or sale rate for the client discount/change — earlier revisions stay read-only.
-            Enter any two of cost / sale / markup % and the third is derived (markup on cost).
+            Lines are copied from {contractRevision ? `contract R${num(contractRevision.revisionNo)}` : list.length ? "the latest revision" : "the BOQ tab items"}.
+            Change the quantity, cost or sale rate. Fill any two of cost, sale and markup % and the third is worked out.
           </p>
           {openRevision && (
             <p className="text-xs font-semibold text-amber-700">
-              R{num(openRevision.revisionNo)} is still {str(openRevision.status).replace(/_/g, " ")} — finish, reject or discard it before creating a parallel revision.
+              R{num(openRevision.revisionNo)} is still {str(openRevision.status).replace(/_/g, " ")} — decide that one first, then make a new one.
             </p>
           )}
           <div className="overflow-x-auto max-w-full">
             <table className="w-full min-w-[820px] text-xs">
               <thead>
-                <tr className="text-left text-[10px] uppercase tracking-wide text-[#71717A]">
+                <tr className="text-left text-[11px] text-[#71717A]">
                   <th className="py-1 pr-2">Code</th><th className="py-1 pr-2">Description *</th>
                   <th className="py-1 pr-2">Unit</th><th className="py-1 pr-2">Qty *</th>
                   <th className="py-1 pr-2">Cost rate</th><th className="py-1 pr-2">Sale rate</th>
@@ -323,8 +321,8 @@ export default function ProjectBoqRevisionsTab({
                       <td className="py-1 pr-2 min-w-[180px]"><input className={inputCls} value={line.description} onChange={(e) => set({ description: e.target.value })} placeholder="Description" /></td>
                       <td className="py-1 pr-2 w-20"><input className={inputCls} value={line.unit} onChange={(e) => set({ unit: e.target.value })} /></td>
                       <td className="py-1 pr-2 w-20"><input type="number" min="0" step="any" className={inputCls} value={line.plannedQty} onChange={(e) => set({ plannedQty: e.target.value })} /></td>
-                      <td className="py-1 pr-2 w-28"><input type="number" min="0" step="any" className={inputCls} value={line.costRate} onChange={(e) => set({ costRate: e.target.value, marginPercent: "" })} placeholder="800" /></td>
-                      <td className="py-1 pr-2 w-28"><input type="number" min="0" step="any" className={inputCls} value={line.unitRate} onChange={(e) => set({ unitRate: e.target.value })} placeholder="1000" /></td>
+                      <td className="py-1 pr-2 w-28"><input type="number" min="0" step="any" className={inputCls} value={line.costRate} onChange={(e) => set({ costRate: e.target.value, marginPercent: "" })} placeholder="Cost" /></td>
+                      <td className="py-1 pr-2 w-28"><input type="number" min="0" step="any" className={inputCls} value={line.unitRate} onChange={(e) => set({ unitRate: e.target.value })} placeholder="Sale" /></td>
                       <td className="py-1 pr-2 w-24">
                         <input type="number" step="any" className={inputCls} value={line.marginPercent}
                           onChange={(e) => set({ marginPercent: e.target.value, costRate: "" })}
@@ -408,8 +406,8 @@ export default function ProjectBoqRevisionsTab({
           <div className="text-xs font-bold text-[#18181B]">No BOQ revision yet</div>
           <p className="text-xs text-[#71717A] max-w-sm mx-auto">
             {canManage
-              ? "Add BOQ items with cost and sale rates on the BOQ tab, then snapshot them as R0 here and send R0 for manager approval."
-              : "No revision exists yet. Creating R0 needs the projects.manage permission."}
+              ? "Add the items on the BOQ page, then save them here as R0 and send it for approval."
+              : "The project manager has not saved one yet."}
           </p>
         </div>
       ) : (
@@ -446,22 +444,22 @@ export default function ProjectBoqRevisionsTab({
                     aria-expanded={isOpen}
                   >
                     {isOpen ? <ChevronDown className="w-4 h-4 text-[#71717A] shrink-0" /> : <ChevronRight className="w-4 h-4 text-[#71717A] shrink-0" />}
-                    <span className="font-mono text-sm font-bold px-2.5 py-1 rounded-lg bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
+                    <span className="tabular-nums text-sm font-bold px-2.5 py-1 rounded-lg bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
                       R{num(rev?.revisionNo)}
                     </span>
                     <span className="min-w-0">
                       <span className="flex flex-wrap items-center gap-2">
-                        <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full border inline-flex items-center gap-1", meta.cls)}>
+                        <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full border inline-flex items-center gap-1", meta.cls)}>
                           {status === "contract" && <Lock className="w-3 h-3" />}
                           {meta.label}
                         </span>
                         {status !== "contract" && (
-                          <span className="text-[10px] font-semibold text-[#71717A] inline-flex items-center gap-1">
-                            <Lock className="w-3 h-3" /> Read-only snapshot{status === "draft" ? " (discard to redo)" : ""}
+                          <span className="text-[11px] font-semibold text-[#71717A] inline-flex items-center gap-1">
+                            <Lock className="w-3 h-3" /> Read only{status === "draft" ? " (discard to redo)" : ""}
                           </span>
                         )}
                       </span>
-                      <span className="block mt-1 text-[11px] text-[#71717A] truncate">
+                      <span className="block mt-1 text-xs text-[#71717A] truncate">
                         {items.length} items
                         {rev?.createdBy ? ` · by ${str(rev.createdBy)}` : ""}
                         {rev?.createdAt ? ` · ${formatDate(rev.createdAt)}` : ""}
@@ -470,36 +468,38 @@ export default function ProjectBoqRevisionsTab({
                     </span>
                   </button>
 
-                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs shrink-0 max-w-full pl-7 lg:pl-0">
+                  {(totalSale > 0 || totalCost > 0) && <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs shrink-0 max-w-full pl-7 lg:pl-0">
                     <span className="text-[#71717A]">
-                      Cost <strong className="block text-sm text-[#18181B]">{formatCurrency(totalCost)}</strong>
+                      Cost <strong className="block text-sm text-[#18181B]">{totalCost > 0 ? formatCurrency(totalCost) : "Not entered"}</strong>
                     </span>
                     <span className="text-[#71717A]">
                       Sale <strong className="block text-sm text-[#0D7A5F]">{formatCurrency(totalSale)}</strong>
                     </span>
-                    <span className="text-[#71717A]">
-                      Margin amount (markup on cost){" "}
-                      <strong className={cn("block text-sm", marginAmount >= 0 ? "text-emerald-700" : "text-red-700")}>
-                        {formatCurrency(marginAmount)} ({marginPct.toFixed(1)}% on cost)
-                      </strong>
-                    </span>
-                  </div>
+                    {totalCost > 0 && (
+                      <span className="text-[#71717A]">
+                        Profit{" "}
+                        <strong className={cn("block text-sm", marginAmount >= 0 ? "text-emerald-700" : "text-red-700")}>
+                          {formatCurrency(marginAmount)} ({marginPct.toFixed(1)}%)
+                        </strong>
+                      </span>
+                    )}
+                  </div>}
                 </div>
 
                 {/* approval history + actions */}
                 <div className="px-4 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="text-[11px] text-[#71717A] space-y-0.5 pl-7 sm:pl-10 min-w-0 break-words">
+                  <div className="text-xs text-[#71717A] space-y-0.5 pl-7 sm:pl-10 min-w-0 break-words">
                     <div>
                       Manager:{" "}
                       {rev?.managerApprovedBy
                         ? <strong className="text-[#18181B]">{str(rev.managerApprovedBy)}{rev?.managerApprovedAt ? ` · ${formatDate(rev.managerApprovedAt)}` : ""}</strong>
-                        : "pending"}
+                        : status === "rejected" ? "not approved" : "pending"}
                     </div>
                     <div>
                       Client:{" "}
                       {rev?.clientApprovedBy
                         ? <strong className="text-[#18181B]">{str(rev.clientApprovedBy)}{rev?.clientApprovedAt ? ` · ${formatDate(rev.clientApprovedAt)}` : ""}</strong>
-                        : "pending"}
+                        : status === "rejected" ? "not approved" : "pending"}
                     </div>
                   </div>
 
@@ -511,8 +511,8 @@ export default function ProjectBoqRevisionsTab({
                           <Send className="w-3.5 h-3.5" /> Submit for approval
                         </button>
                         <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={() => {
-                            if (!window.confirm(`Discard draft R${num(rev.revisionNo)}? It was never submitted, so the R number is freed.`)) return;
+                          onClick={async () => {
+                            if (!(await askConfirm(`Discard draft R${num(rev.revisionNo)}? It was never submitted, so the R number is freed.`, { confirmLabel: "Discard draft", danger: true }))) return;
                             post("discard_draft_revision", { revisionId: rev.id }, `Draft R${num(rev.revisionNo)} discarded.`);
                           }}>
                           <XCircle className="w-3.5 h-3.5" /> Discard draft
@@ -534,8 +534,8 @@ export default function ProjectBoqRevisionsTab({
                           <BadgeCheck className="w-3.5 h-3.5" /> Manager approve
                         </button>
                         <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={() => {
-                            const reason = window.prompt(`Reason for rejecting R${num(rev.revisionNo)} (required):`, "");
+                          onClick={async () => {
+                            const reason = (await askText(`Why is R${num(rev.revisionNo)} being rejected?`, { confirmLabel: "Reject", danger: true, required: true }));
                             if (reason === null) return;
                             if (!reason.trim()) { toast("A reason is required to reject a revision.", "error"); return; }
                             post("reject_revision", { revisionId: rev.id, notes: reason.trim() }, `R${num(rev.revisionNo)} rejected.`);
@@ -547,26 +547,23 @@ export default function ProjectBoqRevisionsTab({
                     {status === "manager_approved" && canLock && (
                       <>
                         <button type="button" disabled={busy !== null} className={btnPrimary}
-                          onClick={() => {
-                            const approver = window.prompt(
-                              `Client representative who approved R${num(rev.revisionNo)} (name, required):`,
-                              ""
-                            );
+                          onClick={async () => {
+                            const approver = (await askText(
+                              `Who approved R${num(rev.revisionNo)} for the client?`, { confirmLabel: "Next", required: true, singleLine: true }));
                             if (approver === null) return;
                             if (!approver.trim()) {
                               toast("Client approver name is required to lock the contract BOQ.", "error");
                               return;
                             }
-                            if (!window.confirm(
-                              `${approver.trim()} approved R${num(rev.revisionNo)}? It becomes the locked contract BOQ and sets the contract value to ${formatCurrency(totalSale)}. Earlier revisions stay read-only.`
-                            )) return;
+                            if (!(await askConfirm(
+                              `${approver.trim()} approved R${num(rev.revisionNo)}? It becomes the locked contract BOQ and sets the contract value to ${formatCurrency(totalSale)}. Earlier revisions stay read-only.`, { confirmLabel: "Lock as contract" }))) return;
                             post("client_approve_revision", { revisionId: rev.id, clientApprovedBy: approver.trim() }, `R${num(rev.revisionNo)} is now the locked contract BOQ.`);
                           }}>
                           <Lock className="w-3.5 h-3.5" /> Client approved — lock as contract
                         </button>
                         <button type="button" disabled={busy !== null} className={btnDanger}
-                          onClick={() => {
-                            const reason = window.prompt(`Client's reason for rejecting R${num(rev.revisionNo)} (required):`, "");
+                          onClick={async () => {
+                            const reason = (await askText(`Why did the client reject R${num(rev.revisionNo)}?`, { confirmLabel: "Reject", danger: true, required: true }));
                             if (reason === null) return;
                             if (!reason.trim()) { toast("A reason is required.", "error"); return; }
                             post("reject_revision", { revisionId: rev.id, notes: `Client rejected: ${reason.trim()}` }, `R${num(rev.revisionNo)} rejected by client. Create a new revision for the changes.`);
@@ -575,7 +572,7 @@ export default function ProjectBoqRevisionsTab({
                         </button>
                       </>
                     )}
-                    {revBusy && <span className="text-[11px] text-[#71717A] self-center">Working…</span>}
+                    {revBusy && <span className="text-xs text-[#71717A] self-center">Working…</span>}
                   </div>
                 </div>
 
@@ -585,18 +582,26 @@ export default function ProjectBoqRevisionsTab({
                     {items.length === 0 ? (
                       <p className="p-4 text-xs text-[#71717A]">This revision has no item snapshot.</p>
                     ) : (
-                      <table className="w-full min-w-[860px] text-xs">
+                      <table className="w-full min-w-[640px] text-sm">
                         <thead>
-                          <tr className="bg-[#FAFAFA] text-left text-[10px] uppercase tracking-wide text-[#71717A]">
+                          <tr className="bg-[#FAFAFA] text-left text-[11px] text-[#71717A]">
                             <th className="px-4 py-2 font-bold">Code</th>
                             <th className="px-3 py-2 font-bold">Description</th>
                             <th className="px-3 py-2 font-bold">Category</th>
                             <th className="px-3 py-2 font-bold text-right">Qty</th>
-                            <th className="px-3 py-2 font-bold text-right">Cost rate</th>
-                            <th className="px-3 py-2 font-bold text-right">Sale rate</th>
-                            <th className="px-3 py-2 font-bold text-right">Markup % (on cost)</th>
-                            <th className="px-3 py-2 font-bold text-right">Line cost</th>
-                            <th className="px-4 py-2 font-bold text-right">Line sale</th>
+                            {totalCost > 0 && (<>
+<th className="px-3 py-2 font-bold text-right">Cost rate</th>
+                            </>)}
+                            {totalSale > 0 && (<>
+<th className="px-3 py-2 font-bold text-right">Sale rate</th>
+                            </>)}
+                            {totalCost > 0 && (<>
+<th className="px-3 py-2 font-bold text-right">Profit %</th>
+                            <th className="px-3 py-2 font-bold text-right">Cost total</th>
+                            </>)}
+                            {totalSale > 0 && (<>
+<th className="px-4 py-2 font-bold text-right">Sale total</th>
+                            </>)}
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#F4F4F5]">
@@ -605,35 +610,43 @@ export default function ProjectBoqRevisionsTab({
                             const margin = itemMarginPercent(item);
                             return (
                               <tr key={str(item?.itemCode) + i} className="hover:bg-[#FAFAFA]">
-                                <td className="px-4 py-2 font-mono font-bold text-[#0D7A5F] whitespace-nowrap">{str(item?.itemCode) || "—"}</td>
+                                <td className="px-4 py-2 tabular-nums font-bold text-[#0D7A5F] whitespace-nowrap">{str(item?.itemCode) || "—"}</td>
                                 <td className="px-3 py-2 text-[#18181B] min-w-[180px] break-words">{str(item?.description) || "—"}</td>
                                 <td className="px-3 py-2 text-[#71717A]">{str(item?.category) || "—"}</td>
                                 <td className="px-3 py-2 text-right whitespace-nowrap">{qty.toLocaleString("en-PK")} {str(item?.unit)}</td>
-                                <td className="px-3 py-2 text-right whitespace-nowrap">{formatCurrency(num(item?.costRate))}</td>
-                                <td className="px-3 py-2 text-right whitespace-nowrap font-semibold">{formatCurrency(num(item?.unitRate))}</td>
-                                <td className={cn("px-3 py-2 text-right whitespace-nowrap font-semibold", margin >= 0 ? "text-emerald-700" : "text-red-700")}>
+                                {totalCost > 0 && (<>
+<td className="px-3 py-2 text-right whitespace-nowrap">{formatCurrency(num(item?.costRate))}</td>
+                                </>)}
+                                {totalSale > 0 && (<>
+<td className="px-3 py-2 text-right whitespace-nowrap font-semibold">{formatCurrency(num(item?.unitRate))}</td>
+                                </>)}
+                                {totalCost > 0 && (<>
+<td className={cn("px-3 py-2 text-right whitespace-nowrap font-semibold", margin >= 0 ? "text-emerald-700" : "text-red-700")}>
                                   {margin.toFixed(1)}%
                                 </td>
                                 <td className="px-3 py-2 text-right whitespace-nowrap">{formatCurrency(qty * num(item?.costRate))}</td>
-                                <td className="px-4 py-2 text-right whitespace-nowrap font-semibold">{formatCurrency(qty * num(item?.unitRate))}</td>
+                                </>)}
+                                {totalSale > 0 && (<>
+<td className="px-4 py-2 text-right whitespace-nowrap font-semibold">{formatCurrency(qty * num(item?.unitRate))}</td>
+                                </>)}
                               </tr>
                             );
                           })}
                         </tbody>
-                        <tfoot>
+                        {totalSale > 0 && <tfoot>
                           <tr className="bg-[#FAFAFA] border-t border-[#E4E4E7] font-bold text-[#18181B]">
-                            <td className="px-4 py-2" colSpan={7}>
+                            <td className="px-4 py-2" colSpan={totalCost > 0 ? 7 : 5}>
                               R{num(rev?.revisionNo)} totals
                               {totalsDiffer && (
-                                <span className="block text-[10px] font-semibold text-amber-700">
-                                  Lines sum to cost {formatCurrency(lineCost)} / sale {formatCurrency(lineSale)} — header totals include a discount/adjustment of {formatCurrency(totalSale - lineSale)}.
+                                <span className="block text-[11px] font-semibold text-amber-700">
+                                  Lines sum to cost {formatCurrency(lineCost)} / sale {formatCurrency(lineSale)}. The total includes an adjustment of {formatCurrency(totalSale - lineSale)}.
                                 </span>
                               )}
                             </td>
-                            <td className="px-3 py-2 text-right whitespace-nowrap">{formatCurrency(totalCost)}</td>
+                            {totalCost > 0 && <td className="px-3 py-2 text-right whitespace-nowrap">{formatCurrency(totalCost)}</td>}
                             <td className="px-4 py-2 text-right whitespace-nowrap text-[#0D7A5F]">{formatCurrency(totalSale)}</td>
                           </tr>
-                        </tfoot>
+                        </tfoot>}
                       </table>
                     )}
                   </div>

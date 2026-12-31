@@ -88,7 +88,7 @@ export const MAX_ESTIMATE_DOC_TOTAL = 1_000_000_000;
  * Validate + normalize a client items array. Accepts quantity or qty,
  * unitRate or rate. Throws EstimatesError(400) on the first bad line.
  */
-export function normalizeItems(raw: unknown, opts: { required?: boolean } = {}): NormalizedItem[] {
+export function normalizeItems(raw: unknown, opts: { required?: boolean; draft?: boolean } = {}): NormalizedItem[] {
   if (raw === undefined || raw === null) {
     if (opts.required) throw new EstimatesError(400, "At least one item is required.");
     return [];
@@ -101,7 +101,9 @@ export function normalizeItems(raw: unknown, opts: { required?: boolean } = {}):
 
   return raw.map((it: any, i: number) => {
     const description = str(it?.description ?? it?.name ?? it?.title);
-    if (!description)
+    // A half-done draft keeps unnamed / unmeasured lines; assertComplete()
+    // in the service stops it being sent or approved like that.
+    if (!description && !opts.draft)
       throw new EstimatesError(400, `Item ${i + 1}: description is required.`);
     // Explicit null/"" quantity is a 400, never a silent default of 1
     // (pass3-05 D7: quantity:null invoiced 1 unit). Absent still defaults.
@@ -109,7 +111,7 @@ export function normalizeItems(raw: unknown, opts: { required?: boolean } = {}):
       it && ("quantity" in it || "qty" in it)
         ? numOrNaN(it?.quantity ?? it?.qty)
         : 1;
-    if (!Number.isFinite(quantity) || quantity <= 0)
+    if (!Number.isFinite(quantity) || quantity < 0 || (quantity === 0 && !opts.draft))
       throw new EstimatesError(400, `Item ${i + 1} (${description}): quantity must be greater than zero.`);
     if (quantity > MAX_ESTIMATE_QTY)
       throw new EstimatesError(400, `Item ${i + 1} (${description}): quantity ${quantity.toLocaleString()} exceeds the maximum of ${MAX_ESTIMATE_QTY.toLocaleString()}. Split the line or check for a typing error.`);

@@ -28,12 +28,14 @@
  * daily-close lock, segregation of duties (requester never approves,
  * releases or clears own float; cashier never releases/clears).
  */
+import { siteWorkStarted, SITE_WORK_NOT_STARTED } from "@/lib/projects/stageRules";
 import { createHash, randomUUID } from "crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { actorHasPermission, type ErpActor } from "@/lib/auth/erpActor";
 import { pktDateString, pktDayFromString, pktStartOfDay, pktParts } from "@/lib/pktTime";
 import { validateReceiptPhotos } from "@/lib/receiptUrl";
+import { isJobPhotoRef, readJobPhoto, readJobPhotoMeta, JOB_PHOTO_URL_PREFIX } from "@/lib/jobPhotos";
 import { loadExpenseCategoryAccounts } from "@/lib/expenseCategoryAccount";
 import { AccountsPostingService } from "@/lib/services/AccountsPostingService";
 import {
@@ -283,6 +285,17 @@ async function approvedExcessTotal(tx: Tx, requestId: string): Promise<number> {
 // ---------------------------------------------------------------------------
 // Create / approve / reject / cancel
 // ---------------------------------------------------------------------------
+/** What has to happen to an open slip before its holder can ask again. */
+const OPEN_REQUEST_NEXT_STEP: Record<string, string> = {
+  requested: "It is waiting for approval. Cancel it if you need a different amount.",
+  approved: "It is approved and waiting for accounts to pay it.",
+  released: "Submit its statement with receipts first.",
+  statement_submitted: "Its statement is waiting for approval.",
+  statement_approved: "Its statement is waiting for accounts to clear it.",
+  partially_cleared: "Accounts has cleared part of it. The rest must be cleared first.",
+  claim_payable: "Accounts still has to pay back the extra amount spent.",
+};
+
 export async function createRequest(ctx: PettyActorCtx, payload: any) {
   const purpose = str(payload.purpose);
   const amount = round2(Number(payload.amount));
@@ -302,6 +315,13 @@ export async function createRequest(ctx: PettyActorCtx, payload: any) {
     }
     const project = await getProject(tx, projectId);
     if (projectId && !project) throw new PettyError(404, "PETTY_PROJECT_NOT_FOUND", "Project not found.");
+    if (project && !siteWorkStarted(project.stage)) throw conflict(SITE_WORK_NOT_STARTED, "PETTY_WRONG_STAGE");
+    // Project petty cash is held by its supervisor (PM/AM may ask too). A
+    // team member asking also used to lock the supervisor out, because one
+    // project has one open petty cash at a time.
+    if (project && !(ctx.employeeId && ctx.employeeId === project.supervisorId) && !approverLabel(ctx, project)) {
+      throw new PettyError(403, "SUPERVISOR_ONLY", "Only the project supervisor can ask for this project's petty cash. If you paid from your own pocket, send an expense claim with the receipt.");
+    }
 
     // Serialise creators per requester/project; partial unique indexes backstop.
     await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`petty:requester:${key}`}))`);
@@ -315,17 +335,21 @@ export async function createRequest(ctx: PettyActorCtx, payload: any) {
     if (open.length) {
       const o = open[0];
       const mine = o.requesterKey === key;
+      const heldFor = await getProject(tx, o.projectId);
+      const slip = `${o.slipNumber} (PKR ${Number(o.releasedAmount || o.approvedAmount || o.requestedAmount).toLocaleString()}${heldFor ? `, ${heldFor.projectNumber} ${heldFor.name}` : ""})`;
+      const waitingFor = OPEN_REQUEST_NEXT_STEP[o.status] || "It must be cleared first.";
       throw conflict(
         mine
-          ? `Your previous petty cash ${o.slipNumber} is '${o.status}'. A new request is allowed only after it is cleared.`
-          : `This project already has open petty cash ${o.slipNumber} ('${o.status}', held by ${o.requesterName}). It must be cleared before a new request.`,
+          ? `You already have petty cash ${slip}. ${waitingFor}`
+          : `${o.requesterName} already has petty cash for this project: ${slip}. ${waitingFor}`,
         "PETTY_OPEN_EXISTS",
-        { openRequestId: o.id, slipNumber: o.slipNumber, status: o.status }
+        { openRequestId: o.id, slipNumber: o.slipNumber, status: o.status, projectId: o.projectId }
       );
     }
 
-    // Legacy project petty day (snapshot/server trees) still open -> do not
-    // run two floats for one project.
+    // Legacy project petty day still holding company cash -> do not run two
+    // floats for one project. Own-pocket days are a person's own money and
+    // days with no cash issued hold nothing, so neither blocks a request.
     if (projectId) {
       const reg = await tx.$queryRaw<any[]>(
         Prisma.sql`SELECT to_regclass('"ProjectPettyCashDay"')::text AS t`
@@ -333,10 +357,11 @@ export async function createRequest(ctx: PettyActorCtx, payload: any) {
       if (reg[0]?.t) {
         const legacy = await tx.$queryRaw<any[]>(Prisma.sql`
           SELECT "id","status" FROM "ProjectPettyCashDay"
-          WHERE "projectId" = ${projectId} AND "status" NOT IN ('cleared','claim_paid') LIMIT 1`);
+          WHERE "projectId" = ${projectId} AND "status" NOT IN ('cleared','claim_paid')
+            AND "mode" = 'petty' AND ("issued" + "opening") > 0 LIMIT 1`);
         if (legacy.length) {
           throw conflict(
-            `This project has a legacy petty cash day still '${legacy[0].status}'. Close, approve and clear it before opening a petty request.`,
+            "This project still has an old petty cash day that is not cleared. Clear it in the project's Petty cash tab, then ask again.",
             "PETTY_LEGACY_DAY_OPEN",
             { openDayId: legacy[0].id }
           );
@@ -544,10 +569,25 @@ export async function addEntry(ctx: PettyActorCtx, payload: any) {
     if (!(PETTY_HEADS as readonly string[]).includes(head)) throw bad(`Head must be one of ${PETTY_HEADS.join(", ")}.`);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(expenseDate) || !pktDayFromString(expenseDate)) throw bad("expenseDate must be a valid YYYY-MM-DD (PKT) date.");
     if (expenseDate > pktDateString()) throw bad("Entry date cannot be in the future (PKT).");
-    const receipt = validateReceiptPhotos(payload.receiptUrl);
-    if (!receipt.ok) throw bad(receipt.error);
-    if (!receipt.values.length) throw bad("A receipt photo is required for every petty cash entry.");
-    const receiptUrl = receipt.values[0];
+    let receiptUrl: string;
+    let receiptContent: string | Buffer;
+    if (isJobPhotoRef(payload.receiptUrl)) {
+      // Phone app: the photo is uploaded first and the entry carries its reference.
+      const photoId = String(payload.receiptUrl).slice(JOB_PHOTO_URL_PREFIX.length);
+      const [photo, meta] = await Promise.all([readJobPhoto(photoId), readJobPhotoMeta(photoId)]);
+      if (!photo) throw bad("The receipt photo did not reach the server. Take it again and retry.");
+      if (meta?.ownerId && ![ctx.actor.id, req.requesterEmployeeId].includes(meta.ownerId)) {
+        throw bad("That receipt photo was uploaded by someone else. Take your own photo of the receipt.");
+      }
+      receiptUrl = String(payload.receiptUrl);
+      receiptContent = photo.buf;
+    } else {
+      const receipt = validateReceiptPhotos(payload.receiptUrl);
+      if (!receipt.ok) throw bad(receipt.error);
+      if (!receipt.values.length) throw bad("A receipt photo is required for every petty cash entry.");
+      receiptUrl = receipt.values[0];
+      receiptContent = receiptUrl;
+    }
 
     // Cross-system double count: food/fuel already claimed (or auto-claimed)
     // on the daily expense route for the same person/day/amount.
@@ -598,7 +638,7 @@ export async function addEntry(ctx: PettyActorCtx, payload: any) {
         );
       }
     }
-    const receiptHash = createHash("sha256").update(receiptUrl).digest("hex");
+    const receiptHash = createHash("sha256").update(receiptContent).digest("hex");
     const fingerprint = createHash("sha256")
       .update(`${req.requesterKey}|${expenseDate}|${amount.toFixed(2)}|${normalizeTitle(title)}`)
       .digest("hex");
@@ -904,6 +944,17 @@ export async function payExcess(ctx: PettyActorCtx, payload: any) {
 // ---------------------------------------------------------------------------
 // Reads: list / detail / slip / daily balance
 // ---------------------------------------------------------------------------
+/** Slips of one project: approvers and accounts see all, others their own. */
+export async function listProjectRequests(ctx: PettyActorCtx, projectId: string) {
+  const project = await getProject(prisma, projectId);
+  if (!project) throw new PettyError(404, "PETTY_PROJECT_NOT_FOUND", "Project not found.");
+  const seesAll = !!approverLabel(ctx, project) || isAccountant(ctx) || role(ctx) === "auditor";
+  return prisma.$queryRaw<any[]>(Prisma.sql`
+    SELECT ${REQ_COLS} FROM "PettyCashRequest" WHERE "projectId" = ${projectId}
+    ${seesAll ? Prisma.empty : Prisma.sql`AND "requesterKey" = ${requesterKeyOf(ctx)}`}
+    ORDER BY "createdAt" DESC LIMIT 200`);
+}
+
 export async function listRequests(ctx: PettyActorCtx, scope: string, status?: string) {
   const privileged = ["admin", "manager", "accountant", "head_accounts", "auditor"].includes(role(ctx));
   const key = requesterKeyOf(ctx);

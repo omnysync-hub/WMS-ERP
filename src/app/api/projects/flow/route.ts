@@ -1,4 +1,6 @@
 export const dynamic = "force-dynamic";
+import { isStoreViewer, STORE_PROJECT_WHERE } from "@/lib/projects/storeAccess";
+import { siteWorkStarted, SITE_WORK_NOT_STARTED } from "@/lib/projects/stageRules";
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { actorHasPermission, requireJobsPermission, resolveJobsActor, type ErpActor } from "@/lib/auth/erpActor";
@@ -21,6 +23,7 @@ import {
   isSanePositiveAmount,
   isSaneQty,
   MAX_PROJECT_AMOUNT,
+  openPettySlips,
   overrunGate as overrunGateShared,
   parsePktDate,
   postPettyClear,
@@ -611,7 +614,17 @@ export async function GET(req: NextRequest) {
       const ownWhere = octx.has("projects.view_all")
         ? {}
         : octx.employeeId
-          ? { OR: [{ managerId: octx.employeeId }, { assistantManagerId: octx.employeeId }, { supervisorId: octx.employeeId }, { engineerId: octx.employeeId }, { teamMembers: { some: { employeeId: octx.employeeId } } }] }
+          ? {
+              // These rows carry contract value and budgets, so a site seat
+              // (supervisor, engineer, team) only counts for money roles.
+              OR: [
+                { managerId: octx.employeeId },
+                { assistantManagerId: octx.employeeId },
+                ...(["projects.pnl_view", "projects.hisaab", "projects.create_bill", "projects.boq_approve", "projects.manage"].some((k) => octx.has(k))
+                  ? [{ supervisorId: octx.employeeId }, { engineerId: octx.employeeId }, { teamMembers: { some: { employeeId: octx.employeeId } } }]
+                  : []),
+              ],
+            }
           : { id: "__no_own_projects__" };
       const projects = await db.project.findMany({
         where: { stage: { notIn: ["closed"] }, ...ownWhere },
@@ -674,6 +687,7 @@ export async function GET(req: NextRequest) {
     // non-member outsider's flow detail. Own = seat/team, source
     // estimate creator, or the user who logged/converted the project;
     // otherwise projects.view_all (billing/audit oversight) is required.
+    const storeViewer = !pmOrAm && isStoreViewer(ctx.has);
     if (!ctx.has("projects.view_all") && !pmOrAm && !siteRole) {
       const seat = !!ctx.employeeId &&
         [project.managerId, project.assistantManagerId, project.supervisorId, project.engineerId].includes(ctx.employeeId);
@@ -725,11 +739,17 @@ export async function GET(req: NextRequest) {
         }).catch(() => null);
         own = !!ev;
       }
+      if (!own && storeViewer) {
+        own = !!(await prisma.project.findFirst({
+          where: { AND: [{ id: project.id }, STORE_PROJECT_WHERE as any] },
+          select: { id: true },
+        }));
+      }
       if (!own) {
         return err("This project is not one of yours (not your BOQ/quotation, inquiry or assigned team), so it is hidden in own-only visibility.", 403, { code: "VISIBILITY_OWN_ONLY" });
       }
     }
-    const siteOnlyViewer = siteRole;
+    const siteOnlyViewer = siteRole || storeViewer;
 
     const attendanceDay = searchParams.get("attendanceDate") || undefined;
     const [revisions, budgetHeads, stageEvents, pettyDays, materialRequests, dailyProgress, assetCustody, overrunIssues, auditChecks, documents, trackControl, siteAtt, warrantyJobs, partyLedger] =
@@ -786,7 +806,9 @@ export async function GET(req: NextRequest) {
         quantities: materialQuantities(m, usageRows),
         usageRows,
         returnRows: materialReturns.filter((r: any) => r.materialRequestId === m.id),
-        issueRows: materialIssues.filter((i: any) => i.materialRequestId === m.id),
+        issueRows: materialIssues
+          .filter((i: any) => i.materialRequestId === m.id)
+          .map((i: any) => (siteOnlyViewer ? { ...i, stockUnitCost: undefined } : i)),
       };
     });
 
@@ -819,28 +841,36 @@ export async function GET(req: NextRequest) {
           .map((r: any) => ({
             ...r,
             totalCost: undefined,
+            totalSale: 0,
             items: (Array.isArray(r.items) ? r.items : []).map((it: any) => {
               const { costRate, marginPercent, costMissing, ...saleSide } = it || {};
-              return saleSide;
+              // Quantity x rate would give the contract value away.
+              return { ...saleSide, unitRate: 0 };
             }),
           }))
       : revisions;
     const maskedProject = siteOnlyViewer
-      ? { ...project, contractValue: 0, totalBudget: 0, advanceAmount: 0, advanceAdjustedAmount: 0, retentionAmount: 0, invoicedAmount: 0, paidAmount: 0 }
+      ? { ...project, contractValue: 0, totalBudget: 0, advanceAmount: 0, advanceAdjustedAmount: 0, retentionAmount: 0, invoicedAmount: 0, paidAmount: 0, finalBillAmount: 0 }
       : project;
+    // Event notes spell out contract, budget and bill amounts. Site users
+    // keep the event itself; any note that names a figure is dropped.
+    const visibleEvents = siteOnlyViewer
+      ? stageEvents.map((e: any) => (/PKR|\d,\d{3}/.test(String(e.notes || "")) ? { ...e, notes: null } : e))
+      : stageEvents;
     return NextResponse.json({
       project: maskedProject,
       revisions: maskedRevisions,
       budgetHeads: siteOnlyViewer ? [] : budgetHeads,
       executionTeamCount: readiness.teamCount,
       missingForExecution: readiness.missing,
-      stageEvents,
+      stageEvents: visibleEvents,
       pettyDays: siteOnlyViewer && engineerSeat ? [] : pettyDaysWithBalance,
+      openPettySlips: siteOnlyViewer ? [] : await openPettySlips(projectId),
       materialRequests: materialRequestsEnriched,
       dailyProgress,
       assetCustody,
       assetRequests,
-      overrunIssues,
+      overrunIssues: siteOnlyViewer ? [] : overrunIssues,
       auditChecks,
       documents: siteOnlyViewer && !engineerSeat ? filterDocumentsForSite(documents as any) : documents,
       latestDrawings: latestClientApprovedDrawings(documents as any),
@@ -1343,6 +1373,7 @@ export async function POST(req: NextRequest) {
           const claimed = await db.projectBoqRevision.updateMany({ where: { id: revisionId, projectId, status: "draft" }, data: { status: "waiting_approval" } });
           if (claimed.count !== 1) return err("Revision changed underneath you — refresh and retry.", 409);
           const updated = await db.projectBoqRevision.findUnique({ where: { id: revisionId } });
+          await db.project.updateMany({ where: { id: projectId, boqStatus: { in: ["draft", "rejected"] } }, data: { boqStatus: "submitted" } });
           await logEvent(project, action, actor, `R${revision.revisionNo} submitted for manager approval`);
           return NextResponse.json(updated);
         }
@@ -1375,6 +1406,8 @@ export async function POST(req: NextRequest) {
           });
           if (claimed.count !== 1) return err("Revision changed underneath you — refresh and retry.", 409);
           const updated = await db.projectBoqRevision.findUnique({ where: { id: revisionId } });
+          // An approved contract BOQ stays approved when a later change is refused.
+          await db.project.updateMany({ where: { id: projectId, boqStatus: "submitted" }, data: { boqStatus: "rejected" } });
           await logEvent(project, action, actor, `R${revision.revisionNo} rejected`);
           return NextResponse.json(updated);
         }
@@ -1987,7 +2020,7 @@ export async function POST(req: NextRequest) {
               });
               if (!approved) return err(`Blocked: budget PKR ${total.toLocaleString()} exceeds contract value PKR ${contractValue.toLocaleString()}. Get an overrun issue approved for at least this amount first.`, 409, { code: "OVERRUN", mode: settings.mode });
             } else if (!payload.acknowledgeOverrun) {
-              return err(`Overrun warning: budget PKR ${total.toLocaleString()} exceeds contract value PKR ${contractValue.toLocaleString()}. Resubmit with acknowledgeOverrun=true to proceed; an overrun issue will be logged and must be approved before budget approval.`, 409, { code: "OVERRUN_WARNING", requiresAcknowledgement: true });
+              return err(`Budget PKR ${total.toLocaleString()} exceeds contract value PKR ${contractValue.toLocaleString()}. If you go ahead, the extra must be approved before the budget can be approved.`, 409, { code: "OVERRUN_WARNING", requiresAcknowledgement: true });
             } else {
               issue = await db.projectOverrunIssue.create({
                 data: { projectId, title: "Budget exceeds contract value", reason: str(payload.overrunReason) || `Budget PKR ${total.toLocaleString()} vs contract PKR ${contractValue.toLocaleString()}.`, quotedAmount: contractValue, actualAmount: total, status: "open", requestedBy: actor.name },
@@ -2700,7 +2733,7 @@ export async function POST(req: NextRequest) {
         const balanceQty = round2(num(boqItem.plannedQty) - alreadyRequestedQty);
         if (qty > balanceQty + 0.001 && !payload.acknowledgeOverrun) {
           return err(
-            `Quantity ${qty} ${boqItem.unit || ""} exceeds the BOQ balance for '${boqItem.itemCode || boqItem.description}' (quoted ${num(boqItem.plannedQty)}, already requested ${alreadyRequestedQty}, balance ${Math.max(balanceQty, 0)}). Resubmit with acknowledgeOverrun=true only if the extra quantity is genuinely needed; the AM sees it as an overrun.`,
+            `Quantity ${qty} ${boqItem.unit || ""} exceeds the BOQ balance for '${boqItem.itemCode || boqItem.description}' (quoted ${num(boqItem.plannedQty)}, already requested ${alreadyRequestedQty}, balance ${Math.max(balanceQty, 0)}). Go ahead only if the extra quantity is really needed; the Assistant Manager will see it as over the BOQ.`,
             409,
             { code: "OVERRUN_WARNING", requiresAcknowledgement: true, boqItemId, quotedQty: num(boqItem.plannedQty), alreadyRequestedQty, balanceQty: Math.max(balanceQty, 0) }
           );
@@ -3551,6 +3584,7 @@ export async function POST(req: NextRequest) {
         // also covers PM/AM/supervisor/engineer/team via seats/team).
         const member = isSupervisor(ctx, project) || (await isTeamMember(ctx, projectId)) || (await actorOwnsThisProject());
         if (!member) return err("This project is not one of yours (not your inquiry or assigned team), so daily progress is hidden in own-only visibility.", 403, { code: "VISIBILITY_OWN_ONLY" });
+        if (!siteWorkStarted(project.stage)) return err(SITE_WORK_NOT_STARTED, 409, { code: "WRONG_STAGE" });
         if (["billed", "closed", "warranty"].includes(project.stage) || project.completionStatus === "billed") {
           return err(`Daily progress cannot be posted at stage '${project.stage}' — execution writes are frozen after billing.`, 409, { code: "STAGE_FROZEN" });
         }
@@ -4092,6 +4126,7 @@ export async function POST(req: NextRequest) {
             `Petty cash not fully closed: ${pettyParts.join(", ")} — finish them in the Petty Cash tab first`
           );
         }
+        missing.push(...(await openPettySlips(projectId)));
         {
           const progressRows = await db.projectDailyProgress.findMany({ where: { projectId } });
           missing.push(...wirBlockers(progressRows));

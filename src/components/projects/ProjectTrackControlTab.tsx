@@ -27,6 +27,7 @@ import {
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import toastNotify from "@/lib/toast";
+import { askConfirm } from "@/lib/dialog";
 
 export interface ProjectTrackControlTabProps {
   projectId: string;
@@ -41,12 +42,12 @@ type AnyRecord = Record<string, any>;
 type TrackStatus = "within" | "approaching" | "exceeding";
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
-const labelCls = "text-[11px] font-semibold text-[#52525B] block mb-1";
+  "h-9 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+const labelCls = "text-xs font-semibold text-[#52525B] block mb-1";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
+  "h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
 const cardCls = "bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden min-w-0 max-w-full";
 
 const num = (v: unknown): number => {
@@ -82,10 +83,10 @@ function StatusChip({ status }: { status: unknown }) {
       ? { label: "Exceeding", cls: "bg-red-50 text-red-700 border-red-200", Icon: AlertOctagon }
       : s === "approaching"
         ? { label: "Approaching", cls: "bg-amber-50 text-amber-700 border-amber-200", Icon: AlertTriangle }
-        : { label: "Within", cls: "bg-emerald-50 text-emerald-700 border-emerald-200", Icon: CheckCircle2 };
+        : { label: "On budget", cls: "bg-emerald-50 text-emerald-700 border-emerald-200", Icon: CheckCircle2 };
   const { Icon } = meta;
   return (
-    <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full border inline-flex items-center gap-1 whitespace-nowrap", meta.cls)}>
+    <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full border inline-flex items-center gap-1 whitespace-nowrap", meta.cls)}>
       <Icon className="w-3 h-3" /> {meta.label}
     </span>
   );
@@ -106,7 +107,7 @@ function UsageBar({ used, base, status, baseLabel }: { used: number; base: numbe
           style={{ width: `${Math.min(100, Math.max(0, ratio * 100))}%` }}
         />
       </div>
-      <div className="mt-0.5 text-[10px] text-[#71717A]">{base > 0 ? `${pct(ratio * 100)} of ${baseLabel || "base"}` : "No base set"}</div>
+      <div className="mt-0.5 text-[11px] text-[#71717A]">{base > 0 ? `${pct(ratio * 100)} of ${baseLabel || "base"}` : "No base set"}</div>
     </div>
   );
 }
@@ -282,11 +283,11 @@ export default function ProjectTrackControlTab({
     {
       label: "Actual cost so far",
       value: formatCurrency(num(totals.actual)),
-      sub: `Variance ${signedCurrency(totals.variance)} (${signedPct(totals.variancePercent)} of basis)`,
+      sub: `${formatCurrency(Math.abs(num(totals.variance)))} ${num(totals.variance) < 0 ? "over budget" : "left"}`,
       subCls: cn("font-semibold", varianceCls(totals.variance)),
     },
     {
-      label: "Forecast final cost",
+      label: "Expected final cost",
       value: formatCurrency(forecastCost),
       sub: quotedCost <= 0
         ? "No quoted cost set"
@@ -308,24 +309,22 @@ export default function ProjectTrackControlTab({
       <div className="bg-white p-4 sm:p-5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="space-y-1">
           <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
-            <Gauge className="w-4 h-4 text-[#0D7A5F]" /> Track &amp; Control
+            <Gauge className="w-4 h-4 text-[#0D7A5F]" /> Budget control
             <StatusChip status={totals.status} />
           </h3>
           <p className="text-xs text-[#71717A] max-w-xl">
-            Quoted vs committed vs actual, fed automatically from material requests, petty cash,
-            expenses and PR/PO commitments. Warning at {warnPercent}% of quoted; overruns follow the
-            setting below. No manual sheet.
+            What was quoted against what is ordered and spent. It fills itself from material, petty cash and expenses.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           {num(totals.exceedingCount ?? totals.overrunCount) > 0 && (
-            <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200">
-              {num(totals.exceedingCount ?? totals.overrunCount)} exceeding
+            <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-red-50 text-red-700 border border-red-200">
+              {num(totals.exceedingCount ?? totals.overrunCount)} over budget
             </span>
           )}
           {num(totals.approachingCount) > 0 && (
-            <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-              {num(totals.approachingCount)} approaching
+            <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+              {num(totals.approachingCount)} near the limit
             </span>
           )}
           <button type="button" onClick={load} disabled={loading} className={btnGhost} aria-label="Refresh Track & Control">
@@ -357,54 +356,54 @@ export default function ProjectTrackControlTab({
           <div className="grid grid-cols-1 min-[480px]:grid-cols-2 lg:grid-cols-4 gap-3 min-w-0">
             {kpis.map((k) => (
               <div key={k.label} className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 min-w-0">
-                <div className="text-[10px] uppercase font-bold tracking-wide text-[#71717A]">{k.label}</div>
+                <div className="text-xs font-medium tracking-wide text-[#71717A]">{k.label}</div>
                 <div className={cn("mt-1 text-base sm:text-lg font-bold text-[#18181B] break-words", k.cls)}>{k.value}</div>
-                {k.sub && <div className={cn("mt-0.5 text-[11px] text-[#71717A] break-words", k.subCls)}>{k.sub}</div>}
+                {k.sub && <div className={cn("mt-0.5 text-xs text-[#71717A] break-words", k.subCls)}>{k.sub}</div>}
               </div>
             ))}
           </div>
 
           {/* ------------------------------------------------- margin erosion */}
           <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-3">
-            <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-              <TrendingDown className="w-4 h-4 text-[#0D7A5F]" /> Margin — Quoted vs Forecast
+            <h4 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
+              <TrendingDown className="w-4 h-4 text-[#0D7A5F]" /> Profit: quoted and expected
             </h4>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs min-w-0">
               <div>
-                <div className="text-[10px] uppercase font-bold text-[#71717A]">Quoted margin</div>
+                <div className="text-xs font-medium text-[#71717A]">Quoted profit</div>
                 <div className="text-base font-bold text-[#18181B]">{formatCurrency(marginQuoted)}</div>
-                <div className="text-[11px] text-[#71717A]">
+                <div className="text-xs text-[#71717A]">
                   {quotedSale > 0 ? pct((marginQuoted / quotedSale) * 100) : "—"} of contract sale
                 </div>
               </div>
               <div>
-                <div className="text-[10px] uppercase font-bold text-[#71717A]">Forecast margin</div>
+                <div className="text-xs font-medium text-[#71717A]">Expected profit</div>
                 <div className={cn("text-base font-bold break-words", hasForecast && marginForecast > 0 ? "text-emerald-700" : hasForecast && marginForecast < 0 ? "text-red-700" : "text-[#18181B]")}>
                   {hasForecast ? formatCurrency(marginForecast) : "Unavailable"}
                 </div>
-                <div className="text-[11px] text-[#71717A]">
-                  {hasForecast && quotedSale > 0 ? `${pct((marginForecast / quotedSale) * 100)} of contract sale` : "Forecast not computed yet"}
+                <div className="text-xs text-[#71717A]">
+                  {hasForecast && quotedSale > 0 ? `${pct((marginForecast / quotedSale) * 100)} of contract sale` : "Not worked out yet"}
                 </div>
               </div>
               <div>
-                <div className="text-[10px] uppercase font-bold text-[#71717A]">Margin erosion</div>
+                <div className="text-xs font-medium text-[#71717A]">Change</div>
                 <div className={cn("text-base font-bold break-words", hasForecast && marginErosion > 0 ? "text-red-700" : hasForecast && marginErosion < 0 ? "text-emerald-700" : "text-[#18181B]")}>
                   {hasForecast ? `${marginErosion > 0 ? "−" : marginErosion < 0 ? "+" : ""}${formatCurrency(Math.abs(marginErosion))}` : "Unavailable"}
                 </div>
-                <div className="text-[11px] text-[#71717A]">
-                  {!hasForecast ? "Needs a forecast margin first" : marginErosion > 0 ? "Forecast cost is eating the quoted margin" : "Margin holding or improving"}
+                <div className="text-xs text-[#71717A]">
+                  {!hasForecast ? "Not worked out yet" : marginErosion > 0 ? "Less profit than quoted" : "As quoted or better"}
                 </div>
               </div>
             </div>
             {marginQuoted > 0 && hasForecast && (
               <div className="space-y-1.5">
-                <div className="flex items-center gap-2 text-[10px] text-[#71717A]">
+                <div className="flex items-center gap-2 text-[11px] text-[#71717A]">
                   <span className="w-16 shrink-0 font-semibold">Quoted</span>
                   <div className="h-2 flex-1 rounded-full bg-[#F4F4F5] overflow-hidden">
                     <div className="h-full bg-[#0D7A5F] rounded-full" style={{ width: "100%" }} />
                   </div>
                 </div>
-                <div className="flex items-center gap-2 text-[10px] text-[#71717A]">
+                <div className="flex items-center gap-2 text-[11px] text-[#71717A]">
                   <span className="w-16 shrink-0 font-semibold">Forecast</span>
                   <div className="h-2 flex-1 rounded-full bg-[#F4F4F5] overflow-hidden">
                     <div
@@ -420,19 +419,19 @@ export default function ProjectTrackControlTab({
           {/* ------------------------------------------------------ per head */}
           <div className={cardCls}>
             <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex items-center justify-between">
-              <h4 className="text-xs font-bold text-[#52525B]">Variance by Budget Head</h4>
+              <h4 className="text-sm font-semibold text-[#52525B]">By budget head</h4>
               <span className="text-xs text-[#71717A]">{perHead.length} heads</span>
             </div>
             <div className="overflow-x-auto max-w-full min-w-0">
               <table className="w-full min-w-[640px] text-xs">
                 <thead>
-                  <tr className="text-left text-[10px] uppercase tracking-wide text-[#71717A] border-b border-[#F4F4F5]">
+                  <tr className="text-left text-[11px] text-[#71717A] border-b border-[#F4F4F5]">
                     <th className="px-3 py-2 font-bold whitespace-nowrap">Head</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Budget</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Quoted</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Committed</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Actual</th>
-                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Variance</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Left</th>
                     <th className="px-2 py-2 font-bold whitespace-nowrap">Usage</th>
                     <th className="px-3 py-2 font-bold whitespace-nowrap">Status</th>
                   </tr>
@@ -449,7 +448,7 @@ export default function ProjectTrackControlTab({
                       <td className="px-2 py-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(num(h?.actual))}</td>
                       <td className={cn("px-2 py-2.5 text-right whitespace-nowrap font-bold", varianceCls(h?.variance))}>
                         {signedCurrency(h?.variance)}
-                        <span className="block text-[10px] font-semibold">{signedPct(h?.variancePercent)}</span>
+                        <span className="block text-[11px] font-semibold">{signedPct(h?.variancePercent)}</span>
                       </td>
                       <td className="px-2 py-2.5">
                         <UsageBar used={num(h?.actual) + num(h?.committed)} base={num(h?.budget) || num(h?.quoted)} baseLabel={num(h?.budget) > 0 ? "budget" : "quoted"} status={h?.status} />
@@ -465,7 +464,7 @@ export default function ProjectTrackControlTab({
                     <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(totals.actual))}</td>
                     <td className={cn("px-2 py-2.5 text-right whitespace-nowrap", varianceCls(totals.variance))}>
                       {signedCurrency(totals.variance)}
-                      <span className="block text-[10px]">{signedPct(totals.variancePercent)}</span>
+                      <span className="block text-[11px]">{signedPct(totals.variancePercent)}</span>
                     </td>
                     <td className="px-2 py-2.5">
                       <UsageBar used={num(totals.actual) + num(totals.committed)} base={num(totals.budget) || quotedCost} baseLabel={num(totals.budget) > 0 ? "budget" : "quoted cost"} status={totals.status} />
@@ -480,8 +479,8 @@ export default function ProjectTrackControlTab({
           {/* ------------------------------------------------------ per item */}
           <div className={cardCls}>
             <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
-              <h4 className="text-xs font-bold text-[#52525B]">
-                Variance by BOQ Item <span className="font-normal text-[#71717A]">({visibleItems.length} of {perItem.length})</span>
+              <h4 className="text-sm font-semibold text-[#52525B]">
+                By BOQ item <span className="font-normal text-[#71717A]">({visibleItems.length} of {perItem.length})</span>
               </h4>
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative min-w-0 flex-1 sm:flex-none">
@@ -513,13 +512,13 @@ export default function ProjectTrackControlTab({
             <div className="overflow-x-auto max-w-full min-w-0">
               <table className="w-full min-w-[920px] text-xs">
                 <thead>
-                  <tr className="text-left text-[10px] uppercase tracking-wide text-[#71717A] border-b border-[#F4F4F5]">
+                  <tr className="text-left text-[11px] text-[#71717A] border-b border-[#F4F4F5]">
                     <th className="px-3 py-2 font-bold whitespace-nowrap">BOQ Item</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Quoted</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Quoted cost</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Committed</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Actual</th>
-                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Variance</th>
+                    <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Left</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Forecast</th>
                     <th className="px-2 py-2 font-bold text-right whitespace-nowrap">Margin Q → F</th>
                     <th className="px-2 py-2 font-bold whitespace-nowrap">Usage</th>
@@ -537,9 +536,9 @@ export default function ProjectTrackControlTab({
                     visibleItems.map((item, i) => (
                       <tr key={str(item?.boqItemId) || str(item?.itemCode) || i} className="hover:bg-[#FAFAFA]">
                         <td className="px-3 py-2.5 min-w-[160px] max-w-[220px] break-words">
-                          <span className="font-mono font-bold text-[#0D7A5F]">{str(item?.itemCode) || "—"}</span>
+                          <span className="tabular-nums font-bold text-[#0D7A5F]">{str(item?.itemCode) || "—"}</span>
                           <span className="block text-[#18181B] font-medium">{str(item?.description) || "—"}</span>
-                          <span className="block text-[10px] text-[#71717A]">
+                          <span className="block text-[11px] text-[#71717A]">
                             {[str(item?.category), item?.quotedQty ? `${num(item.quotedQty).toLocaleString("en-PK")} × ${formatCurrency(num(item.quotedRate))}` : ""]
                               .filter(Boolean)
                               .join(" · ")}
@@ -551,7 +550,7 @@ export default function ProjectTrackControlTab({
                         <td className="px-2 py-2.5 text-right whitespace-nowrap font-semibold">{formatCurrency(num(item?.actual))}</td>
                         <td className={cn("px-2 py-2.5 text-right whitespace-nowrap font-bold", varianceCls(item?.variance))}>
                           {signedCurrency(item?.variance)}
-                          <span className="block text-[10px] font-semibold">{pct(item?.variancePercent)}</span>
+                          <span className="block text-[11px] font-semibold">{pct(item?.variancePercent)}</span>
                         </td>
                         <td className="px-2 py-2.5 text-right whitespace-nowrap">{formatCurrency(num(item?.forecast))}</td>
                         <td className="px-2 py-2.5 text-right whitespace-nowrap">
@@ -577,10 +576,10 @@ export default function ProjectTrackControlTab({
       {/* ------------------------------------------------------ overrun log */}
       <div className={cardCls}>
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-xs font-bold text-[#52525B] flex items-center gap-2">
-            <AlertOctagon className="w-4 h-4 text-red-500" /> Overrun Issues
+          <h4 className="text-sm font-semibold text-[#52525B] flex items-center gap-2">
+            <AlertOctagon className="w-4 h-4 text-red-500" /> Over-budget requests
             {openIssues.length > 0 && (
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">
                 {openIssues.length} open
               </span>
             )}
@@ -590,8 +589,8 @@ export default function ProjectTrackControlTab({
               <Plus className="w-3.5 h-3.5" /> Log overrun issue
             </button>
           ) : (
-            <span className="text-[11px] text-[#71717A] italic">
-              View only — logging an overrun issue needs the projects.manage permission.
+            <span className="text-xs text-[#71717A] italic">
+              View only
             </span>
           )}
         </div>
@@ -675,9 +674,8 @@ export default function ProjectTrackControlTab({
 
         {issues.length === 0 ? (
           <p className="p-8 text-center text-xs text-[#71717A]">
-            No overrun issues. When a material request or petty entry pushes an item/head over its
-            quoted amount, an issue is raised here for PM/manager approval to proceed.
-            {!canManage && " Logging one manually needs the projects.manage permission."}
+            Nothing is over budget. If a request goes over its
+            quoted amount, it waits here for the manager to approve.
           </p>
         ) : (
           <div className="divide-y divide-[#F4F4F5]">
@@ -690,7 +688,7 @@ export default function ProjectTrackControlTab({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-bold text-[#18181B]">{str(issue?.title) || "Overrun"}</span>
                       <span className={cn(
-                        "text-[10px] font-bold px-2 py-0.5 rounded-full border",
+                        "text-[11px] font-bold px-2 py-0.5 rounded-full border",
                         status === "approved" || status === "resolved"
                           ? "bg-emerald-50 text-emerald-700 border-emerald-200"
                           : status === "rejected"
@@ -700,13 +698,13 @@ export default function ProjectTrackControlTab({
                         {titleCase(status)}
                       </span>
                       {issue?.head && (
-                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
                           {HEAD_LABELS[str(issue.head)] ?? titleCase(issue.head)}
                         </span>
                       )}
                     </div>
                     {issue?.reason && <p className="mt-1 text-xs text-[#52525B]">{str(issue.reason)}</p>}
-                    <p className="mt-1 text-[11px] text-[#71717A]">
+                    <p className="mt-1 text-xs text-[#71717A]">
                       Quoted {formatCurrency(num(issue?.quotedAmount))} → actual {formatCurrency(num(issue?.actualAmount))}
                       {over !== 0 && <strong className={over > 0 ? " text-red-700" : " text-emerald-700"}> ({signedCurrency(over)})</strong>}
                       {issue?.requestedBy ? ` · raised by ${str(issue.requestedBy)}` : ""}
@@ -739,11 +737,10 @@ export default function ProjectTrackControlTab({
       </div>
 
       {/* ---------------------------------------------------------- settings */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-4">
-        <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-          <Settings2 className="w-4 h-4 text-[#0D7A5F]" /> Overrun Control Settings
-          <span className="text-[10px] font-semibold text-[#71717A]">applies to all projects</span>
-        </h4>
+      {canEditSettings && (
+      <details className="bg-white rounded-xl border border-[#E4E4E7]">
+        <summary className="cursor-pointer px-5 py-3.5 text-sm font-medium text-[#52525B]">Budget warning settings (all projects)</summary>
+        <div className="px-5 pb-5 space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div>
             <label className={labelCls}>Warning threshold (% of quoted)</label>
@@ -764,7 +761,7 @@ export default function ProjectTrackControlTab({
                 aria-label="Warning threshold percent"
               />
             </div>
-            <p className="mt-1 text-[11px] text-[#71717A]">
+            <p className="mt-1 text-xs text-[#71717A]">
               Items/heads turn <strong className="text-amber-700">Approaching</strong> at {warnPercent}% of quoted
               and <strong className="text-red-700">Exceeding</strong> past 100%.
             </p>
@@ -800,29 +797,26 @@ export default function ProjectTrackControlTab({
             </div>
           </div>
         </div>
-        {canEditSettings ? (
           <button
             type="button"
             disabled={busy !== null || !Number.isFinite(warnPercentRaw) || warnPercentRaw < 1 || warnPercentRaw > 100}
             className={btnPrimary}
-            onClick={() => {
-              if (!window.confirm(
-                `Save overrun settings for ALL projects? Warning at ${warnPercentRaw}% of quoted, mode: ${settingsForm.mode === "block" ? "Block (requests stop)" : "Warn + approval"}.`
-              )) return;
+            onClick={async () => {
+              if (!(await askConfirm(
+                `Save overrun settings for ALL projects? Warning at ${warnPercentRaw}% of quoted, mode: ${settingsForm.mode === "block" ? "Block (requests stop)" : "Warn + approval"}.`, { confirmLabel: "Save for all projects" }))) return;
               post("update_track_settings", {
                 warnPercent: warnPercentRaw,
                 mode: settingsForm.mode,
                 project_overrun_warn_percent: warnPercentRaw,
                 project_overrun_mode: settingsForm.mode,
-              }, "Track & Control settings saved.");
+              }, "Settings saved.");
             }}
           >
             Save settings (all projects)
           </button>
-        ) : (
-          <p className="text-[11px] text-[#71717A]">View only — these are global settings; changing them needs an admin/manager role or the settings.accounting permission.</p>
-        )}
-      </div>
+        </div>
+      </details>
+      )}
     </div>
   );
 }

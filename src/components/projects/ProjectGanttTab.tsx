@@ -15,6 +15,7 @@ import {
   Layers,
   ArrowRight,
 } from "lucide-react";
+import { askConfirm } from "@/lib/dialog";
 
 interface Technician {
   id: string;
@@ -71,7 +72,7 @@ export default function ProjectGanttTab({
     const current = task.progressPercent ?? (["Completed", "Verified"].includes(task.status) ? 100 : 0);
     if (newProgress === current) { setEditingTask(null); return; }
     if (task.status === "Verified" && newProgress < 100 &&
-        !window.confirm(`"${task.title}" is Verified. Lowering progress to ${newProgress}% removes its verified status. Continue?`)) {
+        !(await askConfirm(`"${task.title}" is Verified. Lowering progress to ${newProgress}% removes its verified status. Continue?`, { confirmLabel: "Lower progress" }))) {
       setEditingTask(null);
       return;
     }
@@ -133,13 +134,13 @@ export default function ProjectGanttTab({
       <div className="bg-white p-5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-bold text-[#18181B] min-w-0">Interactive Timeline & Gantt Schedule</h3>
-            <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">
-              {avgProgress}% Average Task Progress
+            <h3 className="text-sm font-bold text-[#18181B] min-w-0">Timeline</h3>
+            <span className="text-xs tabular-nums font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">
+              {avgProgress}% done
             </span>
           </div>
           <p className="text-xs text-[#71717A]">
-            Average of task progress (Completed/Verified count as 100) — different from the header Task Rate and BOQ qty progress. Tasks sorted by due date.
+            Average of all task progress. Sorted by due date.
           </p>
         </div>
 
@@ -147,14 +148,14 @@ export default function ProjectGanttTab({
           <button
             type="button"
             onClick={onOpenAddTask}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs self-end md:self-auto"
+            className="flex h-9 items-center gap-1.5 px-3 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-sm font-semibold transition self-end md:self-auto"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Add Task to Timeline</span>
+            <span>Add task</span>
           </button>
         ) : (
-          <span className="text-[11px] text-[#71717A] italic self-end md:self-auto">
-            View only — adding tasks needs the projects.tasks (or projects.manage) permission.
+          <span className="text-xs text-[#71717A] italic self-end md:self-auto">
+            View only
           </span>
         )}
       </div>
@@ -162,18 +163,18 @@ export default function ProjectGanttTab({
       {/* Task Gantt Matrix */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-bold text-[#52525B]">Work Breakdown Structure & Progress Matrix</span>
-          <span className="text-xs text-[#71717A]">{tasks.length} Scheduled Tasks</span>
+          <span className="text-xs font-bold text-[#52525B]">Tasks</span>
+          <span className="text-xs text-[#71717A]">{tasks.length} {tasks.length === 1 ? "task" : "tasks"}</span>
         </div>
 
         {tasks.length === 0 ? (
           <div className="p-12 text-center space-y-2">
             <Clock className="w-8 h-8 text-[#A1A1AA] mx-auto" />
-            <div className="text-xs font-bold text-[#18181B]">No Schedule Tasks Added Yet</div>
+            <div className="text-xs font-bold text-[#18181B]">No tasks yet</div>
             <p className="text-xs text-[#71717A]">
               {canAddTask
-                ? "Add execution tasks linked to BOQ items to map your project gantt timeline."
-                : "No tasks yet. Adding them needs the projects.tasks (or projects.manage) permission."}
+                ? "Add tasks with a start and finish date to see them here."
+                : "The project manager has not added any tasks."}
             </p>
           </div>
         ) : (
@@ -197,11 +198,11 @@ export default function ProjectGanttTab({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold text-[#18181B] min-w-0 break-words">{task.title}</span>
                         {task.boqItem && (
-                          <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-[#F4F4F5] text-[#0D7A5F] border border-[#E4E4E7] shrink-0">
+                          <span className="text-[11px] tabular-nums px-2 py-0.5 rounded-md bg-[#F4F4F5] text-[#0D7A5F] border border-[#E4E4E7] shrink-0">
                             {task.boqItem.itemCode}
                           </span>
                         )}
-                        <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full border shrink-0 ${priorityColor}`}>
+                        <span className={`text-[11px] font-bold uppercase px-2 py-0.5 rounded-full border shrink-0 ${priorityColor}`}>
                           {task.priority || "Normal"} Priority
                         </span>
                       </div>
@@ -217,11 +218,11 @@ export default function ProjectGanttTab({
                           <span className="min-w-0 break-words">{task.assignedTechnician.name}</span>
                         </span>
                       ) : (
-                        <span className="text-[11px] text-[#A1A1AA] italic">Unassigned</span>
+                        <span className="text-xs text-[#A1A1AA] italic">Unassigned</span>
                       )}
 
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 ${
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold shrink-0 ${
                           task.status === "Verified"
                             ? "bg-purple-100 text-purple-800"
                             : task.status === "Completed"
@@ -248,7 +249,7 @@ export default function ProjectGanttTab({
                         <Clock className="w-3.5 h-3.5 text-[#A1A1AA]" />
                         <span>Due: {task.dueDate ? formatDate(task.dueDate) : "Not set"}</span>
                       </span>
-                      {overdue && <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 text-rose-800">Overdue</span>}
+                      {overdue && <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-rose-100 text-rose-800">Overdue</span>}
                       {task.estimatedHours ? (
                         <span>• Est: {task.estimatedHours} hrs</span>
                       ) : null}
@@ -256,7 +257,7 @@ export default function ProjectGanttTab({
 
                     {/* Interactive Progress Slider */}
                     <div className="flex items-center gap-2.5 w-full sm:w-64">
-                      <span className="text-[11px] font-bold text-[#18181B] w-8">
+                      <span className="text-xs font-bold text-[#18181B] w-8">
                         {currentProgress}%
                       </span>
                       <div className="grow min-w-0 relative">

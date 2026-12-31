@@ -23,6 +23,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import PageHeader from "@/components/layout/PageHeader";
 import SideDrawer from "@/components/ui/SideDrawer";
 import SearchableSelect from "@/components/ui/SearchableSelect";
@@ -34,6 +35,8 @@ import InvoiceActionsMenu from "@/components/estimates/InvoiceActionsMenu";
 import RecurringInvoicesPanel from "@/components/estimates/RecurringInvoicesPanel";
 import DeliveryNoteReturnsPanel from "@/components/estimates/DeliveryNoteReturnsPanel";
 import SalesDocsPanel from "@/components/estimates/SalesDocsPanel";
+import DocumentLines, { blankItem, lineHasContent, lineTotal, type DraftItem } from "@/components/estimates/DocumentLines";
+import ActionMenu from "@/components/ui/ActionMenu";
 import BoqExcelTools, { downloadEstimateExcel, type ImportedBoq } from "@/components/estimates/BoqExcelPanel";
 import {
   computeGstTotals,
@@ -61,8 +64,6 @@ import {
 } from "@/components/estimates/estimateParity";
 import {
   Calculator,
-  FileText,
-  Layers,
   Truck,
   Receipt,
   Wallet,
@@ -75,7 +76,6 @@ import {
   Clock,
   AlertCircle,
   Trash2,
-  Send,
   Ban,
   FolderKanban,
   Briefcase,
@@ -84,16 +84,11 @@ import {
   MapPin,
   ShieldAlert,
   ChevronRight,
-  ChevronUp,
+  ArrowLeft,
   ChevronDown,
-  GripVertical,
   Paperclip,
-  ScanBarcode,
-  UserPlus,
-  Eye,
   Printer,
   Download,
-  Pencil,
 } from "lucide-react";
 
 type Row = Record<string, any>;
@@ -102,6 +97,13 @@ type EstimateKind = "ESTIMATE" | "BOQ" | "QUOTATION";
 const INPUT_CLS =
   "w-full h-9 px-3 rounded-lg border border-[#E4E4E7] bg-white text-xs font-medium text-[#18181B] placeholder:text-[#A1A1AA] focus:outline-none focus:border-[#0D7A5F] focus:ring-2 focus:ring-[#0D7A5F]/20 transition";
 const LABEL_CLS = "block text-[11px] font-bold uppercase tracking-wide text-[#52525B] mb-1";
+const FORM_LABEL = "block text-sm font-medium text-[#3F3F46] mb-1.5";
+const FORM_INPUT =
+  "w-full h-10 px-3 rounded-lg border border-[#D4D4D8] bg-white text-sm text-[#18181B] placeholder:text-[#A1A1AA] focus:outline-none focus:border-[#0D7A5F] focus:ring-2 focus:ring-[#0D7A5F]/20";
+const STEP_PRIMARY =
+  "h-10 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-50";
+const STEP_GHOST =
+  "h-10 px-4 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-medium text-[#27272A] inline-flex items-center gap-1.5 disabled:opacity-50";
 const PRIMARY_BTN =
   "h-9 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]";
 const GHOST_BTN =
@@ -275,34 +277,11 @@ function EmptyState({ icon: Icon, title, hint, action }: { icon: any; title: str
   );
 }
 
-interface DraftItem {
-  description: string;
-  unit: string;
-  qty: string;
-  rate: string;
-  productId: string;
-  // BOQ fixed columns (2026-12-27)
-  section: string;
-  itemNo: string;
-  materialRate: string;
-  labourRate: string;
-  model: string;
-  capacity: string;
-  taxPercent: string;
-  lineNotes: string;
-}
-
-const blankItem = (): DraftItem => ({
-  description: "", unit: "unit", qty: "1", rate: "", productId: "",
-  section: "", itemNo: "", materialRate: "", labourRate: "",
-  model: "", capacity: "", taxPercent: "", lineNotes: "",
-});
-
 const draftFromRow = (item: Row): DraftItem => ({
   ...blankItem(),
   description: String(pick(item, ["description", "name"]) || ""),
   unit: String(pick(item, ["unit"]) || "unit"),
-  qty: String(itemQty(item) || 1),
+  qty: itemQty(item) ? String(itemQty(item)) : "",
   rate: String(itemRate(item) || ""),
   productId: String(pick(item, ["productId"]) || ""),
   section: String(item.section || ""),
@@ -322,6 +301,7 @@ const draftFromRow = (item: Row): DraftItem => ({
 export default function EstimatesWorkspace({ section }: { section: string }) {
   const meta = estimateSectionBySlug(section) || estimateSectionBySlug("overview")!;
   const { hasPermission, activeRole: role } = useRole();
+  const router = useRouter();
 
   const canView = canSeeEstimateSection(meta, hasPermission);
   const canCreate = hasPermission("estimates.create");
@@ -332,6 +312,9 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
   const canChallan =
     (hasPermission("challans.create") || canConvert) && (canCreate || canInvoiceCreate);
   const canApprove = hasPermission("estimates.approve");
+  // Same rule as POST /api/inventory create_product.
+  const canAddProduct =
+    role !== "accountant" && (hasPermission("inventory.restock") || hasPermission("inventory.stock_units"));
   const canPostEntries = hasPermission("accounts.post_entries");
 
   const [loading, setLoading] = useState(true);
@@ -357,6 +340,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
   const [detail, setDetail] = useState<Row | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [pendingConvert, setPendingConvert] = useState<string | null>(null);
+  const [projectName, setProjectName] = useState("");
   const [conversionLink, setConversionLink] = useState<{ label: string; href: string } | null>(null);
 
   // Create estimate / BOQ / quotation / direct-invoice drawer
@@ -384,6 +368,10 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
   const [formVerifiedBy, setFormVerifiedBy] = useState("");
   const [boqTemplate, setBoqTemplate] = useState<BoqTemplateSettings>({ ...DEFAULT_BOQ_TEMPLATE });
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [draftSavedNumber, setDraftSavedNumber] = useState("");
+  const [moreOpen, setMoreOpen] = useState(false);
+  const changeItems: typeof setFormItems = (next) => { setDirty(true); setFormItems(next); };
   // Synchronous double-click guard + per-form idempotency key (QA04 D2):
   // React state (busy) flushes too late to stop two synchronous clicks.
   const submitGuardRef = useRef(false);
@@ -399,13 +387,8 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
   const [formProjectId, setFormProjectId] = useState("");
   const [formAttachments, setFormAttachments] = useState<ParityAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
-  const [showCustomerDetails, setShowCustomerDetails] = useState(false);
   const [formProjects, setFormProjects] = useState<Row[]>([]);
   const [formProjectsState, setFormProjectsState] = useState<"idle" | "loaded" | "unavailable">("idle");
-  const [scanSku, setScanSku] = useState("");
-  const [scanMessage, setScanMessage] = useState<string | null>(null);
-  const [dragIndex, setDragIndex] = useState<number | null>(null);
-  const [dragArmed, setDragArmed] = useState<number | null>(null);
   // Inline new-customer creation without leaving the estimate (#36)
   const [newCustomerOpen, setNewCustomerOpen] = useState(false);
   const [ncName, setNcName] = useState("");
@@ -688,6 +671,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
   async function openDetail(row: Row) {
     setDetail(row);
     setPendingConvert(null);
+    setProjectName("");
     setConversionLink(null);
     const defaults: Record<string, string> = {};
     for (const i of itemsOf(row)) {
@@ -758,7 +742,12 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
       const invoiceId = pick(data, ["invoiceId"]) || data?.invoice?.id;
       const challanId = pick(data, ["challanId", "deliveryChallanId"]) || data?.challan?.id;
       if (action === "convert_project" && projectId)
-        setConversionLink({ label: "Open the new project", href: `/projects?project=${encodeURIComponent(projectId)}` });
+      {
+        // Go straight to the project: that is where the work continues.
+        toastNotify.success("Project created");
+        router.push(`/projects/flow?project=${encodeURIComponent(projectId)}`);
+        return;
+      }
       else if (action === "convert_job" && jobId)
         setConversionLink({ label: "Open the new job", href: `/jobs/${encodeURIComponent(jobId)}` });
       else if (action === "convert_invoice" && invoiceId)
@@ -885,6 +874,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
     setFormGstMode(num(invoice.taxRate) > 0 ? "exclusive" : "none");
     setFormTerms("");
     setCreateMode({ type: "direct_invoice" });
+    resetEditorChrome(true);
     setFormCustomerId(String(pick(invoice, ["customerId"]) || ""));
     setFormCustomerName(customerNameOf(invoice) === "—" ? "" : customerNameOf(invoice));
     setFormSite(String(pick(invoice, ["siteAddress", "address"]) || ""));
@@ -901,11 +891,61 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
     toastNotify.success(`Copy of ${docNumberOf(invoice, "INV")} ready — review and create when correct`);
   }
 
+  function resetEditorChrome(startsDirty = false) {
+    setDirty(startsDirty);
+    setDraftSavedNumber("");
+    setMoreOpen(false);
+    setNewCustomerOpen(false);
+    setDetail(null);
+    document.getElementById("main-content")?.scrollTo(0, 0);
+  }
+
+  const DISCARD_TEXT = "Leave without saving? What you typed since the last save will be lost.";
+  function closeEditor() {
+    if (dirty && !window.confirm(DISCARD_TEXT)) return;
+    setCreateMode(null);
+    setEditingId(null);
+    setDirty(false);
+  }
+
+  // The editor is a screen of its own: Back closes it, and leaving with
+  // unsaved work asks first.
+  const editorOpen = Boolean(createMode);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  useEffect(() => {
+    if (!editorOpen) return;
+    window.history.pushState(null, "", window.location.href);
+    const mayLeave = () => !dirtyRef.current || window.confirm(DISCARD_TEXT);
+    const close = () => { setCreateMode(null); setEditingId(null); setDirty(false); };
+    const onPop = () => {
+      if (mayLeave()) close();
+      else window.history.pushState(null, "", window.location.href);
+    };
+    const onUnload = (e: BeforeUnloadEvent) => { if (dirtyRef.current) e.preventDefault(); };
+    const onClick = (e: MouseEvent) => {
+      const link = (e.target as HTMLElement | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!link || link.target === "_blank" || e.ctrlKey || e.metaKey) return;
+      if (!mayLeave()) { e.preventDefault(); e.stopPropagation(); return; }
+      dirtyRef.current = false;
+      if (link.pathname === window.location.pathname) close();
+    };
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("beforeunload", onUnload);
+    document.addEventListener("click", onClick, true);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("beforeunload", onUnload);
+      document.removeEventListener("click", onClick, true);
+    };
+  }, [editorOpen]);
+
   function openCreate(mode: { type: "estimate"; kind: EstimateKind } | { type: "direct_invoice" }) {
     setEditingId(null);
     idempotencyRef.current =
       typeof crypto !== "undefined" && "randomUUID" in crypto ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
     setCreateMode(mode);
+    resetEditorChrome();
     if (mode.type === "estimate") setFormKind(mode.kind);
     setFormCustomerId("");
     setFormCustomerName("");
@@ -935,9 +975,6 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
     setFormProjectId("");
     setFormAttachments([]);
     setAttachmentError(null);
-    setShowCustomerDetails(false);
-    setScanSku("");
-    setScanMessage(null);
     setNewCustomerOpen(false);
     setNcError(null);
     setNcExisting(null);
@@ -1057,47 +1094,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
     setFormAttachments(next);
   }
 
-  function addScannedSku() {
-    const code = scanSku.trim().toLowerCase();
-    if (!code) return;
-    const product = products.find(
-      (x) => String(x.sku || "").trim().toLowerCase() === code
-    );
-    if (!product) {
-      setScanMessage(`No warehouse product with SKU "${scanSku.trim()}". Check the code or pick from the line dropdown.`);
-      return;
-    }
-    setFormItems((prev) => {
-      const blankIdx = prev.findIndex((i) => !i.description.trim() && !i.productId);
-      const line: DraftItem = {
-        ...blankItem(),
-        description: String(product.name || ""),
-        unit: String(product.unit || "unit"),
-        qty: "1",
-        rate: num(product.unitPrice) > 0 ? String(product.unitPrice) : "",
-        productId: product.id,
-      };
-      if (blankIdx >= 0) return prev.map((p, i) => (i === blankIdx ? line : p));
-      return [...prev, line];
-    });
-    setScanSku("");
-    setScanMessage(`Added ${product.sku} — ${product.name}.`);
-  }
-
-  function moveItem(from: number, to: number) {
-    setFormItems((prev) => {
-      if (to < 0 || to >= prev.length || from === to) return prev;
-      const next = [...prev];
-      const [moved] = next.splice(from, 1);
-      next.splice(to, 0, moved);
-      return next;
-    });
-  }
-
-  const formSubtotal = formItems.reduce(
-    (s, i) => s + num(i.qty) * (num(i.rate) || num(i.materialRate) + num(i.labourRate)),
-    0
-  );
+  const formSubtotal = formItems.reduce((s, i) => s + lineTotal(i), 0);
   const formGst = computeGstTotals(
     formSubtotal,
     num(formDiscountPercent),
@@ -1123,12 +1120,12 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
     };
   }
 
-  async function submitCreate() {
+  async function submitCreate(asDraft = false) {
     if (!createMode || submitGuardRef.current) return;
     const customer = customers.find((c) => c.id === formCustomerId);
     const customerName = (customer?.name || formCustomerName).trim();
     const items = formItems
-      .filter((i) => i.description.trim())
+      .filter((i) => (asDraft ? lineHasContent(i) : i.description.trim()))
       .map((i) => ({
         description: i.description.trim(),
         unit: i.unit.trim() || "unit",
@@ -1145,12 +1142,20 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
         lineNotes: i.lineNotes.trim() || undefined,
         ...(i.productId ? { productId: i.productId } : {}),
       }));
-    const failCreate = (msg: string) => { setFormError(msg); toastNotify.error(msg); };
-    if (!customerName) return failCreate("Pick a customer or type a customer name.");
+    const failCreate = (msg: string) => {
+      setFormError(msg);
+      toastNotify.error(msg);
+      document.getElementById("main-content")?.scrollTo({ top: 0 });
+    };
+    if (!asDraft) {
+      if (!customerName) return failCreate("Pick the customer first.");
+      if (items.length === 0) return failCreate("Add at least one item.");
+      if (formItems.some((i) => lineHasContent(i) && !i.description.trim()))
+        return failCreate("One line has a price but no name. Name it or remove it.");
+      if (items.some((i) => i.qty <= 0)) return failCreate("Every item needs a quantity above zero.");
+    }
     if (createMode.type === "estimate" && formValidUntil && formValidUntil < pktToday())
       return failCreate("Expiry date is in the past — pick a future expiry date.");
-    if (items.length === 0) return failCreate("Add at least one line item with a description.");
-    if (items.some((i) => i.qty <= 0)) return failCreate("Every line item needs a quantity above zero.");
     if (items.some((i) => i.rate < 0)) return failCreate("Rates cannot be negative.");
     if (num(formDiscountPercent) < 0 || num(formDiscountPercent) > 100)
       return failCreate("Discount % must be between 0 and 100.");
@@ -1178,7 +1183,8 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
           taxRate: formGstMode === "none" ? 0 : formTaxRate === "" ? 18 : num(formTaxRate),
           items,
         });
-        toastNotify.success("Direct invoice created");
+        toastNotify.success("Invoice created");
+        setDirty(false);
         setCreateMode(null);
         await loadAll(true);
         const invoiceId = pick(data, ["invoiceId"]) || data?.invoice?.id || data?.id;
@@ -1191,6 +1197,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
         const data = await post({
           action: editingId ? "update_estimate" : "create_estimate",
           ...(editingId ? { id: editingId } : { idempotencyKey: idempotencyRef.current }),
+          ...(asDraft ? { draft: true } : {}),
           ...(sourceJobId && !editingId ? { sourceJobId } : {}),
           kind: formKind.toLowerCase(),
           customerId: formCustomerId || null,
@@ -1210,11 +1217,20 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
           verifiedBy: formVerifiedBy.trim(),
           items,
         });
-        toastNotify.success(editingId ? `${KIND_LABEL[formKind]} updated` : `${KIND_LABEL[formKind]} created`);
+        const created = data?.estimate || data?.document || data;
+        setDirty(false);
+        if (asDraft) {
+          // Stay on the page: the next save updates this same draft.
+          if (created?.id) setEditingId(created.id);
+          setDraftSavedNumber(docNumberOf(created, "EST"));
+          toastNotify.success("Draft saved");
+          await loadAll(true);
+          return;
+        }
+        toastNotify.success(`${KIND_LABEL[formKind]} saved`);
         setEditingId(null);
         setCreateMode(null);
         await loadAll(true);
-        const created = data?.estimate || data?.document || data;
         if (created?.id) openDetail(created);
       }
     });
@@ -1228,6 +1244,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
     const parsed = parseParityNotes(row.notes);
     setEditingId(row.id);
     setCreateMode({ type: "estimate", kind: normKind(row) });
+    resetEditorChrome();
     setFormKind(normKind(row));
     setFormCustomerId(String(row.customerId || ""));
     setFormCustomerName(customerNameOf(row) === "—" ? "" : customerNameOf(row));
@@ -1331,6 +1348,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
   // Excel import preview -> normal create drawer, prefilled (2026-12-27).
   function useImportedLines(data: ImportedBoq) {
     openCreate({ type: "estimate", kind: data.kind });
+    setDirty(true);
     setFormKind(data.kind);
     if (data.kind === "BOQ") setKindFilter("BOQ");
     if (data.customerName) setFormCustomerName(data.customerName);
@@ -1357,7 +1375,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
           }))
         : [blankItem()]
     );
-    toastNotify.success(`${data.lines.length} imported lines ready — pick the customer, review GST/terms, then create`);
+    toastNotify.success(`${data.lines.length} items read from Excel. Pick the customer, check the rates, then save.`);
   }
 
   function exportCsv() {
@@ -1474,133 +1492,80 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
     return canCreate ? { label: "New Estimate", onClick: () => openCreate({ type: "estimate", kind: "ESTIMATE" }) } : null;
   })();
 
-  // Compact fixed-layout columns (pass2-07 P3-3): all 11 columns,
-  // including Expiry/Created/Open, fit the 1440 content width without
-  // internal horizontal scroll; long text truncates with title tooltip.
-  const ETH = "px-2 py-2.5 text-left text-[10px] font-bold uppercase tracking-wider text-[#71717A] whitespace-nowrap overflow-hidden text-ellipsis";
-  const ETD = "px-2 py-2.5 text-xs text-[#27272A] whitespace-nowrap overflow-hidden text-ellipsis";
+  const ETH = "px-4 py-3 text-left text-xs font-medium text-[#71717A] whitespace-nowrap";
+  const ETD = "px-4 py-3 text-sm text-[#27272A]";
   const estimateTable = (rows: Row[], emptyTitle: string, emptyHint: string) => (
-    <div className="bg-white border border-[#E4E4E7] rounded-2xl shadow-xs overflow-hidden">
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[760px] table-fixed">
-          <colgroup>
-            {/* Number 13% so EST-YYYY-NNNN reads in full at 1440
-                (pass3-04 P3-2: fit was achieved by truncating it). */}
-            {/* Number 17% of the 760px min-width table = ~129px, so
-                EST-YYYY-NNNN reads in full at 390px too (pass5-07 P3:
-                13% = 99px truncated every row on mobile). */}
-            <col style={{ width: "17%" }} />
-            <col style={{ width: "6%" }} />
-            <col style={{ width: "12%" }} />
-            <col style={{ width: "8%" }} />
-            <col style={{ width: "9%" }} />
-            <col style={{ width: "8%" }} />
-            <col style={{ width: "9%" }} />
-            <col style={{ width: "10%" }} />
-            <col style={{ width: "8%" }} />
-            <col style={{ width: "8%" }} />
-            <col style={{ width: "5%" }} />
-          </colgroup>
-          <thead className="bg-[#FAFAFA] border-b border-[#E4E4E7]">
-            <tr>
-              <th className={ETH}>Number</th>
-              <th className={ETH}>Kind</th>
-              <th className={ETH}>Customer</th>
-              <th className={ETH}>Sales Man</th>
-              <th className={ETH}>Reference No</th>
-              <th className={ETH}>Site</th>
-              <th className={ETH}>Status</th>
-              <th className={cn(ETH, "text-right")}>Total</th>
-              <th className={ETH}>Expiry</th>
-              <th className={ETH}>Created</th>
-              <th className={cn(ETH, "text-right")}>Open</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-[#F4F4F5]">
-            {rows.map((row) => {
-              const kind = normKind(row);
-              const status = normStatus(row);
-              return (
-                <tr
-                  key={row.id}
-                  onClick={() => openDetail(row)}
-                  className={cn(
-                    "hover:bg-emerald-50/40 cursor-pointer transition",
-                    highlightId === row.id && "bg-emerald-50 ring-1 ring-inset ring-[#0D7A5F]/40"
-                  )}
-                >
-                  <td className={cn(ETD, "px-1.5 font-bold text-[#0D7A5F] tabular-nums tracking-tight text-[11px] sm:text-xs")} title={docNumberOf(row, kind === "QUOTATION" ? "QTN" : "EST")}>{docNumberOf(row, kind === "QUOTATION" ? "QTN" : "EST")}</td>
-                  <td className={ETD}><Pill tone={KIND_TONE[kind]}>{KIND_LABEL[kind]}</Pill></td>
-                  <td className={cn(ETD, "font-semibold")} title={customerNameOf(row)}>{customerNameOf(row)}</td>
-                  <td className={cn(ETD, "text-[#52525B]")} title={parseParityNotes(row.notes).meta.salesman || String(row.salesman || row.createdByName || "—")}>
-                    {parseParityNotes(row.notes).meta.salesman || String(row.salesman || row.createdByName || "—")}
-                  </td>
-                  <td className={cn(ETD, "text-[#52525B]")} title={parseParityNotes(row.notes).meta.referenceNo || String(row.referenceNo || "—")}>
-                    {parseParityNotes(row.notes).meta.referenceNo || String(row.referenceNo || "—")}
-                  </td>
-                  <td className={cn(ETD, "text-[#71717A]")} title={String(pick(row, ["siteAddress", "address"]) || "—")}>
-                    {String(pick(row, ["siteAddress", "address"]) || "—")}
-                  </td>
-                  <td className={ETD}><Pill tone={statusTone(status)}>{statusLabel(status)}</Pill></td>
-                  <td className={cn(ETD, "text-right font-bold tabular-nums")}>{formatCurrency(totalOf(row))}</td>
-                  <td className={cn(ETD, "text-[#71717A]")}>{formatDate(pick(row, ["validUntil", "validityDate", "expiryDate"]))}</td>
-                  <td className={cn(ETD, "text-[#71717A]")}>{formatDate(pick(row, ["createdAt", "date"]))}</td>
-                  <td className={cn(ETD, "text-right")}>
-                    <ChevronRight className="w-4 h-4 inline text-[#A1A1AA]" />
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-      {rows.length === 0 && !loading && (
-        <EmptyState
-          icon={Calculator}
-          title={emptyTitle}
-          hint={emptyHint}
-          action={
-            primaryAction ? (
-              <div className="flex items-center gap-2">
-                {meta.slug === "estimates" && canCreate && (
-                  <button type="button" onClick={() => openCreate({ type: "estimate", kind: "BOQ" })} className={PRIMARY_BTN}>
-                    <Layers className="w-3.5 h-3.5" /> Create BOQ
-                  </button>
-                )}
-                <button type="button" onClick={primaryAction.onClick} className={meta.slug === "estimates" ? GHOST_BTN : PRIMARY_BTN}>
-                  <Plus className="w-3.5 h-3.5" /> {primaryAction.label}
-                </button>
-              </div>
-            ) : undefined
-          }
-        />
+    <div className="bg-white border border-[#E4E4E7] rounded-xl overflow-hidden">
+      {rows.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full">
+            <thead className="border-b border-[#E4E4E7]">
+              <tr>
+                <th className={ETH}>Document</th>
+                <th className={ETH}>Customer</th>
+                <th className={ETH}>Status</th>
+                <th className={cn(ETH, "hidden md:table-cell")}>Valid until</th>
+                <th className={cn(ETH, "text-right")}>Total</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#F4F4F5]">
+              {rows.map((row) => {
+                const kind = normKind(row);
+                const status = normStatus(row);
+                const reference = parseParityNotes(row.notes).meta.referenceNo;
+                const site = String(pick(row, ["siteAddress", "address"]) || "");
+                const validUntil = pick(row, ["validUntil", "validityDate", "expiryDate"]);
+                return (
+                  <tr
+                    key={row.id}
+                    onClick={() => openDetail(row)}
+                    className={cn("hover:bg-[#FAFAFA] cursor-pointer", highlightId === row.id && "bg-emerald-50")}
+                  >
+                    <td className={ETD}>
+                      <button type="button" className="font-semibold text-[#18181B] tabular-nums whitespace-nowrap hover:underline">
+                        {docNumberOf(row, kind === "QUOTATION" ? "QTN" : "EST")}
+                      </button>
+                      <span className="block text-xs text-[#71717A] mt-0.5">{KIND_LABEL[kind]}{reference ? ` · ${reference}` : ""}</span>
+                    </td>
+                    <td className={ETD}>
+                      <span className="font-medium">{String(pick(row, ["customerName"]) || row?.customer?.name || "No customer yet")}</span>
+                      {site && <span className="hidden sm:block text-xs text-[#71717A] mt-0.5 max-w-[26rem] truncate" title={site}>{site}</span>}
+                    </td>
+                    <td className={ETD}><Pill tone={statusTone(status)}>{statusLabel(status)}</Pill></td>
+                    <td className={cn(ETD, "hidden md:table-cell text-[#52525B] whitespace-nowrap")}>{validUntil ? formatDate(validUntil) : "No date"}</td>
+                    <td className={cn(ETD, "text-right font-semibold tabular-nums whitespace-nowrap")}>{formatCurrency(totalOf(row))}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
+      {rows.length === 0 && !loading && <EmptyState icon={Calculator} title={emptyTitle} hint={emptyHint} />}
     </div>
   );
 
   const filterBar = (extra?: React.ReactNode) => (
     <div className="flex flex-wrap items-center gap-2">
-      <button type="button" onClick={exportCsv} className={GHOST_BTN} title="Export the visible list as CSV">
-        <Download className="w-3.5 h-3.5" /> Export CSV
-      </button>
-      <div className="relative flex-1 min-w-[220px] max-w-sm">
+      {meta.slug !== "estimates" && (
+        <button type="button" onClick={exportCsv} className={GHOST_BTN} title="Export the visible list as CSV">
+          <Download className="w-3.5 h-3.5" /> Export CSV
+        </button>
+      )}
+      <div className="relative flex-1 min-w-[220px] max-w-md">
         <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#A1A1AA]" />
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search number, customer, salesman, reference, site…"
-          className={cn(INPUT_CLS, "pl-8")}
+          placeholder="Search number, customer or site"
+          className={cn(FORM_INPUT, "pl-9")}
         />
       </div>
       {extra}
       {["estimates", "invoices", "sale-orders", "delivery-challans"].includes(meta.slug) && (
-        <div className="flex items-center gap-1.5" aria-label="Show mine or all">
-          {(["all", "mine"] as const).map((v) => (
-            <button key={v} type="button" onClick={() => setScope(v)} className={chip(scope === v)}>
-              {v === "all" ? "All" : "Mine"}
-            </button>
-          ))}
-        </div>
+        <button type="button" aria-pressed={scope === "mine"} onClick={() => setScope(scope === "mine" ? "all" : "mine")} className={cn(chip(scope === "mine"), "order-last")}>
+          Only mine
+        </button>
       )}
       {(meta.slug === "estimates" || meta.slug === "invoices") && (
         <select
@@ -1626,9 +1591,317 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
         : "bg-white text-[#52525B] border-[#E4E4E7] hover:border-[#0D7A5F]/50 hover:text-[#0D7A5F]"
     );
 
+  // -- full-screen document editor -------------------------------------------
+  const isInvoiceForm = createMode?.type === "direct_invoice";
+  const formTitle = isInvoiceForm ? "invoice" : KIND_LABEL[formKind] === "BOQ" ? "BOQ" : KIND_LABEL[formKind].toLowerCase();
+  const editorPage = createMode && (
+    <div className="max-w-[1400px] mx-auto space-y-5 pb-10" onChange={() => setDirty(true)}>
+      <div className="sticky top-0 z-30 -mx-1 px-1 py-3 bg-[#F7F7F8] border-b border-[#E4E4E7] flex flex-wrap items-center gap-3">
+        <div className="w-full sm:w-auto sm:mr-auto min-w-0">
+          <button type="button" onClick={closeEditor} className="text-sm text-[#52525B] hover:text-[#18181B] inline-flex items-center gap-1.5">
+            <ArrowLeft className="w-4 h-4" /> Back to list
+          </button>
+          <h1 className="text-xl font-bold text-[#18181B] mt-0.5">
+            {editingId ? `Edit ${formTitle}` : `New ${formTitle}`}
+          </h1>
+        </div>
+        <span className="text-sm text-[#71717A]" aria-live="polite">
+          {dirty ? "Not saved yet" : draftSavedNumber ? `Draft ${draftSavedNumber} saved` : ""}
+        </span>
+        {!isInvoiceForm && (
+          <button type="button" disabled={busy === "create"} onClick={() => submitCreate(true)} className="h-10 px-4 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#18181B] disabled:opacity-50">
+            Save draft
+          </button>
+        )}
+        <button type="button" disabled={busy === "create"} onClick={() => submitCreate()} className="h-10 px-5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold disabled:opacity-50">
+          {busy === "create" ? "Saving…" : isInvoiceForm ? "Create invoice" : "Save and review"}
+        </button>
+      </div>
+
+      {formError && (
+        <p role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700">
+          <AlertCircle className="w-4 h-4 shrink-0" /> {formError}
+        </p>
+      )}
+      {sourceJobId && (
+        <p className="text-sm text-[#52525B]">From job {sourceJobLabel}. The customer, site and items came from the visit.</p>
+      )}
+
+      <section className="bg-white rounded-xl border border-[#E4E4E7] p-5 space-y-4">
+        {!isInvoiceForm && !editingId && (
+          <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Document type">
+            {(["ESTIMATE", "BOQ", "QUOTATION"] as EstimateKind[]).map((k) => (
+              <button
+                key={k}
+                type="button"
+                role="radio"
+                aria-checked={formKind === k}
+                onClick={() => setFormKind(k)}
+                className={cn(
+                  "h-9 px-4 rounded-lg text-sm font-semibold border transition",
+                  formKind === k ? "bg-[#18181B] text-white border-[#18181B]" : "bg-white text-[#52525B] border-[#E4E4E7] hover:text-[#18181B]"
+                )}
+              >
+                {KIND_LABEL[k]}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+          <div className="xl:col-span-2">
+            <span className={FORM_LABEL}>Customer</span>
+            <SearchableSelect
+              options={customers.map((c) => ({
+                value: c.id,
+                label: c.name,
+                subLabel: [c.phone, c.addressText].filter(Boolean).join(" · "),
+              }))}
+              value={formCustomerId}
+              onChange={(value: string) => {
+                setDirty(true);
+                setFormCustomerId(value || "");
+                const customer = customers.find((c) => c.id === value);
+                if (customer) {
+                  setFormCustomerName(customer.name || "");
+                  if (!formSite && customer.addressText) setFormSite(customer.addressText);
+                  // Salesman defaults to the customer's recovery owner (#35).
+                  if (customer.salesmanName) setFormSalesman(String(customer.salesmanName));
+                }
+              }}
+              placeholder={customersLoaded ? "Search customers" : "Loading customers…"}
+              clearable
+            />
+            {!formCustomerId && (
+              <input
+                value={formCustomerName}
+                onChange={(e) => setFormCustomerName(e.target.value)}
+                placeholder="or type a walk-in name"
+                aria-label="Walk-in customer name"
+                className={cn(FORM_INPUT, "mt-2")}
+              />
+            )}
+            <button
+              type="button"
+              onClick={() => { setNewCustomerOpen((v) => !v); setNcError(null); }}
+              className="mt-2 text-sm font-medium text-[#0D7A5F] hover:underline"
+            >
+              Add a new customer
+            </button>
+          </div>
+          <label>
+            <span className={FORM_LABEL}>Site address</span>
+            <input value={formSite} onChange={(e) => setFormSite(e.target.value)} className={FORM_INPUT} />
+          </label>
+          {!isInvoiceForm && (
+            <div>
+              <span className={FORM_LABEL}>Prices valid until</span>
+              <DateField value={formValidUntil} onChange={(e) => { setDirty(true); setFormValidUntil(e.target.value); }} className={FORM_INPUT} />
+            </div>
+          )}
+        </div>
+
+        {newCustomerOpen && (
+          <div className="rounded-xl bg-[#FAFAFA] border border-[#E4E4E7] p-4 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+              <input value={ncName} onChange={(e) => setNcName(e.target.value)} placeholder="Name" aria-label="New customer name" className={FORM_INPUT} />
+              <input value={ncPhone} onChange={(e) => setNcPhone(e.target.value)} placeholder="Phone, 11 digits" aria-label="New customer phone" inputMode="tel" className={FORM_INPUT} />
+              <input value={ncAddress} onChange={(e) => setNcAddress(e.target.value)} placeholder="Address" aria-label="New customer address" className={FORM_INPUT} />
+              <input value={ncEmail} onChange={(e) => setNcEmail(e.target.value)} placeholder="Email (optional)" aria-label="New customer email" inputMode="email" className={FORM_INPUT} />
+            </div>
+            {ncError && <p role="alert" className="text-sm text-rose-700">{ncError}</p>}
+            <div className="flex flex-wrap gap-2">
+              <button type="button" disabled={ncBusy} onClick={submitInlineCustomer} className="h-10 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold disabled:opacity-50">
+                {ncBusy ? "Adding…" : "Add customer"}
+              </button>
+              {ncExisting && (
+                <button type="button" onClick={useExistingCustomer} className="h-10 px-4 rounded-lg border border-[#D4D4D8] bg-white text-sm font-semibold">Use {ncExisting.name}</button>
+              )}
+              <button type="button" onClick={() => setNewCustomerOpen(false)} className="h-10 px-3 rounded-lg text-sm font-medium text-[#52525B] hover:bg-[#F4F4F5]">Cancel</button>
+            </div>
+          </div>
+        )}
+
+        {selectedCustomer && (() => {
+          const credit = assessCredit(selectedCustomer, customerOutstanding(invoices, selectedCustomer.id), formTotal);
+          if (!credit.overLimit && !(credit.outstanding > 0)) return null;
+          return (
+            <p className={cn("text-sm", credit.overLimit ? "text-amber-800 font-medium" : "text-[#52525B]")}>
+              {selectedCustomer.name} already owes {formatCurrency(credit.outstanding)}
+              {credit.creditLimit > 0 ? ` (credit limit ${formatCurrency(credit.creditLimit)})` : ""}.
+              {credit.overLimit ? " With this document they go over the limit, so a manager must approve the invoice." : ""}
+            </p>
+          );
+        })()}
+
+        <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((v) => !v)} className="text-sm font-medium text-[#52525B] hover:text-[#18181B] inline-flex items-center gap-1">
+          More details <ChevronDown className={cn("w-4 h-4 transition", moreOpen && "rotate-180")} />
+        </button>
+        {moreOpen && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+            <label>
+              <span className={FORM_LABEL}>Salesman</span>
+              <input value={formSalesman} onChange={(e) => setFormSalesman(e.target.value)} className={FORM_INPUT} list="estimate-salesmen" />
+              <datalist id="estimate-salesmen">
+                {salesmanOptions.map((name) => <option key={name} value={name} />)}
+              </datalist>
+            </label>
+            <label>
+              <span className={FORM_LABEL}>Customer PO or reference</span>
+              <input value={formReferenceNo} onChange={(e) => setFormReferenceNo(e.target.value)} className={FORM_INPUT} />
+            </label>
+            <label>
+              <span className={FORM_LABEL}>Place of supply</span>
+              <select value={formPlaceOfSupply} onChange={(e) => setFormPlaceOfSupply(e.target.value)} className={FORM_INPUT}>
+                {PLACES_OF_SUPPLY.map((place) => <option key={place} value={place}>{place}</option>)}
+              </select>
+            </label>
+            {formProjectsState === "loaded" && (
+              <label>
+                <span className={FORM_LABEL}>Existing project</span>
+                <select value={formProjectId} onChange={(e) => setFormProjectId(e.target.value)} className={FORM_INPUT}>
+                  <option value="">None</option>
+                  {formProjects
+                    .filter((pr) => !formCustomerId || pr.customerId === formCustomerId || pr.customer?.id === formCustomerId)
+                    .map((pr) => (
+                      <option key={pr.id} value={pr.id}>{[pr.projectNumber, pr.name].filter(Boolean).join(", ")}</option>
+                    ))}
+                </select>
+              </label>
+            )}
+            {!isInvoiceForm && (
+              <>
+                <label><span className={FORM_LABEL}>Prepared by</span><input value={formPreparedBy} onChange={(e) => setFormPreparedBy(e.target.value)} className={FORM_INPUT} /></label>
+                <label><span className={FORM_LABEL}>Checked by</span><input value={formCheckedBy} onChange={(e) => setFormCheckedBy(e.target.value)} className={FORM_INPUT} /></label>
+                <label><span className={FORM_LABEL}>Verified by</span><input value={formVerifiedBy} onChange={(e) => setFormVerifiedBy(e.target.value)} className={FORM_INPUT} /></label>
+              </>
+            )}
+            <div>
+              <span className={FORM_LABEL}>Attachments</span>
+              <label className="h-10 px-3 rounded-lg border border-dashed border-[#D4D4D8] text-sm text-[#52525B] cursor-pointer hover:border-[#0D7A5F] inline-flex items-center gap-2 w-full">
+                <Paperclip className="w-4 h-4" /> Add photo or PDF
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/heic,image/heif,application/pdf"
+                  multiple
+                  className="sr-only"
+                  onChange={(e) => { addAttachments(e.target.files); e.target.value = ""; }}
+                />
+              </label>
+              {formAttachments.map((att, i) => (
+                <span key={i} className="mt-1.5 flex items-center justify-between text-sm">
+                  <span className="truncate">{att.name}</span>
+                  <button type="button" aria-label={`Remove ${att.name}`} onClick={() => { setDirty(true); setFormAttachments((prev) => prev.filter((_, j) => j !== i)); }} className="p-1 text-[#71717A] hover:text-rose-600">
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </span>
+              ))}
+              {attachmentError && <p role="alert" className="mt-1 text-sm text-rose-700">{attachmentError}</p>}
+            </div>
+          </div>
+        )}
+      </section>
+
+      <section className="bg-white rounded-xl border border-[#E4E4E7] p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <h2 className="text-base font-bold text-[#18181B]">Items</h2>
+          {formKind === "BOQ" && !isInvoiceForm && (
+            <label className="inline-flex items-center gap-2 text-sm text-[#52525B] cursor-pointer">
+              <input type="checkbox" checked={formShowMaterialLabour} onChange={(e) => setFormShowMaterialLabour(e.target.checked)} className="h-4 w-4 accent-[#0D7A5F]" />
+              Material and labour separately
+            </label>
+          )}
+          {formKind === "QUOTATION" && !isInvoiceForm && (
+            <label className="inline-flex items-center gap-2 text-sm text-[#52525B] cursor-pointer">
+              <input type="checkbox" checked={formShowModelTr} onChange={(e) => setFormShowModelTr(e.target.checked)} className="h-4 w-4 accent-[#0D7A5F]" />
+              Show model and TR
+            </label>
+          )}
+        </div>
+        <DocumentLines
+          kind={isInvoiceForm ? "INVOICE" : formKind}
+          items={formItems}
+          setItems={changeItems}
+          products={products}
+          showSplit={formShowMaterialLabour}
+          showModel={formShowModelTr}
+          canAddProduct={canAddProduct}
+          onProductAdded={(p) => setProducts((prev) => [...prev, p])}
+        />
+      </section>
+
+      <div className="grid grid-cols-1 lg:grid-cols-[1fr_24rem] gap-5 items-start">
+        <section className="bg-white rounded-xl border border-[#E4E4E7] p-5 space-y-4">
+          {!isInvoiceForm && (
+            <label className="block">
+              <span className={FORM_LABEL}>Terms (printed)</span>
+              <textarea value={formTerms} onChange={(e) => setFormTerms(e.target.value)} rows={5} className={cn(FORM_INPUT, "h-auto py-2.5")} />
+            </label>
+          )}
+          <label className="block">
+            <span className={FORM_LABEL}>Notes</span>
+            <textarea value={formNotes} onChange={(e) => setFormNotes(e.target.value)} rows={2} className={cn(FORM_INPUT, "h-auto py-2.5")} />
+          </label>
+        </section>
+
+        <section className="bg-white rounded-xl border border-[#E4E4E7] p-5 space-y-3 text-sm">
+          <div className="flex justify-between">
+            <span className="text-[#52525B]">Subtotal</span>
+            <span className="tabular-nums font-medium">{formatCurrency(formGst.subtotalExclTax)}</span>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <label className="flex items-center gap-2 text-[#52525B]">
+              Discount %
+              <input value={formDiscountPercent} onChange={(e) => setFormDiscountPercent(e.target.value)} inputMode="decimal" placeholder="0" className={cn(FORM_INPUT, "w-20 h-9 text-right tabular-nums")} />
+            </label>
+            <span className="tabular-nums">{formDiscount > 0 ? `− ${formatCurrency(formDiscount)}` : ""}</span>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="flex items-center gap-2">
+              <select
+                value={formGstMode}
+                onChange={(e) => {
+                  const mode = e.target.value as GstMode;
+                  setFormGstMode(mode);
+                  if (mode !== "none" && formTaxRate === "") setFormTaxRate(String(boqTemplate.defaultTaxRate || 18));
+                }}
+                aria-label="Tax"
+                className={cn(FORM_INPUT, "w-auto h-9")}
+              >
+                <option value="none">No tax</option>
+                <option value="exclusive">Add {formTaxLabel || "GST"}</option>
+                <option value="inclusive">{formTaxLabel || "GST"} already in rates</option>
+              </select>
+              {formGstMode !== "none" && (
+                <span className="inline-flex items-center gap-1 text-[#52525B]">
+                  <input value={formTaxRate} onChange={(e) => setFormTaxRate(e.target.value)} inputMode="decimal" placeholder="18" aria-label="Tax rate percent" className={cn(FORM_INPUT, "w-16 h-9 text-right tabular-nums")} />%
+                </span>
+              )}
+            </span>
+            <span className="tabular-nums">{formTax > 0 ? formatCurrency(formTax) : ""}</span>
+          </div>
+          <div className="flex justify-between items-baseline border-t border-[#E4E4E7] pt-3">
+            <span className="font-semibold text-[#18181B]">Total</span>
+            <span className="text-xl font-bold tabular-nums text-[#18181B]">{formatCurrency(formTotal)}</span>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+
   // -- page ------------------------------------------------------------------
+  const isDocList = meta.slug === "overview" || meta.slug === "estimates";
+  const newDocItems = [
+    ...(canCreate
+      ? (["ESTIMATE", "BOQ", "QUOTATION"] as EstimateKind[]).map((kind) => ({
+          label: KIND_LABEL[kind],
+          onClick: () => openCreate({ type: "estimate", kind }),
+        }))
+      : []),
+    ...(canInvoiceCreate ? [{ label: "Direct invoice", onClick: () => openCreate({ type: "direct_invoice" }) }] : []),
+  ];
   return (
     <div className="space-y-4">
+      {editorPage || (<>
       <PageHeader
         breadcrumbs={[
           { label: "Commercial Operations" },
@@ -1636,35 +1909,38 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
           ...(meta.slug === "overview" ? [] : [{ label: meta.label }]),
         ]}
         title={meta.slug === "overview" ? "Estimates & Quotations" : meta.label}
-        subtitle={meta.subtitle}
-        badge={
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-            <Calculator className="w-3.5 h-3.5 text-[#0D7A5F]" />
-            Estimate → Project / Job → Challan → Invoice → Receipt
-          </span>
-        }
         actions={
-          <div className="flex items-center gap-2.5">
-            <button type="button" onClick={() => loadAll(true)} disabled={refreshing} className={GHOST_BTN} title="Refresh">
-              <RefreshCw className={cn("w-3.5 h-3.5", refreshing && "animate-spin")} /> Refresh
-            </button>
-            {canView && (meta.slug === "overview" || meta.slug === "estimates") && (
-              <BoqExcelTools
-                canCreate={canCreate}
-                canSettings={hasPermission("settings.accounting") || canApprove}
-                onUseLines={useImportedLines}
-                onTemplateSaved={setBoqTemplate}
-              />
-            )}
-            {canView && canCreate && (meta.slug === "overview" || meta.slug === "estimates") && (
-              <button type="button" onClick={() => openCreate({ type: "estimate", kind: "BOQ" })} className={PRIMARY_BTN} title="Create a new Bill of Quantities (BOQ)">
-                <Layers className="w-3.5 h-3.5" /> Create BOQ
-              </button>
-            )}
-            {canView && primaryAction && (
-              <button type="button" onClick={primaryAction.onClick} className={meta.slug === "overview" || meta.slug === "estimates" ? GHOST_BTN : PRIMARY_BTN}>
-                <Plus className="w-3.5 h-3.5" /> {primaryAction.label}
-              </button>
+          <div className="flex items-center gap-2">
+            {canView && isDocList ? (
+              <>
+                <BoqExcelTools
+                  canCreate={canCreate}
+                  canSettings={hasPermission("settings.accounting") || canApprove}
+                  onUseLines={useImportedLines}
+                  onTemplateSaved={setBoqTemplate}
+                  extraItems={[
+                    { label: "Export this list", onClick: exportCsv },
+                    { label: "Refresh", onClick: () => loadAll(true), disabled: refreshing },
+                  ]}
+                />
+                <ActionMenu
+                  label="New document"
+                  triggerClassName="h-10 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5"
+                  trigger={<><Plus className="w-4 h-4" /> New <ChevronDown className="w-4 h-4" /></>}
+                  items={newDocItems}
+                />
+              </>
+            ) : (
+              <>
+                <button type="button" onClick={() => loadAll(true)} disabled={refreshing} className={GHOST_BTN} title="Refresh">
+                  <RefreshCw className={cn("w-3.5 h-3.5", refreshing && "animate-spin")} /> Refresh
+                </button>
+                {canView && primaryAction && (
+                  <button type="button" onClick={primaryAction.onClick} className={PRIMARY_BTN}>
+                    <Plus className="w-3.5 h-3.5" /> {primaryAction.label}
+                  </button>
+                )}
+              </>
             )}
           </div>
         }
@@ -1737,28 +2013,24 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                     label: "Open estimates & quotations",
                     value: formatCurrency(kpis.openValue),
                     sub: `${kpis.openCount} open · ${kpis.quotationCount} quotations`,
-                    icon: Calculator,
                     href: "/estimates/estimates",
                   },
                   {
                     label: "Invoices outstanding",
                     value: formatCurrency(kpis.outstanding),
                     sub: `${kpis.outstandingCount} invoice${kpis.outstandingCount === 1 ? "" : "s"} with a balance`,
-                    icon: Receipt,
                     href: "/estimates/invoices",
                   },
                   {
                     label: "Receipts collected",
                     value: formatCurrency(kpis.collected),
                     sub: `${kpis.receiptCount} receipt${kpis.receiptCount === 1 ? "" : "s"} recorded`,
-                    icon: Wallet,
                     href: "/estimates/payments-receipts",
                   },
                   {
                     label: "Challans awaiting invoice",
                     value: String(kpis.pendingChallans),
                     sub: "Delivered, not yet billed",
-                    icon: Truck,
                     href: "/estimates/delivery-challans",
                   },
                 ].map((card) => (
@@ -1768,10 +2040,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                     className="group bg-white border border-[#E4E4E7] rounded-2xl p-4 shadow-xs hover:border-[#0D7A5F]/50 hover:shadow-sm transition"
                   >
                     <div className="flex items-center justify-between">
-                      <span className="text-[10px] font-bold uppercase tracking-widest text-[#71717A]">{card.label}</span>
-                      <span className="w-8 h-8 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center">
-                        <card.icon className="w-4 h-4 text-[#0D7A5F]" />
-                      </span>
+                      <span className="text-sm text-[#52525B]">{card.label}</span>
                     </div>
                     <p className="mt-2 text-xl font-extrabold tracking-tight text-[#18181B] tabular-nums">{card.value}</p>
                     <p className="mt-0.5 text-[11px] text-[#71717A] flex items-center gap-1">
@@ -1782,48 +2051,10 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                 ))}
               </div>
 
-              <div className="bg-white border border-[#E4E4E7] rounded-2xl shadow-xs px-4 py-3.5">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-2 text-[11px] font-bold text-[#52525B]">
-                  {[
-                    { label: "Estimate / BOQ / Quotation", href: "/estimates/estimates", icon: FileText },
-                    { label: "Approve", href: "/estimates/estimates", icon: CheckCircle2 },
-                    { label: "Sale Order", href: "/estimates/sale-orders", icon: PackageCheck },
-                    { label: "Project or Job", href: "/projects", icon: FolderKanban },
-                    { label: "Delivery Challan", href: "/estimates/delivery-challans", icon: Truck },
-                    { label: "Invoice (one series)", href: "/estimates/invoices", icon: Receipt },
-                    { label: "Payment Receipt", href: "/estimates/payments-receipts", icon: Wallet },
-                  ].map((step, i, arr) => (
-                    <React.Fragment key={step.label}>
-                      <Link href={step.href} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#FAFAFA] border border-[#E4E4E7] hover:border-[#0D7A5F]/50 hover:text-[#0D7A5F] transition">
-                        <step.icon className="w-3.5 h-3.5 text-[#0D7A5F]" /> {step.label}
-                      </Link>
-                      {i < arr.length - 1 && <ArrowRight className="w-3.5 h-3.5 text-[#A1A1AA]" />}
-                    </React.Fragment>
-                  ))}
-                  <span className="ml-auto flex gap-2">
-                    {canCreate && (
-                      <button type="button" onClick={() => openCreate({ type: "estimate", kind: "BOQ" })} className={GHOST_BTN}>
-                        <Plus className="w-3.5 h-3.5" /> BOQ
-                      </button>
-                    )}
-                    {canCreate && (
-                      <button type="button" onClick={() => openCreate({ type: "estimate", kind: "QUOTATION" })} className={GHOST_BTN}>
-                        <Plus className="w-3.5 h-3.5" /> Quotation
-                      </button>
-                    )}
-                    {canInvoiceCreate && (
-                      <button type="button" onClick={() => openCreate({ type: "direct_invoice" })} className={GHOST_BTN}>
-                        <Plus className="w-3.5 h-3.5" /> Direct Invoice
-                      </button>
-                    )}
-                  </span>
-                </div>
-              </div>
-
               <div>
                 <div className="flex items-center justify-between mb-2">
-                  <h2 className="text-xs font-extrabold uppercase tracking-widest text-[#52525B]">Recent estimates, BOQs & quotations</h2>
-                  <Link href="/estimates/estimates" className="text-[11px] font-bold text-[#0D7A5F] hover:underline inline-flex items-center gap-1">
+                  <h2 className="text-base font-bold text-[#18181B]">Latest documents</h2>
+                  <Link href="/estimates/estimates" className="text-sm font-medium text-[#0D7A5F] hover:underline inline-flex items-center gap-1">
                     View all <ArrowRight className="w-3 h-3" />
                   </Link>
                 </div>
@@ -1831,7 +2062,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                   estimates.slice(0, 8),
                   "No estimates yet",
                   canCreate
-                    ? "Create your first estimate, BOQ or quotation — it can convert to a project, job, challan or invoice without re-typing."
+                    ? "Press New to make the first one."
                     : "No estimates, BOQs or quotations exist yet. Creating one needs the estimates.create permission."
                 )}
               </div>
@@ -1843,7 +2074,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                   <div className="flex items-center gap-1.5">
                     {(["ALL", "ESTIMATE", "QUOTATION", "BOQ"] as const).map((k) => (
                       <button key={k} type="button" onClick={() => setKindFilter(k)} className={chip(kindFilter === k)}>
-                        {k === "ALL" ? "All kinds" : KIND_LABEL[k]}
+                        {k === "ALL" ? "All" : KIND_LABEL[k]}
                       </button>
                     ))}
                   </div>
@@ -1855,7 +2086,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                 search || statusFilter !== "ALL"
                   ? "Nothing matches the current search / filters."
                   : primaryAction
-                    ? "Create one with the button above — line items carry through every conversion."
+                    ? "Press New to make one."
                     : "Your role can view but not create here — that needs the estimates.create permission."
               )}
             </>
@@ -2243,6 +2474,8 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
         </>
       )}
 
+      </>)}
+
       {/* ------------------------------------------------ Detail drawer */}
       <SideDrawer
         isOpen={Boolean(detail)}
@@ -2292,54 +2525,193 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
             }[] = [
               {
                 action: "convert_sale_order",
-                label: "Create Sale Order",
+                label: "Sale order",
                 icon: PackageCheck,
                 allowed: canConvert,
                 existing: saleOrderId
-                  ? { label: "Open Sale Orders", href: "/estimates/sale-orders" }
+                  ? { label: "Open sale orders", href: "/estimates/sale-orders" }
                   : undefined,
               },
               {
                 action: "convert_project",
-                label: "Create Project",
+                label: "Project",
                 icon: FolderKanban,
                 allowed: canConvert,
                 existing: projectId
-                  ? { label: "Open Project", href: `/projects?project=${encodeURIComponent(projectId)}` }
+                  ? { label: "Open project", href: `/projects/flow?project=${encodeURIComponent(projectId)}` }
                   : undefined,
               },
               {
                 action: "convert_job",
-                label: "Create Job",
+                label: "Job",
                 icon: Briefcase,
                 allowed: canConvert,
-                existing: jobId ? { label: "Open Job", href: `/jobs/${encodeURIComponent(jobId)}` } : undefined,
+                existing: jobId ? { label: "Open job", href: `/jobs/${encodeURIComponent(jobId)}` } : undefined,
               },
               {
                 action: "convert_invoice",
-                label: "Create Invoice (selected qty)",
+                label: "Invoice",
                 icon: Receipt,
                 allowed: canInvoice,
                 keepCreate: true,
                 extra: { items: partialItems("qtyInvoiced") },
                 existing: invoiceId
-                  ? { label: "View Invoice", href: `/estimates/invoices?invoice=${encodeURIComponent(invoiceId)}` }
+                  ? { label: "See invoice", href: `/estimates/invoices?invoice=${encodeURIComponent(invoiceId)}` }
                   : undefined,
               },
               {
                 action: "create_challan",
-                label: "Create Delivery Challan (selected qty)",
+                label: "Delivery challan",
                 icon: Truck,
                 allowed: canChallan,
                 keepCreate: true,
                 extra: { items: selectedLines(detail, lineQty, "qtyDelivered") },
                 existing: challanId
-                  ? { label: "View Challan", href: `/estimates/delivery-challans?challan=${encodeURIComponent(challanId)}` }
+                  ? { label: "See challan", href: `/estimates/delivery-challans?challan=${encodeURIComponent(challanId)}` }
                   : undefined,
               },
             ];
             return (
               <div className="space-y-5">
+                {conversionLink && (
+                  <Link
+                    href={conversionLink.href}
+                    className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-900 hover:border-[#0D7A5F]"
+                  >
+                    <span className="inline-flex items-center gap-2"><CheckCircle2 className="w-4 h-4 text-[#0D7A5F]" /> {conversionLink.label}</span>
+                    <ArrowRight className="w-4 h-4 text-[#0D7A5F]" />
+                  </Link>
+                )}
+
+                <section className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3" aria-label="Next step">
+                  {["DRAFT", "SENT", "PENDING"].includes(status) && (
+                    <>
+                      <p className="text-sm text-[#18181B]">
+                        {status === "DRAFT"
+                          ? canApprove ? "Check it, then approve it or mark it as sent to the client." : "When it is finished, mark it as sent. A manager then approves it."
+                          : canApprove ? "Sent to the client. Approve it once they agree." : "Waiting for a manager to approve it."}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        {canApprove && (
+                          <button type="button" disabled={busy !== null} onClick={() => updateStatus(detail, "approved")} className={STEP_PRIMARY}>Approve</button>
+                        )}
+                        {status === "DRAFT" && canCreate && (
+                          <button type="button" disabled={busy !== null} onClick={() => updateStatus(detail, "sent")} className={canApprove ? STEP_GHOST : STEP_PRIMARY}>Mark as sent</button>
+                        )}
+                        {status === "DRAFT" && canCreate && (
+                          <button type="button" disabled={busy !== null} onClick={() => editEstimate(detail)} className={STEP_GHOST}>Edit</button>
+                        )}
+                        {canApprove && (
+                          <button type="button" disabled={busy !== null} onClick={() => updateStatus(detail, "rejected")} className={cn(STEP_GHOST, "text-rose-700")}>Reject</button>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {terminal && (
+                    <p className="text-sm text-[#52525B]">This document is {statusLabel(status).toLowerCase()}. Make a new one if the customer comes back.</p>
+                  )}
+
+                  {(status === "APPROVED" || status === "CONVERTED") && (() => {
+                    const project = convertButtons.find((b) => b.action === "convert_project")!;
+                    const others = convertButtons.filter((b) => b !== project && (b.allowed || b.existing));
+                    const partial = convertButtons.find((b) => b.keepCreate && b.action === pendingConvert);
+                    // Once it became one thing, the server refuses the other whole-document routes.
+                    const usedElsewhere = Boolean(jobId || invoiceId || saleOrderId || challanId);
+                    return (
+                      <>
+                        {project.existing ? (
+                          <Link href={project.existing.href} className={cn(STEP_PRIMARY, "w-fit")}>Open project <ArrowRight className="w-4 h-4" /></Link>
+                        ) : project.allowed && !usedElsewhere ? (
+                          <form
+                            className="space-y-2"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              convert(detail, "convert_project", "Project created", { name: projectName.trim() || `${customerNameOf(detail)} project` });
+                            }}
+                          >
+                            <p className="text-sm text-[#18181B]">Approved. Start the project; the customer, items and prices carry over.</p>
+                            <div className="flex flex-wrap items-end gap-2">
+                              <label className="flex-1 min-w-[14rem]">
+                                <span className={FORM_LABEL}>Project name</span>
+                                <input value={projectName} onChange={(e) => setProjectName(e.target.value)} placeholder={`${customerNameOf(detail)} project`} className={FORM_INPUT} />
+                              </label>
+                              <button type="submit" disabled={busy !== null} className={STEP_PRIMARY}>{busy === "convert_project" ? "Creating…" : "Create project"}</button>
+                            </div>
+                          </form>
+                        ) : null}
+
+                        {others.length > 0 && (
+                          <div>
+                            <p className="text-sm text-[#71717A] mb-2">{project.existing || usedElsewhere ? "Other steps" : "Not a project? Use it for"}</p>
+                            <div className="flex flex-wrap gap-2">
+                              {others.map((btn) =>
+                                btn.existing && !btn.keepCreate ? (
+                                  <Link key={btn.action} href={btn.existing.href} className={STEP_GHOST}>{btn.existing.label}</Link>
+                                ) : btn.allowed ? (
+                                  <button
+                                    key={btn.action}
+                                    type="button"
+                                    disabled={busy !== null}
+                                    aria-expanded={pendingConvert === btn.action}
+                                    onClick={() => setPendingConvert(pendingConvert === btn.action ? null : btn.action)}
+                                    className={cn(STEP_GHOST, pendingConvert === btn.action && "border-[#0D7A5F] text-[#0D7A5F]")}
+                                  >
+                                    {btn.label}
+                                  </button>
+                                ) : null
+                              )}
+                              {others.filter((b) => b.existing && b.keepCreate).map((btn) => (
+                                <Link key={`open-${btn.action}`} href={btn.existing!.href} className="h-10 inline-flex items-center px-2 text-sm font-medium text-[#0D7A5F] hover:underline">{btn.existing!.label}</Link>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {pendingConvert && pendingConvert !== "convert_project" && (
+                          <div className="rounded-lg border border-[#E4E4E7] bg-white p-3 space-y-3">
+                            {partial && items.map((item, idx) => (
+                              <label key={item.id || idx} className="flex items-center gap-3 text-sm">
+                                <span className="flex-1 min-w-0">
+                                  <span className="block truncate">{String(pick(item, ["description", "name"]) || "Item")}</span>
+                                  <span className="block text-xs text-[#71717A]">{num(item[partial.action === "create_challan" ? "qtyDelivered" : "qtyInvoiced"])} of {itemQty(item)} already done</span>
+                                </span>
+                                <input
+                                  value={lineQty[item.id] ?? ""}
+                                  onChange={(e) => setLineQty((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                                  inputMode="decimal"
+                                  aria-label={`Quantity for ${String(pick(item, ["description"]) || "line")}`}
+                                  className={cn(FORM_INPUT, "w-24 text-right tabular-nums")}
+                                />
+                              </label>
+                            ))}
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => {
+                                  const btn = convertButtons.find((b) => b.action === pendingConvert)!;
+                                  convert(detail, btn.action, `${btn.label} done`, btn.extra || {});
+                                }}
+                                className={STEP_PRIMARY}
+                              >
+                                {busy === pendingConvert ? "Working…" : `Yes, ${(convertButtons.find((b) => b.action === pendingConvert)?.label || "").toLowerCase()}`}
+                              </button>
+                              <button type="button" onClick={() => setPendingConvert(null)} className="h-10 px-3 rounded-lg text-sm font-medium text-[#52525B] hover:bg-[#F4F4F5]">Cancel</button>
+                            </div>
+                          </div>
+                        )}
+                        {!canConvert && !canInvoice && !canChallan && (
+                          <p className="text-sm text-[#71717A]">Approved. Someone with permission to convert it does the next step.</p>
+                        )}
+                        {detail.sourceJob && (
+                          <Link href={`/jobs/${encodeURIComponent(detail.sourceJob.id)}`} className="text-sm text-[#0D7A5F] hover:underline">From job {detail.sourceJob.jobNumber}</Link>
+                        )}
+                      </>
+                    );
+                  })()}
+                </section>
+
                 <div className="grid grid-cols-2 gap-3 text-xs">
                   <div className="rounded-xl bg-[#FAFAFA] border border-[#E4E4E7] p-3">
                     <p className="text-[10px] font-bold uppercase tracking-widest text-[#71717A]">Customer</p>
@@ -2367,7 +2739,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                   const parsed = parseParityNotes(pick(detail, ["notes", "remarks"]));
                   const m = parsed.meta;
                   const hasMeta = Boolean(
-                    m.salesman || m.referenceNo || m.placeOfSupply || m.projectId || m.attachments.length
+                    m.salesman || m.referenceNo || m.projectId || m.attachments.length
                   );
                   return (
                     <>
@@ -2394,7 +2766,7 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                           {m.projectId && (
                             <div className="rounded-xl bg-[#FAFAFA] border border-[#E4E4E7] p-3">
                               <p className="text-[10px] font-bold uppercase tracking-widest text-[#71717A]">Project</p>
-                              <Link href={`/projects/dashboard?project=${encodeURIComponent(m.projectId)}`} className="mt-1 inline-flex items-center gap-1 font-bold text-[#0D7A5F] hover:underline">
+                              <Link href={`/projects/flow?project=${encodeURIComponent(m.projectId)}`} className="mt-1 inline-flex items-center gap-1 font-bold text-[#0D7A5F] hover:underline">
                                 {m.projectName || "Open project"} <ArrowUpRight className="w-3 h-3" />
                               </Link>
                             </div>
@@ -2510,18 +2882,6 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                   </div>
                 )}
 
-                {conversionLink && (
-                  <Link
-                    href={conversionLink.href}
-                    className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-900 hover:border-[#0D7A5F]/60 transition"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-[#0D7A5F]" /> Done — {conversionLink.label.toLowerCase()}
-                    </span>
-                    <ArrowRight className="w-4 h-4 text-[#0D7A5F]" />
-                  </Link>
-                )}
-
                 <div className="flex flex-wrap gap-2">
                   <button type="button" onClick={() => printDocument(detail, KIND_LABEL[normKind(detail)], normKind(detail) === "QUOTATION" ? "QTN" : "EST")} className={GHOST_BTN}>
                     <Printer className="w-3.5 h-3.5" /> Print
@@ -2543,9 +2903,9 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                   >
                     <Download className="w-3.5 h-3.5" /> Export Excel
                   </button>
-                  {status === "DRAFT" && canCreate && (
-                    <button type="button" disabled={busy !== null} onClick={() => editEstimate(detail)} className={GHOST_BTN}>
-                      <Pencil className="w-3.5 h-3.5" /> Edit Draft
+                  {canCreate && ["DRAFT", "SENT", "APPROVED"].includes(status) && (
+                    <button type="button" disabled={busy !== null} onClick={() => updateStatus(detail, "cancelled")} className={GHOST_BTN}>
+                      <Ban className="w-3.5 h-3.5" /> Cancel document
                     </button>
                   )}
                   {status === "DRAFT" && canCreate && (
@@ -2555,851 +2915,9 @@ export default function EstimatesWorkspace({ section }: { section: string }) {
                   )}
                 </div>
 
-                {!terminal && (
-                  <div>
-                    <h3 className="text-[11px] font-extrabold uppercase tracking-widest text-[#52525B] mb-2">Status</h3>
-                    <div className="flex flex-wrap gap-2">
-                      {status === "DRAFT" && canCreate && (
-                        <button type="button" disabled={busy !== null} onClick={() => updateStatus(detail, "sent")} className={GHOST_BTN}>
-                          <Send className="w-3.5 h-3.5" /> Mark Sent
-                        </button>
-                      )}
-                      {["DRAFT", "SENT", "PENDING"].includes(status) && canApprove && (
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => updateStatus(detail, "approved")}
-                          className="h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition disabled:opacity-50"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" /> Approve
-                        </button>
-                      )}
-                      {["DRAFT", "SENT", "PENDING"].includes(status) && canApprove && (
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => updateStatus(detail, "rejected")}
-                          className="h-9 px-3 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-xs font-bold text-rose-700 inline-flex items-center gap-1.5 transition disabled:opacity-50"
-                        >
-                          <Ban className="w-3.5 h-3.5" /> Reject
-                        </button>
-                      )}
-                      {canCreate && ["DRAFT", "SENT", "APPROVED"].includes(status) && (
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => updateStatus(detail, "cancelled")}
-                          className={GHOST_BTN}
-                        >
-                          <Ban className="w-3.5 h-3.5" /> Cancel Document
-                        </button>
-                      )}
-                      {status === "APPROVED" && (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700">
-                          <CheckCircle2 className="w-4 h-4" /> Approved — ready to convert below
-                        </span>
-                      )}
-                      {["DRAFT", "SENT", "PENDING"].includes(status) && !canApprove && (
-                        <span className="text-[11px] text-[#71717A]">Approval is a manager step (estimates.approve); the creator cannot approve their own document.</span>
-                      )}
-                    </div>
-                  </div>
-                )}
-                {terminal && (
-                  <p className="text-xs text-[#71717A]">
-                    This document is {statusLabel(status).toLowerCase()} and can no longer be converted.
-                    Create a fresh {KIND_LABEL[normKind(detail)].toLowerCase()} if the customer comes back.
-                  </p>
-                )}
-
-                {!terminal && status !== "APPROVED" && status !== "CONVERTED" && (
-                  <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-                    Approve this document first — conversion to sale order, project, job, challan or invoice opens after manager approval. Quotations and estimates never deduct stock; the invoice deducts product lines once.
-                  </p>
-                )}
-                {!terminal && (status === "APPROVED" || status === "CONVERTED") && (
-                  <div className="rounded-2xl border border-[#0D7A5F]/25 bg-emerald-50/50 p-4">
-                    <h3 className="text-[11px] font-extrabold uppercase tracking-widest text-[#0A624C]">Convert</h3>
-                    <p className="text-[11px] text-[#52525B] mt-1">
-                      Line items, customer and totals carry over — nothing is re-typed. For a partial invoice or challan, set the quantity per line below (defaults to what remains uninvoiced).
-                    </p>
-                    {items.length > 0 && (
-                      <div className="mt-3 space-y-1.5">
-                        {items.map((item, idx) => (
-                          <div key={item.id || idx} className="flex items-center gap-2 text-[11px]">
-                            <span className="flex-1 truncate font-medium text-[#27272A]">{String(pick(item, ["description", "name"]) || "Item")}</span>
-                            <span className="text-[#71717A] tabular-nums">
-                              {num(item.qtyInvoiced)}/{itemQty(item)} invoiced · {num(item.qtyDelivered)}/{itemQty(item)} delivered
-                            </span>
-                            <input
-                              value={lineQty[item.id] ?? ""}
-                              onChange={(e) => setLineQty((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                              inputMode="decimal"
-                              aria-label={`Quantity for ${String(pick(item, ["description"]) || "line")}`}
-                              className={cn(INPUT_CLS, "w-20 h-8 text-right tabular-nums")}
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {convertButtons.filter((b) => b.existing && b.keepCreate).map((btn) => (
-                        <Link key={`existing-${btn.action}`} href={btn.existing!.href} className="text-[11px] font-bold text-[#0D7A5F] hover:underline inline-flex items-center gap-1">
-                          {btn.existing!.label} <ArrowUpRight className="w-3 h-3" />
-                        </Link>
-                      ))}
-                      {detail.sourceJob && (
-                        <Link href={`/jobs/${encodeURIComponent(detail.sourceJob.id)}`} className="text-[11px] font-bold text-[#0D7A5F] hover:underline">
-                          Raised from job {detail.sourceJob.jobNumber}
-                        </Link>
-                      )}
-                    </div>
-                    <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {convertButtons.map((btn) =>
-                        btn.existing && !btn.keepCreate ? (
-                          <Link
-                            key={btn.action}
-                            href={btn.existing.href}
-                            className="h-10 px-3 rounded-xl bg-white border border-emerald-200 text-xs font-bold text-[#0A624C] inline-flex items-center justify-between hover:border-[#0D7A5F]/60 transition"
-                          >
-                            <span className="inline-flex items-center gap-2">
-                              <btn.icon className="w-4 h-4 text-[#0D7A5F]" /> {btn.existing.label}
-                            </span>
-                            <ArrowUpRight className="w-3.5 h-3.5" />
-                          </Link>
-                        ) : btn.allowed ? (
-                          pendingConvert === btn.action ? (
-                            <span key={btn.action} className="flex gap-1.5">
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() => convert(detail, btn.action, `${btn.label} — done`, btn.extra || {})}
-                                className="flex-1 h-10 px-3 rounded-xl bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition disabled:opacity-50"
-                              >
-                                {busy === btn.action ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                                Confirm
-                              </button>
-                              <button type="button" onClick={() => setPendingConvert(null)} className={cn(GHOST_BTN, "h-10 rounded-xl")}>
-                                Cancel
-                              </button>
-                            </span>
-                          ) : (
-                            <button
-                              key={btn.action}
-                              type="button"
-                              onClick={() => setPendingConvert(btn.action)}
-                              className="h-10 px-3 rounded-xl bg-white border border-[#E4E4E7] text-xs font-bold text-[#27272A] inline-flex items-center gap-2 hover:border-[#0D7A5F]/60 hover:text-[#0A624C] transition text-left"
-                            >
-                              <btn.icon className="w-4 h-4 text-[#0D7A5F]" /> {btn.label}
-                            </button>
-                          )
-                        ) : null
-                      )}
-                    </div>
-                    {!canConvert && !canInvoice && !canChallan && (
-                      <p className="mt-2 text-[11px] text-[#71717A]">
-                        Your role can view this document but not convert it (needs estimates.convert).
-                      </p>
-                    )}
-                  </div>
-                )}
               </div>
             );
           })()}
-      </SideDrawer>
-
-      {/* ------------------------------------------------ Create drawer */}
-      <SideDrawer
-        isOpen={Boolean(createMode)}
-        onClose={() => setCreateMode(null)}
-        width="max-w-2xl"
-        title={
-          createMode?.type === "direct_invoice"
-            ? "New Direct Invoice"
-            : editingId
-              ? `Edit ${KIND_LABEL[formKind]} (draft)`
-              : `New ${KIND_LABEL[formKind]}`
-        }
-        subtitle={
-          createMode?.type === "direct_invoice"
-            ? "Billed straight to the customer — lands in the same invoice series"
-            : "Line items carry through approval, conversion, challan and invoice"
-        }
-        footer={
-          <>
-            <span className="mr-auto text-xs font-bold text-[#52525B]">
-              Subtotal {formatCurrency(formGst.subtotalExclTax)}
-              {formDiscount > 0 && <> · Discount −{formatCurrency(formDiscount)}</>}
-              {formTax > 0 && <> · {formTaxLabel || "GST"} {formatCurrency(formTax)} ({formGstMode})</>}
-              {" "}· Total <span className="text-sm font-extrabold text-[#18181B] tabular-nums">{formatCurrency(formTotal)}</span>
-            </span>
-            <button type="button" onClick={() => setCreateMode(null)} className={GHOST_BTN}>
-              Cancel
-            </button>
-            <button type="button" disabled={busy === "create"} onClick={submitCreate} className={PRIMARY_BTN}>
-              {busy === "create" ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-              {createMode?.type === "direct_invoice" ? "Create Invoice" : editingId ? `Save ${KIND_LABEL[formKind]}` : `Create ${KIND_LABEL[formKind]}`}
-            </button>
-          </>
-        }
-      >
-        {createMode && (
-          <div className="space-y-4">
-            {formError && (
-              <p role="alert" className="flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-700">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {formError}
-              </p>
-            )}
-            {createMode.type === "estimate" && (
-              <div>
-                <label className={LABEL_CLS}>Document kind</label>
-                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-[#F4F4F5] border border-[#E4E4E7]">
-                  {(["ESTIMATE", "BOQ", "QUOTATION"] as EstimateKind[]).map((k) => (
-                    <button
-                      key={k}
-                      type="button"
-                      onClick={() => setFormKind(k)}
-                      className={cn(
-                        "h-8 rounded-lg text-xs font-bold transition inline-flex items-center justify-center gap-1.5",
-                        formKind === k ? "bg-[#0D7A5F] text-white shadow-xs" : "text-[#52525B] hover:text-[#18181B]"
-                      )}
-                    >
-                      {k === "BOQ" ? <Layers className="w-3.5 h-3.5" /> : k === "QUOTATION" ? <FileText className="w-3.5 h-3.5" /> : <Calculator className="w-3.5 h-3.5" />}
-                      {KIND_LABEL[k]}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {sourceJobId && (
-              <p className="rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs font-semibold text-teal-900">
-                Raised from job {sourceJobLabel} — customer, site and lines prefilled from the visit.
-              </p>
-            )}
-            <div>
-              <label className={LABEL_CLS}>Customer *</label>
-              <SearchableSelect
-                options={customers.map((c) => ({
-                  value: c.id,
-                  label: c.name,
-                  subLabel: [c.phone, c.addressText].filter(Boolean).join(" · "),
-                }))}
-                value={formCustomerId}
-                onChange={(value: string) => {
-                  setFormCustomerId(value || "");
-                  const customer = customers.find((c) => c.id === value);
-                  if (customer) {
-                    setFormCustomerName(customer.name || "");
-                    if (!formSite && customer.addressText) setFormSite(customer.addressText);
-                    // Salesman defaults to the customer's recovery owner (#35).
-                    if (customer.salesmanName) setFormSalesman(String(customer.salesmanName));
-                  }
-                }}
-                placeholder={customersLoaded ? "Search customers…" : "Loading customers…"}
-                clearable
-              />
-              <input
-                value={formCustomerId ? "" : formCustomerName}
-                onChange={(e) => setFormCustomerName(e.target.value)}
-                disabled={Boolean(formCustomerId)}
-                placeholder="…or type a walk-in customer name"
-                className={cn(INPUT_CLS, "mt-2 disabled:opacity-50")}
-              />
-              <div className="mt-2 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => { setNewCustomerOpen((v) => !v); setNcError(null); }}
-                  className="text-[11px] font-bold text-[#0D7A5F] hover:underline inline-flex items-center gap-1"
-                >
-                  <UserPlus className="w-3.5 h-3.5" /> New customer
-                </button>
-                {selectedCustomer && (
-                  <button
-                    type="button"
-                    onClick={() => setShowCustomerDetails((v) => !v)}
-                    className="text-[11px] font-bold text-[#0D7A5F] hover:underline inline-flex items-center gap-1"
-                  >
-                    <Eye className="w-3.5 h-3.5" /> {showCustomerDetails ? "Hide" : "View"} customer details
-                  </button>
-                )}
-                <span className="text-[11px] font-semibold text-[#71717A]">Currency: PKR</span>
-              </div>
-
-              {newCustomerOpen && (
-                <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5 space-y-2.5">
-                  <p className="text-[11px] font-extrabold uppercase tracking-widest text-[#0D7A5F]">
-                    Create customer without leaving this document
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <input value={ncName} onChange={(e) => setNcName(e.target.value)} placeholder="Customer name *" className={INPUT_CLS} />
-                    <input value={ncPhone} onChange={(e) => setNcPhone(e.target.value)} placeholder="Phone, 11 digits *" inputMode="tel" className={INPUT_CLS} />
-                    <input value={ncEmail} onChange={(e) => setNcEmail(e.target.value)} placeholder="Email (optional)" inputMode="email" className={INPUT_CLS} />
-                    <input value={ncAddress} onChange={(e) => setNcAddress(e.target.value)} placeholder="Address *" className={INPUT_CLS} />
-                  </div>
-                  {ncError && (
-                    <p role="alert" className="text-xs font-semibold text-rose-600">{ncError}</p>
-                  )}
-                  <div className="flex flex-wrap gap-2">
-                    <button type="button" disabled={ncBusy} onClick={submitInlineCustomer} className={PRIMARY_BTN}>
-                      {ncBusy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <UserPlus className="w-3.5 h-3.5" />}
-                      Create &amp; select customer
-                    </button>
-                    {ncExisting && (
-                      <button type="button" onClick={useExistingCustomer} className={GHOST_BTN}>
-                        Use existing: {ncExisting.name}
-                      </button>
-                    )}
-                    <button type="button" onClick={() => setNewCustomerOpen(false)} className={GHOST_BTN}>Cancel</button>
-                  </div>
-                  <p className="text-[11px] text-[#71717A]">Line items already typed stay as they are.</p>
-                </div>
-              )}
-
-              {selectedCustomer && showCustomerDetails && (
-                <div className="mt-3 rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 text-xs space-y-1">
-                  <p className="font-bold text-[#18181B]">{selectedCustomer.name}</p>
-                  {selectedCustomer.phone && <p className="text-[#52525B]">Phone: {selectedCustomer.phone}</p>}
-                  {selectedCustomer.email && <p className="text-[#52525B]">Email: {selectedCustomer.email}</p>}
-                  {selectedCustomer.addressText && <p className="text-[#52525B]">Address: {selectedCustomer.addressText}</p>}
-                  {selectedCustomer.ntnNumber && <p className="text-[#52525B]">NTN: {selectedCustomer.ntnNumber}</p>}
-                  {selectedCustomer.strnNumber && <p className="text-[#52525B]">STRN: {selectedCustomer.strnNumber}</p>}
-                  {selectedCustomer.salesmanName && <p className="text-[#52525B]">Salesman (recovery owner): {selectedCustomer.salesmanName}</p>}
-                  <Link href="/customers" className="inline-flex items-center gap-1 font-bold text-[#0D7A5F] hover:underline">
-                    Open Customer 360 <ArrowUpRight className="w-3 h-3" />
-                  </Link>
-                </div>
-              )}
-
-              {selectedCustomer && (() => {
-                const outstanding = customerOutstanding(invoices, selectedCustomer.id);
-                const credit = assessCredit(selectedCustomer, outstanding, formTotal);
-                return (
-                  <div className={cn(
-                    "mt-3 rounded-xl border p-3.5 text-xs",
-                    credit.overLimit ? "border-amber-300 bg-amber-50" : "border-[#E4E4E7] bg-[#FAFAFA]"
-                  )}>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                      <div>
-                        <p className="text-[10px] font-bold uppercase tracking-widest text-[#71717A]">Customer balance</p>
-                        <p className="mt-0.5 font-extrabold tabular-nums text-[#18181B]">{formatCurrency(credit.outstanding)}</p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] font-bold uppercase tracking-widest text-[#71717A]">Credit limit</p>
-                        <p className="mt-0.5 font-extrabold tabular-nums text-[#18181B]">
-                          {credit.creditLimit > 0 ? formatCurrency(credit.creditLimit) : "Not set"}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] font-bold uppercase tracking-widest text-[#71717A]">Credit available</p>
-                        <p className="mt-0.5 font-extrabold tabular-nums text-[#18181B]">
-                          {credit.available === null ? "—" : formatCurrency(credit.available)}
-                        </p>
-                      </div>
-                      <div>
-                        <p className="text-[10px] font-bold uppercase tracking-widest text-[#71717A]">This document</p>
-                        <p className="mt-0.5 font-extrabold tabular-nums text-[#18181B]">{formatCurrency(formTotal)}</p>
-                      </div>
-                    </div>
-                    <p className="mt-2 text-[11px] text-[#71717A]">
-                      {credit.creditApproved
-                        ? `Credit approved${credit.creditTermsDays > 0 ? `, ${credit.creditTermsDays}-day terms` : ""}. `
-                        : "No credit approval on this customer — cash / advance terms unless a manager approves credit. "}
-                      Balance is open invoices loaded in this workspace.
-                    </p>
-                    {credit.overLimit && (
-                      <p role="alert" className="mt-1.5 flex items-center gap-1.5 font-bold text-amber-800">
-                        <AlertCircle className="w-3.5 h-3.5" />
-                        Balance + this document exceeds the credit limit by {formatCurrency(credit.outstanding + formTotal - credit.creditLimit)}. The estimate can still be saved; invoicing on credit needs manager approval.
-                      </p>
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className={LABEL_CLS}>Site address</label>
-                <input
-                  value={formSite}
-                  onChange={(e) => setFormSite(e.target.value)}
-                  placeholder="Where the work / delivery happens"
-                  className={INPUT_CLS}
-                />
-              </div>
-              {createMode.type === "estimate" && (
-                <div>
-                  <label className={LABEL_CLS}>Expiry date</label>
-                  <DateField value={formValidUntil} onChange={(e) => setFormValidUntil(e.target.value)} className={INPUT_CLS} />
-                  <p className="mt-1 text-[11px] text-[#71717A]">Defaults to 30 days. Prices hold until this date.</p>
-                </div>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className={LABEL_CLS}>Salesman</label>
-                <input
-                  value={formSalesman}
-                  onChange={(e) => setFormSalesman(e.target.value)}
-                  placeholder="Who owns this sale / recovery"
-                  className={INPUT_CLS}
-                  list="estimate-salesmen"
-                />
-                <datalist id="estimate-salesmen">
-                  {salesmanOptions.map((name) => (
-                    <option key={name} value={name} />
-                  ))}
-                </datalist>
-              </div>
-              <div>
-                <label className={LABEL_CLS}>Reference No</label>
-                <input
-                  value={formReferenceNo}
-                  onChange={(e) => setFormReferenceNo(e.target.value)}
-                  placeholder="Customer PO / reference (optional)"
-                  className={INPUT_CLS}
-                />
-              </div>
-              <div>
-                <label className={LABEL_CLS}>Place of supply</label>
-                <select
-                  value={formPlaceOfSupply}
-                  onChange={(e) => setFormPlaceOfSupply(e.target.value)}
-                  className={INPUT_CLS}
-                >
-                  {PLACES_OF_SUPPLY.map((place) => (
-                    <option key={place} value={place}>{place}</option>
-                  ))}
-                </select>
-              </div>
-              {formProjectsState === "loaded" && (
-                <div>
-                  <label className={LABEL_CLS}>Project (optional)</label>
-                  <select
-                    value={formProjectId}
-                    onChange={(e) => setFormProjectId(e.target.value)}
-                    className={INPUT_CLS}
-                  >
-                    <option value="">No project</option>
-                    {formProjects
-                      .filter((pr) => !formCustomerId || pr.customerId === formCustomerId || pr.customer?.id === formCustomerId)
-                      .map((pr) => (
-                        <option key={pr.id} value={pr.id}>
-                          {[pr.projectNumber, pr.name].filter(Boolean).join(" — ")}
-                        </option>
-                      ))}
-                  </select>
-                  {formCustomerId && formProjects.every((pr) => pr.customerId !== formCustomerId && pr.customer?.id !== formCustomerId) && (
-                    <p className="mt-1 text-[11px] text-[#71717A]">No projects for this customer yet — a BOQ can create one on conversion.</p>
-                  )}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label className={LABEL_CLS}>Select / scan item</label>
-              <div className="flex items-center gap-2">
-                <div className="relative flex-1">
-                  <ScanBarcode className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-[#A1A1AA]" />
-                  <input
-                    value={scanSku}
-                    onChange={(e) => setScanSku(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        addScannedSku();
-                      }
-                    }}
-                    placeholder="Scan barcode or type SKU, then Enter"
-                    className={cn(INPUT_CLS, "pl-8")}
-                  />
-                </div>
-                <button type="button" onClick={addScannedSku} className={GHOST_BTN}>Add by SKU</button>
-              </div>
-              {scanMessage && <p className="mt-1.5 text-[11px] font-semibold text-[#52525B]">{scanMessage}</p>}
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-2">
-                <label className={cn(LABEL_CLS, "mb-0")}>Line items *</label>
-                <button
-                  type="button"
-                  onClick={() => setFormItems((prev) => [...prev, blankItem()])}
-                  className="text-[11px] font-bold text-[#0D7A5F] hover:underline inline-flex items-center gap-1"
-                >
-                  <Plus className="w-3 h-3" /> Add line
-                </button>
-              </div>
-              <div className="space-y-2">
-                <div className="hidden sm:grid grid-cols-[1fr_84px_76px_110px_110px_32px] gap-2 px-1 text-[10px] font-bold uppercase tracking-widest text-[#71717A]">
-                  <span>Description</span>
-                  <span>Unit</span>
-                  <span className="text-right">Qty</span>
-                  <span className="text-right">Rate (PKR)</span>
-                  <span className="text-right">Amount</span>
-                  <span />
-                </div>
-                {formItems.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className={cn("space-y-1.5 rounded-xl", dragIndex === idx && "opacity-50")}
-                    draggable={dragArmed === idx}
-                    onDragStart={() => setDragIndex(idx)}
-                    onDragEnd={() => { setDragIndex(null); setDragArmed(null); }}
-                    onDragOver={(e) => e.preventDefault()}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      if (dragIndex !== null) moveItem(dragIndex, idx);
-                      setDragIndex(null);
-                    }}
-                  >
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={item.productId}
-                      aria-label="Warehouse product (optional)"
-                      onChange={(e) => {
-                        const product = products.find((x) => x.id === e.target.value);
-                        setFormItems((prev) =>
-                          prev.map((p, i) =>
-                            i === idx
-                              ? {
-                                  ...p,
-                                  productId: e.target.value,
-                                  description: product ? String(product.name || p.description) : p.description,
-                                  unit: product ? String(product.unit || p.unit) : p.unit,
-                                  rate: product && num(product.unitPrice) > 0 ? String(product.unitPrice) : p.rate,
-                                }
-                              : p
-                          )
-                        );
-                      }}
-                      className={cn(INPUT_CLS, "flex-1")}
-                    >
-                      <option value="">Free-text / service line (no stock deduction)</option>
-                      {products.map((product) => (
-                        <option key={product.id} value={product.id}>
-                          {product.sku ? `${product.sku} — ` : ""}{product.name} · stock {num(product.stockQuantity)} {product.unit || ""}
-                        </option>
-                      ))}
-                    </select>
-                    {item.productId && (() => {
-                      const product = products.find((x) => x.id === item.productId);
-                      const stock = num(product?.stockQuantity);
-                      return num(item.qty) > stock ? (
-                        <span className="text-[11px] font-bold text-amber-700 whitespace-nowrap">
-                          Only {stock} in stock — invoice will be blocked
-                        </span>
-                      ) : (
-                        <span className="text-[11px] font-semibold text-emerald-700 whitespace-nowrap">{stock} in stock</span>
-                      );
-                    })()}
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-[1fr_84px_76px_110px_110px_32px] gap-2 items-center">
-                    <input
-                      value={item.description}
-                      onChange={(e) =>
-                        setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, description: e.target.value } : p)))
-                      }
-                      placeholder="e.g. Split AC 1.5 ton supply & install"
-                      className={cn(INPUT_CLS, "col-span-2 sm:col-span-1")}
-                    />
-                    <input
-                      value={item.unit}
-                      onChange={(e) =>
-                        setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, unit: e.target.value } : p)))
-                      }
-                      placeholder="unit"
-                      className={INPUT_CLS}
-                      list="estimate-units"
-                    />
-                    <input
-                      value={item.qty}
-                      onChange={(e) =>
-                        setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, qty: e.target.value } : p)))
-                      }
-                      inputMode="decimal"
-                      placeholder="1"
-                      className={cn(INPUT_CLS, "text-right tabular-nums")}
-                    />
-                    <input
-                      value={item.rate}
-                      onChange={(e) =>
-                        setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, rate: e.target.value } : p)))
-                      }
-                      inputMode="decimal"
-                      placeholder="0"
-                      className={cn(INPUT_CLS, "text-right tabular-nums")}
-                    />
-                    <span className="text-right text-xs font-bold tabular-nums text-[#18181B]">
-                      {formatCurrency(num(item.qty) * (num(item.rate) || num(item.materialRate) + num(item.labourRate)))}
-                    </span>
-                    <span className="flex items-center gap-0.5">
-                      <span title="Drag to reorder" className="cursor-grab text-[#A1A1AA]" onMouseDown={() => setDragArmed(idx)} onMouseUp={() => setDragArmed(null)}><GripVertical className="w-3.5 h-3.5" /></span>
-                      <button type="button" aria-label="Move line up" disabled={idx === 0} onClick={() => moveItem(idx, idx - 1)} className="p-0.5 rounded text-[#A1A1AA] hover:text-[#0D7A5F] disabled:opacity-30">
-                        <ChevronUp className="w-3.5 h-3.5" />
-                      </button>
-                      <button type="button" aria-label="Move line down" disabled={idx === formItems.length - 1} onClick={() => moveItem(idx, idx + 1)} className="p-0.5 rounded text-[#A1A1AA] hover:text-[#0D7A5F] disabled:opacity-30">
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      </button>
-                    </span>
-                    <button
-                      type="button"
-                      aria-label="Remove line"
-                      disabled={formItems.length === 1}
-                      onClick={() => setFormItems((prev) => prev.filter((_, i) => i !== idx))}
-                      className="p-1.5 rounded-lg text-[#A1A1AA] hover:text-rose-600 hover:bg-rose-50 transition disabled:opacity-30"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  {createMode.type === "estimate" && (
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <input value={item.section} aria-label="Section"
-                        onChange={(e) => setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, section: e.target.value } : p)))}
-                        placeholder="Section" className={INPUT_CLS} />
-                      <input value={item.itemNo} aria-label="Item No"
-                        onChange={(e) => setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, itemNo: e.target.value } : p)))}
-                        placeholder="Item No (1, a)…)" className={INPUT_CLS} />
-                      {(formShowMaterialLabour || item.materialRate || item.labourRate) && (
-                        <>
-                          <input value={item.materialRate} aria-label="Material Rate" inputMode="decimal"
-                            onChange={(e) => setFormItems((prev) => prev.map((p, i) => {
-                              if (i !== idx) return p;
-                              const next = { ...p, materialRate: e.target.value };
-                              if (!p.rate || num(p.rate) === num(p.materialRate) + num(p.labourRate))
-                                next.rate = String(num(e.target.value) + num(p.labourRate) || "");
-                              return next;
-                            }))}
-                            placeholder="Material Rate" className={cn(INPUT_CLS, "text-right tabular-nums")} />
-                          <input value={item.labourRate} aria-label="Labour Rate" inputMode="decimal"
-                            onChange={(e) => setFormItems((prev) => prev.map((p, i) => {
-                              if (i !== idx) return p;
-                              const next = { ...p, labourRate: e.target.value };
-                              if (!p.rate || num(p.rate) === num(p.materialRate) + num(p.labourRate))
-                                next.rate = String(num(p.materialRate) + num(e.target.value) || "");
-                              return next;
-                            }))}
-                            placeholder="Labour Rate" className={cn(INPUT_CLS, "text-right tabular-nums")} />
-                        </>
-                      )}
-                      {(formShowModelTr || item.model || item.capacity) && (
-                        <>
-                          <input value={item.model} aria-label="Model"
-                            onChange={(e) => setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, model: e.target.value } : p)))}
-                            placeholder="Model" className={INPUT_CLS} />
-                          <input value={item.capacity} aria-label="TR / Capacity"
-                            onChange={(e) => setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, capacity: e.target.value } : p)))}
-                            placeholder="TR / Capacity" className={INPUT_CLS} />
-                        </>
-                      )}
-                      <input value={item.taxPercent} aria-label="Line Tax percent, blank means no tax" inputMode="decimal"
-                        onChange={(e) => setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, taxPercent: e.target.value } : p)))}
-                        placeholder="Tax % (blank = no tax)" className={cn(INPUT_CLS, "text-right tabular-nums")} />
-                      <input value={item.lineNotes} aria-label="Line notes"
-                        onChange={(e) => setFormItems((prev) => prev.map((p, i) => (i === idx ? { ...p, lineNotes: e.target.value } : p)))}
-                        placeholder="Line notes" className={INPUT_CLS} />
-                    </div>
-                  )}
-                  </div>
-                ))}
-                <p className="text-[11px] text-[#71717A]">
-                  Pick a warehouse product to link the line — stock deducts only when the invoice is raised, never on the estimate, quotation, sale order or challan.
-                  {createMode.type === "estimate" && " BOQ columns: Section, Item No, Material/Labour split (sale rate = split sum when blank), Model, TR/Capacity, Tax % blank = no tax."}
-                </p>
-                <datalist id="estimate-units">
-                  {["unit", "pcs", "set", "job", "sq ft", "rft", "kg", "litre", "day", "hour"].map((u) => (
-                    <option key={u} value={u} />
-                  ))}
-                </datalist>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-              <div>
-                <label className={LABEL_CLS}>Discount %</label>
-                <input
-                  value={formDiscountPercent}
-                  onChange={(e) => setFormDiscountPercent(e.target.value)}
-                  inputMode="decimal"
-                  placeholder="0"
-                  aria-label="Discount percent"
-                  className={cn(INPUT_CLS, "text-right tabular-nums")}
-                />
-                <p className="mt-1 text-[11px] text-[#71717A]">− {formatCurrency(formDiscount)} on the subtotal</p>
-              </div>
-              <div>
-                <label className={LABEL_CLS}>GST</label>
-                <select
-                  value={formGstMode}
-                  onChange={(e) => {
-                    const mode = e.target.value as GstMode;
-                    setFormGstMode(mode);
-                    if (mode !== "none" && formTaxRate === "")
-                      setFormTaxRate(String(boqTemplate.defaultTaxRate || 18));
-                  }}
-                  aria-label="GST mode"
-                  className={INPUT_CLS}
-                >
-                  <option value="none">No GST</option>
-                  <option value="exclusive">GST exclusive (add)</option>
-                  <option value="inclusive">GST inclusive (extract)</option>
-                </select>
-                <p className="mt-1 text-[11px] text-[#71717A]">
-                  {formGstMode === "none"
-                    ? "No GST line on print/export"
-                    : formGstMode === "inclusive"
-                      ? `${formatCurrency(formTax)} extracted from rates`
-                      : `${formatCurrency(formTax)} added on discounted subtotal`}
-                </p>
-              </div>
-              <div>
-                <label className={LABEL_CLS}>{formTaxLabel || "GST"} rate %</label>
-                <input
-                  value={formTaxRate}
-                  onChange={(e) => setFormTaxRate(e.target.value)}
-                  inputMode="decimal"
-                  placeholder="18"
-                  disabled={formGstMode === "none"}
-                  aria-label="GST rate percent"
-                  className={cn(INPUT_CLS, "text-right tabular-nums disabled:opacity-50")}
-                />
-                <p className="mt-1 text-[11px] text-[#71717A]">Editable, default 18%. Blank tax = no GST.</p>
-              </div>
-              <div>
-                <label className={LABEL_CLS}>Tax label</label>
-                <input
-                  value={formTaxLabel}
-                  onChange={(e) => setFormTaxLabel(e.target.value)}
-                  placeholder="GST"
-                  aria-label="Tax label"
-                  className={INPUT_CLS}
-                />
-              </div>
-            </div>
-
-            {createMode.type === "estimate" && (
-              <div className="space-y-3 rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5">
-                <div className="flex flex-wrap gap-4 text-xs font-semibold text-[#52525B]">
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={formShowMaterialLabour}
-                      onChange={(e) => setFormShowMaterialLabour(e.target.checked)}
-                      className="h-4 w-4 accent-[#0D7A5F]" />
-                    Show Material / Labour split
-                  </label>
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input type="checkbox" checked={formShowModelTr}
-                      onChange={(e) => setFormShowModelTr(e.target.checked)}
-                      className="h-4 w-4 accent-[#0D7A5F]" />
-                    Show Model / TR columns
-                  </label>
-                </div>
-                <div>
-                  <label className={LABEL_CLS}>Terms &amp; conditions (prints / exports with the document)</label>
-                  <textarea
-                    value={formTerms}
-                    onChange={(e) => setFormTerms(e.target.value)}
-                    rows={4}
-                    placeholder="Payment, delivery, tax and validity terms…"
-                    className={cn(INPUT_CLS, "h-auto py-2.5 resize-none bg-white")}
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className={LABEL_CLS}>Prepared by</label>
-                    <input value={formPreparedBy} onChange={(e) => setFormPreparedBy(e.target.value)} className={cn(INPUT_CLS, "bg-white")} />
-                  </div>
-                  <div>
-                    <label className={LABEL_CLS}>Checked by</label>
-                    <input value={formCheckedBy} onChange={(e) => setFormCheckedBy(e.target.value)} className={cn(INPUT_CLS, "bg-white")} />
-                  </div>
-                  <div>
-                    <label className={LABEL_CLS}>Verified by</label>
-                    <input value={formVerifiedBy} onChange={(e) => setFormVerifiedBy(e.target.value)} className={cn(INPUT_CLS, "bg-white")} />
-                  </div>
-                </div>
-                <div className="ml-auto w-64 space-y-1 text-xs">
-                  <div className="flex justify-between text-[#52525B]">
-                    <span>Subtotal{formTax > 0 ? ` (excl. ${formTaxLabel || "GST"})` : ""}</span>
-                    <span className="tabular-nums font-semibold">{formatCurrency(formGst.subtotalExclTax)}</span>
-                  </div>
-                  {formDiscount > 0 && (
-                    <div className="flex justify-between text-[#52525B]">
-                      <span>Discount</span>
-                      <span className="tabular-nums font-semibold">− {formatCurrency(formDiscount)}</span>
-                    </div>
-                  )}
-                  {formTax > 0 && (
-                    <div className="flex justify-between text-[#52525B]">
-                      <span>{formTaxLabel || "GST"} ({formTaxRate === "" ? 18 : num(formTaxRate)}% {formGstMode})</span>
-                      <span className="tabular-nums font-semibold">{formatCurrency(formTax)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between border-t border-[#E4E4E7] pt-1.5 text-sm font-extrabold text-[#18181B]">
-                    <span>Grand Total</span>
-                    <span className="tabular-nums">{formatCurrency(formTotal)}</span>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div>
-              <label className={LABEL_CLS}>Attachments</label>
-              <label className="flex items-center gap-2 rounded-xl border border-dashed border-[#D4D4D8] bg-[#FAFAFA] px-3.5 py-3 text-xs font-semibold text-[#52525B] cursor-pointer hover:border-[#0D7A5F]/60 transition">
-                <Paperclip className="w-4 h-4 text-[#0D7A5F]" />
-                Attach image or PDF (max {MAX_ATTACHMENTS} files, about 250 KB total)
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp,image/heic,image/heif,application/pdf"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => {
-                    addAttachments(e.target.files);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-              {formAttachments.length > 0 && (
-                <ul className="mt-2 space-y-1.5">
-                  {formAttachments.map((att, i) => (
-                    <li key={i} className="flex items-center justify-between rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-xs">
-                      <span className="font-semibold text-[#27272A] truncate">{att.name}</span>
-                      <button
-                        type="button"
-                        aria-label={`Remove ${att.name}`}
-                        onClick={() => setFormAttachments((prev) => prev.filter((_, j) => j !== i))}
-                        className="p-1 rounded-lg text-[#A1A1AA] hover:text-rose-600 hover:bg-rose-50 transition"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {attachmentError && (
-                <p role="alert" className="mt-1.5 text-xs font-semibold text-rose-600">{attachmentError}</p>
-              )}
-            </div>
-
-            <div>
-              <label className={LABEL_CLS}>Notes</label>
-              <textarea
-                value={formNotes}
-                onChange={(e) => setFormNotes(e.target.value)}
-                rows={3}
-                placeholder="Scope, exclusions, payment terms…"
-                className={cn(INPUT_CLS, "h-auto py-2.5 resize-none")}
-              />
-            </div>
-
-            {formError && (
-              <p role="alert" className="flex items-center gap-1.5 text-xs font-semibold text-rose-600">
-                <AlertCircle className="w-3.5 h-3.5" /> {formError}
-              </p>
-            )}
-          </div>
-        )}
       </SideDrawer>
 
       {/* ------------------------------------------------ Payment drawer */}

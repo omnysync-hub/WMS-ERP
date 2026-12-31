@@ -141,7 +141,8 @@ const CONVERTIBLE_STATUSES = ["approved"];
 async function resolveCustomer(
   tx: any,
   customerIdRaw: unknown,
-  customerNameRaw: unknown
+  customerNameRaw: unknown,
+  opts: { draft?: boolean } = {}
 ): Promise<{ customerId: string | null; customerName: string }> {
   const customerId = str(customerIdRaw) || null;
   if (customerId) {
@@ -153,7 +154,7 @@ async function resolveCustomer(
     return { customerId: customer.id, customerName: str(customerNameRaw) || customer.name };
   }
   const customerName = str(customerNameRaw);
-  if (!customerName)
+  if (!customerName && !opts.draft)
     throw new EstimatesError(400, "customerId or customerName is required.");
   return { customerId: null, customerName };
 }
@@ -167,6 +168,24 @@ async function loadEstimate(tx: any, id: unknown) {
   });
   if (!estimate) throw new EstimatesError(404, "Estimate not found.");
   return estimate;
+}
+
+/** A draft may be saved half done; it may not leave draft like that. */
+function assertComplete(estimate: any) {
+  const items = estimate.items || [];
+  const missing: string[] = [];
+  if (!str(estimate.customerName)) missing.push("pick the customer");
+  if (items.length === 0) missing.push("add at least one item");
+  items.forEach((it: any, i: number) => {
+    if (!str(it.description)) missing.push(`name item ${i + 1}`);
+    if (!(Number(it.quantity) > 0)) missing.push(`enter a quantity for item ${i + 1}`);
+  });
+  if (missing.length)
+    throw new EstimatesError(
+      400,
+      `${estimate.estimateNumber} is not finished yet. Still to do: ${missing.slice(0, 4).join(", ")}${missing.length > 4 ? ` and ${missing.length - 4} more` : ""}.`,
+      "ESTIMATE_INCOMPLETE"
+    );
 }
 
 function assertConvertible(estimate: any) {
@@ -183,6 +202,15 @@ function assertConvertible(estimate: any) {
 const DOC_META_START = "[WMS-DOC-META v1]";
 const DOC_META_END = "[/WMS-DOC-META]";
 const MONEY_META_RE = /^(Discount Amount|Discount Percent|Tax Rate|Tax Amount|Tax Mode|Idempotency-Key):.*$/gm;
+
+/** What the user typed in notes, without the machine-readable footer. */
+export function visibleNotes(notes: unknown): string | null {
+  const text = String(notes ?? "");
+  const start = text.indexOf(DOC_META_START);
+  if (start < 0) return text.trim() || null;
+  const end = text.indexOf(DOC_META_END, start);
+  return (text.slice(0, start) + (end < 0 ? "" : text.slice(end + DOC_META_END.length))).trim() || null;
+}
 
 export function readDocMoney(notes: unknown): { discountAmount: number; discountPercent: number; taxRate: number; taxAmount: number; gstMode: "none" | "exclusive" | "inclusive" } {
   const raw = typeof notes === "string" ? notes : "";
@@ -1318,10 +1346,11 @@ export async function createEstimate(actor: EstimatesActor, body: any) {
   if (!ESTIMATE_KINDS.includes(kind))
     throw new EstimatesError(400, `kind must be one of: ${ESTIMATE_KINDS.join(", ")}.`);
   const sourceJobId = str(body.sourceJobId || body.jobId) || null;
+  const draft = body.draft === true;
   const hasItems = Array.isArray(body.items) && body.items.length > 0;
-  if (!hasItems && !sourceJobId)
+  if (!hasItems && !sourceJobId && !draft)
     throw new EstimatesError(400, "At least one item is required.");
-  let items = hasItems ? normalizeItems(body.items, { required: true }) : [];
+  let items = hasItems ? normalizeItems(body.items, { required: true, draft }) : [];
   const validUntil = parseOptionalDate(body.validUntil, "validUntil");
 
   const idempotencyKey = str(body.idempotencyKey).slice(0, 120) || null;
@@ -1367,7 +1396,7 @@ export async function createEstimate(actor: EstimatesActor, body: any) {
             quantity: Number(i.quantityPlanned) || 1,
             unitRate: Number(i.unitRate) || 0,
           })),
-          { required: true }
+          { required: !draft, draft }
         );
       }
     }
@@ -1378,7 +1407,8 @@ export async function createEstimate(actor: EstimatesActor, body: any) {
     const { customerId, customerName } = await resolveCustomer(
       tx,
       customerIdRaw,
-      customerNameRaw
+      customerNameRaw,
+      { draft }
     );
     const estimateNumber = await nextEstimateNumber(tx);
     return tx.estimate.create({
@@ -1421,7 +1451,7 @@ export async function updateEstimate(actor: EstimatesActor, body: any) {
         "ESTIMATE_LOCKED"
       );
     const items = body.items !== undefined && body.items !== null
-      ? normalizeItems(body.items, { required: true })
+      ? normalizeItems(body.items, { required: body.draft !== true, draft: body.draft === true })
       : snapshotItems(fresh.items, parseBoqMeta(fresh.notes).lines);
     await validateProductLines(tx, items);
     const { subtotal, costTotal } = totalsOf(items);
@@ -1440,7 +1470,8 @@ export async function updateEstimate(actor: EstimatesActor, body: any) {
     const { customerId, customerName } = await resolveCustomer(
       tx,
       body.customerId !== undefined ? body.customerId : fresh.customerId,
-      body.customerName !== undefined ? body.customerName : fresh.customerName
+      body.customerName !== undefined ? body.customerName : fresh.customerName,
+      { draft: body.draft === true }
     );
     const idem = (String(fresh.notes || "").match(/^Idempotency-Key:\s*(.+)$/m) || [])[1]?.trim() || null;
     const notes = applyBoqMeta(
@@ -1528,6 +1559,7 @@ export async function updateEstimateStatus(actor: EstimatesActor, body: any) {
       );
     if (existing.status === status)
       return presentEstimate(existing);
+    if (status === "sent" || status === "approved") assertComplete(existing);
     if (status === "cancelled" && (existing.conversions || []).length > 0)
       throw new EstimatesError(
         409,
@@ -1622,7 +1654,7 @@ export async function convertToProject(actor: EstimatesActor, body: any) {
             contractValue: round2(estimate.totalAmount),
             totalBudget: round2(estimate.costTotal),
             siteAddress: estimate.siteAddress || null,
-            scope: estimate.notes || null,
+            scope: visibleNotes(estimate.notes),
             estimateId: estimate.id,
             boqItems: {
               create: items.map((i, idx) => ({
@@ -1716,7 +1748,7 @@ export async function convertToJob(actor: EstimatesActor, body: any) {
             customerId: customer.id,
             estimateId: estimate.id,
             jobType: str(body.jobType) || "Installation & Commissioning",
-            remarks: `[Estimate ${estimate.estimateNumber}]${estimate.notes ? ` ${estimate.notes}` : ""}`,
+            remarks: `[Estimate ${estimate.estimateNumber}]${visibleNotes(estimate.notes) ? ` ${visibleNotes(estimate.notes)}` : ""}`,
             discountAmount: readDocMoney(estimate.notes).discountAmount,
             discountReason: readDocMoney(estimate.notes).discountAmount > 0 ? `Discount from estimate ${estimate.estimateNumber}` : null,
             status: "Created",

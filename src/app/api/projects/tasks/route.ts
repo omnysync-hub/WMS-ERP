@@ -9,6 +9,7 @@ import {
   createGroupedTask,
   dispatchTask,
   pmDashboard,
+  setTaskBudget,
   suggestGroups,
   verifyTask,
 } from "@/lib/projects/projectTasks";
@@ -30,6 +31,7 @@ import {
  *     teamEmployeeIds? }
  *   dispatch_task { taskId, supervisorId?, teamEmployeeIds? }
  *   verify_task   { taskId }   (Completed -> Verified, PM)
+ *   set_task_budget { taskId, labourBudget, materialBudget } (PM/AM)
  *   cancel_task   { taskId, reason? } (frees BOQ qty slices)
  *
  * Gates mirror legacy tasks: write = projects.tasks permission OR the
@@ -251,6 +253,9 @@ export async function POST(req: NextRequest) {
         startDate: body.startDate,
         dueDate: body.dueDate,
         estimatedHours: body.estimatedHours,
+        ...(canSeeRates(g.actor, p.project, g.employeeId)
+          ? { labourBudget: body.labourBudget, materialBudget: body.materialBudget }
+          : {}),
         boqLines: Array.isArray(body.boqLines) ? body.boqLines : [],
         dispatch: body.dispatch === true,
         supervisorId: str(body.supervisorId) || undefined,
@@ -260,7 +265,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ task }, { status: 201 });
     }
 
-    if (["dispatch_task", "verify_task", "cancel_task"].includes(action)) {
+    if (["dispatch_task", "verify_task", "cancel_task", "set_task_budget"].includes(action)) {
       const taskId = str(body.taskId || body.id);
       if (!taskId) return err("taskId is required.");
       const existing = await db.projectTask.findUnique({
@@ -281,13 +286,19 @@ export async function POST(req: NextRequest) {
         });
         return NextResponse.json({ task });
       }
+      if (action === "set_task_budget") {
+        if (!canSeeRates(g.actor, p.project, g.employeeId)) {
+          return err("Forbidden: only the project or assistant manager can set a task budget.", 403, "PERMISSION_DENIED");
+        }
+        return NextResponse.json({ task: await setTaskBudget(taskId, body, actorName) });
+      }
       if (action === "verify_task") {
         return NextResponse.json({ task: await verifyTask(taskId, actorName) });
       }
       return NextResponse.json({ task: await cancelTask(taskId, actorName, str(body.reason) || undefined) });
     }
 
-    return err("Unknown action. Use create_grouped_task, dispatch_task, verify_task, cancel_task.");
+    return err("Unknown action. Use create_grouped_task, dispatch_task, verify_task, cancel_task, set_task_budget.");
   } catch (e: any) {
     if (e instanceof TaskError) return err(e.message, e.status, e.code);
     console.error("Error in POST /api/projects/tasks:", e);

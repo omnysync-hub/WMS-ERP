@@ -22,6 +22,7 @@ import {
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
 import { finalBillRemaining, retentionHeld } from "@/components/projects/projectUiUtils";
+import { askConfirm, askText } from "@/lib/dialog";
 
 interface ProjectMilestone {
   id: string;
@@ -339,7 +340,7 @@ export default function ProjectBillingTab({
 
   async function handleDeleteMilestone(ms: ProjectMilestone) {
     if (submitting) return;
-    if (!window.confirm(`Delete unbilled milestone "${ms.title}" (${formatCurrency(ms.amount)})?`)) return;
+    if (!(await askConfirm(`Delete unbilled milestone "${ms.title}" (${formatCurrency(ms.amount)})?`, { confirmLabel: "Delete", danger: true }))) return;
     try {
       setSubmitting(true);
       const res = await fetch("/api/projects", {
@@ -367,13 +368,12 @@ export default function ProjectBillingTab({
       return;
     }
     if (billingMilestone.title !== "Retention release" && billAmt > remainingToBill + 0.01) {
-      const ok = window.confirm(
+      const ok = (await askConfirm(
         remainingToBill <= 0
           ? `Nothing is left to bill (contract - retention - invoiced = ${formatCurrency(remainingToBill)}). ` +
               `Issuing ${formatCurrency(billAmt)} would over-bill this contract. Continue anyway?`
           : `This invoice (${formatCurrency(billAmt)}) exceeds the remaining billable value ` +
-              `${formatCurrency(remainingToBill)} (contract - retention - invoiced). Continue anyway?`
-      );
+              `${formatCurrency(remainingToBill)} (contract - retention - invoiced). Continue anyway?`, { confirmLabel: "Issue invoice", danger: true }));
       if (!ok) return;
     }
 
@@ -394,10 +394,8 @@ export default function ProjectBillingTab({
 
       let data = await res.json();
       if (!res.ok && data?.code === "RETENTION_NOT_DUE") {
-        const reason = window.prompt(
-          `${data.error || "Defect period is not over yet."}\n\nEarly release needs Head of Accounts / overrun approver. Reason (required):`,
-          ""
-        );
+        const reason = (await askText(
+          `${data.error || "Defect period is not over yet."}\n\nEarly release needs Head of Accounts / overrun approver. Reason (required):`, { confirmLabel: "Bill early", required: true }));
         if (!reason?.trim()) throw new Error("A reason is required for early retention billing.");
         const retry = await fetch("/api/projects", {
           method: "POST",
@@ -437,12 +435,11 @@ export default function ProjectBillingTab({
   async function handleCreateFinalBill() {
     if (creatingFinalBill) return;
     if (
-      !window.confirm(
+      !(await askConfirm(
         `Create the completion / final invoice of ${formatCurrency(remainingToBill)} ` +
           `(contract ${formatCurrency(effectiveContract)} - retention ${formatCurrency(retentionDeduction)} - invoiced ${formatCurrency(invoicedAmount)})? ` +
           "Retention is billed separately after the defect period. " +
-          "It goes to Head of Accounts for approval; after approval it draws the next INV-YYYY-NNNN number."
-      )
+          "It goes to Head of Accounts for approval; after approval it draws the next INV-YYYY-NNNN number.", { confirmLabel: "Create final bill" }))
     ) {
       return;
     }
@@ -471,185 +468,28 @@ export default function ProjectBillingTab({
 
   return (
     <div className="space-y-6">
-      {/* Billing Overview KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white p-4.5 rounded-xl border border-[#E4E4E7] shadow-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#71717A]">Contract Value</span>
-            <DollarSign className="w-4 h-4 text-emerald-600" />
+      <dl className="bg-white rounded-xl border border-[#E4E4E7] grid grid-cols-1 sm:grid-cols-3 gap-y-4 py-4 sm:divide-x divide-[#E4E4E7]">
+        {[
+          { label: "Contract", value: formatCurrency(effectiveContract), hint: `${formatCurrency(retentionDeduction)} (${retentionPercent}%) kept as retention` },
+          { label: "Billed", value: formatCurrency(invoicedAmount), hint: `${invoicedPercent.toFixed(0)}% of the contract, ${activeInvoices.length} ${activeInvoices.length === 1 ? "invoice" : "invoices"}` },
+          {
+            label: totalRemainingToBill < 0 ? "Billed too much" : "Left to bill",
+            value: formatCurrency(Math.abs(totalRemainingToBill)),
+            bad: totalRemainingToBill < 0,
+            hint: totalRemainingToBill < 0
+              ? "Invoices are more than the contract"
+              : retentionBilledAmount > 0 || totalRemainingToBill === 0
+                ? "Retention is billed too"
+                : `${formatCurrency(Math.max(0, remainingToBill))} final bill, ${formatCurrency(retentionOutstanding)} retention`,
+          },
+        ].map((f) => (
+          <div key={f.label} className="px-5 min-w-0">
+            <dt className="text-xs font-medium text-[#71717A]">{f.label}</dt>
+            <dd className={`text-lg font-semibold tabular-nums mt-0.5 break-words ${f.bad ? "text-rose-700" : "text-[#18181B]"}`}>{f.value}</dd>
+            <dd className="text-xs text-[#71717A] mt-0.5">{f.hint}</dd>
           </div>
-          <div className="text-xl font-bold text-[#18181B] mt-2">
-            {formatCurrency(effectiveContract)}
-          </div>
-          <div className="text-[11px] text-[#71717A] mt-1 flex flex-wrap items-center gap-1.5">
-            <span>Retention: {retentionPercent}%</span>
-            <span>({formatCurrency(retentionDeduction)})</span>
-          </div>
-        </div>
-
-        <div className="bg-white p-4.5 rounded-xl border border-[#E4E4E7] shadow-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#71717A]">Total Invoiced</span>
-            <Receipt className="w-4 h-4 text-blue-600" />
-          </div>
-          <div className="text-xl font-bold text-blue-700 mt-2">
-            {formatCurrency(invoicedAmount)}
-          </div>
-          <div className="w-full bg-[#E4E4E7] h-1.5 rounded-full mt-2 overflow-hidden">
-            <div
-              className="bg-blue-600 h-full rounded-full transition-all"
-              style={{ width: `${Math.min(100, invoicedPercent)}%` }}
-            />
-          </div>
-          <div className="text-[11px] text-[#71717A] mt-1">
-            {invoicedPercent.toFixed(1)}% of total contract billed{invoicedPercent > 100 ? " — over contract!" : ""}
-          </div>
-        </div>
-
-        <div className="bg-white p-4.5 rounded-xl border border-[#E4E4E7] shadow-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#71717A]">Remaining to Bill (incl. retention)</span>
-            <Clock className="w-4 h-4 text-amber-600" />
-          </div>
-          <div className={`text-xl font-bold mt-2 ${totalRemainingToBill < 0 ? "text-rose-700" : "text-amber-700"}`}>
-            {formatCurrency(totalRemainingToBill)}
-          </div>
-          <div className="text-[11px] text-[#71717A] mt-1">
-            {totalRemainingToBill < 0
-              ? "Over-billed: invoiced exceeds the contract value"
-              : retentionBilledAmount > 0
-                ? "Retention already billed — contract fully accounted for above"
-                : `Final-bill slice ${formatCurrency(Math.max(0, remainingToBill))} + retention ${formatCurrency(retentionOutstanding)} billed separately after the final bill`}
-          </div>
-        </div>
-
-        <div className="bg-white p-4.5 rounded-xl border border-[#E4E4E7] shadow-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-[#71717A]">Invoices Issued</span>
-            <FileText className="w-4 h-4 text-purple-600" />
-          </div>
-          <div className="text-xl font-bold text-[#18181B] mt-2">
-            {activeInvoices.length} Invoices
-          </div>
-          <div className="text-[11px] text-[#71717A] mt-1">
-            Integrated with General Ledger
-          </div>
-        </div>
-      </div>
-
-      {/* BOQ vs quotation + WCC/MIR gate (module 03): the quotation/BOQ
-          from Estimates is the pre-contract offer and is never billed;
-          billing runs against the client-locked contract BOQ, and the
-          final bill re-checks signed WCC + approved MIR at billing time. */}
-      {(sourceDocument !== undefined || contractBoq || billingGate) && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4">
-            <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
-              <FileText className="w-4 h-4 text-[#0D7A5F]" />
-              <span>Source Document</span>
-              {sourceDocument && (
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
-                    sourceDocument.kind === "quotation"
-                      ? "bg-amber-50 text-amber-700 border-amber-200"
-                      : sourceDocument.kind === "boq"
-                        ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                        : "bg-blue-50 text-blue-700 border-blue-200"
-                  }`}
-                >
-                  {sourceDocument.label}
-                  {sourceDocument.number ? ` ${sourceDocument.number}` : ""}
-                </span>
-              )}
-            </h3>
-            <p className="text-xs text-[#71717A] mt-1.5">
-              {sourceDocument
-                ? sourceDocument.note
-                : "This project was created directly, with no quotation / BOQ / estimate source document."}
-              {sourceDocument?.createdByName ? ` Created by ${sourceDocument.createdByName}.` : ""}
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4">
-            <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
-              <Receipt className="w-4 h-4 text-[#0D7A5F]" />
-              <span>Contract BOQ (Billing Basis)</span>
-              {contractBoq && (
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
-                    contractBoq.locked
-                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                      : "bg-rose-50 text-rose-700 border-rose-200"
-                  }`}
-                >
-                  {contractBoq.locked
-                    ? `Client-locked${contractBoq.revisionNo ? ` R${contractBoq.revisionNo}` : ""}`
-                    : "Not locked yet"}
-                </span>
-              )}
-            </h3>
-            <p className="text-xs text-[#71717A] mt-1.5">
-              {contractBoq
-                ? contractBoq.note
-                : "Loading contract BOQ status..."}
-              {contractBoq?.locked && contractBoq.totalSale ? ` Locked value ${formatCurrency(contractBoq.totalSale)}.` : ""}
-            </p>
-          </div>
-
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4">
-            <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-[#0D7A5F]" />
-              <span>Final Bill Gate: WCC + MIR</span>
-              {billingGate && (
-                <span
-                  className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
-                    billingGate.ready
-                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                      : "bg-amber-50 text-amber-700 border-amber-200"
-                  }`}
-                >
-                  {billingGate.ready ? "Ready" : "Not ready"}
-                </span>
-              )}
-            </h3>
-            {billingGate ? (
-              <ul className="text-xs text-[#52525B] mt-1.5 space-y-1">
-                <li className="flex items-center gap-1.5">
-                  {billingGate.wccSigned ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  ) : (
-                    <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                  )}
-                  <span>Signed WCC (work completion certificate)</span>
-                </li>
-                <li className="flex items-center gap-1.5">
-                  {billingGate.materialDocsRequired
-                    ? billingGate.registerMirSigned && billingGate.registerDcSigned
-                      ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      : <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    : billingGate.materialsInstalledWithMir >= billingGate.materialsTotal
-                      ? <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      : <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />}
-                  <span>
-                    {billingGate.materialDocsRequired
-                      ? "Signed MIR + DC documents (no material requests on this project)"
-                      : `Material installed with signed DC + approved MIR (${billingGate.materialsInstalledWithMir}/${billingGate.materialsTotal})`}
-                  </span>
-                </li>
-                {billingGate.missing.length > 0 && (
-                  <li className="text-amber-700 font-semibold">
-                    Missing: {billingGate.missing.join("; ")}
-                  </li>
-                )}
-              </ul>
-            ) : (
-              <p className="text-xs text-[#71717A] mt-1.5">
-                Signed WCC and approved MIR are re-checked when the final bill is created, approved and posted.
-              </p>
-            )}
-          </div>
-        </div>
-      )}
+        ))}
+      </dl>
 
       {/* Completion / final invoice entry point. Progress invoices are
           raised per milestone below; on completion the remaining billable
@@ -661,17 +501,17 @@ export default function ProjectBillingTab({
         <div className="min-w-0">
           <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
             <Receipt className="w-4 h-4 text-[#0D7A5F]" />
-            <span>Create Invoice — Completion / Final</span>
+            <span>Final bill</span>
             {finalBillDone && (
-              <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
-                Final Bill Created
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200">
+                Done
               </span>
             )}
           </h3>
           <p className="text-xs text-[#71717A] mt-0.5">
             {finalBillDone
-              ? "The final invoice for this project has been issued. It is listed below and under Estimates > Invoices."
-              : `On project completion, invoice the final bill of ${formatCurrency(Math.max(0, remainingToBill))} (contract - retention - invoiced; retention billed separately). Needs auditor-approved completion with a cleared audit, and signed WCC + approved MIR are re-checked at billing time; the invoice draws the next INV-YYYY-NNNN number and appears under Estimates > Invoices.`}
+              ? "The final bill has been made. It is in the list below and in Estimates > Invoices."
+              : `${formatCurrency(Math.max(0, remainingToBill))}, after the audit is cleared. Retention is billed separately later.`}
           </p>
         </div>
         {canCreateFinalBill && !finalBillDone ? (
@@ -685,26 +525,26 @@ export default function ProjectBillingTab({
                 ? "Nothing left to bill on this contract"
                 : finalBillReady
                   ? "Create the completion / final invoice"
-                  : wccMirBlocked ? "Signed WCC + approved MIR are missing (see Final Bill Gate above)" : "Completion must be auditor-approved with a cleared audit first (Completion & Audit tab)"
+                  : wccMirBlocked ? "Signed WCC and approved MIR are missing" : "The audit must be cleared first"
             }
             className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A634D] disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-lg text-xs font-bold transition shadow-xs shrink-0 self-end sm:self-center"
           >
             <Receipt className="w-3.5 h-3.5" />
-            <span>{creatingFinalBill ? "Creating..." : "Create Final Invoice"}</span>
+            <span>{creatingFinalBill ? "Creating..." : "Make final bill"}</span>
           </button>
           {(!finalBillReady || remainingToBill <= 0) && (
-            <p className="mt-1.5 max-w-[260px] text-[11px] font-semibold text-amber-700">
+            <p className="mt-1.5 max-w-[260px] text-xs font-semibold text-amber-700">
               {remainingToBill < 0
                 ? `Over-billed by ${formatCurrency(Math.abs(remainingToBill))} — no final bill can be created.`
                 : remainingToBill <= 0
                   ? "Nothing left to bill on this contract."
-                  : wccMirBlocked ? `Blocked: signed WCC + approved MIR required. Missing: ${(billingGate?.missing || []).join("; ")}` : "Blocked: completion must be auditor-approved with a cleared audit first (Completion & Audit section)."}
+                  : wccMirBlocked ? `Still missing: ${(billingGate?.missing || []).join("; ")}` : "The audit must be cleared first."}
             </p>
           )}
           </div>
         ) : !finalBillDone ? (
-          <p className="text-[11px] text-[#71717A] italic shrink-0">
-            Creating the final invoice needs the projects.create_bill permission.
+          <p className="text-xs text-[#71717A] italic shrink-0">
+            Accounts makes the final bill.
           </p>
         ) : null}
       </div>
@@ -714,31 +554,26 @@ export default function ProjectBillingTab({
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
-              <span>Progress Billing Milestones</span>
+              <span>Progress bills</span>
               <span className="text-xs font-normal text-[#71717A]">
-                ({milestones.length} defined)
+                ({milestones.length})
               </span>
             </h3>
             <p className="text-xs text-[#71717A] mt-0.5">
-              Certify physical work completion and trigger client tax invoices directly into Accounts.
+              Bill the client in parts as the work moves on.
               {billableMilestones.length > 0 && (
-                <> Milestones total {milestonePctTotal.toFixed(1)}% / {formatCurrency(milestoneAmtTotal)} of {formatCurrency(Math.max(0, effectiveContract - retentionDeduction))} billable (contract minus retention).</>
+                <> Planned so far: {formatCurrency(milestoneAmtTotal)} of {formatCurrency(Math.max(0, effectiveContract - retentionDeduction))}.</>
               )}
             </p>
           </div>
-          {!canManage && (
-            <span className="text-[11px] text-[#71717A] italic">
-              Progress invoices need projects.manage; retention invoicing is open to Accounts (create-bill).
-            </span>
-          )}
           {canManage && (
           <button
             type="button"
             onClick={openAddMilestone}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs shrink-0"
+            className="flex h-9 items-center gap-1.5 px-3 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-sm font-semibold transition shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Add Milestone</span>
+            <span>Add milestone</span>
           </button>
           )}
         </div>
@@ -747,11 +582,11 @@ export default function ProjectBillingTab({
           {milestones.length === 0 ? (
             <div className="p-8 text-center space-y-2">
               <Receipt className="w-8 h-8 text-[#A1A1AA] mx-auto" />
-              <div className="text-xs font-bold text-[#18181B]">No Billing Milestones Defined</div>
+              <div className="text-xs font-bold text-[#18181B]">No progress bills planned</div>
               <p className="text-xs text-[#71717A] max-w-sm mx-auto">
                 {canManage
-                  ? "Break this commercial project into milestone stages (e.g. Mobilization 15%, First Fix 35%, Handover 20%) to automate progress billing."
-                  : "No milestones yet. Adding one needs the projects.manage permission."}
+                  ? "Add one for each part you want to bill, for example 15% at mobilization."
+                  : "The project manager has not planned any."}
               </p>
             </div>
           ) : (
@@ -769,17 +604,17 @@ export default function ProjectBillingTab({
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-bold text-[#18181B] min-w-0 break-words">{ms.title}</span>
-                        <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 shrink-0">
-                          {ms.percentage}% of Contract
+                        <span className="text-[11px] tabular-nums px-2 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200 shrink-0">
+                          {ms.percentage}% of contract
                         </span>
                         {isBilled ? (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1 max-w-full">
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center gap-1 max-w-full">
                             <CheckCircle2 className="w-3 h-3" />
                             <span>Billed ({ms.invoiceNumber || "Invoice Created"})</span>
                           </span>
                         ) : (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
-                            Pending Certification
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                            Not billed yet
                           </span>
                         )}
                       </div>
@@ -849,9 +684,9 @@ export default function ProjectBillingTab({
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
-            <span>Project Invoices & Tax Billings</span>
+            <span>Invoices</span>
             <span className="text-xs font-normal text-[#71717A]">
-              ({activeInvoices.length} posted{invoices.length !== activeInvoices.length ? `, ${invoices.length - activeInvoices.length} void/cancelled` : ""})
+              ({activeInvoices.length}{invoices.length !== activeInvoices.length ? `, ${invoices.length - activeInvoices.length} void/cancelled` : ""})
             </span>
           </h3>
         </div>
@@ -876,7 +711,7 @@ export default function ProjectBillingTab({
               ) : (
                 invoices.map((inv) => (
                   <tr key={inv.id} className="hover:bg-[#FAFAFA]">
-                    <td className="py-3 px-4 font-mono font-bold text-[#0D7A5F] whitespace-nowrap">
+                    <td className="py-3 px-4 tabular-nums font-bold text-[#0D7A5F] whitespace-nowrap">
                       {inv.invoiceNumber}
                     </td>
                     <td className="py-3 px-4 text-[#52525B] whitespace-nowrap">
@@ -887,7 +722,7 @@ export default function ProjectBillingTab({
                     </td>
                     <td className="py-3 px-4 text-center whitespace-nowrap">
                       <span
-                        className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                        className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
                           inv.status === "paid"
                             ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
                             : ["cancelled", "canceled", "void", "voided"].includes((inv.status || "").toLowerCase())

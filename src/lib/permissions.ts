@@ -497,6 +497,12 @@ export const PERMISSION_GROUPS: PermissionModuleGroup[] = [
         module: "estimates",
       },
       {
+        key: "estimates.view_all",
+        label: "View All Estimates & BOQs",
+        description: "On: sees everyone's estimates, BOQs and their projects. Off: sees only the ones they made",
+        module: "estimates",
+      },
+      {
         key: "estimates.create",
         label: "Create Estimates, BOQs & Quotations",
         description: "Allow creating estimates, BOQs and quotations with line items, and sending / reopening them",

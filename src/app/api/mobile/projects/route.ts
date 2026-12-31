@@ -16,7 +16,9 @@ import {
   myTasks,
   startTask,
 } from "@/lib/projects/projectTasks";
+import { listAvailableAssets } from "@/lib/projects/availableAssets";
 import { materialQuantities } from "@/lib/projects/materialReconciliation";
+import { siteFileLink } from "@/lib/projects/siteFileLink";
 import { PettyError, createRequest as createPettyRequest, pettyActorCtx } from "@/lib/services/PettyCashService";
 
 /**
@@ -34,7 +36,7 @@ import { PettyError, createRequest as createPettyRequest, pettyActorCtx } from "
  *   expense_claim | expense_claim_submit
  *   material_request (supervisor-only, enforced in flow)
  *   daily_progress | work_update | wir_request | wir_status
- *   completion_report | assets_custody | asset_return
+ *   completion_report | assets_custody | asset_list | asset_return
  *   mir_status | mir_submit | signed_dc | material_usage
  *   material_return_request | material_return | latest_drawing
  * Material chain (module 06): supervisor requests -> AM accepts in
@@ -146,6 +148,9 @@ function presentMaterial(m: any, seeRates: boolean, usageRows?: any[]) {
     stockQty: _sq, stockLedgerId: _sl, returnLedgerId: _rl,
     stockUnitCost: _suc, ...rest
   } = m;
+  // The phone only needs to know a signed paper is on file, not carry it.
+  if (String(rest.signedDcUrl || "").startsWith("data:")) rest.signedDcUrl = "on-file";
+  if (String(rest.mirSignedUrl || "").startsWith("data:")) rest.mirSignedUrl = "on-file";
   return { ...rest, quantities, ...(usageRows ? { usageRows } : {}) };
 }
 
@@ -166,6 +171,23 @@ async function evidenceError(value: string, ownerIds: string[], officeOnBehalf: 
   }
   const checked = validateReceiptUrl(v);
   return checked.ok ? null : `Evidence must be an uploaded photo/document, not a typed link (${checked.error})`;
+}
+
+/** Uploaded files are stored inside the record; phones get "there is a file", not megabytes of it. */
+function withoutInlineFile<T extends { url?: string | null }>(d: T) {
+  const inline = String(d.url || "").startsWith("data:");
+  return { ...d, url: inline ? null : d.url, hasFile: !!d.url };
+}
+
+/** Drop pictures stored inside a progress row (web uploads), keeping how many there are. */
+function lightPhotos(row: any) {
+  const photos = Array.isArray(row.photos) ? row.photos : [];
+  return { ...row, photoCount: photos.length, photos: photos.filter((p: any) => !String(p).startsWith("data:")) };
+}
+
+function siteDocuments(documents: any[], role: string): any[] {
+  if (role === "pm" || role === "assistant_manager") return documents;
+  return filterDocumentsForSite(documents, role === "engineer" ? ["survey", "heat_load"] : []);
 }
 
 async function myProjects(employeeId: string) {
@@ -270,6 +292,13 @@ function presentProject(
     myAttendanceToday: attendance.get(`${project.id}:${employeeId}`)?.status || "not_marked",
     drawingsRequired: project.drawingsRequired,
     completionStatus: project.completionStatus,
+    completionReportedAt: project.completionReportedAt || null,
+    // Which finishing papers this project needs (PM/AM may switch some off).
+    papersNeeded: {
+      tests: project.completionTestsRequired !== false,
+      snag: project.completionSnagRequired !== false,
+      warranty: project.completionWarrantyRequired !== false,
+    },
     // Money figures are office data; site roles get no contract/rates.
     ...(seeRates
       ? { contractValue: project.contractValue, invoicedAmount: project.invoicedAmount }
@@ -310,7 +339,9 @@ async function pettySummary(projectId: string, employeeId: string, role: string)
   });
   const withBalance = days.map((d: any) => {
     const spent = round2((d.entries || []).reduce((s: number, e: any) => s + num(e.amount), 0));
-    return { ...d, spent, remaining: round2(num(d.opening) + num(d.issued) - spent) };
+    const entries = (d.entries || []).map((e: any) =>
+      String(e.receiptUrl || "").startsWith("data:") ? { ...e, receiptUrl: "on-file" } : e);
+    return { ...d, entries, spent, remaining: round2(num(d.opening) + num(d.issued) - spent) };
   });
   const open = withBalance.find((d: any) => d.mode === "petty" && d.status === "open") || null;
   const uncleared = withBalance.find((d: any) => d.mode === "petty" && ["open", "closed", "pm_approved"].includes(d.status)) || null;
@@ -350,8 +381,40 @@ async function requireMember(req: NextRequest, projectId?: string) {
   return { actor, employeeId, project, teamRoles, role: roleInProject(project, employeeId, teamRoles) };
 }
 
+const OFFICE_FIGURES = new Set([
+  "contractValue", "invoicedAmount", "totalBudget", "unitRate", "costRate", "estimatedRate", "actualRate",
+  "stockUnitCost", "stockQty", "stockLedgerId", "returnLedgerId", "labourBudget", "materialBudget",
+  "boqValue", "overrunIssue",
+]);
+
+function withoutOfficeFigures(value: any): any {
+  if (Array.isArray(value)) return value.map(withoutOfficeFigures);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value).filter(([k]) => !OFFICE_FIGURES.has(k)).map(([k, v]) => [k, withoutOfficeFigures(v)])
+  );
+}
+
+/** Answers to site staff carry no rates or budgets, in the data or in the sentence. */
+async function siteSafe(res: Response, role: string): Promise<Response> {
+  if (role === "pm" || role === "assistant_manager") return res;
+  const data = await res.clone().json().catch(() => null);
+  if (!data || typeof data !== "object") return res;
+  const code = str(data.code);
+  if (!res.ok && code.startsWith("OVERRUN") && /PKR/.test(str(data.error))) {
+    return NextResponse.json({
+      error: code === "OVERRUN_WARNING"
+        ? "This is more than planned for this work. If it is really needed, write why and send it again."
+        : "This is more than planned for this work. Ask your manager to approve the extra first.",
+      code,
+      ...(data.requiresAcknowledgement ? { requiresAcknowledgement: true } : {}),
+    }, { status: res.status });
+  }
+  return NextResponse.json(withoutOfficeFigures(data), { status: res.status });
+}
+
 /** Delegate a write to the flow API with the caller's auth headers. */
-async function delegateFlow(req: NextRequest, body: Record<string, unknown>) {
+async function delegateFlow(req: NextRequest, role: string, body: Record<string, unknown>) {
   const headers = new Headers(req.headers);
   headers.set("content-type", "application/json");
   const inner = new NextRequest(req.url, {
@@ -359,7 +422,7 @@ async function delegateFlow(req: NextRequest, body: Record<string, unknown>) {
     headers,
     body: JSON.stringify(body),
   });
-  return flowPost(inner);
+  return siteSafe(await flowPost(inner), role);
 }
 
 export async function GET(req: NextRequest) {
@@ -422,22 +485,23 @@ export async function GET(req: NextRequest) {
     const assetRequests = await db.projectAssetRequest.findMany({
       where: { projectId }, orderBy: { createdAt: "desc" }, take: 100,
     }).catch(() => []);
+    // Tools the site can ask for; members who only do tasks do not request assets.
+    const availableAssets = gate.role === "member" ? [] : await listAvailableAssets();
     return NextResponse.json({
+      availableAssets,
       project: presentProject(gate.project, gate.employeeId, gate.teamRoles, names, attendance),
       petty,
       materialRequests: materials.map((m: any) => ({
         ...presentMaterial(m, seeRates, materialUsage.filter((u: any) => u.materialRequestId === m.id)),
         returnRows: materialReturns.filter((r: any) => r.materialRequestId === m.id),
       })),
-      dailyProgress: progress,
+      dailyProgress: progress.map(lightPhotos),
       assetCustody: custody,
       // Documents allow-listed per role: PM/AM full register; engineer
       // site set + survey/heat-load (technical, no money kinds);
       // supervisor/team site set only, drawings latest-approved.
-      documents: seeRates
-        ? documents
-        : filterDocumentsForSite(documents as any, gate.role === "engineer" ? ["survey", "heat_load"] : []),
-      latestDrawings: latestApprovedDrawings(documents as any),
+      documents: siteDocuments(documents, gate.role).map(withoutInlineFile),
+      latestDrawings: latestApprovedDrawings(documents as any).map((d: any) => withoutInlineFile(d)),
       tasks,
       pendingTaskAcceptance: tasks.filter((t: any) => t.needsMyAcceptance).length,
       pendingTaskAccepts: tasks.filter((t: any) => t.needsMyAcceptance).length,
@@ -533,7 +597,7 @@ export async function POST(req: NextRequest) {
         // Receipt photo mandatory per entry (flow enforces a real
         // uploaded evidence file, not any string).
         if (!str(body.receiptUrl)) return err("Receipt photo is required for every petty entry (receiptUrl).");
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["dayId", "mode", "title", "amount", "receiptUrl", "head", "boqItemId", "acknowledgeOverrun", "overrunReason"]),
           action: "petty_add_entry", projectId,
         });
@@ -546,7 +610,7 @@ export async function POST(req: NextRequest) {
           dayId = summary.today?.id || "";
         }
         if (!dayId) return err("No open petty day to close.");
-        return delegateFlow(req, { action: "petty_close_day", projectId, dayId });
+        return delegateFlow(req, role, { action: "petty_close_day", projectId, dayId });
       }
 
       case "expense_claim": {
@@ -559,7 +623,7 @@ export async function POST(req: NextRequest) {
           where: { projectId, mode: "own_pocket", status: "open", supervisorId: employeeId },
         });
         if (!day) {
-          const opened = await delegateFlow(req, {
+          const opened = await delegateFlow(req, role, {
             action: "petty_issue", projectId, mode: "own_pocket", supervisorId: employeeId,
             date: body.date,
           });
@@ -567,7 +631,7 @@ export async function POST(req: NextRequest) {
           day = await opened.clone().json().catch(() => null);
           if (!day?.id) return err("Could not open expense claim day.", 500);
         }
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           action: "petty_add_entry", projectId, dayId: day.id, mode: "own_pocket",
           title: body.title, amount: body.amount, receiptUrl: body.receiptUrl,
           head: body.head || "petty_cash", boqItemId: body.boqItemId,
@@ -589,23 +653,23 @@ export async function POST(req: NextRequest) {
           }));
         if (!day) return err("No open expense claim day to submit.");
         if (day.status === "open") {
-          const closed = await delegateFlow(req, { action: "petty_close_day", projectId, dayId: day.id });
+          const closed = await delegateFlow(req, role, { action: "petty_close_day", projectId, dayId: day.id });
           if (!closed.ok) return closed;
         }
-        return delegateFlow(req, { action: "petty_submit_claim", projectId, dayId: day.id });
+        return delegateFlow(req, role, { action: "petty_submit_claim", projectId, dayId: day.id });
       }
 
       case "material_request":
         // Supervisor-only: enforced in flow (team gets SUPERVISOR_ONLY).
         // No client estimatedRate/productId: rate derives from the BOQ
         // line server-side, so the overrun gate cannot be low-balled.
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["title", "qty", "boqItemId", "acknowledgeOverrun", "overrunReason"]),
           action: "material_request_create", projectId,
         });
 
       case "daily_progress":
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["workDone", "note", "problems", "photos", "photoUrls", "date",
             "completionPercent", "boqItemId", "boqQuantities", "boqLines", "qtyDone",
             "teamPresent", "teamPresentIds", "hiddenWork", "requestWir", "wirRequested"]),
@@ -625,11 +689,11 @@ export async function POST(req: NextRequest) {
         if (!str(payload.workDone) && !str(payload.note) && hasPhotos) {
           payload.workDone = "Photo update from site";
         }
-        return delegateFlow(req, { ...payload, action: "daily_progress_post", projectId });
+        return delegateFlow(req, role, { ...payload, action: "daily_progress_post", projectId });
       }
 
       case "wir_request":
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["dailyProgressId", "progressId", "photo", "photoUrl", "wirNotes"]),
           action: "wir_request", projectId,
         });
@@ -644,7 +708,7 @@ export async function POST(req: NextRequest) {
 
       case "completion_report":
         // Supervisor reports (PDF order); PM/AM submits after signatures.
-        return delegateFlow(req, { ...pick(["notes", "note", "photoUrls", "photos"]), action: "report_work_completion", projectId });
+        return delegateFlow(req, role, { ...pick(["notes", "note", "photoUrls", "photos"]), action: "report_work_completion", projectId });
 
       case "add_document": {
         // Site-produced completion documents (test/snag/as-built/warranty)
@@ -653,7 +717,13 @@ export async function POST(req: NextRequest) {
         headers.set("content-type", "application/json");
         const inner = new NextRequest(req.url, {
           method: "POST", headers,
-          body: JSON.stringify({ ...pick(["kind", "subtype", "result", "title", "url", "notes", "drawingType"]), action: "add_document", projectId }),
+          body: JSON.stringify({
+            ...pick(["kind", "subtype", "result", "title", "url", "notes", "drawingType"]),
+            // The office records the signature when it checks the paper; the
+            // name the supervisor gives travels as a note for that person.
+            ...(str(body.signedByName) ? { notes: [str(body.notes), `Signed for the client by ${str(body.signedByName).slice(0, 120)}`].filter(Boolean).join(". ") } : {}),
+            action: "add_document", projectId,
+          }),
         });
         return projectsPost(inner);
       }
@@ -669,11 +739,11 @@ export async function POST(req: NextRequest) {
       }
 
       case "asset_acknowledge":
-        return delegateFlow(req, { ...pick(["custodyId", "assetId"]), action: "acknowledge_asset", projectId });
+        return delegateFlow(req, role, { ...pick(["custodyId", "assetId"]), action: "acknowledge_asset", projectId });
 
       case "asset_return":
         // Holder requests return; Store/Admin confirms take-back in ERP.
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["assetId", "custodyId", "conditionNotes", "note", "photoUrls", "photoUrl"]),
           action: "request_asset_return", projectId,
         });
@@ -733,7 +803,7 @@ export async function POST(req: NextRequest) {
       }
 
       case "signed_dc":
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["requestId", "materialRequestId", "signedDcUrl", "deliveredQty", "signedByName"]),
           action: "material_signed_dc", projectId,
         });
@@ -744,7 +814,7 @@ export async function POST(req: NextRequest) {
         if (!["supervisor", "pm", "assistant_manager"].includes(role)) {
           return err("Only the supervisor (or PM/AM) can post daily material usage.", 403, { code: "SUPERVISOR_ONLY" });
         }
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["requestId", "materialRequestId", "qtyUsed", "usedQty", "wastageQty", "date", "note", "notes", "photoUrl", "idempotencyKey"]),
           action: "material_usage_post", projectId,
         });
@@ -757,7 +827,7 @@ export async function POST(req: NextRequest) {
         if (!["supervisor", "pm", "assistant_manager"].includes(role)) {
           return err("Only the supervisor (or PM/AM) can request a material return.", 403, { code: "SUPERVISOR_ONLY" });
         }
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["requestId", "materialRequestId", "returnQty", "returnNote", "notes", "note", "photoUrl", "returnPhotoUrl", "idempotencyKey"]),
           action: "material_return_request", projectId,
         });
@@ -769,7 +839,7 @@ export async function POST(req: NextRequest) {
         if (!["supervisor", "pm", "assistant_manager"].includes(role)) {
           return err("Only the supervisor (or PM/AM) can record a material return.", 403, { code: "SUPERVISOR_ONLY" });
         }
-        return delegateFlow(req, {
+        return delegateFlow(req, role, {
           ...pick(["requestId", "materialRequestId", "returnQty", "returnNote", "notes", "note", "surplus", "photoUrl", "returnPhotoUrl", "idempotencyKey"]),
           action: "material_return", projectId,
         });
@@ -779,7 +849,18 @@ export async function POST(req: NextRequest) {
         const documents = await prisma.projectDocument.findMany({
           where: { projectId, kind: "drawing" }, orderBy: { createdAt: "desc" },
         });
-        return NextResponse.json({ drawings: latestApprovedDrawings(documents as any) });
+        return NextResponse.json({ drawings: latestApprovedDrawings(documents as any).map((d: any) => withoutInlineFile(d)) });
+      }
+
+      case "document_link": {
+        // Open one file in the phone's viewer. Same visibility as the
+        // document list: anything the caller may not list is "not found".
+        const documentId = str(body.documentId);
+        const documents = await prisma.projectDocument.findMany({ where: { projectId } });
+        const visible = [...siteDocuments(documents, role), ...latestApprovedDrawings(documents as any)];
+        const doc = visible.find((d: any) => d.id === documentId && d.url);
+        if (!doc) return err("That file is not available to you. Refresh the list.", 404);
+        return NextResponse.json({ url: siteFileLink(documentId) });
       }
 
       // ---- Module 05: grouped BOQ tasks, supervisor + team accept ----
@@ -865,8 +946,20 @@ export async function POST(req: NextRequest) {
         }
       }
 
+      case "asset_list":
+        return NextResponse.json({ assets: await listAvailableAssets(str(body.search)) });
+
       case "asset_request": {
-        const assetName = str(body.assetName) || str(body.title);
+        // Same rule as material: the supervisor asks, AM/PM approves.
+        if (role !== "supervisor") {
+          return err("Only the project supervisor can ask for tools. Tell your supervisor what you need.", 403, { code: "SUPERVISOR_ONLY" });
+        }
+        // Picked from the register (assetId), or typed when it is not listed.
+        const picked = str(body.assetId)
+          ? await prisma.asset.findUnique({ where: { id: str(body.assetId) }, select: { name: true, tag: true } })
+          : null;
+        if (str(body.assetId) && !picked) return err("That asset is no longer in the register. Refresh the list.", 404);
+        const assetName = picked ? `${picked.name} (${picked.tag})` : str(body.assetName) || str(body.title);
         if (!assetName) return err("assetName is required.");
         const quantity = num(body.qty ?? body.quantity) || 1;
         if (!(quantity > 0)) return err("Quantity must be greater than zero.");
@@ -886,7 +979,7 @@ export async function POST(req: NextRequest) {
 
       default:
         return err(
-          "Unknown mobile project action. Use petty_balance, petty_entry, petty_day_close, expense_claim, expense_claim_submit, material_request, daily_progress, work_update, wir_request, wir_status, completion_report, add_document, assets_custody, asset_acknowledge, asset_return, mir_status, mir_submit, signed_dc, material_usage, material_return_request, material_return, latest_drawing, task_list, task_accept, task_start, task_complete, task_issue, petty_request, asset_request."
+          "Unknown mobile project action. Use petty_balance, petty_entry, petty_day_close, expense_claim, expense_claim_submit, material_request, daily_progress, work_update, wir_request, wir_status, completion_report, add_document, assets_custody, asset_acknowledge, asset_return, mir_status, mir_submit, signed_dc, material_usage, material_return_request, material_return, latest_drawing, document_link, task_list, task_accept, task_start, task_complete, task_issue, petty_request, asset_list, asset_request."
         );
     }
   } catch (e: any) {
