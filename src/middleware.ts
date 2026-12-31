@@ -34,6 +34,9 @@ function isPublic(request: NextRequest) {
   // to still match the employee's live server-side session, so revocation
   // still wins — same trust pattern as the ZKBio exemption below.
   if (pathname === "/api/mobile/auth/refresh" && request.method === "POST") return true;
+  // One project file opened from the app in the phone's browser: the route
+  // itself verifies the signed five-minute link (src/lib/projects/siteFileLink.ts).
+  if (pathname === "/api/mobile/projects/file" && request.method === "GET") return true;
   // ZKBio punch ingest is machine-to-machine: no user session exists on
   // the client PC. The route itself enforces the shared sync token
   // (x-zkbio-sync-token), so the session check is bypassed for it alone.

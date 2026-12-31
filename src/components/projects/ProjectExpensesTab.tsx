@@ -5,6 +5,7 @@ import { Wallet, Plus, Scale, CheckCircle2 } from "lucide-react";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import DateField from "@/components/ui/DateField";
+import { askConfirm, askText } from "@/lib/dialog";
 
 export interface ProjectExpense {
   id: string;
@@ -28,11 +29,11 @@ interface ProjectExpensesTabProps {
 }
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
+  "h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
 const KIND_CHIP: Record<string, { label: string; cls: string }> = {
   expense: { label: "Expense", cls: "bg-rose-50 text-rose-700 border-rose-200" },
@@ -233,8 +234,8 @@ export default function ProjectExpensesTab({
       `Received ${formatCurrency(Number(hisaab.paidAmount || 0))} · Expenses ${formatCurrency(Number(hisaab.expensesTotal || 0))} · ` +
       `Petty (daily) ${pettyDaily ? formatCurrency(pettyDaily.balance) : "unavailable"}` +
       (pettyDaily && pettyDaily.openDays > 0 ? ` · ${pettyDaily.openDays} petty day(s) still open` : "");
-    if (!window.confirm(`Settle this project hisaab?\n${totals}`)) return;
-    const note = window.prompt("Settlement note (optional):", "");
+    if (!(await askConfirm(`Settle this project hisaab?\n${totals}`, { confirmLabel: "Settle" }))) return;
+    const note = (await askText("Settlement note (optional):", { confirmLabel: "Settle" }));
     if (note === null) return;
     await postAction(
       "settle_hisaab",
@@ -266,68 +267,16 @@ export default function ProjectExpensesTab({
 
   return (
     <div className="space-y-4">
-      {/* Header figures */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Total Expenses
-          </span>
-          <span className="font-mono font-bold text-sm text-rose-700 mt-1 block [overflow-wrap:anywhere]">
-            {formatCurrency(displayExpensesTotal)}
-          </span>
-        </div>
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Petty Cash (Daily){pettyError ? " — unavailable, legacy shown" : ""}
-          </span>
-          <span
-            className={cn(
-              "font-mono font-bold text-sm mt-1 block [overflow-wrap:anywhere]",
-              displayPettyBalance < 0 ? "text-rose-700" : "text-[#0D7A5F]"
-            )}
-          >
-            {formatCurrency(displayPettyBalance)}
-          </span>
-        </div>
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Hisaab Status
-          </span>
-          <span
-            className={cn(
-              "text-[11px] font-bold px-2 py-0.5 rounded-full capitalize inline-block mt-1.5",
-              settled ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
-            )}
-          >
-            {settled ? "Settled" : "Open"}
-          </span>
-        </div>
-      </div>
-
-      {/* Ledger */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <Wallet className="w-4 h-4 text-[#0D7A5F]" />
-            Project Expenses & Petty Cash
-          </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">
-            Miscellaneous site expenses and the project petty-cash float are managed inside the
-            project.
+        <div className="p-4 border-b border-[#E4E4E7] flex flex-wrap items-baseline justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B]">Expenses</h3>
+          <p className="text-sm text-[#71717A]">
+            Total <strong className="tabular-nums text-[#18181B]">{formatCurrency(displayExpensesTotal)}</strong>
           </p>
-          {canExpense && !settled && (
-            <button
-              type="button"
-              className="mt-2 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A634D] text-white text-xs font-bold transition"
-              onClick={() => document.getElementById("project-expense-create")?.scrollIntoView({ behavior: "smooth", block: "center" })}
-            >
-              <Plus className="w-3.5 h-3.5" /> Add Expense
-            </button>
-          )}
         </div>
         <div className="p-4 space-y-4">
           {expenses.length === 0 ? (
-            <p className="text-xs text-[#71717A] italic">No expenses or petty cash entries yet.</p>
+            <p className="text-xs text-[#71717A] italic">No expenses yet.</p>
           ) : (
             <div className="divide-y divide-[#E4E4E7] border border-[#E4E4E7] rounded-lg overflow-hidden">
               {expenses.map((e) => {
@@ -336,7 +285,7 @@ export default function ProjectExpensesTab({
                   <div key={e.id} className="px-3 py-2.5 flex items-center gap-3">
                     <span
                       className={cn(
-                        "text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase tracking-wide shrink-0",
+                        "text-[11px] font-bold px-1.5 py-0.5 rounded border shrink-0",
                         chip.cls
                       )}
                     >
@@ -344,7 +293,7 @@ export default function ProjectExpensesTab({
                     </span>
                     <div className="flex-1 min-w-0">
                       <p className="text-xs font-bold text-[#18181B] truncate">{e.title}</p>
-                      <p className="text-[10px] text-[#71717A] break-words">
+                      <p className="text-[11px] text-[#71717A] break-words">
                         {e.category ? `${e.category} · ` : ""}
                         {e.notes ? `${e.notes} · ` : ""}
                         {e.createdAt ? formatDate(e.createdAt) : ""}
@@ -352,7 +301,7 @@ export default function ProjectExpensesTab({
                     </div>
                     <span
                       className={cn(
-                        "font-mono font-bold text-xs shrink-0 whitespace-nowrap",
+                        "tabular-nums font-bold text-xs shrink-0 whitespace-nowrap",
                         e.kind === "petty_topup" ? "text-emerald-700" : "text-rose-700"
                       )}
                     >
@@ -364,18 +313,18 @@ export default function ProjectExpensesTab({
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-3 border-t border-dashed border-[#E4E4E7]">
+          <div className="pt-4 border-t border-[#E4E4E7]">
             {/* Add expense */}
             {settled ? (
-              <p className="text-[11px] text-emerald-700 font-semibold">
-                Hisaab settled — expenses are locked. Reopen settlement in accounts before recording more.
+              <p className="text-xs text-emerald-700 font-semibold">
+                This project is settled, so no more expenses can be added.
               </p>
             ) : canExpense ? (
               <div id="project-expense-create" className="scroll-mt-24">
-                <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
-                  Record Expense
+                <h4 className="text-sm font-semibold text-[#18181B] mb-2">
+                  Add an expense
                 </h4>
-                <div className="space-y-2">
+                <div className="space-y-2 max-w-xl">
                   <input value={expTitle} onChange={(e) => setExpTitle(e.target.value)} placeholder="Expense title" className={inputCls} />
                   <div className="grid grid-cols-2 gap-2">
                     <input type="number" min="0.01" step="any" value={expAmount} onChange={(e) => setExpAmount(e.target.value)} placeholder="Amount" className={inputCls} />
@@ -388,24 +337,15 @@ export default function ProjectExpensesTab({
                   <DateField value={expDate} onChange={(e) => setExpDate(e.target.value)} className={inputCls} aria-label="Expense date" />
                   <input value={expNotes} onChange={(e) => setExpNotes(e.target.value)} placeholder="Notes (optional)" className={inputCls} />
                   <button type="button" onClick={handleAddExpense} disabled={busy} className={btnPrimary}>
-                    <Plus className="w-3.5 h-3.5" /> Add Expense
+                    <Plus className="w-3.5 h-3.5" /> Add expense
                   </button>
                 </div>
               </div>
             ) : (
-              <p className="text-[11px] text-[#A1A1AA] italic">
-                You need the &quot;Record Project Expenses&quot; permission to add expenses.
+              <p className="text-xs text-[#A1A1AA] italic">
+                You can view expenses but not add them.
               </p>
             )}
-
-            <div>
-              <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">Petty Cash</h4>
-              <p className="text-[11px] text-[#71717A]">
-                Petty cash is managed in <strong>Petty Cash Daily</strong> (issue day, entries with receipts,
-                close, PM approval, accounts clearing). Legacy top-up/spend here is disabled so the
-                hisaab always ties to petty days.
-              </p>
-            </div>
           </div>
         </div>
       </div>
@@ -413,13 +353,13 @@ export default function ProjectExpensesTab({
       {/* Hisaab */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
             <Scale className="w-4 h-4 text-[#0D7A5F]" />
-            Project Hisaab (Settlement Summary)
+            Project hisaab
           </h3>
           {canHisaab && !settled && (
             <button type="button" onClick={handleSettle} disabled={busy || !hisaab || hisaabLoading} title={!hisaab ? "Hisaab summary must load before settling" : undefined} className={btnPrimary}>
-              <CheckCircle2 className="w-3.5 h-3.5" /> Settle Hisaab
+              <CheckCircle2 className="w-3.5 h-3.5" /> Settle hisaab
             </button>
           )}
         </div>
@@ -427,18 +367,16 @@ export default function ProjectExpensesTab({
           {hisaabLoading ? (
             <p className="text-xs text-[#71717A]">Loading hisaab…</p>
           ) : hisaabEntries.length > 0 ? (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+            <dl className="divide-y divide-[#F4F4F5]">
               {hisaabEntries.map(([key, value, label]) => (
-                <div key={key} className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7]">
-                  <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                    {label}
-                  </span>
-                  <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block [overflow-wrap:anywhere]">
+                <div key={key} className="flex items-baseline justify-between gap-4 py-2 text-sm">
+                  <dt className="text-[#52525B]">{label}</dt>
+                  <dd className="tabular-nums font-medium text-[#18181B]">
                     {key === "deliveryOrderCount" ? String(value) : formatCurrency(value)}
-                  </span>
+                  </dd>
                 </div>
               ))}
-            </div>
+            </dl>
           ) : (
             <p className="text-xs text-rose-700 font-semibold">
               {hisaabError ? "Hisaab summary failed to load — settling is disabled until it loads." : "Hisaab summary is not available right now."}{" "}
@@ -446,7 +384,7 @@ export default function ProjectExpensesTab({
             </p>
           )}
           {settled && (
-            <p className="text-[11px] text-emerald-700 font-semibold mt-3 flex items-center gap-1.5">
+            <p className="text-xs text-emerald-700 font-semibold mt-3 flex items-center gap-1.5">
               <CheckCircle2 className="w-3.5 h-3.5" /> This project&apos;s hisaab has been settled
               with accounts.
             </p>

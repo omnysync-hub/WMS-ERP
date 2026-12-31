@@ -115,7 +115,7 @@ export async function readTrackSettings(): Promise<TrackSettingsShape> {
 
 const PR_EXCLUDED = ["draft", "rejected", "void", "cancelled", "canceled"];
 const PO_DEAD = ["cancelled", "canceled", "void", "rejected"];
-const MATERIAL_LIVE = ["pm_approved", "issued", "purchased", "delivered", "installed"];
+const MATERIAL_LIVE = ["am_accepted", "pm_approved", "awaiting_pr", "partially_issued", "issued", "purchased", "delivered", "installed"];
 
 /**
  * Gather every actual/committed feed for one project and run the lib.
@@ -263,6 +263,49 @@ export async function buildTrackControl(
 }
 
 // ---------------------------------------------------------------------------
+// Petty cash slips (petty desk)
+// ---------------------------------------------------------------------------
+
+const PETTY_SLIP_DONE = ["cleared", "rejected", "cancelled"];
+const PETTY_SLIP_WAITING: Record<string, string> = {
+  requested: "waiting for approval",
+  approved: "waiting for Accounts to pay",
+  released: "waiting for receipts",
+  statement_submitted: "waiting for the statement to be approved",
+  statement_approved: "waiting for Accounts to clear",
+  partially_cleared: "waiting for the short amount",
+  claim_payable: "waiting for Accounts to pay the extra",
+};
+
+/** One line per petty slip that still has to be finished before the project can close. */
+export async function openPettySlips(projectId: string): Promise<string[]> {
+  const rows = await db.pettyCashRequest.findMany({
+    where: { projectId, status: { notIn: PETTY_SLIP_DONE } },
+    select: { slipNumber: true, requesterName: true, status: true },
+    orderBy: { createdAt: "asc" },
+  });
+  return rows.map(
+    (r: any) => `Petty cash ${r.slipNumber} (${r.requesterName}) is ${PETTY_SLIP_WAITING[r.status] || "not cleared"}`
+  );
+}
+
+/** Cash given and spent through petty slips. A cleared slip nets to zero. */
+export async function pettySlipTotals(projectId: string): Promise<{ given: number; spent: number }> {
+  const rows = await db.pettyCashRequest.findMany({
+    where: { projectId, status: { notIn: ["requested", "approved", "rejected", "cancelled"] } },
+    select: { status: true, releasedAmount: true, returnedAmount: true, entries: { where: { status: "active" }, select: { amount: true } } },
+  });
+  let given = 0;
+  let spent = 0;
+  for (const r of rows) {
+    const slipSpent = r.entries.reduce((s: number, e: any) => s + num(Number(e.amount)), 0);
+    spent += slipSpent;
+    given += r.status === "cleared" ? slipSpent : num(Number(r.releasedAmount)) - num(Number(r.returnedAmount));
+  }
+  return { given: round2(given), spent: round2(spent) };
+}
+
+// ---------------------------------------------------------------------------
 // Overrun gate (warn_approval / block setter, honoured by every money door)
 // ---------------------------------------------------------------------------
 
@@ -376,8 +419,8 @@ export async function overrunGate(opts: {
     return {
       blocked: {
         message:
-          `Overrun warning: this pushes ${label} PKR ${round2(projected - basis).toLocaleString()} over the quoted amount. ` +
-          `Resubmit with acknowledgeOverrun=true to proceed; an overrun issue will be logged for approval.`,
+          `This puts ${label} PKR ${round2(projected - basis).toLocaleString()} over the quoted amount. ` +
+          `If you go ahead, it is sent to the Project Manager for approval.`,
         status: 409,
         detail: { ...detail, code: "OVERRUN_WARNING", requiresAcknowledgement: true },
       },

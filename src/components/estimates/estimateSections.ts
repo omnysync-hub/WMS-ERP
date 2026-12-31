@@ -23,69 +23,70 @@ export interface EstimateSection {
   subtitle: string;
 }
 
+// Order follows the client's own flow: estimate, order, delivery, completion, invoice, payment.
 export const ESTIMATE_SECTIONS: EstimateSection[] = [
   {
     slug: "overview",
     label: "Overview",
     group: "Estimates & Quotations",
     perm: "estimates.view",
-    subtitle: "Estimates, BOQs and quotations through challans, invoices and receipts — one commercial pipeline",
+    subtitle: "What is waiting at each step, from estimate to payment",
   },
   {
     slug: "estimates",
-    label: "Estimates, Quotations & BOQ",
+    label: "Estimates & BOQ",
     group: "Estimating",
     perm: "estimates.view",
-    subtitle: "Estimates and Bills of Quantities together — filter by kind, approve, then convert to a project, job, challan or invoice",
+    subtitle: "Write it, get it approved, then turn it into a project, sale order, challan or invoice",
   },
   {
     slug: "sale-orders",
     label: "Sale Orders",
     group: "Sales",
     perm: "estimates.view",
-    subtitle: "Confirmed orders from approved estimates and quotations — deliver and invoice in parts, stock deducts on the invoice",
+    subtitle: "Orders confirmed by the client. Deliver and invoice in parts",
   },
   {
     slug: "delivery-challans",
     label: "Delivery Challans",
     group: "Sales",
     perm: "challans.view",
-    subtitle: "Material / work delivery challans raised from estimates — invoice straight from the challan",
+    subtitle: "Material sent to site or client",
+  },
+  {
+    slug: "delivery-note-returns",
+    label: "Delivery Returns",
+    group: "Sales",
+    perm: "estimates.view|challans.view|invoices.view",
+    subtitle: "Material that came back against a challan or invoice",
+  },
+  {
+    slug: "sales-docs",
+    label: "WCC & MIR",
+    group: "Sales",
+    perm: "estimates.view|invoices.view|projects.view",
+    subtitle: "Completion certificates and material inspection reports. Signing happens inside the project",
   },
   {
     slug: "invoices",
     label: "Invoices",
     group: "Sales",
     perm: "invoices.view",
-    subtitle: "Every invoice in one series — direct, project, job, estimate and challan sources side by side",
+    subtitle: "Every invoice in one list. Stock is deducted here",
   },
   {
     slug: "payments-receipts",
-    label: "Payments & Receipts",
+    label: "Payments Received",
     group: "Sales",
     perm: "receipts.view",
-    subtitle: "Receipts recorded against invoices — cash, bank, card and cheque collections in one register",
+    subtitle: "Money received against invoices",
   },
   {
     slug: "recurring-invoices",
     label: "Recurring Invoices",
     group: "Sales",
     perm: "estimates.view|invoices.view",
-    subtitle: "Monthly/quarterly invoice templates — Generate Due creates normal invoices in the same INV series, never double-bills a period",
-  },
-  {
-    slug: "delivery-note-returns",
-    label: "Delivery Note Returns",
-    group: "Sales",
-    perm: "estimates.view|challans.view|invoices.view",
-    subtitle: "Physical goods returned against a challan or invoice — restock only against proven stock-out, money stays on Sales Return",
-  },
-  {
-    slug: "sales-docs",
-    label: "WCC / MIR Documents",
-    group: "Sales",
-    perm: "estimates.view|invoices.view|projects.view",
-    subtitle: "Work completion certificates and material inspection reports across all projects — signing stays in Projects",
+    subtitle: "Invoices that repeat every month or quarter",
   },
 ];
 

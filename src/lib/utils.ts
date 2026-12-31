@@ -37,6 +37,11 @@ export function formatDateTime(date: Date | string | null | undefined): string {
   }).format(d);
 }
 
+/** Saved approval notes carry raw server timestamps; show them as Pakistan dates. */
+export function readableNote(note: string): string {
+  return note.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z/g, (iso) => formatDateTime(iso));
+}
+
 export function capitalizeWords(text: string | null | undefined): string {
   if (!text) return "";
   return text

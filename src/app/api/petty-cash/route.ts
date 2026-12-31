@@ -17,6 +17,7 @@ import {
   getDailyBalance,
   getDetail,
   getSlip,
+  listProjectRequests,
   listRequests,
   payExcess,
   pettyActorCtx,
@@ -92,6 +93,7 @@ export async function GET(req: NextRequest) {
       }
       return NextResponse.json(await getDailyBalance(q.get("daily") || pktDateString()));
     }
+    if (q.get("projectId")) return NextResponse.json({ requests: await listProjectRequests(ctx, q.get("projectId")!) });
     const scope = q.get("scope") || "mine";
     return NextResponse.json({ requests: await listRequests(ctx, scope, q.get("status") || undefined) });
   } catch (e) {

@@ -1153,7 +1153,7 @@ export default function TechnicianExpensesPage() {
           </h3>
           <p className="text-[11px] text-[#71717A] mt-0.5">
             Search by name or phone, or pick from the chips. Their claims open below — tick claims
-            and pay from the Payment panel.
+            and pay from the Clear Payments panel.
           </p>
         </div>
         <div className="relative max-w-xl">
@@ -1507,7 +1507,7 @@ export default function TechnicianExpensesPage() {
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
       <div className="space-y-3 min-w-0" id="tech-breakdown">
         <h3 className="text-sm font-bold text-[#18181B]">
-          <span className="text-[#0D7A5F]">3 ·</span> Technicians &amp; claims
+          <span className="text-[#0D7A5F]">3 ·</span> Clear Expenses
           <span className="ml-2 text-[11px] font-semibold text-[#71717A]">
             {scopeLabel} · {filteredTechnicians.length} shown
           </span>
@@ -2210,7 +2210,7 @@ export default function TechnicianExpensesPage() {
         className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-3 sm:p-4 space-y-2.5 xl:sticky xl:top-4 scroll-mt-4"
       >
         <h3 className="text-sm font-bold text-[#18181B]">
-          <span className="text-[#0D7A5F]">4 ·</span> Payment
+          <span className="text-[#0D7A5F]">4 ·</span> Clear Payments
         </h3>
         {(panelTech || selectedTech) && (
           <button

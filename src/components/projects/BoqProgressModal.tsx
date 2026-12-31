@@ -12,6 +12,7 @@ import {
   Calculator,
   ArrowRight,
 } from "lucide-react";
+import { askConfirm } from "@/lib/dialog";
 
 interface BOQItem {
   id: string;
@@ -85,11 +86,11 @@ export default function BoqProgressModal({
       return;
     }
     if (status === "completed" && boqItem.plannedQty > 0 && cQty < boqItem.plannedQty &&
-        !window.confirm(`Completed qty ${cQty} is below planned ${boqItem.plannedQty} ${boqItem.unit}. Mark Completed anyway?`)) return;
+        !(await askConfirm(`Completed qty ${cQty} is below planned ${boqItem.plannedQty} ${boqItem.unit}. Mark Completed anyway?`, { confirmLabel: "Mark completed" }))) return;
     if (status === "pending" && cQty > 0 &&
-        !window.confirm("Completed qty is above 0 but status is Pending. Save anyway?")) return;
+        !(await askConfirm("Completed qty is above 0 but status is Pending. Save anyway?", { confirmLabel: "Save anyway" }))) return;
     if (boqItem.plannedQty > 0 && cQty > boqItem.plannedQty &&
-        !window.confirm(`Over-completion: ${cQty} against planned ${boqItem.plannedQty} ${boqItem.unit} (${percentComplete}%). Save anyway?`)) return;
+        !(await askConfirm(`Over-completion: ${cQty} against planned ${boqItem.plannedQty} ${boqItem.unit} (${percentComplete}%). Save anyway?`, { confirmLabel: "Save anyway" }))) return;
 
     try {
       setSaving(true);
@@ -134,7 +135,7 @@ export default function BoqProgressModal({
             <div className="min-w-0">
               <h3 className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
                 <span>Update Progress & Cost Variance</span>
-                <span className="font-mono text-xs text-[#0D7A5F] bg-teal-50 px-2 py-0.5 rounded-md border border-teal-200 shrink-0">
+                <span className="tabular-nums text-xs text-[#0D7A5F] bg-teal-50 px-2 py-0.5 rounded-md border border-teal-200 shrink-0">
                   {boqItem.itemCode}
                 </span>
               </h3>
@@ -156,27 +157,27 @@ export default function BoqProgressModal({
         {/* Live Variance Preview Card */}
         <div className="grid grid-cols-3 gap-2.5 bg-[#FAFAFA] p-3.5 rounded-xl border border-[#E4E4E7]">
           <div>
-            <div className="text-[10px] uppercase font-bold text-[#71717A]">Planned Budget</div>
+            <div className="text-[11px] uppercase font-bold text-[#71717A]">Planned Budget</div>
             <div className="text-xs font-bold text-[#18181B] mt-0.5 [overflow-wrap:anywhere]">
               {formatCurrency(plannedTotal)}
             </div>
-            <div className="text-[10px] text-[#71717A] mt-0.5">
+            <div className="text-[11px] text-[#71717A] mt-0.5">
               {boqItem.plannedQty} {boqItem.unit} @ {formatCurrency(boqItem.unitRate)}
             </div>
           </div>
 
           <div>
-            <div className="text-[10px] uppercase font-bold text-[#71717A]">Actual Incurred</div>
+            <div className="text-[11px] uppercase font-bold text-[#71717A]">Actual Incurred</div>
             <div className="text-xs font-bold text-[#18181B] mt-0.5 [overflow-wrap:anywhere]">
               {formatCurrency(currentActualCost)}
             </div>
-            <div className="text-[10px] text-[#71717A] mt-0.5">
+            <div className="text-[11px] text-[#71717A] mt-0.5">
               Qty: {actualQty || 0} {boqItem.unit}
             </div>
           </div>
 
           <div>
-            <div className="text-[10px] uppercase font-bold text-[#71717A]">Variance (PKR)</div>
+            <div className="text-[11px] uppercase font-bold text-[#71717A]">Variance (PKR)</div>
             <div
               className={`text-xs font-bold mt-0.5 [overflow-wrap:anywhere] ${
                 isOverrun ? "text-rose-600" : "text-emerald-700"
@@ -184,7 +185,7 @@ export default function BoqProgressModal({
             >
               {isOverrun ? `-${formatCurrency(Math.abs(variance))}` : `+${formatCurrency(variance)}`}
             </div>
-            <div className="text-[10px] text-[#71717A] mt-0.5">
+            <div className="text-[11px] text-[#71717A] mt-0.5">
               {isOverrun ? "Cost Overrun" : "Under Budget"}
             </div>
           </div>
@@ -205,7 +206,7 @@ export default function BoqProgressModal({
                 onChange={(e) => setCompletedQty(e.target.value)}
                 className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-medium"
               />
-              <div className={`text-[10px] font-medium mt-1 ${percentComplete > 100 ? "text-rose-700" : "text-teal-700"}`}>
+              <div className={`text-[11px] font-medium mt-1 ${percentComplete > 100 ? "text-rose-700" : "text-teal-700"}`}>
                 BOQ qty progress: {percentComplete}% of planned{percentComplete > 100 ? " (over-completed)" : ""}
               </div>
             </div>

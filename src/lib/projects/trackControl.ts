@@ -44,6 +44,8 @@
  * Settings are read by trackControlSettings.ts.
  */
 
+import { materialQuantities } from "./materialReconciliation";
+
 export const PROJECT_OVERRUN_WARN_PERCENT_KEY = "project_overrun_warn_percent";
 export const PROJECT_OVERRUN_MODE_KEY = "project_overrun_mode";
 export const DEFAULT_OVERRUN_WARN_PERCENT = 90;
@@ -142,6 +144,9 @@ export interface TrackMaterialRequestInput {
   estimatedRate?: number | null;
   actualRate?: number | null;
   status: string;
+  qtyIssued?: number | null;
+  qtyDelivered?: number | null;
+  qtyReturned?: number | null;
 }
 
 export interface TrackPettyEntryInput {
@@ -285,8 +290,17 @@ function varianceOf(basis: number, exposure: number): {
   return { variance: round2(variance), variancePercent: round2(variancePercent) };
 }
 
-const MATERIAL_COMMITTED_STATUSES = new Set(["pm_approved", "issued", "purchased"]);
-const MATERIAL_ACTUAL_STATUSES = new Set(["delivered", "installed"]);
+/** Accepted material is money promised or spent; pending, rejected and fully returned is neither. */
+const MATERIAL_COUNTED_STATUSES = new Set([
+  "am_accepted",
+  "pm_approved",
+  "awaiting_pr",
+  "partially_issued",
+  "issued",
+  "purchased",
+  "delivered",
+  "installed",
+]);
 const COMMITTED_EXCLUDED_STATUSES = new Set([
   "draft",
   "rejected",
@@ -295,9 +309,8 @@ const COMMITTED_EXCLUDED_STATUSES = new Set([
   "void",
 ]);
 
-function materialAmount(req: TrackMaterialRequestInput): number {
-  const rate = num(req.actualRate) > 0 ? num(req.actualRate) : num(req.estimatedRate);
-  return nonNeg(req.qty) * nonNeg(rate);
+function materialRate(req: TrackMaterialRequestInput): number {
+  return nonNeg(num(req.actualRate) > 0 ? num(req.actualRate) : num(req.estimatedRate));
 }
 
 // ---------------------------------------------------------------- core
@@ -356,15 +369,18 @@ export function computeTrackControl(input: TrackControlInput): TrackControlResul
     itemBoqActual.set(item.id, nonNeg(item.actualCost));
   }
 
-  // Material requests: approved/issued/purchased = committed,
-  // delivered/installed = actual, pending/rejected/returned = neither.
+  // Material requests, by quantity: signed for and kept on site = actual
+  // (what went back to store is not a cost), still to come = committed.
   for (const req of input.materialRequests ?? []) {
     const status = (req.status ?? "").trim().toLowerCase();
-    const amount = materialAmount(req);
-    if (amount === 0) continue;
+    const rate = materialRate(req);
+    if (rate === 0 || !MATERIAL_COUNTED_STATUSES.has(status)) continue;
     const head = headForItem(req.boqItemId, "material");
-    if (MATERIAL_ACTUAL_STATUSES.has(status)) addActual(req.boqItemId, head, amount);
-    else if (MATERIAL_COMMITTED_STATUSES.has(status)) addCommitted(req.boqItemId, head, amount);
+    const q = materialQuantities({ ...req, status });
+    const kept = Math.max(0, q.qtyDelivered - q.qtyReturned);
+    const toCome = Math.max(0, q.qtyRequested - q.qtyDelivered);
+    if (kept > 0) addActual(req.boqItemId, head, kept * rate);
+    if (toCome > 0) addCommitted(req.boqItemId, head, toCome * rate);
   }
 
   // Petty entries are actual spend under their head.

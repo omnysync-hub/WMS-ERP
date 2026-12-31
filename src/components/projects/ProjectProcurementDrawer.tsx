@@ -17,6 +17,7 @@ import {
   ArrowRight,
 } from "lucide-react";
 import DateField from "@/components/ui/DateField";
+import { askConfirm } from "@/lib/dialog";
 
 interface BOQItem {
   id: string;
@@ -103,9 +104,8 @@ export default function ProjectProcurementDrawer({
       return;
     }
     const partial = selectedItems.filter((i) => remainingOf(i) < i.plannedQty);
-    if (partial.length > 0 && !window.confirm(
-      `The requisition orders the FULL planned qty, not the remaining qty, for: ${partial.map((i) => `${i.itemCode} (planned ${i.plannedQty}, remaining ${remainingOf(i)})`).join("; ")}. Continue?`
-    )) return;
+    if (partial.length > 0 && !(await askConfirm(
+      `The requisition orders the FULL planned qty, not the remaining qty, for: ${partial.map((i) => `${i.itemCode} (planned ${i.plannedQty}, remaining ${remainingOf(i)})`).join("; ")}. Continue?`, { confirmLabel: "Order full quantity" }))) return;
 
     try {
       setSubmitting(true);
@@ -152,7 +152,7 @@ export default function ProjectProcurementDrawer({
           <div className="min-w-0">
             <div className="text-sm font-bold text-[#18181B] flex flex-wrap items-center gap-2">
               <span>Create Purchase Requisition</span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">
+              <span className="text-[11px] tabular-nums px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 shrink-0">
                 Direct BOQ Link
               </span>
             </div>
@@ -197,7 +197,7 @@ export default function ProjectProcurementDrawer({
               <CheckCircle2 className="w-4 h-4 text-emerald-600" />
               <span>Direct Link to Procurement Module</span>
             </div>
-            <span className="text-[11px] text-emerald-700 bg-white px-2 py-0.5 rounded-md border border-emerald-200 font-mono max-w-full break-words">
+            <span className="text-xs text-emerald-700 bg-white px-2 py-0.5 rounded-md border border-emerald-200 tabular-nums max-w-full break-words">
               Status: Draft Requisition
             </span>
           </div>
@@ -211,14 +211,14 @@ export default function ProjectProcurementDrawer({
         <div className="space-y-2">
           <label className="text-xs font-bold text-[#18181B] flex flex-wrap items-center justify-between gap-2">
             <span>BOQ Schedule Items to Procure</span>
-            <span className="text-[11px] text-[#71717A] font-normal">
+            <span className="text-xs text-[#71717A] font-normal">
               {selectedItems.length} selected
             </span>
           </label>
           <div className="border border-[#E4E4E7] rounded-xl overflow-x-auto max-w-full min-w-0 shadow-xs">
             <table className="w-full min-w-[560px] text-left border-collapse">
               <thead>
-                <tr className="bg-[#FAFAFA] border-b border-[#E4E4E7] text-[11px] font-bold text-[#71717A]">
+                <tr className="bg-[#FAFAFA] border-b border-[#E4E4E7] text-xs font-bold text-[#71717A]">
                   <th className="py-2.5 px-3 whitespace-nowrap">Item Code</th>
                   <th className="py-2.5 px-3">Description</th>
                   <th className="py-2.5 px-3 text-right whitespace-nowrap">Planned / Remaining Qty</th>
@@ -229,17 +229,17 @@ export default function ProjectProcurementDrawer({
               <tbody className="divide-y divide-[#E4E4E7] text-xs">
                 {selectedItems.map((item) => (
                   <tr key={item.id} className="hover:bg-[#F8FAFC]">
-                    <td className="py-2.5 px-3 font-mono font-bold text-[#0D7A5F] whitespace-nowrap">{item.itemCode}</td>
+                    <td className="py-2.5 px-3 tabular-nums font-bold text-[#0D7A5F] whitespace-nowrap">{item.itemCode}</td>
                     <td className="py-2.5 px-3 text-[#18181B] max-w-[200px] truncate" title={item.description}>
                       {item.description}
                     </td>
                     <td className="py-2.5 px-3 text-right font-medium text-[#18181B] whitespace-nowrap">
-                      {item.plannedQty} / {remainingOf(item)} <span className="text-[10px] text-[#71717A]">{item.unit}</span>
-                      {remainingOf(item) <= 0 && <span className="block text-[10px] font-bold text-rose-700">Completed</span>}
+                      {item.plannedQty} / {remainingOf(item)} <span className="text-[11px] text-[#71717A]">{item.unit}</span>
+                      {remainingOf(item) <= 0 && <span className="block text-[11px] font-bold text-rose-700">Completed</span>}
                     </td>
                     <td className="py-2.5 px-3 text-right text-[#71717A] whitespace-nowrap">
                       {formatCurrency(rateOf(item))}
-                      {!(item.costRate && item.costRate > 0) && <span className="block text-[10px]">sale rate</span>}
+                      {!(item.costRate && item.costRate > 0) && <span className="block text-[11px]">sale rate</span>}
                     </td>
                     <td className="py-2.5 px-3 text-right font-bold text-[#18181B] whitespace-nowrap">
                       {formatCurrency(item.plannedQty * rateOf(item))}

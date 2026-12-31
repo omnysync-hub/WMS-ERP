@@ -28,10 +28,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { cn, formatDate } from "@/lib/utils";
+import { siteWorkStarted, SITE_WORK_NOT_STARTED } from "@/lib/projects/stageRules";
 import { pktDateString } from "@/lib/pktTime";
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
 import { safeHref, isValidFileUrl, readUploadAsDataUrl, PHOTO_ACCEPT } from "@/components/projects/projectUiUtils";
+import { askConfirm } from "@/lib/dialog";
 
 export interface DailyProgressPost {
   id: string;
@@ -67,30 +69,32 @@ interface ProjectDailyProgressTabProps {
   isSupervisor?: boolean;
   /** True when the signed-in user is this project's PM/AM. */
   isProjectManager?: boolean;
+  /** Project stage; billed, closed and warranty projects take no more progress. */
+  stage?: string | null;
   supervisorName?: string | null;
   onRefresh: () => void;
   showToast: (msg: string, type: "success" | "error" | "info") => void;
 }
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const selectCls =
-  "h-8 px-2 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-2 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const textareaCls =
-  "px-2.5 py-2 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "px-3 py-2 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
+  "h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
 // Photo uploads (incl. HEIC + compression) go through projectUiUtils.
 const MAX_PHOTOS = 6;
 
 const WIR_META: Record<string, { label: string; cls: string }> = {
   none: { label: "No WIR", cls: "bg-[#F4F4F5] text-[#71717A]" },
-  requested: { label: "WIR Requested", cls: "bg-amber-100 text-amber-800" },
-  approved: { label: "WIR Approved", cls: "bg-emerald-100 text-emerald-800" },
-  rejected: { label: "WIR Rejected", cls: "bg-rose-100 text-rose-800" },
+  requested: { label: "Inspection asked", cls: "bg-amber-100 text-amber-800" },
+  approved: { label: "Inspection approved", cls: "bg-emerald-100 text-emerald-800" },
+  rejected: { label: "Inspection rejected", cls: "bg-rose-100 text-rose-800" },
 };
 
 function num(v: unknown): number {
@@ -135,6 +139,7 @@ export default function ProjectDailyProgressTab({
   permissions,
   isSupervisor,
   isProjectManager,
+  stage,
   supervisorName,
   onRefresh,
   showToast,
@@ -150,7 +155,10 @@ export default function ProjectDailyProgressTab({
   const canDocsApprove = can("projects.documents_approve");
   // App-only entry: supervisor/team post daily progress + work updates
   // in Field Companion; ERP web keeps PM/AM review + WIR decision.
-  const canPost = canTasks || canManage;
+  // The server refuses progress once the project is billed, so the form goes too.
+  const frozen = ["billed", "closed", "warranty"].includes(String(stage || "").toLowerCase());
+  const notStarted = !siteWorkStarted(stage);
+  const canPost = (canTasks || canManage) && !frozen && !notStarted;
   const canSetCompletion = canManage;
   const canDecideWir = canManage || isProjectManager === true || canDocsApprove;
   // WIR request: PM/AM or supervisor (unknown supervisor state shows it).
@@ -176,7 +184,6 @@ export default function ProjectDailyProgressTab({
   const [team, setTeam] = useState("");
   const [problems, setProblems] = useState("");
   const [photos, setPhotos] = useState<string[]>([]);
-  const [photoUrl, setPhotoUrl] = useState("");
   const [requestWir, setRequestWir] = useState(false);
   const photoInputRef = useRef<HTMLInputElement>(null);
 
@@ -317,9 +324,9 @@ export default function ProjectDailyProgressTab({
       return;
     }
     const ageDays = Math.round((Date.parse(today) - Date.parse(date)) / 86400000);
-    if (ageDays > 7 && !window.confirm(`This post is backdated ${ageDays} days. Post it anyway?`)) return;
+    if (ageDays > 7 && !(await askConfirm(`This post is backdated ${ageDays} days. Post it anyway?`, { confirmLabel: "Post anyway" }))) return;
     if (boqItemId && posts.some((p) => p.boqItemId === boqItemId && String(p.date || "").slice(0, 10) === date) &&
-        !window.confirm("A post already exists for this BOQ line on this date. Add another?")) return;
+        !(await askConfirm("A post already exists for this BOQ line on this date. Add another?", { confirmLabel: "Add another" }))) return;
     if (!workDone.trim()) {
       showToast("Describe the work done today.", "error");
       return;
@@ -333,7 +340,7 @@ export default function ProjectDailyProgressTab({
     if (canSetCompletion && completionPercent !== undefined && boqItemId) {
       const prev = latestByBoq.find(([id]) => id === boqItemId)?.[1];
       if (prev && prev.completionPercent != null && completionPercent < Number(prev.completionPercent) &&
-          !window.confirm(`Completion drops from ${prev.completionPercent}% to ${completionPercent}% for this BOQ line. Post anyway?`)) return;
+          !(await askConfirm(`Completion drops from ${prev.completionPercent}% to ${completionPercent}% for this BOQ line. Post anyway?`, { confirmLabel: "Post anyway" }))) return;
     }
     // Team present is derived server-side from site attendance (slice07);
     // no free-text names are sent from the web.
@@ -357,7 +364,6 @@ export default function ProjectDailyProgressTab({
       setTeam("");
       setProblems("");
       setPhotos([]);
-      setPhotoUrl("");
       setBoqItemId("");
       setRequestWir(false);
       if (photoInputRef.current) photoInputRef.current.value = "";
@@ -374,38 +380,6 @@ export default function ProjectDailyProgressTab({
 
   return (
     <div className="space-y-4">
-      {/* Summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            Progress Posts
-          </span>
-          <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">{posts.length}</span>
-        </div>
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            BOQ Lines Reported
-          </span>
-          <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">
-            {latestByBoq.length}
-            {boqItems.length > 0 ? ` / ${boqItems.length}` : ""}
-          </span>
-        </div>
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-          <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-            WIR Awaiting Decision
-          </span>
-          <span
-            className={cn(
-              "font-mono font-bold text-sm mt-1 block",
-              pendingWir > 0 ? "text-amber-700" : "text-[#18181B]"
-            )}
-          >
-            {pendingWir}
-          </span>
-        </div>
-      </div>
-
       {loadError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 flex flex-wrap items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
@@ -420,7 +394,7 @@ export default function ProjectDailyProgressTab({
       {latestByBoq.length > 0 && (
         <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
           <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-            <h3 className="text-xs font-bold text-[#18181B]">Latest Completion by BOQ Line</h3>
+            <h3 className="text-sm font-semibold text-[#18181B]">Latest Completion by BOQ Line</h3>
           </div>
           <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3">
             {latestByBoq.map(([boqId, post]) => {
@@ -428,17 +402,17 @@ export default function ProjectDailyProgressTab({
               return (
                 <div key={boqId}>
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold text-[#18181B] truncate min-w-0 flex-1">
+                    <span className="text-xs font-semibold text-[#18181B] truncate min-w-0 flex-1">
                       {boqLabel(boqId) || "BOQ line"}
                     </span>
-                    <span className="font-mono text-[11px] font-bold text-[#0D7A5F] shrink-0">
+                    <span className="tabular-nums text-xs font-bold text-[#0D7A5F] shrink-0">
                       {pct}%
                     </span>
                   </div>
                   <div className="h-1.5 rounded-full bg-[#F4F4F5] mt-1 overflow-hidden">
                     <div className="h-full rounded-full bg-[#0D7A5F]" style={{ width: `${pct}%` }} />
                   </div>
-                  <p className="text-[10px] text-[#A1A1AA] mt-0.5 break-words">
+                  <p className="text-[11px] text-[#A1A1AA] mt-0.5 break-words">
                     {post.date ? formatDate(post.date) : ""}
                     {post.postedBy ? ` · ${post.postedBy}` : ""}
                   </p>
@@ -450,16 +424,18 @@ export default function ProjectDailyProgressTab({
       )}
 
       {/* New post */}
+      {notStarted && (
+        <p className="bg-white rounded-xl border border-[#E4E4E7] p-5 text-sm text-[#71717A]">{SITE_WORK_NOT_STARTED}</p>
+      )}
+      {!frozen && !notStarted && (
       <div id="project-daily-progress-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
             <ClipboardList className="w-4 h-4 text-[#0D7A5F]" />
-            Daily Progress{supervisorName ? ` — Supervisor: ${supervisorName}` : ""}
+            Add today&apos;s progress
           </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">
-            Post the day&apos;s work against its BOQ line with photos, team present and any
-            problems. Completion % is set by the supervisor in the app. Raise a WIR (Work Inspection
-            Request) from a post when the work is ready for inspection.
+          <p className="text-xs text-[#71717A] mt-0.5">
+            What was done today, with photos. Who was present comes from site attendance.
           </p>
         </div>
         <div className="p-4">
@@ -478,7 +454,7 @@ export default function ProjectDailyProgressTab({
                   className={selectCls}
                   aria-label="BOQ line"
                 >
-                  <option value="">General / no BOQ line</option>
+                  <option value="">General work</option>
                   {boqItems.map((b) => (
                     <option key={b.id} value={b.id}>
                       {b.itemCode || "BOQ"} — {b.description || ""}
@@ -505,7 +481,7 @@ export default function ProjectDailyProgressTab({
                 </div>
               </div>
               {!canSetCompletion && (
-                <p className="text-[11px] text-[#A1A1AA] italic">
+                <p className="text-xs text-[#A1A1AA] italic">
                   Completion % is set by the supervisor — your post will be recorded without it.
                 </p>
               )}
@@ -516,10 +492,7 @@ export default function ProjectDailyProgressTab({
                 rows={3}
                 className={textareaCls}
               />
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <p className="text-[11px] text-[#71717A] self-center">
-                  Team present is taken from site attendance punches for this date (app check-ins linked to the project).
-                </p>
+              <div>
                 <input
                   value={problems}
                   onChange={(e) => setProblems(e.target.value)}
@@ -545,27 +518,6 @@ export default function ProjectDailyProgressTab({
                       }}
                     />
                   </label>
-                  <input
-                    value={photoUrl}
-                    onChange={(e) => setPhotoUrl(e.target.value)}
-                    placeholder="…or paste a photo URL"
-                    className={cn(inputCls, "min-w-0 sm:max-w-[260px]")}
-                  />
-                  <button
-                    type="button"
-                    className={btnGhost}
-                    disabled={!photoUrl.trim() || photos.length >= MAX_PHOTOS}
-                    onClick={() => {
-                      if (!isValidFileUrl(photoUrl.trim())) {
-                        showToast("Photo must be an http(s) URL.", "error");
-                        return;
-                      }
-                      setPhotos((prev) => [...prev, photoUrl.trim()]);
-                      setPhotoUrl("");
-                    }}
-                  >
-                    <Plus className="w-3.5 h-3.5" /> Add URL
-                  </button>
                 </div>
                 {photos.length > 0 && (
                   <div className="flex flex-wrap gap-2">
@@ -599,27 +551,29 @@ export default function ProjectDailyProgressTab({
                   onChange={(e) => setRequestWir(e.target.checked)}
                   className="w-3.5 h-3.5 accent-[#0D7A5F]"
                 />
-                Hidden work — raise WIR (cannot close / mark 100% until approved)
+                Needs inspection before it is covered (WIR)
               </label>
               ) : (
-                <p className="text-[11px] text-[#A1A1AA] italic">WIR requests are raised by the supervisor / PM.</p>
+                <p className="text-xs text-[#A1A1AA] italic">WIR requests are raised by the supervisor / PM.</p>
               )}
               <button type="button" onClick={handlePost} disabled={busy || Boolean(loadError)} className={btnPrimary}>
-                <Send className="w-3.5 h-3.5" /> Post Daily Progress
+                <Send className="w-3.5 h-3.5" /> Save progress
               </button>
             </div>
           ) : (
-            <p className="text-[11px] text-[#A1A1AA] italic">
-              Supervisor/team post daily progress and work updates in the Field Companion app. This web view is for PM/AM review and WIR decisions.
+            <p className="text-xs text-[#A1A1AA] italic">
+              The supervisor posts daily progress from the mobile app.
             </p>
           )}
         </div>
       </div>
 
+      )}
+
       {/* Timeline */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-xs font-bold text-[#18181B]">Progress Timeline & WIR</h3>
+          <h3 className="text-sm font-semibold text-[#18181B]">Progress so far</h3>
           <span className="flex flex-wrap items-center gap-2">
           <input value={search} onChange={(e) => { setSearch(e.target.value); setVisibleCount(20); }} placeholder="Search posts…" className={cn(inputCls, "w-44 max-w-full")} aria-label="Search daily progress" />
           <button type="button" onClick={load} disabled={loading} className={btnGhost}>
@@ -632,7 +586,7 @@ export default function ProjectDailyProgressTab({
             <p className="text-xs text-[#71717A] italic">
               {search.trim() ? "No posts match your search." : canPost
                 ? "No daily progress posted yet. Post the first update above."
-                : "No daily progress posted yet. Supervisor/team post from the Field Companion app."}
+                : "No daily progress yet. The supervisor posts it from the mobile app."}
             </p>
           ) : (
             filtered.slice(0, visibleCount).map((post) => {
@@ -650,15 +604,17 @@ export default function ProjectDailyProgressTab({
                       {post.date ? formatDate(post.date) : post.createdAt ? formatDate(post.createdAt) : "Progress"}
                     </span>
                     {boqLabel(post.boqItemId) && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] max-w-full break-words">
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] max-w-full break-words">
                         {boqLabel(post.boqItemId)}
                       </span>
                     )}
-                    <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full", wirMeta.cls)}>
-                      {wirMeta.label}
-                    </span>
-                    <span className="ml-auto font-mono text-[11px] font-bold text-[#0D7A5F]">
-                      {hasPct ? `${pct}% complete (daily %)` : "No % set"}
+                    {wir !== "none" && (
+                      <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full", wirMeta.cls)}>
+                        {wirMeta.label}
+                      </span>
+                    )}
+                    <span className="ml-auto tabular-nums text-xs font-bold text-[#0D7A5F]">
+                      {hasPct ? `${pct}% complete` : "No % set"}
                     </span>
                   </div>
                   <div className="px-3">
@@ -669,7 +625,7 @@ export default function ProjectDailyProgressTab({
                   <div className="px-3 py-2.5 space-y-2">
                     <p className="text-xs text-[#18181B] whitespace-pre-wrap break-words">{post.workDone}</p>
                     {Array.isArray(post.boqQuantities) && post.boqQuantities.length > 0 && (
-                      <ul className="text-[11px] text-[#3F3F46] space-y-0.5">
+                      <ul className="text-xs text-[#3F3F46] space-y-0.5">
                         {(post.boqQuantities as any[]).map((q: any, i: number) => (
                           <li key={i} className="break-words">
                             • {q?.description || boqLabel(q?.boqItemId) || "BOQ line"}:{" "}
@@ -679,7 +635,7 @@ export default function ProjectDailyProgressTab({
                       </ul>
                     )}
                     {names.length > 0 && (
-                      <p className="text-[11px] text-[#52525B] flex flex-wrap items-center gap-1.5">
+                      <p className="text-xs text-[#52525B] flex flex-wrap items-center gap-1.5">
                         <Users className="w-3.5 h-3.5 text-[#A1A1AA]" />
                         {names.map((n, i) => (
                           <span key={i} className="px-1.5 py-0.5 rounded bg-[#F4F4F5] font-semibold max-w-full break-words">
@@ -689,7 +645,7 @@ export default function ProjectDailyProgressTab({
                       </p>
                     )}
                     {post.problems && (
-                      <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 flex gap-1.5">
+                      <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 flex gap-1.5">
                         <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-px" />
                         <span className="min-w-0 break-words"><span className="font-bold">Problem:</span> {post.problems}</span>
                       </p>
@@ -708,7 +664,7 @@ export default function ProjectDailyProgressTab({
                         ))}
                       </div>
                     )}
-                    <p className="text-[10px] text-[#A1A1AA] break-words">
+                    <p className="text-[11px] text-[#A1A1AA] break-words">
                       {post.postedBy ? `Posted by ${post.postedBy}` : ""}
                       {post.wirNotes ? ` · WIR note: ${post.wirNotes}` : ""}
                     </p>
@@ -743,7 +699,7 @@ export default function ProjectDailyProgressTab({
                       {Array.isArray(post.boqQuantities) && post.boqQuantities.length > 0 && canCorrectFigures && (
                         <div className="space-y-1">
                           {(post.boqQuantities as any[]).map((q: any) => (
-                            <label key={q.boqItemId} className="flex items-center gap-2 text-[11px] text-[#3F3F46]">
+                            <label key={q.boqItemId} className="flex items-center gap-2 text-xs text-[#3F3F46]">
                               <span className="min-w-0 flex-1 break-words">{q?.description || boqLabel(q?.boqItemId) || "BOQ line"} qty done ({q?.unit || ""})</span>
                               <input
                                 type="number" min="0" step="any"
@@ -754,7 +710,7 @@ export default function ProjectDailyProgressTab({
                               />
                             </label>
                           ))}
-                          <p className="text-[10px] text-[#A1A1AA]">BOQ completed qty is adjusted by the difference — it is not double-counted.</p>
+                          <p className="text-[11px] text-[#A1A1AA]">BOQ completed qty is adjusted by the difference — it is not double-counted.</p>
                         </div>
                       )}
                       <div className="flex flex-wrap gap-2">
@@ -786,7 +742,7 @@ export default function ProjectDailyProgressTab({
                       </div>
                     </div>
                   )}
-                  <div className="px-3 py-2.5 border-t border-[#F4F4F5] bg-[#FAFAFA] flex flex-wrap items-center gap-2">
+                  {!frozen && <div className="px-3 py-2.5 border-t border-[#F4F4F5] bg-[#FAFAFA] flex flex-wrap items-center gap-2">
                     {canCorrectPost(post) && editingId !== post.id && (
                       <>
                         <button
@@ -807,8 +763,8 @@ export default function ProjectDailyProgressTab({
                         <button
                           type="button" disabled={busy}
                           className={cn(btnGhost, "text-rose-700 border-rose-200 hover:bg-rose-50")}
-                          onClick={() => {
-                            if (!window.confirm("Delete this daily progress post? Its BOQ quantities will be rolled back.")) return;
+                          onClick={async () => {
+                            if (!(await askConfirm("Delete this daily progress post? Its BOQ quantities will be rolled back.", { confirmLabel: "Delete", danger: true }))) return;
                             postFlow("daily_progress_delete", { progressId: post.id }, "Daily progress deleted.");
                           }}
                         >
@@ -819,7 +775,7 @@ export default function ProjectDailyProgressTab({
                     <input
                       value={wirNotes[post.id] || ""}
                       onChange={(e) => setWirNotes((prev) => ({ ...prev, [post.id]: e.target.value }))}
-                      placeholder="WIR note (optional)"
+                      placeholder="Inspection note (optional)"
                       className={cn(inputCls, "min-w-0 sm:max-w-[240px]")}
                     />
                     {(wir === "none" || wir === "rejected") && canRequestWir && (
@@ -871,16 +827,16 @@ export default function ProjectDailyProgressTab({
                       </>
                     )}
                     {wir === "requested" && !canDecideWir && (
-                      <span className="text-[11px] text-amber-700 font-semibold">
+                      <span className="text-xs text-amber-700 font-semibold">
                         Waiting for PM / client inspection decision.
                       </span>
                     )}
                     {wir === "approved" && (
-                      <span className="text-[11px] text-emerald-700 font-semibold inline-flex items-center gap-1">
+                      <span className="text-xs text-emerald-700 font-semibold inline-flex items-center gap-1">
                         <Check className="w-3.5 h-3.5" /> Inspection approved
                       </span>
                     )}
-                  </div>
+                  </div>}
                 </div>
               );
             })

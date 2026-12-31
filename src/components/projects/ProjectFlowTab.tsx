@@ -10,30 +10,26 @@
  * them as hints/disabled states. All reads are defensive (optional
  * chaining) so a partial/legacy payload renders instead of crashing.
  */
+import Link from "next/link";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BadgeCheck,
   CalendarClock,
   Check,
-  ClipboardList,
   FileSignature,
   HandCoins,
   Lock,
-  MapPin,
-  PencilRuler,
   RefreshCw,
-  ShieldCheck,
   Star,
-  UserCog,
-  Wallet,
   Wrench,
 } from "lucide-react";
 import { cn, formatCurrency, formatDate, formatDateTime } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import DateField from "@/components/ui/DateField";
 import toastNotify from "@/lib/toast";
-import { pktIsoDay } from "@/components/projects/projectUiUtils";
+import { pktIsoDay, readUploadAsDataUrl, UPLOAD_ACCEPT } from "@/components/projects/projectUiUtils";
+import { askConfirm, askText } from "@/lib/dialog";
 
 /* ------------------------------------------------------------------ types */
 
@@ -64,21 +60,32 @@ type AnyRecord = Record<string, any>;
 
 /* --------------------------------------------------------------- constants */
 
-const STEPS: Array<{ n: number; label: string; hint: string; optional?: boolean }> = [
-  { n: 1, label: "Inquiry", hint: "Log client, site, scope, contact; book survey" },
-  { n: 2, label: "BOQ Creation", hint: "Estimator creates BOQ R0 (cost, sale, margin)" },
-  { n: 3, label: "BOQ Approval", hint: "Manager, then client; approved revision locks as contract" },
-  { n: 4, label: "Drawings", hint: "Shop drawings where needed", optional: true },
-  { n: 5, label: "Award", hint: "Client PO / work order + advance recorded" },
-  { n: 6, label: "Budget & Team", hint: "Budget by head approved; supervisor + team assigned" },
-  { n: 7, label: "Assets & Attendance", hint: "Tools/assets on custody; site attendance" },
-  { n: 8, label: "Petty Cash", hint: "Daily issue, receipts, close, approve, clear" },
-  { n: 9, label: "Material", hint: "Supervisor requests vs BOQ; DC + MIR" },
-  { n: 10, label: "Daily Progress", hint: "Work done, photos, problems, WIR" },
-  { n: 11, label: "Work Completion", hint: "WCC/MIR/DC signed, assets + petty closed" },
-  { n: 12, label: "Audit", hint: "Auditor clears or returns with points" },
-  { n: 13, label: "Final Bill", hint: "Bill + party ledger; closed on balance" },
-  { n: 14, label: "Warranty & Retention", hint: "Complain jobs linked; retention released" },
+interface FlowStep {
+  n: number;
+  label: string;
+  /** What has to be done, in one sentence. */
+  hint: string;
+  who: string;
+  optional?: boolean;
+  /** Pages where the work of this step is done. */
+  go?: Array<{ slug: string; label: string }>;
+}
+
+const STEPS: FlowStep[] = [
+  { n: 1, label: "Inquiry", hint: "Write down the client, site, scope and contact. Book a survey if one is needed.", who: "Sales or manager" },
+  { n: 2, label: "BOQ", hint: "List the items with quantity, cost and sale rate.", who: "Estimator", go: [{ slug: "boq", label: "Open BOQ" }] },
+  { n: 3, label: "BOQ approval", hint: "The manager approves first, then the client. The approved revision becomes the contract.", who: "Manager, then client", go: [{ slug: "boq-revisions", label: "Open revisions" }] },
+  { n: 4, label: "Drawings", hint: "Only if this job needs shop drawings.", who: "Draughtsman, PM approves", optional: true, go: [{ slug: "documents", label: "Upload drawings" }] },
+  { n: 5, label: "Award", hint: "Record the client's PO or work order, the advance, and the project manager.", who: "Accounts or manager", go: [{ slug: "documents", label: "Upload client PO" }] },
+  { n: 6, label: "Budget & team", hint: "Pick the people and split the budget. The project manager approves both.", who: "Assistant manager, PM approves", go: [{ slug: "team", label: "Open team" }] },
+  { n: 7, label: "Assets & attendance", hint: "Hand tools to the supervisor and check who is on site.", who: "Store and supervisor", go: [{ slug: "tools", label: "Tools" }] },
+  { n: 8, label: "Petty cash", hint: "The supervisor asks on the app, the assistant manager approves, accounts pays and clears.", who: "Supervisor", go: [{ slug: "petty-cash", label: "Open petty cash" }] },
+  { n: 9, label: "Material", hint: "The supervisor asks for material. Store issues it, or purchase orders it.", who: "Supervisor and store", go: [{ slug: "material-requests", label: "Open material" }] },
+  { n: 10, label: "Daily progress", hint: "Work done each day, with photos and problems.", who: "Supervisor", go: [{ slug: "daily-progress", label: "Open daily progress" }, { slug: "tasks", label: "Open tasks" }] },
+  { n: 11, label: "Work completed", hint: "WCC, MIR and delivery challan signed. Tools returned and petty cash closed.", who: "Supervisor and PM", go: [{ slug: "completion-audit", label: "Open close-out" }] },
+  { n: 12, label: "Audit", hint: "The auditor clears the project or sends it back with points.", who: "Auditor", go: [{ slug: "completion-audit", label: "Open close-out" }] },
+  { n: 13, label: "Final bill", hint: "Accounts makes the final bill and collects the payment.", who: "Accounts", go: [{ slug: "completion-audit", label: "Final bill" }, { slug: "billing", label: "All bills" }] },
+  { n: 14, label: "Warranty & retention", hint: "Client feedback, warranty visits, and releasing the retention.", who: "Manager and accounts" },
 ];
 
 const BUDGET_HEADS = [
@@ -90,13 +97,13 @@ const BUDGET_HEADS = [
 ] as const;
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full disabled:bg-[#F4F4F5] disabled:text-[#A1A1AA]";
-const labelCls = "text-[11px] font-semibold text-[#52525B] block mb-1";
+  "h-10 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full disabled:bg-[#F4F4F5] disabled:text-[#A1A1AA]";
+const labelCls = "text-xs font-medium text-[#52525B] block mb-1.5";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
+  "h-10 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50 disabled:cursor-not-allowed";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
-const cardCls = "bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-4 sm:p-5 space-y-4 min-w-0 max-w-full";
+  "h-10 px-3.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50 disabled:cursor-not-allowed";
+const cardCls = "bg-white rounded-xl border border-[#E4E4E7] p-5 space-y-4 min-w-0 max-w-full";
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -130,7 +137,7 @@ function statusChip(status: string): string {
 }
 
 /** Map the stored stage (+ sub-statuses) onto the 14 spec steps. */
-function currentStep(flowProject: AnyRecord, revisions: AnyRecord[]): number {
+function currentStep(flowProject: AnyRecord, revisions: AnyRecord[], missing: string[]): number {
   const stage = str(flowProject?.stage || "inquiry").toLowerCase();
   const hasContract = revisions.some((r) =>
     ["contract", "client_approved"].includes(str(r?.status).toLowerCase())
@@ -154,7 +161,8 @@ function currentStep(flowProject: AnyRecord, revisions: AnyRecord[]): number {
       return 4;
     case "assigned":
       if (!hasContract || !awarded) return 5;
-      return budgetApproved && teamSet ? 7 : 6;
+      // The server starts execution once nothing is missing (team members too).
+      return budgetApproved && teamSet && missing.length === 0 ? 7 : 6;
     case "in_execution":
       // Execution spans steps 7-10; do not tick 7-9 done without records.
       // 7 is current until budget+team are in place, then daily work (10)
@@ -208,6 +216,8 @@ export default function ProjectFlowTab({
   );
 
   const [flow, setFlow] = useState<AnyRecord | null>(null);
+  // Step the user clicked; null follows the project's current step.
+  const [picked, setPicked] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -222,7 +232,6 @@ export default function ProjectFlowTab({
   const [feedback, setFeedback] = useState({ rating: 0, notes: "", clientRep: "", formUrl: "" });
   const [zones, setZones] = useState<Array<{ id: string; name: string }>>([]);
   const [approvalQueue, setApprovalQueue] = useState<AnyRecord[]>([]);
-  const [queueCounts, setQueueCounts] = useState<AnyRecord | null>(null);
   const [zoneId, setZoneId] = useState("");
   const [warranty, setWarranty] = useState({ title: "", description: "" });
   const [retention, setRetention] = useState({ retentionAmount: "", defectPeriodEnd: "", warrantyUntil: "" });
@@ -320,18 +329,17 @@ export default function ProjectFlowTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId]);
 
-  // Approval queue (module 04): budgets/team/drawings waiting on this
-  // actor across projects (PM queue; manager override queue).
+  // Approvals waiting on this user for this project (all projects are on the list page).
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/projects/flow?queue=1")
+    fetch(`/api/projects/flow?queue=1&projectId=${encodeURIComponent(projectId)}`)
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (cancelled || !d) return;
-        setApprovalQueue(Array.isArray(d.queue) ? d.queue : []);
-        setQueueCounts(d.counts || null);
+        const items: AnyRecord[] = Array.isArray(d.queue) ? d.queue : [];
+        setApprovalQueue(items.filter((q) => str(q.projectId) === projectId && str(q.type) !== "inquiry"));
       })
-      .catch(() => { if (!cancelled) { setApprovalQueue([]); setQueueCounts(null); } });
+      .catch(() => { if (!cancelled) setApprovalQueue([]); });
     return () => { cancelled = true; };
   }, [projectId, flow?.project?.budgetStatus]);
 
@@ -374,7 +382,8 @@ export default function ProjectFlowTab({
   const flowProject: AnyRecord = flow?.project ?? {};
   const revisions: AnyRecord[] = Array.isArray(flow?.revisions) ? flow.revisions : [];
   const stageEvents: AnyRecord[] = Array.isArray(flow?.stageEvents) ? flow.stageEvents : [];
-  const step = currentStep(flowProject, revisions);
+  const missingExecution: string[] = Array.isArray(flow?.missingForExecution) ? flow.missingForExecution : [];
+  const step = currentStep(flowProject, revisions, missingExecution);
   const stage = str(flowProject.stage || project?.stage || "inquiry").toLowerCase();
   const budgetStatus = str(flowProject.budgetStatus || "none").toLowerCase();
   const drawingsRequired = Boolean(flowProject.drawingsRequired);
@@ -395,7 +404,6 @@ export default function ProjectFlowTab({
   const canAssignRoles = canAssign || isPmIdentity || isAmIdentity;
   const latestDrawings: AnyRecord[] = Array.isArray(flow?.latestDrawings) ? flow.latestDrawings : [];
   const pendingDrawings: AnyRecord[] = Array.isArray(flow?.pendingDrawingRevisions) ? flow.pendingDrawingRevisions : [];
-  const missingExecution: string[] = Array.isArray(flow?.missingForExecution) ? flow.missingForExecution : [];
   const quotedByHead: Record<string, number> = Object.fromEntries(
     (Array.isArray(flow?.trackControl?.perHead) ? flow.trackControl.perHead : []).map((h: AnyRecord) => [str(h.head), num(h.quoted)])
   );
@@ -439,6 +447,7 @@ export default function ProjectFlowTab({
       ? (contractValue * num(flowProject.retentionPercent)) / 100
       : 0;
   const retentionBilledStage = Boolean(flowProject.finalBillInvoiceId) || str(flowProject.completionStatus).toLowerCase() === "billed";
+  const retentionAlreadyBilled = num(flow?.partyLedger?.retentionBilled) > 0;
   const defectEnd = isoDay(flowProject.defectPeriodEnd);
   const todayPkt = pktIsoDay(new Date().toISOString());
 
@@ -479,104 +488,140 @@ export default function ProjectFlowTab({
     );
   }
 
+  const view = picked ?? step;
+  const stepState = (n: number): "done" | "now" | "skipped" | "later" => {
+    const s = STEPS[n - 1];
+    if (s.optional && !drawingsRequired && step !== n) return "skipped";
+    return n < step ? "done" : n === step ? "now" : "later";
+  };
+  const viewState = stepState(view);
+  const nextStep = STEPS.find((s) => s.n > view && stepState(s.n) !== "skipped");
+  const href = (slug: string) => `/projects/${slug}?project=${encodeURIComponent(projectId)}`;
+  const latestRevision = [...revisions].sort((a, b) => num(b.revisionNo) - num(a.revisionNo))[0];
+  const boqRejected = str(latestRevision?.status).toLowerCase() === "rejected";
+  const viewStep = view === 2 && boqRejected
+    ? { ...STEPS[1], go: [{ slug: "boq-revisions", label: "Make a new revision" }, { slug: "boq", label: "Open BOQ" }] }
+    : STEPS[view - 1];
+  const REVISION_TEXT: Record<string, string> = {
+    draft: "is a draft. Submit it to the manager.",
+    waiting_approval: "is waiting for the manager.",
+    manager_approved: "is approved by the manager. Record the client's approval next.",
+    client_approved: "is approved by the client.",
+    contract: "is approved and locked as the contract.",
+    rejected: "was rejected. Make a new revision.",
+  };
+  const MISSING_TEXT: Record<string, string> = {
+    budget: "the budget is approved",
+    award: "the project is awarded",
+    pm: "a project manager is chosen",
+    supervisor: "a supervisor is chosen",
+    team: "at least one team member is added",
+  };
+  const countOf = (key: string) => (Array.isArray(flow?.[key]) ? flow[key].length : 0);
+  /** One line of fact for steps whose work happens on another page. */
+  const stepFact: Record<number, string> = {
+    2: latestRevision
+      ? boqRejected
+        ? `R${num(latestRevision.revisionNo)} was rejected. Make a new revision with the changes.`
+        : `Revision R${num(latestRevision.revisionNo)} is saved.`
+      : "No BOQ revision made yet.",
+    3: latestRevision
+      ? `R${num(latestRevision.revisionNo)} ${REVISION_TEXT[str(latestRevision.status).toLowerCase()] || `is ${titleCase(latestRevision.status).toLowerCase()}.`}`
+      : "Nothing sent for approval yet.",
+    6: step === 6 && missingExecution.length > 0
+      ? `Work can start once ${missingExecution.map((m) => MISSING_TEXT[m] || m).join(", ")}.`
+      : "",
+    7: `${countOf("assetCustody")} tools or assets handed over, ${countOf("assetRequests")} requests.`,
+    9: `${countOf("materialRequests")} material requests on this project.`,
+    10: `${countOf("dailyProgress")} daily ${countOf("dailyProgress") === 1 ? "report" : "reports"} so far.`,
+    12: `Audit: ${titleCase(flowProject.auditStatus || "none")}.`,
+    13: flowProject.finalBillInvoiceId ? "Final bill is issued." : "Final bill not issued yet.",
+  };
+
   return (
-    <div className="space-y-4 min-w-0 max-w-full">
-      {/* ------------------------------------------------ stage stepper */}
-      <div className={cardCls}>
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <h3 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
-              <ClipboardList className="w-4 h-4 text-[#0D7A5F]" />
-              Project Flow — 14 Steps
-            </h3>
-            <p className="text-xs text-[#71717A]">
-              Each step ends with a record in the software; the next step cannot start until that record exists.
-              {drawingsRequired ? "" : " Drawings (step 4) are skipped for this project."}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
-            <span className={cn("text-[11px] font-bold px-2.5 py-1 rounded-full border", statusChip(stage))}>
-              Stage: {titleCase(stage)}
-            </span>
-            <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-[#0D7A5F]/10 text-[#0D7A5F] border border-[#0D7A5F]/20">
-              Step {step} of 14
-            </span>
-            <button type="button" onClick={load} disabled={loading} className={btnGhost} aria-label="Refresh flow">
-              <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} />
-            </button>
-          </div>
-        </div>
-
-        <div className="min-w-0 max-w-full">
-          <ol className="grid grid-cols-2 gap-x-2 gap-y-4 min-[480px]:grid-cols-3 md:grid-cols-4 lg:grid-cols-7">
-            {STEPS.map((s, idx) => {
-              const skipped = s.optional && !drawingsRequired && step > s.n;
-              const done = s.n < step || skipped;
-              const current = s.n === step;
-              return (
-                <li key={s.n} className="min-w-0" title={`${s.n}. ${s.label} — ${s.hint}`}>
-                  <div className="flex items-center">
-                    <span
-                      className={cn(
-                        "w-7 h-7 shrink-0 rounded-full border-2 flex items-center justify-center text-[11px] font-bold transition",
-                        done
-                          ? "bg-[#0D7A5F] border-[#0D7A5F] text-white"
-                          : current
-                            ? "bg-white border-[#0D7A5F] text-[#0D7A5F] ring-4 ring-[#0D7A5F]/15"
-                            : "bg-white border-[#D4D4D8] text-[#A1A1AA]"
-                      )}
-                      title={s.hint}
-                    >
-                      {done ? <Check className="w-3.5 h-3.5" /> : s.n}
-                    </span>
-                    {idx < STEPS.length - 1 && (
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "h-0.5 flex-1 min-w-2 mx-1 rounded",
-                          idx % 7 === 6 && "lg:hidden",
-                          s.n < step ? "bg-[#0D7A5F]" : "bg-[#E4E4E7]"
-                        )}
-                      />
-                    )}
-                  </div>
-                  <div
-                    className={cn(
-                      "mt-1.5 pr-1 text-[11px] leading-tight font-semibold break-words",
-                      current ? "text-[#0D7A5F]" : done ? "text-[#18181B]" : "text-[#A1A1AA]"
-                    )}
-                  >
-                    {s.label}
-                    {s.optional && <span className="block font-normal text-[#A1A1AA]">optional{skipped ? " · skipped" : ""}</span>}
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-        </div>
-        <p className="text-xs text-[#52525B]">
-          <strong className="text-[#18181B]">Now:</strong> {STEPS[step - 1]?.label} — {STEPS[step - 1]?.hint}.
-        </p>
+    <div className="grid grid-cols-1 lg:grid-cols-[15rem_minmax(0,1fr)] gap-5 items-start min-w-0 max-w-full">
+      {/* ------------------------------------------------ steps */}
+      <div className="lg:hidden">
+        <label className={labelCls} htmlFor="project-step">Step</label>
+        <select id="project-step" className={inputCls} value={view} onChange={(e) => setPicked(Number(e.target.value))}>
+          {STEPS.map((s) => (
+            <option key={s.n} value={s.n}>{s.n}. {s.label}{stepState(s.n) === "now" ? " (now)" : stepState(s.n) === "done" ? " (done)" : ""}</option>
+          ))}
+        </select>
       </div>
+      <ol className="hidden lg:block bg-white rounded-xl border border-[#E4E4E7] p-2" aria-label="Project steps">
+        {STEPS.map((s) => {
+          const state = stepState(s.n);
+          return (
+            <li key={s.n}>
+              <button
+                type="button"
+                aria-current={view === s.n ? "step" : undefined}
+                onClick={() => setPicked(s.n)}
+                className={cn(
+                  "w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-sm transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]",
+                  view === s.n ? "bg-[#F4F4F5]" : "hover:bg-[#FAFAFA]"
+                )}
+              >
+                <span
+                  className={cn(
+                    "w-6 h-6 shrink-0 rounded-full flex items-center justify-center text-xs font-semibold tabular-nums",
+                    state === "done" && "bg-emerald-50 text-[#0D7A5F]",
+                    state === "now" && "bg-[#0D7A5F] text-white",
+                    (state === "later" || state === "skipped") && "bg-[#F4F4F5] text-[#71717A]"
+                  )}
+                >
+                  {state === "done" ? <Check className="w-3.5 h-3.5" aria-label="Done" /> : s.n}
+                </span>
+                <span className={cn("min-w-0 flex-1", state === "now" ? "font-semibold text-[#18181B]" : state === "done" ? "text-[#18181B]" : "text-[#71717A]")}>
+                  {s.label}
+                </span>
+                {state === "now" && <span className="text-xs font-semibold text-[#0D7A5F]">Now</span>}
+                {state === "skipped" && <span className="text-xs text-[#71717A]">Not needed</span>}
+              </button>
+            </li>
+          );
+        })}
+      </ol>
 
-      {!canManage && !canAssign && (
-        <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-          Your role can view the project flow but not change it — stage actions need the
-          projects.manage permission (team assignment: projects.assign_team). Disabled fields
-          below are read-only for you.
-        </p>
-      )}
-      {canAssign && !canManage && (
-        <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-          You can assign project roles here (projects.assign_team); the other stage actions need
-          the projects.manage permission.
-        </p>
-      )}
-      <div id="project-flow-create" className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start min-w-0 max-w-full scroll-mt-24">
-        {/* ------------------------------------------------ inquiry + survey */}
+      <div className="space-y-5 min-w-0">
+        {/* ------------------------------------------------ this step */}
         <section className={cardCls}>
-          <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <MapPin className="w-4 h-4 text-[#0D7A5F]" /> 1 · Inquiry &amp; Site Survey
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 className="text-lg font-bold text-[#18181B]">{viewStep.label}</h2>
+              <p className="text-sm text-[#52525B] mt-1 max-w-prose">{viewStep.hint}</p>
+              <p className="text-sm text-[#71717A] mt-1">Done by: {viewStep.who}</p>
+            </div>
+            {picked !== null && picked !== step && (
+              <button type="button" className="text-sm font-semibold text-[#0D7A5F] hover:underline" onClick={() => setPicked(null)}>
+                Go to current step
+              </button>
+            )}
+          </div>
+          {stepFact[view] && <p className="text-sm font-medium text-[#18181B]">{stepFact[view]}</p>}
+          {viewStep.go && (
+            <div className="flex flex-wrap gap-2">
+              {viewStep.go.map((g, i) => (
+                <Link key={g.slug} href={href(g.slug)} className={i === 0 && ![4, 5, 6, 7].includes(view) && viewState !== "later" ? btnPrimary : btnGhost}>
+                  {g.label}
+                </Link>
+              ))}
+            </div>
+          )}
+          {viewState === "done" && nextStep && (
+            <p className="text-sm text-[#71717A]">
+              This step is finished. Next is{" "}
+              <button type="button" className="font-semibold text-[#0D7A5F] hover:underline" onClick={() => setPicked(nextStep.n)}>{nextStep.label}</button>.
+            </p>
+          )}
+        </section>
+
+        {/* ------------------------------------------------ inquiry + survey */}
+        {view === 1 && (
+        <section className={cardCls}>
+          <h4 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+            Inquiry details
           </h4>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
@@ -615,8 +660,8 @@ export default function ProjectFlowTab({
           </div>
           {(() => {
             const surveyDoc = (Array.isArray(flow?.documents) ? flow.documents : []).find((d: any) => d.kind === "survey");
-            if (surveyDoc) return <p className="text-[11px] font-semibold text-emerald-700">Survey report on file: {surveyDoc.title || "Survey"}</p>;
-            if (inquiry.surveyDate) return <p className="text-[11px] font-semibold text-amber-700">Survey booked — report not uploaded yet (Documents tab → Survey). BOQ submit is blocked until it is filed.</p>;
+            if (surveyDoc) return <p className="text-xs font-semibold text-emerald-700">Survey report on file: {surveyDoc.title || "Survey"}</p>;
+            if (inquiry.surveyDate) return <p className="text-xs font-semibold text-amber-700">Survey booked — report not uploaded yet (Documents tab → Survey). BOQ submit is blocked until it is filed.</p>;
             return null;
           })()}
           {canInquiry && (
@@ -634,11 +679,13 @@ export default function ProjectFlowTab({
             </div>
           )}
         </section>
+        )}
 
-        {/* ------------------------------------------------ drawings + award */}
+        {/* ------------------------------------------------ drawings */}
+        {view === 4 && (
         <section className={cardCls}>
-          <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <PencilRuler className="w-4 h-4 text-[#0D7A5F]" /> 4–5 · Drawings &amp; Award
+          <h4 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+            Drawings for this project
           </h4>
           <label className="flex items-start gap-2.5 cursor-pointer">
             <input
@@ -646,14 +693,18 @@ export default function ProjectFlowTab({
               className="mt-0.5 accent-[#0D7A5F]"
               checked={drawingsRequired}
               disabled={!(canManage || isPmIdentity) || busy !== null}
-              onChange={(e) => {
+              onChange={async (e) => {
                 if (e.target.checked && requiredTypes.length === 0) {
                   toast("Pick which drawing types this project needs first (layout, piping, ducting, drain, electrical).", "error");
                   return;
                 }
-                const reason = e.target.checked ? undefined : window.prompt("Reason for turning drawings off (recorded):", "") || undefined;
-                post("set_drawings_required", { drawingsRequired: e.target.checked, requiredDrawingTypes: requiredTypes, reason },
-                  e.target.checked ? "Drawings step enabled for this project." : "Drawings step skipped for this project.");
+                // Read before the dialog opens: React resets the box while we wait.
+                const turnOn = e.target.checked;
+                const answer = turnOn ? "" : (await askText("Why are drawings not needed?\nThe reason is kept on record.", { confirmLabel: "Turn drawings off" }));
+                if (answer === null) return;
+                const reason = answer.trim() || undefined;
+                post("set_drawings_required", { drawingsRequired: turnOn, requiredDrawingTypes: requiredTypes, reason },
+                  turnOn ? "Drawings step enabled for this project." : "Drawings step skipped for this project.");
               }}
             />
             <span className="text-xs text-[#52525B]">
@@ -683,19 +734,25 @@ export default function ProjectFlowTab({
             })}
           </div>
           {pendingDrawings.length > 0 && (
-            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
               Awaiting client approval (site still on the previous client-approved revision):{" "}
               {pendingDrawings.map((d) => `${str(d.drawingType)} ${str(d.drawingNo) || str(d.title)} R${num(d.revisionNo)}`).join(", ")}.
               Manage in Documents tab. Award is blocked until these are client-approved or withdrawn.
             </p>
           )}
           {drawingsRequired && latestDrawings.length > 0 && pendingDrawings.length === 0 && (
-            <p className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-2">
+            <p className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-2">
               Client-approved sheets on site: {latestDrawings.map((d) => `${str(d.drawingType)} ${str(d.drawingNo) || str(d.title)} R${num(d.revisionNo)}`).join(", ")}.
             </p>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-[#F4F4F5]">
+        </section>
+        )}
+        {/* ------------------------------------------------ award */}
+        {view === 5 && (
+        <section className={cardCls}>
+          <h3 className="text-sm font-bold text-[#18181B]">Award details</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className={labelCls}>Client PO number</label>
               <input className={inputCls} value={award.clientPoNumber} disabled={!canAward}
@@ -741,26 +798,26 @@ export default function ProjectFlowTab({
             </div>
           </div>
           {!poDocumentUploaded && !awardedStage && (
-            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 flex gap-1.5">
+            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 flex gap-1.5">
               <Lock className="w-3.5 h-3.5 shrink-0 mt-px" />
               Award needs the client PO / work order document on file first: Documents tab &gt; Client PO / Work Order, upload the file, then record the award here.
             </p>
           )}
           {!hasContract && (
-            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 flex gap-1.5">
+            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2 flex gap-1.5">
               <Lock className="w-3.5 h-3.5 shrink-0 mt-px" />
               Award is gated: a client-approved contract BOQ revision must exist first (BOQ Revisions tab).
             </p>
           )}
           {executionStage && (
-            <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+            <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
               Project is already in execution — re-recording the award would regress its stage and overwrite advance/retention. Use change orders for contract changes.
             </p>
           )}
           {canAward && (
             <button type="button" disabled={busy !== null || !hasContract || executionStage} className={btnPrimary}
               title={!hasContract ? "Needs a contract BOQ revision first" : executionStage ? "Award is locked once execution starts" : undefined}
-              onClick={() => {
+              onClick={async () => {
                 if (!award.clientPoNumber.trim() && !award.workOrderRef.trim()) {
                   toast("Enter the client PO number or the work order reference.", "error");
                   return;
@@ -783,7 +840,7 @@ export default function ProjectFlowTab({
                   return;
                 }
                 if (num(award.advanceAmount) > 0 && !award.advanceReceivedAt &&
-                    !window.confirm("Advance amount entered with no received date. Record the award anyway?")) return;
+                    !(await askConfirm("Advance amount entered with no received date. Record the award anyway?", { confirmLabel: "Record award" }))) return;
                 post("award_project", {
                   clientPoNumber: award.clientPoNumber.trim() || null,
                   workOrderRef: award.workOrderRef.trim() || null,
@@ -797,41 +854,38 @@ export default function ProjectFlowTab({
             </button>
           )}
         </section>
+        )}
 
         {/* ------------------------------------------------ approval queue */}
         {approvalQueue.length > 0 && (
-          <section className={cn(cardCls, "lg:col-span-2")}>
-            <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-              <ClipboardList className="w-4 h-4 text-[#0D7A5F]" /> Waiting for your approval
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full border bg-amber-50 text-amber-700 border-amber-200">
-                {num(queueCounts?.total)} pending
-              </span>
-            </h4>
-            <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden">
-              {approvalQueue.slice(0, 20).map((q: AnyRecord, i: number) => (
-                <div key={`${str(q.type)}-${str(q.projectId)}-${str(q.documentId)}-${i}`} className="px-3 py-2 flex flex-wrap items-center gap-2 text-xs">
-                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase tracking-wide bg-[#FAFAFA] text-[#52525B] border-[#E4E4E7]">
-                    {str(q.type).replace(/_/g, " ")}
-                  </span>
-                  <span className="font-semibold text-[#18181B] min-w-0 break-words">{str(q.title)}</span>
-                  <span className="text-[#71717A]">
-                    {str(q.projectNumber)} {str(q.projectName)}
-                    {q.submittedBy ? ` · by ${str(q.submittedBy)}` : ""}
-                    {str(q.projectId) === projectId ? " · this project" : " · open that project to decide"}
-                  </span>
-                </div>
-              ))}
-            </div>
-            <p className="text-[11px] text-[#71717A]">
-              Budget and drawings are decided in this Flow / Documents tab; team allocation in the Team &amp; PM tab.
-            </p>
+          <section className={cardCls}>
+            <h4 className="text-sm font-bold text-[#18181B]">Waiting for your approval</h4>
+            <ul className="divide-y divide-[#F4F4F5]">
+              {approvalQueue.slice(0, 20).map((q: AnyRecord, i: number) => {
+                const type = str(q.type);
+                const slug = type.includes("boq") ? "boq-revisions" : type.includes("team") ? "team" : type.includes("draw") ? "documents" : null;
+                return (
+                  <li key={`${type}-${str(q.documentId)}-${i}`} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-sm">
+                    <span className="min-w-0">
+                      <span className="font-medium text-[#18181B]">{str(q.title)}</span>
+                      {q.submittedBy ? <span className="text-[#71717A]"> · from {str(q.submittedBy)}</span> : null}
+                    </span>
+                    {slug ? (
+                      <Link href={href(slug)} className="font-semibold text-[#0D7A5F] hover:underline">Review</Link>
+                    ) : (
+                      <button type="button" className="font-semibold text-[#0D7A5F] hover:underline" onClick={() => setPicked(6)}>Review</button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
           </section>
         )}
-
         {/* ------------------------------------------------ roles */}
+        {view === 6 && (
         <section className={cardCls}>
-          <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <UserCog className="w-4 h-4 text-[#0D7A5F]" /> 5–6 · Project Roles
+          <h4 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+            People
           </h4>
           <div className="grid grid-cols-1 gap-3 min-w-0">
             {(
@@ -872,7 +926,7 @@ export default function ProjectFlowTab({
               );
             })}
           </div>
-          <p className="text-[11px] text-[#71717A]">
+          <p className="text-xs text-[#71717A]">
             Only the supervisor holds petty cash, raises material requests and marks work completed.
             The Assistant Manager allocates supervisor, draftsman and team as a draft in the
             Team &amp; PM tab; the Project Manager approves it before it applies.
@@ -884,18 +938,18 @@ export default function ProjectFlowTab({
               <option value="">No site zone (employee zones apply)</option>
               {zones.map((z) => <option key={z.id} value={z.id}>{z.name}</option>)}
             </select>
-            <p className="text-[11px] text-[#71717A] mt-1">Team punches from the app link to this project and are checked against this zone.</p>
+            <p className="text-xs text-[#71717A] mt-1">Team punches from the app link to this project and are checked against this zone.</p>
           </div>
           {canAssignRoles && (
             <button type="button" disabled={busy !== null} className={btnPrimary}
-              onClick={() => {
+              onClick={async () => {
                 const picked = [roles.pmId, roles.assistantManagerId, roles.supervisorId, roles.engineerId].filter(Boolean);
                 if (new Set(picked).size !== picked.length &&
-                    !window.confirm("The same person holds more than one of PM / Assistant Manager / Supervisor. Segregation of duties will be weak. Assign anyway?")) return;
+                    !(await askConfirm("The same person holds more than one of PM / Assistant Manager / Supervisor. Segregation of duties will be weak. Assign anyway?", { confirmLabel: "Assign anyway" }))) return;
                 if (!roles.supervisorId && flowProject.supervisorId && executionStage &&
-                    !window.confirm("Clearing the supervisor mid-execution blocks petty cash, material requests and daily completion. Continue?")) return;
+                    !(await askConfirm("Clearing the supervisor mid-execution blocks petty cash, material requests and daily completion. Continue?", { confirmLabel: "Clear supervisor", danger: true }))) return;
                 if (!roles.pmId && flowProject.managerId &&
-                    !window.confirm("Clearing the Project Manager removes PM approvals for this project. Continue?")) return;
+                    !(await askConfirm("Clearing the Project Manager removes PM approvals for this project. Continue?", { confirmLabel: "Clear manager", danger: true }))) return;
                 // PM/AM identity sends only site roles (server refuses PM/AM keys from them).
                 post("assign_roles", canAssign ? {
                   geofenceZoneId: zoneId || null,
@@ -913,14 +967,16 @@ export default function ProjectFlowTab({
             </button>
           )}
         </section>
+        )}
 
         {/* ------------------------------------------------ budget heads */}
+        {view === 6 && (
         <section className={cardCls}>
           <div className="flex items-center justify-between gap-2">
-            <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-              <Wallet className="w-4 h-4 text-[#0D7A5F]" /> 6 · Budget by Head
+            <h4 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+              Budget
             </h4>
-            <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full border", statusChip(budgetStatus))}>
+            <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full border", statusChip(budgetStatus))}>
               {budgetStatus === "none" ? "No budget yet" : titleCase(budgetStatus)}
             </span>
           </div>
@@ -931,7 +987,7 @@ export default function ProjectFlowTab({
                 <input type="number" min="0" step="any" className={inputCls} value={budget[head] ?? ""}
                   disabled={!canBudget} placeholder="0"
                   onChange={(e) => setBudget({ ...budget, [head]: e.target.value })} />
-                <span className="w-40 shrink-0 text-right text-[11px] text-[#71717A]">
+                <span className="w-40 shrink-0 text-right text-xs text-[#71717A]">
                   {contractValue > 0 ? `${((num(budget[head]) / contractValue) * 100).toFixed(1)}% of contract` : ""}
                   {quotedByHead[head] > 0 && (
                     <span className={num(budget[head]) < quotedByHead[head] ? "block font-semibold text-amber-700" : "block"}>
@@ -956,7 +1012,7 @@ export default function ProjectFlowTab({
               </span>
             )}
           </div>
-          <p className="text-[11px] text-[#71717A]">
+          <p className="text-xs text-[#71717A]">
             Budget is allocated within the contract BOQ. Over-contract saving follows the Track &amp; Control
             warn/block setting. Execution starts once the budget is approved and supervisor + team are set.
             {budgetStatus === "approved" && budgetDirty && (
@@ -966,11 +1022,6 @@ export default function ProjectFlowTab({
               <span className="block font-semibold text-amber-700 mt-1">Unsaved budget changes — save before approving (approval applies to the saved figures).</span>
             )}
           </p>
-          {missingExecution.length > 0 && stage !== "in_execution" && (
-            <p className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
-              Execution starts when: {missingExecution.map((m) => ({ budget: "budget approved", award: "awarded (PO/WO)", pm: "PM assigned", supervisor: "supervisor assigned", team: "at least one team member under the supervisor" } as Record<string, string>)[m] || m).join(" · ")}.
-            </p>
-          )}
           <div className="flex flex-wrap gap-2">
             {canBudget && (
               <button type="button" disabled={busy !== null || budgetTotal <= 0} className={btnPrimary}
@@ -980,10 +1031,10 @@ export default function ProjectFlowTab({
                   const heads = BUDGET_HEADS.map(({ head }) => ({ head, amount: num(budget[head]) }));
                   const extra: AnyRecord = {};
                   if (budgetStatus === "approved") {
-                    if (!window.confirm("This budget is approved. Saving reopens it and sends it back for re-approval. Continue?")) return;
+                    if (!(await askConfirm("This budget is approved. Saving reopens it and sends it back for re-approval. Continue?", { confirmLabel: "Reopen budget" }))) return;
                     extra.reopenBudget = true;
                     if (stage === "in_execution") {
-                      const reason = window.prompt("Reason for reopening the approved budget during execution (required):", "");
+                      const reason = (await askText("Why reopen the approved budget?", { confirmLabel: "Reopen budget", required: true }));
                       if (!reason?.trim()) { toast("A reopen reason is required during execution.", "error"); return; }
                       extra.reopenReason = reason.trim();
                     }
@@ -994,7 +1045,7 @@ export default function ProjectFlowTab({
                   });
                   let data = await res.json().catch(() => ({}));
                   if (!res.ok && data?.code === "OVERRUN_WARNING") {
-                    if (!window.confirm(`${data.error}\n\nProceed and log the overrun issue?`)) return;
+                    if (!(await askConfirm(`Over the contract value\n\n${data.error}`, { confirmLabel: "Go ahead" }))) return;
                     res = await fetch("/api/projects/flow", {
                       method: "POST", headers: { "Content-Type": "application/json" },
                       body: JSON.stringify({ action: "save_budget", projectId, heads, ...extra, acknowledgeOverrun: true }),
@@ -1016,7 +1067,7 @@ export default function ProjectFlowTab({
               </button>
             )}
             {budgetStatus === "waiting_approval" && (
-              <span className="text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+              <span className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
                 Budget submitted{flowProject.budgetSubmittedBy ? ` by ${str(flowProject.budgetSubmittedBy)}` : ""} — waiting for {flowProject.managerId ? "the Project Manager" : "a manager (no PM assigned yet)"} to approve or reject with a reason.
               </span>
             )}
@@ -1028,8 +1079,8 @@ export default function ProjectFlowTab({
                   <BadgeCheck className="w-3.5 h-3.5 text-[#0D7A5F]" /> Approve budget ({isPmIdentity ? "PM" : "Manager"})
                 </button>
                 <button type="button" disabled={busy !== null} className={btnGhost}
-                  onClick={() => {
-                    const reason = window.prompt("Reason for rejecting this budget (required):", "");
+                  onClick={async () => {
+                    const reason = (await askText("Why is this budget being rejected?", { confirmLabel: "Reject", danger: true, required: true }));
                     if (!reason?.trim()) return;
                     post("reject_budget", { reason: reason.trim() }, "Budget rejected back to draft.");
                   }}>
@@ -1039,45 +1090,49 @@ export default function ProjectFlowTab({
             )}
           </div>
         </section>
+        )}
 
         {/* ------------------------------------------------ site attendance */}
+        {view === 7 && (
         <section className={cardCls}>
-          <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+          <h4 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
             Site Attendance {flow?.siteAttendance?.date ? `· ${flow.siteAttendance.date}` : ""}
             {flow?.siteAttendance ? (
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
+              <span className="text-[11px] tabular-nums px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                 {flow.siteAttendance.present}/{flow.siteAttendance.total} present
               </span>
             ) : null}
           </h4>
-          {!flow?.siteAttendance?.team?.length ? (
-            <p className="text-xs text-[#71717A]">No project team yet. Assign roles above; team punches from the app appear here.</p>
+          {!flow?.siteAttendance?.members?.length ? (
+            <p className="text-xs text-[#71717A]">No team on this project yet. Add people in Budget & team; their app check-ins show here.</p>
           ) : (
             <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden">
-              {flow.siteAttendance.team.map((m: AnyRecord) => (
+              {flow.siteAttendance.members.map((m: AnyRecord) => (
                 <div key={str(m.employeeId)} className="px-3 py-2 flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-bold text-[#18181B]">{str(m.name)}</span>
                   <span className="text-[#71717A] capitalize">{str(m.projectRole).replace(/_/g, " ")}</span>
-                  <span className={cn("ml-auto text-[10px] font-bold px-2 py-0.5 rounded-full capitalize",
-                    m.status === "present" ? "bg-emerald-100 text-emerald-800"
-                    : m.status === "flagged" ? "bg-amber-100 text-amber-800"
-                    : m.status === "checked_out" ? "bg-blue-100 text-blue-800"
+                  <span className={cn("ml-auto text-[11px] font-bold px-2 py-0.5 rounded-full capitalize",
+                    m.attendanceToday === "present" ? "bg-emerald-100 text-emerald-800"
+                    : m.attendanceToday === "flagged" ? "bg-amber-100 text-amber-800"
+                    : m.attendanceToday === "checked_out" ? "bg-blue-100 text-blue-800"
                     : "bg-[#F4F4F5] text-[#52525B]")}>
-                    {str(m.status).replace(/_/g, " ")}
+                    {str(m.attendanceToday).replace(/_/g, " ")}
                   </span>
-                  {m.checkInAt ? <span className="text-[11px] text-[#71717A]">In {formatDateTime(m.checkInAt)}</span> : null}
-                  {m.checkOutAt ? <span className="text-[11px] text-[#71717A]">Out {formatDateTime(m.checkOutAt)}</span> : null}
+                  {m.checkInAt ? <span className="text-xs text-[#71717A]">In {formatDateTime(m.checkInAt)}</span> : null}
+                  {m.checkOutAt ? <span className="text-xs text-[#71717A]">Out {formatDateTime(m.checkOutAt)}</span> : null}
                 </div>
               ))}
             </div>
           )}
-          <p className="text-[11px] text-[#71717A]">Machine (biometric) punches are office presence and never count as site attendance.</p>
+          <p className="text-xs text-[#71717A]">Machine (biometric) punches are office presence and never count as site attendance.</p>
         </section>
+        )}
 
         {/* ------------------------------------------------ feedback / warranty / retention */}
+        {view === 14 && (
         <section className={cardCls}>
-          <h4 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-[#0D7A5F]" /> 14 · Feedback, Warranty &amp; Retention
+          <h4 className="text-sm font-bold text-[#18181B] flex items-center gap-2">
+            Feedback, warranty and retention
           </h4>
 
           <div>
@@ -1091,22 +1146,36 @@ export default function ProjectFlowTab({
                 </button>
               ))}
               {flowProject.feedbackAt && (
-                <span className="ml-2 text-[11px] text-[#71717A]">Recorded {formatDate(flowProject.feedbackAt)}</span>
+                <span className="ml-2 text-xs text-[#71717A]">Recorded {formatDate(flowProject.feedbackAt)}</span>
               )}
             </div>
             <textarea rows={2} className={cn(inputCls, "h-auto py-2 mt-2")} value={feedback.notes} disabled={!canFeedback}
               onChange={(e) => setFeedback({ ...feedback, notes: e.target.value })}
               placeholder="What the client said at completion…" />
             {!completionStage && (
-              <p className="text-[11px] text-amber-700 mt-2">Feedback, warranty and retention unlock after work completion is submitted.</p>
+              <p className="text-xs text-amber-700 mt-2">Feedback, warranty and retention unlock after work completion is submitted.</p>
             )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2">
               <input className={inputCls} value={feedback.clientRep} disabled={!canFeedback}
                 onChange={(e) => setFeedback({ ...feedback, clientRep: e.target.value })}
                 placeholder="Client representative name (required)" />
-              <input className={inputCls} value={feedback.formUrl} disabled={!canFeedback}
-                onChange={(e) => setFeedback({ ...feedback, formUrl: e.target.value })}
-                placeholder="Signed feedback form URL (or upload in Documents)" />
+              {canFeedback && (
+                <label className={cn(btnGhost, "cursor-pointer justify-center", feedback.formUrl && "border-emerald-300 text-emerald-700")}>
+                  {feedback.formUrl ? "Signed form chosen" : "Choose signed form"}
+                  <input type="file" accept={UPLOAD_ACCEPT} className="sr-only"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!file) return;
+                      try {
+                        const url = await readUploadAsDataUrl(file);
+                        setFeedback((f) => ({ ...f, formUrl: url }));
+                      } catch (err: any) {
+                        toast(err?.message || "Could not read the file.", "error");
+                      }
+                    }} />
+                </label>
+              )}
             </div>
             {canFeedback && (
               <button type="button" disabled={busy !== null || feedback.rating === 0 || !completionStage} className={cn(btnPrimary, "mt-2")}
@@ -1123,7 +1192,7 @@ export default function ProjectFlowTab({
           </div>
 
           <div className="pt-3 border-t border-[#F4F4F5] space-y-2">
-            <label className={labelCls}>Warranty complaint (creates a linked Complain job)</label>
+            <label className={labelCls}>Warranty complaint (opens a job)</label>
             <input className={inputCls} value={warranty.title} disabled={!canFeedback}
               onChange={(e) => setWarranty({ ...warranty, title: e.target.value })}
               placeholder="e.g. AC not cooling — warranty visit" />
@@ -1147,10 +1216,10 @@ export default function ProjectFlowTab({
               <label className={labelCls}>Warranty jobs on this project ({flow.warrantyJobs.length})</label>
               {flow.warrantyJobs.map((j: AnyRecord) => (
                 <div key={str(j.id)} className="flex flex-wrap items-center gap-2 text-xs border border-[#E4E4E7] rounded-lg px-3 py-2">
-                  <span className="font-mono font-bold">{str(j.jobNumber) || "Job"}</span>
+                  <span className="tabular-nums font-bold">{str(j.jobNumber) || "Job"}</span>
                   <span className="min-w-0 break-words">{str(j.title)}</span>
-                  <span className="ml-auto text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] capitalize">{str(j.status).replace(/_/g, " ")}</span>
-                  {j.createdAt ? <span className="text-[11px] text-[#71717A]">{formatDate(j.createdAt)}</span> : null}
+                  <span className="ml-auto text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] capitalize">{str(j.status).replace(/_/g, " ")}</span>
+                  {j.createdAt ? <span className="text-xs text-[#71717A]">{formatDate(j.createdAt)}</span> : null}
                 </div>
               ))}
             </div>
@@ -1187,37 +1256,45 @@ export default function ProjectFlowTab({
                   Save retention &amp; warranty
                 </button>
               )}
-              {canCreateBill && (
+              {retentionAlreadyBilled && (
+                <p className="self-center text-sm font-medium text-emerald-700">
+                  Retention billed: {formatCurrency(num(flow?.partyLedger?.retentionBilled))}
+                </p>
+              )}
+              {canCreateBill && !retentionAlreadyBilled && (
                 <button type="button" disabled={busy !== null || savedRetention <= 0 || !retentionBilledStage} className={btnPrimary}
                   title={savedRetention <= 0 ? "Save the retention amount first" : !retentionBilledStage ? "Retention is billed after the final bill (Completion & Audit)" : undefined}
-                  onClick={() => {
+                  onClick={async () => {
                     if (num(retention.retentionAmount) !== savedRetention) {
                       toast("Retention amount was edited but not saved — save it first so the billed amount matches the record.", "error");
                       return;
                     }
                     if (defectEnd && defectEnd > todayPkt) {
-                      const reason = window.prompt(`Defect period ends ${defectEnd}. Reason for billing retention early (required):`, "");
+                      const reason = (await askText(`Defect period ends ${defectEnd}. Reason for billing retention early (required):`, { confirmLabel: "Bill early", required: true }));
                       if (reason === null) return;
                       if (!reason.trim()) { toast("A reason is required for early retention billing.", "error"); return; }
                       void billRetentionNow(true, reason.trim());
                       return;
                     }
-                    if (!window.confirm(`Bill retention of ${formatCurrency(savedRetention)} now? This prepares and posts the retention invoice in one step. If retention was already billed, the server will refuse.`)) return;
+                    if (!(await askConfirm(`Bill retention of ${formatCurrency(savedRetention)} now? This prepares and posts the retention invoice in one step. If retention was already billed, the server will refuse.`, { confirmLabel: "Bill retention" }))) return;
                     void billRetentionNow(false, "");
                   }}>
-                  <HandCoins className="w-3.5 h-3.5" /> Bill retention release
+                  <HandCoins className="w-3.5 h-3.5" /> Bill retention
                 </button>
               )}
               {!retentionBilledStage && savedRetention > 0 && (
-                <p className="text-[11px] font-semibold text-amber-700">Retention ({formatCurrency(savedRetention)}) unlocks after the final bill{defectEnd ? `; defect period ends ${defectEnd}` : ""}.</p>
+                <p className="text-xs font-semibold text-amber-700">Retention ({formatCurrency(savedRetention)}) unlocks after the final bill{defectEnd ? `; defect period ends ${defectEnd}` : ""}.</p>
               )}
             </div>
           </div>
         </section>
+        )}
 
         {/* ------------------------------------------------ stage history */}
-        <section className={cardCls}>
-          <h4 className="text-xs font-bold text-[#18181B]">Stage History</h4>
+        <details className="bg-white rounded-xl border border-[#E4E4E7] px-5 py-3.5">
+          <summary className="cursor-pointer text-sm font-medium text-[#52525B]">History ({stageEvents.length})</summary>
+          <div className="pt-4">
+          
           {stageEvents.length === 0 ? (
             <p className="text-xs text-[#71717A]">No stage events yet. Every stage change is recorded here with who did it.</p>
           ) : (
@@ -1230,7 +1307,7 @@ export default function ProjectFlowTab({
                     <div className="min-w-0 text-xs">
                       <span className="font-bold text-[#18181B]">{titleCase(ev?.stage)}</span>
                       {ev?.action && <span className="text-[#52525B]"> · {titleCase(ev.action)}</span>}
-                      <div className="text-[11px] text-[#71717A]">
+                      <div className="text-xs text-[#71717A]">
                         {ev?.actor ? `${str(ev.actor)} · ` : ""}{ev?.createdAt ? formatDateTime(ev.createdAt) : ""}
                         {ev?.notes ? ` — ${str(ev.notes)}` : ""}
                       </div>
@@ -1239,7 +1316,8 @@ export default function ProjectFlowTab({
                 ))}
             </ol>
           )}
-        </section>
+          </div>
+        </details>
       </div>
     </div>
   );

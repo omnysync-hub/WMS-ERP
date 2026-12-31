@@ -36,6 +36,7 @@ import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import DateField from "@/components/ui/DateField";
 import { safeHref, isValidFileUrl, readUploadAsDataUrl, UPLOAD_ACCEPT } from "@/components/projects/projectUiUtils";
+import { askConfirm, askText } from "@/lib/dialog";
 
 export interface MaterialRequest {
   id: string;
@@ -108,26 +109,26 @@ interface ProjectMaterialTabProps {
 }
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
+  "h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
 // Uploads (incl. HEIC + compression) go through projectUiUtils.
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
   pending_am: { label: "Waiting for AM", cls: "bg-amber-100 text-amber-800" },
   pending_pm: { label: "Waiting for AM", cls: "bg-amber-100 text-amber-800" },
-  am_accepted: { label: "AM Accepted — store queue", cls: "bg-blue-100 text-blue-800" },
-  pm_approved: { label: "Accepted — store queue", cls: "bg-blue-100 text-blue-800" },
+  am_accepted: { label: "Accepted, with the store", cls: "bg-blue-100 text-blue-800" },
+  pm_approved: { label: "Accepted, with the store", cls: "bg-blue-100 text-blue-800" },
   rejected: { label: "Rejected", cls: "bg-rose-100 text-rose-800" },
-  awaiting_pr: { label: "Shortfall PR raised", cls: "bg-orange-100 text-orange-800" },
+  awaiting_pr: { label: "Being purchased", cls: "bg-orange-100 text-orange-800" },
   partially_issued: { label: "Partially Issued", cls: "bg-indigo-100 text-indigo-800" },
-  issued: { label: "DC Issued — in transit", cls: "bg-purple-100 text-purple-800" },
-  purchased: { label: "Purchased — in transit", cls: "bg-purple-100 text-purple-800" },
-  delivered: { label: "Delivered (signed DC)", cls: "bg-teal-100 text-teal-800" },
-  installed: { label: "Installed (MIR approved)", cls: "bg-emerald-100 text-emerald-800" },
+  issued: { label: "On the way", cls: "bg-purple-100 text-purple-800" },
+  purchased: { label: "Purchased, on the way", cls: "bg-purple-100 text-purple-800" },
+  delivered: { label: "On site", cls: "bg-teal-100 text-teal-800" },
+  installed: { label: "Installed", cls: "bg-emerald-100 text-emerald-800" },
   returned: { label: "Returned to Store", cls: "bg-[#F4F4F5] text-[#52525B]" },
 };
 
@@ -163,11 +164,11 @@ function quantitiesOf(req: MaterialRequest) {
 const FILTERS: Array<{ value: string; label: string }> = [
   { value: "all", label: "All" },
   { value: "pending_am", label: "Waiting for AM" },
-  { value: "am_accepted", label: "Store Queue" },
-  { value: "awaiting_pr", label: "Shortfall PR" },
+  { value: "am_accepted", label: "With the store" },
+  { value: "awaiting_pr", label: "Being purchased" },
   { value: "partially_issued", label: "Partially Issued" },
-  { value: "issued", label: "DC Issued" },
-  { value: "delivered", label: "Delivered" },
+  { value: "issued", label: "On the way" },
+  { value: "delivered", label: "On site" },
   { value: "installed", label: "Installed" },
   { value: "rejected", label: "Rejected" },
   { value: "returned", label: "Returned" },
@@ -327,11 +328,10 @@ export default function ProjectMaterialTab({
         // 409 OVERRUN_WARNING; acknowledging proceeds and logs an overrun
         // issue for PM/manager approval. Block mode (code OVERRUN) is final.
         if (data?.code === "OVERRUN_WARNING" || data?.requiresAcknowledgement) {
-          const ok = window.confirm(
-            `${message}\n\nProceed anyway? An overrun issue will be logged for PM / manager approval.`
-          );
+          const ok = (await askConfirm(
+            `Over the quoted amount\n\n${message}`, { confirmLabel: "Go ahead" }));
           if (!ok) {
-            showToast("Not recorded — overrun not acknowledged.", "info");
+            showToast("Nothing was saved.", "info");
             return false;
           }
           ({ res, data } = await send({ ...extra, acknowledgeOverrun: true }));
@@ -364,7 +364,6 @@ export default function ProjectMaterialTab({
   }
 
   const uploadField = (req: MaterialRequest, field: string, label: string) => {
-    const value = rowInput(req.id, field);
     const name = rowInput(req.id, `${field}Name`);
     return (
       <div className="space-y-1.5 min-w-0">
@@ -380,20 +379,11 @@ export default function ProjectMaterialTab({
             <Upload className="w-3.5 h-3.5" /> {label}
           </button>
           {name && (
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
               <Check className="w-3.5 h-3.5 shrink-0" /> {name}
             </span>
           )}
         </div>
-        <input
-          value={value.startsWith("data:") ? "" : value}
-          onChange={(e) => {
-            setRowInput(req.id, field, e.target.value);
-            setRowInput(req.id, `${field}Name`, "");
-          }}
-          placeholder="…or paste file URL"
-          className={inputCls}
-        />
       </div>
     );
   };
@@ -418,22 +408,39 @@ export default function ProjectMaterialTab({
             <input
               value={rowInput(req.id, "decisionNote")}
               onChange={(e) => setRowInput(req.id, "decisionNote", e.target.value)}
-              placeholder="AM note (optional)"
+              placeholder="Note (needed to reject)"
               className={cn(inputCls, "min-w-0 sm:max-w-[240px]")}
             />
+            <label className="flex items-center gap-2 text-sm text-[#52525B]">
+              Rate
+              <input
+                type="number" min="0" step="any"
+                value={rowInput(req.id, "acceptRate") || (num(req.actualRate) || num(req.estimatedRate) || "")}
+                onChange={(e) => setRowInput(req.id, "acceptRate", e.target.value)}
+                placeholder={`per ${req.unit || "unit"}`}
+                className={cn(inputCls, "w-28")}
+              />
+            </label>
             <button
               type="button"
               disabled={busy}
-              onClick={() =>
+              onClick={() => {
+                const typed = rowInput(req.id, "acceptRate");
+                const rate = Number(typed) || num(req.actualRate) || num(req.estimatedRate);
+                if (!(rate > 0)) { showToast("Enter the rate so the cost can be checked against the budget.", "error"); return; }
                 postFlow(
                   "material_am_decide",
-                  { ...payload, decision: "approve", approve: true, note: rowInput(req.id, "decisionNote") || undefined },
-                  "Material accepted by AM. Store can now issue from stock."
-                )
-              }
+                  {
+                    ...payload, decision: "approve", approve: true,
+                    note: rowInput(req.id, "decisionNote") || undefined,
+                    ...(Number(typed) > 0 ? { actualRate: Number(typed) } : {}),
+                  },
+                  "Accepted. The store can now issue it."
+                );
+              }}
               className={btnPrimary}
             >
-              <Check className="w-3.5 h-3.5" /> AM Accept
+              <Check className="w-3.5 h-3.5" /> Accept
             </button>
             <button
               type="button"
@@ -456,7 +463,7 @@ export default function ProjectMaterialTab({
           </div>
         )}
         {PENDING_DECISION.includes(status) && !canAmDecide && (
-          <p className="text-[11px] text-[#71717A]">Waiting for the Assistant Manager to accept. Store issue opens after AM acceptance.</p>
+          <p className="text-xs text-[#71717A]">Waiting for the Assistant Manager to accept. Store issue opens after AM acceptance.</p>
         )}
 
         {STORE_QUEUE.includes(status) && (canDeliveryOrder || canManagePmAm) && (
@@ -519,9 +526,9 @@ export default function ProjectMaterialTab({
                 <Truck className="w-3.5 h-3.5" /> Issue DC
               </button>
             </div>
-            {productsError && <p className="text-[11px] text-rose-700">{productsError}</p>}
+            {productsError && <p className="text-xs text-rose-700">{productsError}</p>}
             {available !== null && (
-              <p className="text-[11px] text-[#71717A]">
+              <p className="text-xs text-[#71717A]">
                 Available in store: <span className="font-bold text-[#18181B]">{available} {req.unit || ""}</span>
                 {available < q.qtyToIssue ? <> — shortfall {Math.round((q.qtyToIssue - Math.max(available, 0)) * 1000) / 1000} {req.unit || ""} needs a PR.</> : null}
               </p>
@@ -538,27 +545,27 @@ export default function ProjectMaterialTab({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => {
+                  onClick={async () => {
                     const prQty = Number(rowInput(req.id, "prQty")) || q.qtyToIssue;
                     if (!(prQty > 0) || prQty > q.qtyToIssue) {
                       showToast(`PR qty must be between 0 and the shortfall ${q.qtyToIssue} ${req.unit || ""}.`, "error");
                       return;
                     }
-                    if (window.confirm(`Raise a draft PR for ${prQty} ${req.unit || ""} shortfall? You submit it, manager approves, purchaser raises the PO.`))
+                    if ((await askConfirm(`Raise a draft PR for ${prQty} ${req.unit || ""} shortfall? You submit it, manager approves, purchaser raises the PO.`, { confirmLabel: "Raise request" })))
                       postFlow(
                         "material_shortfall_pr",
                         { ...payload, qty: prQty, productId: rowInput(req.id, "productId") || req.productId || undefined },
-                        "Shortfall PR raised as draft. Submit it for manager approval."
+                        "Purchase request saved as a draft. Send it for approval in Procurement."
                       );
                   }}
                   className={btnGhost}
                 >
-                  <Package className="w-3.5 h-3.5" /> Raise Shortfall PR
+                  <Package className="w-3.5 h-3.5" /> Ask to purchase
                 </button>
-                <span className="text-[11px] text-[#71717A]">Storekeeper PR → manager approves → purchaser PO → GRN → issue balance.</span>
+                <span className="text-xs text-[#71717A]">The manager approves, Purchasing orders it, then you issue it.</span>
               </div>
             ) : (
-              <p className="text-[11px] text-[#71717A]">No stock? The storekeeper raises the shortfall PR (PR create is storekeeper-only).</p>
+              <p className="text-xs text-[#71717A]">Not in stock? The storekeeper asks for it to be purchased.</p>
             )}
           </div>
         )}
@@ -579,7 +586,7 @@ export default function ProjectMaterialTab({
               onClick={() => {
                 const url = rowInput(req.id, "signedDcUrl").trim();
                 if (!url) {
-                  showToast("Upload the signed DC (or paste its URL) — delivery is only recorded against a signed DC.", "error");
+                  showToast("Upload the signed DC — delivery is only recorded against a signed DC.", "error");
                   return;
                 }
                 if (!isValidFileUrl(url)) {
@@ -594,12 +601,12 @@ export default function ProjectMaterialTab({
               }}
               className={cn(btnPrimary, "justify-center")}
             >
-              <PackageCheck className="w-3.5 h-3.5" /> Mark Delivered (signed DC)
+              <PackageCheck className="w-3.5 h-3.5" /> Mark delivered
             </button>
           </div>
         )}
 
-        {q.qtyDelivered > 0 && status !== "returned" && status !== "rejected" && (isSupervisor || canManagePmAm) && (
+        {q.qtyOnSite > 0 && status !== "returned" && status !== "rejected" && (isSupervisor || canManagePmAm) && (
           <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-dashed border-[#E4E4E7]">
             <input
               type="number" min="0" step="any"
@@ -615,11 +622,14 @@ export default function ProjectMaterialTab({
               placeholder="Wastage"
               className={cn(inputCls, "min-w-0 sm:max-w-[110px]")}
             />
-            <DateField
-              value={rowInput(req.id, "usageDate")}
-              onChange={(e) => setRowInput(req.id, "usageDate", e.target.value)}
-              className={cn(inputCls, "min-w-0 sm:max-w-[150px]")}
-            />
+            <div className="w-full sm:w-40">
+              <DateField
+                value={rowInput(req.id, "usageDate")}
+                onChange={(e) => setRowInput(req.id, "usageDate", e.target.value)}
+                className={inputCls}
+                aria-label="Used on"
+              />
+            </div>
             <button
               type="button"
               disabled={busy}
@@ -638,9 +648,8 @@ export default function ProjectMaterialTab({
               }}
               className={btnGhost}
             >
-              <Check className="w-3.5 h-3.5" /> Record Daily Usage
+              <Check className="w-3.5 h-3.5" /> Record use
             </button>
-            <span className="text-[11px] text-[#71717A]">Supervisor normally posts usage daily in the app.</span>
           </div>
         )}
 
@@ -665,7 +674,7 @@ export default function ProjectMaterialTab({
                     return;
                   }
                   if (!url && !req.mirSignedUrl) {
-                    showToast("Upload the signed MIR (or paste its URL) before approving installation.", "error");
+                    showToast("Upload the signed MIR before approving installation.", "error");
                     return;
                   }
                   const mirQty = Number(rowInput(req.id, "mirQty")) || q.qtyUsed;
@@ -687,7 +696,7 @@ export default function ProjectMaterialTab({
                 type="button"
                 disabled={busy}
                 onClick={async () => {
-                  const reason = window.prompt("Reason for rejecting the MIR (required):", "");
+                  const reason = (await askText("Why is this inspection (MIR) being rejected?", { confirmLabel: "Reject", danger: true, required: true }));
                   if (reason === null) return;
                   if (!reason.trim()) {
                     showToast("A reason is required to reject the MIR.", "error");
@@ -713,7 +722,7 @@ export default function ProjectMaterialTab({
 
         {pendingReturns.map((r) => (
           <div key={r.id} className="flex flex-wrap items-center gap-2 pt-1 border-t border-dashed border-amber-200 bg-amber-50 rounded-lg px-2 py-2">
-            <span className="text-[11px] font-semibold text-amber-900">
+            <span className="text-xs font-semibold text-amber-900">
               Return awaiting store receipt: {num(r.qty)} {req.unit || ""} by {r.requestedBy || "supervisor"}{r.note ? ` — ${r.note}` : ""}
             </span>
             {(canDeliveryOrder || canManagePmAm) && (
@@ -727,8 +736,8 @@ export default function ProjectMaterialTab({
                 </button>
                 <button
                   type="button" disabled={busy}
-                  onClick={() => {
-                    const reason = window.prompt("Reason for rejecting this return (condition / qty mismatch):", "");
+                  onClick={async () => {
+                    const reason = (await askText("Why is this return being rejected?\nFor example: wrong quantity or damaged.", { confirmLabel: "Reject", danger: true, required: true }));
                     if (reason === null) return;
                     if (!reason.trim()) { showToast("A reason is required.", "error"); return; }
                     postFlow("material_return_confirm", { ...payload, returnId: r.id, decision: "reject", reason: reason.trim() }, "Return rejected — material stays on site.");
@@ -779,20 +788,20 @@ export default function ProjectMaterialTab({
               }}
               className={btnGhost}
             >
-              <RotateCcw className="w-3.5 h-3.5" /> Return Remaining to Store
+              <RotateCcw className="w-3.5 h-3.5" /> Return the rest to store
             </button>
           </div>
         )}
 
-        {q.qtyIssued > 0 && !q.reconciled && q.qtyToIssue <= 0 && q.qtyOnSite <= 0 && !req.varianceApprovedBy && canManagePmAm && (
+        {q.qtyIssued > 0 && q.qtyDelivered >= q.qtyIssued && !q.reconciled && q.qtyToIssue <= 0 && q.qtyOnSite <= 0 && !req.varianceApprovedBy && canManagePmAm && (
           <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-dashed border-rose-200">
-            <span className="text-[11px] font-semibold text-rose-800">
-              Variance: issued {q.qtyIssued}, used {q.qtyUsed}, returned {q.qtyReturned} {req.unit || ""}.
+            <span className="text-xs font-semibold text-rose-800">
+              Does not add up: issued {q.qtyIssued}, used {q.qtyUsed}, returned {q.qtyReturned} {req.unit || ""}.
             </span>
             <input
               value={rowInput(req.id, "varianceNote")}
               onChange={(e) => setRowInput(req.id, "varianceNote", e.target.value)}
-              placeholder="Variance reason (loss/damage)"
+              placeholder="Reason (lost, damaged…)"
               className={cn(inputCls, "min-w-0 sm:max-w-[220px]")}
             />
             <button
@@ -804,7 +813,7 @@ export default function ProjectMaterialTab({
               }}
               className={btnGhost}
             >
-              <AlertTriangle className="w-3.5 h-3.5" /> Approve Variance
+              <AlertTriangle className="w-3.5 h-3.5" /> Approve the difference
             </button>
           </div>
         )}
@@ -833,23 +842,6 @@ export default function ProjectMaterialTab({
         }}
       />
 
-      {/* Summary */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        {[
-          { label: "Waiting for AM", value: counts.pending_am || 0 },
-          { label: "Store Queue / Shortfall PR", value: (counts.am_accepted || 0) + (counts.awaiting_pr || 0) + (counts.partially_issued || 0) },
-          { label: "Delivered / On Site", value: counts.delivered || 0 },
-          { label: "Installed (MIR)", value: counts.installed || 0 },
-        ].map((f) => (
-          <div key={f.label} className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-            <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-              {f.label}
-            </span>
-            <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">{f.value}</span>
-          </div>
-        ))}
-      </div>
-
       {loadError && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 flex flex-wrap items-center gap-2">
           <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
@@ -860,51 +852,26 @@ export default function ProjectMaterialTab({
         </div>
       )}
 
-      {/* New request */}
-      <div id="project-material-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <Package className="w-4 h-4 text-[#0D7A5F]" />
-            Material Requests — against BOQ lines
-          </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">
-            Only the project supervisor{supervisorName ? ` (${supervisorName})` : ""} raises
-            material requests, against a BOQ line, in the Field Companion app. The AM accepts
-            here, store issues a warehouse product on DC (partial allowed, shortfall via
-            storekeeper PR), signed DC = delivered, supervisor posts daily usage, MIR approves
-            the used qty, and the remaining material returns to store.
-          </p>
-        </div>
-        <div className="p-4">
-          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 flex gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-            <p className="text-xs text-amber-900">
-              Material requests are raised by the project supervisor only, against a BOQ line,
-              in the Field Companion app. Please ask {supervisorName || "the supervisor"} to
-              raise it there — it keeps one person accountable for site material. AM acceptance
-              happens in the list below.
-            </p>
-          </div>
-        </div>
-      </div>
-
       {/* List */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h3 className="text-xs font-bold text-[#18181B]">Requests & Delivery Trail</h3>
+            <h3 className="text-sm font-semibold text-[#18181B]">Material requests</h3>
             <button type="button" onClick={load} disabled={loading} className={btnGhost}>
               <RefreshCw className="w-3.5 h-3.5" /> Refresh
             </button>
           </div>
+          <p className="text-sm text-[#71717A]">
+            {supervisorName || "The supervisor"} asks from the mobile app, the Assistant Manager accepts, then the store issues.
+          </p>
           <div className="flex flex-wrap gap-1.5">
-            {FILTERS.map((f) => (
+            {FILTERS.filter((f) => f.value === "all" || f.value === filter || counts[f.value]).map((f) => (
               <button
                 key={f.value}
                 type="button"
                 onClick={() => setFilter(f.value)}
                 className={cn(
-                  "h-7 px-2.5 rounded-full text-[11px] font-bold border transition",
+                  "h-9 px-3 rounded-full text-sm font-medium border transition",
                   filter === f.value
                     ? "bg-[#0D7A5F] text-white border-[#0D7A5F]"
                     : "bg-white text-[#52525B] border-[#D4D4D8] hover:bg-[#F4F4F5]"
@@ -920,7 +887,7 @@ export default function ProjectMaterialTab({
           {visible.length === 0 ? (
             <p className="text-xs text-[#71717A] italic">
               {requests.length === 0
-                ? "No material requests yet. The supervisor raises the first request in the Field Companion app."
+                ? "No material requests yet."
                 : "No requests in this status."}
             </p>
           ) : (
@@ -935,15 +902,15 @@ export default function ProjectMaterialTab({
                 <div key={req.id} className="border border-[#E4E4E7] rounded-lg overflow-hidden">
                   <div className="px-3 py-2.5 flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{req.title}</span>
-                    <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full", meta.cls)}>
+                    <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full", meta.cls)}>
                       {meta.label}
                     </span>
-                    {req.mirStatus && req.mirStatus !== "pending" && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] capitalize">
+                    {req.mirStatus && req.mirStatus !== "pending" && status !== "installed" && (
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] capitalize">
                         MIR {req.mirStatus}
                       </span>
                     )}
-                    <span className="ml-auto font-mono text-[11px] text-[#52525B] min-w-0 break-words">
+                    <span className="ml-auto tabular-nums text-xs text-[#52525B] min-w-0 break-words">
                       <span className="font-bold text-[#18181B]">
                         {num(req.qty)} {req.unit || ""}
                       </span>
@@ -951,19 +918,19 @@ export default function ProjectMaterialTab({
                     </span>
                   </div>
                   <div className="px-3 pb-2 space-y-1">
-                    <p className="text-[11px] text-[#71717A] break-words">
+                    <p className="text-xs text-[#71717A] break-words">
                       {boqLabel(req.boqItemId) ? <>BOQ: {boqLabel(req.boqItemId)} · </> : null}
                       {req.requestedBy ? <>Requested by {req.requestedBy} · </> : null}
                       {req.approvedBy ? <>Accepted by {req.approvedBy} · </> : null}
                       {req.decisionNote ? <>AM note: {req.decisionNote} · </> : null}
                       {req.createdAt ? formatDate(req.createdAt) : ""}
-                      {req.dcNumber ? <> · DC <span className="font-mono font-bold text-[#18181B]">{req.dcNumber}</span></> : null}
+                      {req.dcNumber ? <> · DC <span className="tabular-nums font-bold text-[#18181B]">{req.dcNumber}</span></> : null}
                       {req.returnNote ? <> · Return: {req.returnNote}</> : null}
                     </p>
                     {(() => {
                       const q = quantitiesOf(req);
-                      return q.qtyIssued > 0 || q.qtyToIssue > 0 ? (
-                        <p className="text-[11px] font-semibold text-[#3F3F46]">
+                      return q.qtyIssued > 0 ? (
+                        <p className="text-xs font-semibold text-[#3F3F46]">
                           Issued {q.qtyIssued} · Delivered {q.qtyDelivered} · Used {q.qtyUsed}
                           {q.qtyWastage ? ` (wastage ${q.qtyWastage})` : ""} · Returned {q.qtyReturned} ·{" "}
                           <span className={q.qtyOnSite > 0 ? "text-amber-700" : "text-emerald-700"}>
@@ -976,34 +943,34 @@ export default function ProjectMaterialTab({
                       ) : null;
                     })()}
                     {(req.usageRows || []).length > 0 && (
-                      <p className="text-[11px] text-[#71717A]">
+                      <p className="text-xs text-[#71717A]">
                         Daily usage: {(req.usageRows || []).slice(0, 7).map((u) =>
                           `${u.date ? formatDate(u.date) : ""} used ${num(u.qtyUsed)}${num(u.wastageQty) ? ` + wastage ${num(u.wastageQty)}` : ""}${u.postedBy ? ` (${u.postedBy})` : ""}`
                         ).join(" · ")}
                       </p>
                     )}
                     {(req.returnRows || []).filter((r) => r.status !== "requested").length > 0 && (
-                      <p className="text-[11px] text-[#71717A]">
+                      <p className="text-xs text-[#71717A]">
                         Returns: {(req.returnRows || []).filter((r) => r.status !== "requested").map((r) =>
                           `${num(r.qty)} ${req.unit || ""} ${r.status}${r.confirmedBy ? ` by ${r.confirmedBy}` : ""}${r.rejectReason ? ` — ${r.rejectReason}` : ""}`
                         ).join(" · ")}
                       </p>
                     )}
                     <div className="flex flex-wrap gap-3">
-                      {req.signedByName ? <span className="text-[11px] text-[#71717A]">Signed by {req.signedByName}</span> : null}
+                      {req.signedByName ? <span className="text-xs text-[#71717A]">Signed by {req.signedByName}</span> : null}
                       {safeHref(req.signedDcUrl) && (
-                        <a href={safeHref(req.signedDcUrl) as string} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0D7A5F] hover:underline">
+                        <a href={safeHref(req.signedDcUrl) as string} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D7A5F] hover:underline">
                           <ExternalLink className="w-3 h-3" /> Signed DC
                         </a>
                       )}
                       {safeHref(req.mirSignedUrl) && (
-                        <a href={safeHref(req.mirSignedUrl) as string} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0D7A5F] hover:underline">
+                        <a href={safeHref(req.mirSignedUrl) as string} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D7A5F] hover:underline">
                           <ExternalLink className="w-3 h-3" /> Signed MIR
                         </a>
                       )}
                     </div>
                   </div>
-                  <div className="px-3 py-2.5 border-t border-[#F4F4F5] bg-[#FAFAFA]">
+                  <div className="px-3 py-2.5 border-t border-[#F4F4F5] bg-[#FAFAFA] has-[>div:empty]:hidden">
                     {renderActions(req)}
                   </div>
                 </div>

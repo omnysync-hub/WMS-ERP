@@ -35,9 +35,10 @@ import {
   Scale,
   PenLine,
 } from "lucide-react";
-import { cn, formatCurrency, formatDate } from "@/lib/utils";
+import { cn, formatCurrency, formatDate, readableNote } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import { finalBillRemaining, retentionHeld, safeHref, isValidFileUrl, readUploadAsDataUrl, UPLOAD_ACCEPT, printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
+import { askChoice, askConfirm, askText } from "@/lib/dialog";
 
 export interface CompletionDocument {
   id: string;
@@ -84,6 +85,8 @@ interface ProjectCompletionAuditTabProps {
   retentionMilestoneStatus?: string | null;
   /** Optional permission overrides; falls back to the signed-in role. */
   permissions?: Partial<Record<string, boolean>>;
+  /** Show only the tool requests and handover (the Tools page). */
+  toolsOnly?: boolean;
   /** True when the signed-in user is this project's PM (document upload/sign). */
   isProjectManager?: boolean;
   onRefresh: () => void;
@@ -91,13 +94,13 @@ interface ProjectCompletionAuditTabProps {
 }
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const selectCls =
-  "h-8 px-2 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-2 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
+  "h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
 // Uploads (incl. HEIC phone photos + compression) go through projectUiUtils.
 
@@ -223,6 +226,7 @@ export default function ProjectCompletionAuditTab({
   retentionMilestoneStatus,
   permissions,
   isProjectManager,
+  toolsOnly = false,
   onRefresh,
   showToast,
 }: ProjectCompletionAuditTabProps) {
@@ -339,6 +343,10 @@ export default function ProjectCompletionAuditTab({
   }, [flow]);
   const assetCustody: any[] = Array.isArray(flow?.assetCustody) ? flow.assetCustody : [];
   const pettyDays: any[] = Array.isArray(flow?.pettyDays) ? flow.pettyDays : [];
+  const openSlips: string[] = useMemo(
+    () => (Array.isArray(flow?.openPettySlips) ? flow.openPettySlips.map(String) : []),
+    [flow]
+  );
   const materialRequests: any[] = Array.isArray(flow?.materialRequests)
     ? flow.materialRequests
     : [];
@@ -437,7 +445,7 @@ export default function ProjectCompletionAuditTab({
             ? "No material requests on this project — not required."
             : incompleteMaterials.length === 0
               ? "Every material request is installed with signed DC + approved MIR."
-              : `Not installed / MIR not approved / no signed DC: ${incompleteNames}${incompleteMaterials.length > 4 ? "…" : ""} — finish each one in the Material tab.`,
+              : `Not installed / MIR not approved / no signed DC: ${incompleteNames}${incompleteMaterials.length > 4 ? "…" : ""}. Finish each one on the Material page.`,
       },
       {
         key: "dc",
@@ -448,26 +456,26 @@ export default function ProjectCompletionAuditTab({
             ? "No material requests on this project — not required."
             : activeMaterials.every((r) => Boolean(r.signedDcUrl))
               ? "Every material request has its signed DC recorded."
-              : "Record the signed DC for each request in the Material tab (one signed DC does not cover all material).",
+              : "Add the signed DC for each request on the Material page.",
       },
       {
         key: "material_pending",
-        label: "All material requests installed (delivered is not enough)",
+        label: "All material installed",
         ok: pendingMaterials.length === 0,
         hint:
           pendingMaterials.length === 0
             ? "No material request is still waiting, in transit or only delivered."
-            : `${pendingMaterials.length} request(s) not yet installed — finish them in the Material tab.`,
+            : `${pendingMaterials.length} request(s) not yet installed — finish them on the Material page.`,
       },
       {
         key: "assets",
-        label: "All issued assets returned",
+        label: "All tools returned",
         ok: assetsOut.length === 0,
         hint:
           assetsOut.length === 0
             ? assetCustody.length === 0
-              ? "No assets were issued on this project."
-              : "Every issued asset is back."
+              ? "No tools were given to this project."
+              : "Every tool is back."
             : `Still out: ${assetsOut
                 .map((a) => a.assetName || "asset")
                 .slice(0, 4)
@@ -475,15 +483,15 @@ export default function ProjectCompletionAuditTab({
       },
       {
         key: "tests",
-        label: "Test reports passed (pressure/vacuum/gas + T&C)",
+        label: "Test reports passed",
         ok:
           project.completionTestsRequired === false ||
           (approvedDoc("test_report", "pressure_vacuum_gas", "pass") &&
             approvedDoc("test_report", "tc", "pass")),
         hint:
           project.completionTestsRequired === false
-            ? "Marked not applicable for this project (PM setting, logged)."
-            : "Upload each test as its own approved pass report with its subtype below — one file does not cover both.",
+            ? "Not needed on this project."
+            : "Add two files below: the pressure, vacuum and gas test, and the testing and commissioning report.",
       },
       {
         key: "snag",
@@ -493,8 +501,8 @@ export default function ProjectCompletionAuditTab({
           (approvedDoc("snag", "snag_list") && signedDoc("snag", "snag_closure")),
         hint:
           project.completionSnagRequired === false
-            ? "Marked not applicable for this project (PM setting, logged)."
-            : "Approved snag list plus a signed snag-closure document dated on/after the list.",
+            ? "Not needed on this project."
+            : "Add the approved snag list and the signed closure below.",
       },
       {
         key: "warranty_docs",
@@ -504,7 +512,7 @@ export default function ProjectCompletionAuditTab({
           (approvedDoc("warranty", "warranty_cert") && approvedDoc("warranty", "om_manual")),
         hint:
           project.completionWarrantyRequired === false
-            ? "Marked not applicable for this project (PM setting, logged)."
+            ? "Not needed on this project."
             : "Two separate approved documents: warranty certificate and O&M manual.",
       },
       {
@@ -515,34 +523,32 @@ export default function ProjectCompletionAuditTab({
             project.drawingsRequired ||
             documents.some((d) => canonicalKind(d.kind) === "drawing" && (d.status || "").toLowerCase() === "approved")
           ) || approvedDoc("as_built"),
-        hint: "Required when drawings were required or any approved drawing exists.",
+        hint: "Needed because this project has drawings.",
       },
       {
         key: "feedback",
-        label: "Client feedback (before audit clearance)",
+        label: "Client feedback",
         ok:
           project.completionFeedbackRequired === false ||
           Boolean(project.feedbackRecordedAt) ||
           approvedDoc("feedback"),
         hint:
           project.completionFeedbackRequired === false
-            ? "Marked not applicable for this project (PM setting, logged)."
-            : "Record feedback in the Flow tab (client rep + signed form) — audit cannot clear without it.",
+            ? "Not needed on this project."
+            : "Record it on the Overview page, step 14.",
       },
       {
         key: "petty",
-        label: "Petty cash fully closed (cleared / claim paid)",
-        ok: pettyOpen.length === 0 && pettyUncleared.length === 0 && pettyOtherUnfinished.length === 0,
+        label: "Petty cash closed",
+        ok: openSlips.length === 0 && pettyOpen.length === 0 && pettyUncleared.length === 0 && pettyOtherUnfinished.length === 0,
         hint:
-          pettyHintParts.length > 0
-            ? `${pettyHintParts.join("; ")} — finish them in the Petty Cash tab.`
-            : pettyDays.length > 0
-              ? "All petty-cash days are cleared / claims paid."
-              : "No petty-cash days on this project.",
+          openSlips.length + pettyHintParts.length > 0
+            ? `${[...openSlips, ...pettyHintParts].join("; ")}. Finish them on the Petty cash page.`
+            : "Nothing is open.",
       },
     ];
     return { items, missing: items.filter((i) => !i.ok), pettyUncleared };
-  }, [documents, materialRequests, assetCustody, pettyDays, project]);
+  }, [documents, materialRequests, assetCustody, pettyDays, openSlips, project]);
 
   // ---- Party ledger ----
   const ledger = useMemo(() => {
@@ -749,10 +755,9 @@ export default function ProjectCompletionAuditTab({
       return;
     }
     if (
-      !window.confirm(
+      !(await askConfirm(
         `Bill retention of ${formatCurrency(ledger.retention)} now? This prepares and posts the retention invoice to the party ledger in one step.` +
-          (defectPeriodEnd ? ` Defect period ends ${formatDate(defectPeriodEnd)}.` : "")
-      )
+          (defectPeriodEnd ? ` Defect period ends ${formatDate(defectPeriodEnd)}.` : ""), { confirmLabel: "Bill retention" }))
     )
       return;
     try {
@@ -768,10 +773,8 @@ export default function ProjectCompletionAuditTab({
       };
       let { res, data } = await send({});
       if (!res.ok && data?.code === "RETENTION_NOT_DUE") {
-        const reason = window.prompt(
-          `${data.error || "Defect period is not over yet."}\n\nReason for billing retention early (required):`,
-          ""
-        );
+        const reason = (await askText(
+          `${data.error || "Defect period is not over yet."}\n\nReason for billing retention early (required):`, { confirmLabel: "Bill early", required: true }));
         if (reason === null) return;
         if (!reason.trim()) {
           showToast("A reason is required to bill retention before the defect period ends.", "error");
@@ -825,7 +828,7 @@ export default function ProjectCompletionAuditTab({
       showToast("Attach the document file before signing it off.", "error");
       return;
     }
-    const name = window.prompt(`Sign-off name for "${doc.title}" (site owner / client rep):`, "");
+    const name = (await askText(`Who signed "${doc.title}"?\nName of the site owner or client representative.`, { confirmLabel: "Sign", required: true, singleLine: true }));
     if (name === null) return;
     if (!name.trim()) {
       showToast("Signer name is required.", "error");
@@ -839,7 +842,7 @@ export default function ProjectCompletionAuditTab({
   };
 
   const statusChip = (label: string, cls: string) => (
-    <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full capitalize", cls)}>
+    <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full capitalize", cls)}>
       {label}
     </span>
   );
@@ -877,7 +880,7 @@ export default function ProjectCompletionAuditTab({
   if (loading) {
     return (
       <div className="bg-white rounded-xl border border-[#E4E4E7] p-6 shadow-xs">
-        <p className="text-xs text-[#71717A]">Loading completion & audit…</p>
+        <p className="text-xs text-[#71717A]">Loading…</p>
       </div>
     );
   }
@@ -894,67 +897,56 @@ export default function ProjectCompletionAuditTab({
         </div>
       )}
 
-      {/* Completion gate */}
+      {/* Completion checklist */}
+      {!toolsOnly && (
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B] flex flex-wrap items-center gap-2">
             <ClipboardCheck className="w-4 h-4 text-[#0D7A5F]" />
-            Work Completion Gate
+            Work completion
             {statusChip(
               (completionMeta[completionStatus] || completionMeta.none).label,
               (completionMeta[completionStatus] || completionMeta.none).cls
             )}
-            {statusChip(
-              (auditMeta[auditStatus] || auditMeta.none).label,
-              (auditMeta[auditStatus] || auditMeta.none).cls
-            )}
-            {stage && statusChip(`Stage: ${String(stage).replace(/_/g, " ")}`, "bg-blue-100 text-blue-800")}
-            {projectStatus && statusChip(String(projectStatus).replace(/_/g, " "), "bg-[#F4F4F5] text-[#52525B]")}
           </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5 break-words">
-            Work completion can only be submitted when every item below is green. The server
-            re-checks the same gate and lists anything missing.
+          <p className="text-sm text-[#71717A] mt-0.5">
+            {gate.missing.length > 0
+              ? `${gate.missing.length} of ${gate.items.length} checks still to do.`
+              : "Every check is done."}
           </p>
         </div>
         <div className="p-4 space-y-3">
-          <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden">
-            {gate.items.map((item) => (
-              <div key={item.key} className="px-3 py-2.5 flex items-start gap-2.5">
-                {item.ok ? (
-                  <Check className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                ) : (
-                  <X className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                )}
-                <div className="min-w-0 flex-1">
-                  <p
-                    className={cn(
-                      "text-xs font-bold break-words",
-                      item.ok ? "text-[#18181B]" : "text-rose-700"
-                    )}
-                  >
-                    {item.label}
-                  </p>
-                  <p className="text-[11px] text-[#71717A] break-words">{item.hint}</p>
-                </div>
-                <span
-                  className={cn(
-                    "ml-auto text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0",
-                    item.ok ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"
-                  )}
-                >
-                  {item.ok ? "Ready" : "Missing"}
-                </span>
-              </div>
-            ))}
-          </div>
           {gate.missing.length > 0 && (
-            <p className="text-[11px] text-rose-700 font-semibold">
-              Still missing: {gate.missing.map((m) => m.label).join(" · ")}
-            </p>
+            <ul className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg">
+              {gate.missing.map((item) => (
+                <li key={item.key} className="px-3 py-2.5 flex items-start gap-2.5">
+                  <span className="mt-0.5 h-4 w-4 shrink-0 rounded-full border-2 border-[#A1A1AA]" aria-hidden />
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-[#18181B]">{item.label}</p>
+                    <p className="text-xs text-[#71717A] break-words">{item.hint}</p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+          {gate.items.length > gate.missing.length && (
+            <details>
+              <summary className="cursor-pointer text-sm font-medium text-[#52525B]">
+                {gate.items.length - gate.missing.length} done
+              </summary>
+              <ul className="mt-2 space-y-1.5">
+                {gate.items.filter((i) => i.ok).map((item) => (
+                  <li key={item.key} className="flex items-start gap-2 text-sm text-[#52525B]">
+                    <Check className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+                    <span className="min-w-0 break-words">{item.label}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
           )}
           {(canManage || isProjectManager === true) && (
-            <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#52525B]">
-              <span className="font-bold">Gate applicability:</span>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#52525B]">
+              <span className="font-medium">Needed on this project:</span>
               {([
                 ["testsRequired", "Tests", project.completionTestsRequired !== false],
                 ["snagRequired", "Snag", project.completionSnagRequired !== false],
@@ -964,11 +956,12 @@ export default function ProjectCompletionAuditTab({
                 <button
                   key={key}
                   type="button"
+                  aria-pressed={on}
                   disabled={busy}
-                  className={cn(btnGhost, "h-7 px-2 text-[11px]", on ? "text-emerald-700 border-emerald-200" : "text-rose-700 border-rose-200")}
-                  onClick={() => {
+                  className={cn(btnGhost, on ? "text-emerald-700 border-emerald-300 bg-emerald-50" : "text-[#71717A]")}
+                  onClick={async () => {
                     const reason = on
-                      ? window.prompt(`Mark ${label} not applicable for this project — reason (required, logged):`, "")
+                      ? (await askText(`Why is ${label} not needed on this project?\nThe reason is kept on record.`, { confirmLabel: "Mark not needed", required: true }))
                       : "";
                     if (on && !reason?.trim()) return;
                     postFlow(
@@ -978,7 +971,7 @@ export default function ProjectCompletionAuditTab({
                     );
                   }}
                 >
-                  {label}: {on ? "Required" : "N/A"}
+                  {on && <Check className="w-3.5 h-3.5" />} {label}
                 </button>
               ))}
             </div>
@@ -1002,19 +995,19 @@ export default function ProjectCompletionAuditTab({
                 }
                 className={btnPrimary}
               >
-                <Send className="w-3.5 h-3.5" /> Submit Work Completion
+                <Send className="w-3.5 h-3.5" /> Submit work completion
               </button>
             )}
             {!canSubmitCompletion && completionStatus !== "billed" && (
-              <p className="text-[11px] text-[#A1A1AA] italic">
-                Supervisor reports completion from the app; PM/AM then gets signatures and submits here.
+              <p className="text-xs text-[#A1A1AA] italic">
+                The supervisor reports completion from the mobile app, then the Project Manager submits it here.
                 {project.completionReportedAt
                   ? ` Reported ${formatDate(project.completionReportedAt)}${project.completionReportedBy ? ` by ${project.completionReportedBy}` : ""}.`
                   : ""}
               </p>
             )}
             {completionStatus === "submitted" && (
-              <p className="text-[11px] text-amber-700 font-semibold">
+              <p className="text-xs text-amber-700 font-semibold">
                 Submitted — waiting for the auditor below.
               </p>
             )}
@@ -1022,19 +1015,21 @@ export default function ProjectCompletionAuditTab({
         </div>
       </div>
 
-      {/* Site asset/tool requests from the app (module 15) */}
-      {(flow?.assetRequests || []).length > 0 && (
+      )}
+
+      {/* Tool requests from the app */}
+      {toolsOnly && (flow?.assetRequests || []).length > 0 && (
         <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
           <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-            <h3 className="text-xs font-bold text-[#18181B]">Asset / Tool Requests (from site app)</h3>
-            <p className="text-[11px] text-[#71717A] mt-0.5">PM/AM approves, then Store issues on custody below.</p>
+            <h3 className="text-sm font-semibold text-[#18181B]">Tool requests</h3>
+            <p className="text-xs text-[#71717A] mt-0.5">Approve the request, then the store hands the tool over below.</p>
           </div>
           <div className="divide-y divide-[#F4F4F5]">
             {(flow?.assetRequests || []).map((r: any) => (
               <div key={r.id} className="px-4 py-2.5 flex flex-wrap items-center gap-2">
                 <span className="text-xs font-bold text-[#18181B]">{r.assetName} ×{r.quantity}</span>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700">{r.status}</span>
-                <span className="text-[11px] text-[#71717A]">{r.requestedByName || ""}{r.purpose ? ` · ${r.purpose}` : ""}{r.decisionNote ? ` · ${r.decisionNote}` : ""}</span>
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700">{r.status}</span>
+                <span className="text-xs text-[#71717A]">{r.requestedByName || ""}{r.purpose ? ` · ${r.purpose}` : ""}{r.decisionNote ? ` · ${r.decisionNote}` : ""}</span>
                 {r.status === "requested" && (canManage || isProjectManager === true) && (
                   <span className="ml-auto flex gap-1.5">
                     <button type="button" disabled={busy} className={btnPrimary}
@@ -1042,8 +1037,8 @@ export default function ProjectCompletionAuditTab({
                       Approve
                     </button>
                     <button type="button" disabled={busy} className={btnGhost}
-                      onClick={() => {
-                        const note = window.prompt("Reason for rejecting this asset request:");
+                      onClick={async () => {
+                        const note = (await askText("Why is this tool request being rejected?", { confirmLabel: "Reject", danger: true, required: true }));
                         if (!note?.trim()) return;
                         postFlow("asset_request_decide", { requestId: r.id, decision: "reject", note: note.trim() }, "Asset request rejected.");
                       }}>
@@ -1057,11 +1052,12 @@ export default function ProjectCompletionAuditTab({
         </div>
       )}
 
-      {/* Asset custody — issue/return here so the gate is never a dead-end */}
+      {/* Tool handover and return */}
+      {toolsOnly && (
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B]">Asset Custody</h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">Tools/assets issued to site must be returned before work completion can be submitted.</p>
+          <h3 className="text-sm font-semibold text-[#18181B]">Tools on this project</h3>
+          <p className="text-xs text-[#71717A] mt-0.5">Every tool must come back before the work can be marked complete.</p>
         </div>
         <div className="p-4 space-y-3">
           {assetCustody.length === 0 ? (
@@ -1073,18 +1069,18 @@ export default function ProjectCompletionAuditTab({
                 const statusLabel =
                   a.status === "return_requested" ? "Return requested — confirm take-back"
                   : a.status === "acknowledged" ? "Acknowledged — still out"
-                  : a.status === "lost" ? "Lost (confirmed)"
-                  : a.status === "damaged" ? "Damaged (confirmed)"
+                  : a.status === "lost" ? "Lost"
+                  : a.status === "damaged" ? "Damaged"
                   : open ? "Issued — still out" : "Returned";
                 return (
                   <div key={a.id} className="px-3 py-2.5 flex flex-wrap items-center gap-2">
                     <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">
                       {a.assetName || "Asset"}{a.assetTag ? ` (${a.assetTag})` : a.assetId ? "" : " · unregistered"}
                     </span>
-                    <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full", open ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800")}>
+                    <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full", open ? "bg-amber-100 text-amber-800" : ["lost", "damaged"].includes(a.status) ? "bg-rose-100 text-rose-800" : "bg-emerald-100 text-emerald-800")}>
                       {statusLabel}
                     </span>
-                    <span className="text-[11px] text-[#71717A] break-words">
+                    <span className="text-xs text-[#71717A] break-words">
                       {a.issuedToName ? `To ${a.issuedToName}` : ""}{a.issuedBy ? ` · by ${a.issuedBy}` : ""}
                       {a.acknowledgedAt ? ` · acknowledged ${formatDate(a.acknowledgedAt)}` : ""}
                       {a.returnedAt ? ` · returned ${formatDate(a.returnedAt)}` : ""}
@@ -1096,21 +1092,22 @@ export default function ProjectCompletionAuditTab({
                         type="button"
                         disabled={busy}
                         className={cn(btnGhost, "ml-auto")}
-                        onClick={() => {
-                          const verdict = (window.prompt(
-                            `Confirm take-back of "${a.assetName || "asset"}". Type ok, damaged or lost:`,
-                            "ok"
-                          ) || "").trim().toLowerCase();
-                          if (!verdict) return;
-                          if (!["ok", "damaged", "lost"].includes(verdict)) {
-                            showToast("Type ok, damaged or lost.", "error");
-                            return;
-                          }
-                          const note = window.prompt("Condition note on take-back:", "");
-                          if (note === null) return;
+                        onClick={async () => {
+                          const answer = await askChoice(`Take back "${a.assetName || "this tool"}"\nWhat condition is it in?`, {
+                            choices: [
+                              { value: "ok", label: "Good" },
+                              { value: "damaged", label: "Damaged" },
+                              { value: "lost", label: "Lost" },
+                            ],
+                            noteLabel: "Condition note",
+                            noteRequired: (c) => c !== "ok" || a.status === "return_requested",
+                            confirmLabel: "Confirm take-back",
+                          });
+                          if (!answer) return;
+                          const { choice: verdict, note } = answer;
                           postFlow(
                             "return_asset",
-                            { custodyId: a.id, verdict, conditionNotes: note.trim() || undefined },
+                            { custodyId: a.id, returnCondition: verdict, conditionNotes: note || undefined },
                             verdict === "ok" ? "Take-back confirmed." : `Asset confirmed ${verdict}.`
                           );
                         }}
@@ -1131,7 +1128,7 @@ export default function ProjectCompletionAuditTab({
                 className={cn(selectCls, "min-w-0 sm:max-w-[260px]")}
                 aria-label="Registered asset"
               >
-                <option value="">Unregistered tool / PPE (type name)</option>
+                <option value="">Not in the register (type its name)</option>
                 {registerAssets
                   .filter((a: any) => a.status !== "Under Repair")
                   .map((a: any) => (
@@ -1141,7 +1138,7 @@ export default function ProjectCompletionAuditTab({
                   ))}
               </select>
               {!assetRegisterId && (
-                <input value={assetName} onChange={(e) => setAssetName(e.target.value)} placeholder="Asset / tool name (unregistered)" className={cn(inputCls, "min-w-0 sm:max-w-[240px]")} />
+                <input value={assetName} onChange={(e) => setAssetName(e.target.value)} placeholder="Tool name" className={cn(inputCls, "min-w-0 sm:max-w-[240px]")} />
               )}
               <select
                 value={assetIssuedTo}
@@ -1149,8 +1146,8 @@ export default function ProjectCompletionAuditTab({
                 className={cn(selectCls, "min-w-0 sm:max-w-[220px]")}
                 aria-label="Issued to"
               >
-                <option value="">Issued to (project team)…</option>
-                {(flow?.siteAttendance?.team || []).map((m: any) => (
+                <option value="">Give to…</option>
+                {(flow?.siteAttendance?.members || []).map((m: any) => (
                   <option key={m.employeeId} value={m.employeeId}>
                     {m.name} ({String(m.projectRole || "").replace(/_/g, " ")})
                   </option>
@@ -1171,21 +1168,25 @@ export default function ProjectCompletionAuditTab({
                   if (ok) { setAssetName(""); setAssetRegisterId(""); }
                 }}
               >
-                <Plus className="w-3.5 h-3.5" /> Issue Asset
+                <Plus className="w-3.5 h-3.5" /> Hand over
               </button>
             </div>
           )}
         </div>
       </div>
 
+      )}
+
+      {!toolsOnly && (
+      <>
       {/* Audit checklist */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center gap-2">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-[#0D7A5F]" />
-            Audit Checklist
+            Audit
             {auditChecks.length > 0 && (
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
+              <span className="text-[11px] tabular-nums px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                 {checksCleared}/{auditChecks.length} cleared
               </span>
             )}
@@ -1198,22 +1199,20 @@ export default function ProjectCompletionAuditTab({
                 title={
                   auditStartAllowed
                     ? auditChecks.length > 0
-                      ? "Restart audit (cleared checks are wiped back to pending)"
+                      ? "Restart audit (returned checks go back to pending)"
                       : "Start audit and create the checklist"
                     : "Audit starts after work completion is submitted"
                 }
-                onClick={() => {
+                onClick={async () => {
                   if (auditChecks.length > 0) {
-                    const reason = window.prompt(
-                      "Restarting the audit wipes every cleared/returned check back to pending. Reason for restart (required):",
-                      ""
-                    );
+                    const reason = (await askText(
+                      "Why restart the audit?\nReturned checks go back to pending. Cleared checks stay cleared.", { confirmLabel: "Restart audit", required: true }));
                     if (reason === null) return;
                     if (!reason.trim()) {
                       showToast("A reason is required to restart the audit.", "error");
                       return;
                     }
-                    postFlow("audit_start", { notes: reason.trim(), reason: reason.trim() }, "Audit restarted — checklist reset.");
+                    postFlow("audit_start", { notes: reason.trim(), reason: reason.trim() }, "Audit restarted.");
                     return;
                   }
                   postFlow("audit_start", {}, "Audit started — checklist created.");
@@ -1221,7 +1220,7 @@ export default function ProjectCompletionAuditTab({
                 className={btnPrimary}
               >
                 <ShieldCheck className="w-3.5 h-3.5" />{" "}
-                {auditChecks.length > 0 ? "Restart Audit" : "Start Audit"}
+                {auditChecks.length > 0 ? "Restart audit" : "Start audit"}
               </button>
             )}
             {canAudit && auditChecks.length > 0 && auditStatus !== "cleared" && (
@@ -1235,13 +1234,13 @@ export default function ProjectCompletionAuditTab({
                   }
                   className={btnPrimary}
                 >
-                  <Check className="w-3.5 h-3.5" /> Clear Audit
+                  <Check className="w-3.5 h-3.5" /> Clear audit
                 </button>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => {
-                    const note = window.prompt("Reason for returning the audit (required):", "");
+                  onClick={async () => {
+                    const note = (await askText("What needs to be corrected?\nThe audit goes back to the project team with this note.", { confirmLabel: "Return audit", danger: true, required: true }));
                     if (note === null) return;
                     if (!note.trim()) {
                       showToast("A reason is required when returning the audit.", "error");
@@ -1267,11 +1266,11 @@ export default function ProjectCompletionAuditTab({
               {canAudit
                 ? auditStartAllowed
                   ? "No audit checklist yet. Start the audit to create the standard checklist."
-                  : "Audit can start once work completion is submitted (gate above)."
-                : "No audit checklist yet — the auditor starts it after work completion is submitted."}
+                  : "The audit can start once work completion is submitted."
+                : "The auditor starts it after work completion is submitted."}
             </p>
           ) : (
-            auditChecks.map((check) => {
+            [...auditChecks].sort((a, b) => Number(a.status === "cleared") - Number(b.status === "cleared")).map((check) => {
               const status = (check.status || "pending").toLowerCase();
               const payload = {
                 checkId: check.id,
@@ -1281,7 +1280,7 @@ export default function ProjectCompletionAuditTab({
               return (
                 <div
                   key={check.id}
-                  className="border border-[#E4E4E7] rounded-lg px-3 py-2.5 space-y-2"
+                  className={cn("border border-[#E4E4E7] rounded-lg px-3 space-y-2", status === "cleared" ? "py-2" : "py-2.5")}
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     {status === "cleared" ? (
@@ -1294,7 +1293,7 @@ export default function ProjectCompletionAuditTab({
                     <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{check.label}</span>
                     <span
                       className={cn(
-                        "text-[10px] font-bold px-2 py-0.5 rounded-full capitalize",
+                        "text-[11px] font-bold px-2 py-0.5 rounded-full capitalize",
                         status === "cleared"
                           ? "bg-emerald-100 text-emerald-800"
                           : status === "returned"
@@ -1305,21 +1304,21 @@ export default function ProjectCompletionAuditTab({
                       {status}
                     </span>
                     {(check.checkedBy || check.updatedAt) && (
-                      <span className="text-[10px] text-[#A1A1AA]">
+                      <span className="text-[11px] text-[#A1A1AA]">
                         {check.checkedBy ? `by ${check.checkedBy}` : ""}
                         {check.updatedAt ? ` · ${formatDate(check.updatedAt)}` : ""}
                       </span>
                     )}
                   </div>
-                  {check.notes && <p className="text-[11px] text-[#71717A] break-words">{check.notes}</p>}
-                  {canAudit && auditStatus !== "cleared" && (
+                  {check.notes && <p className="text-xs text-[#71717A] break-words">{check.notes}</p>}
+                  {canAudit && auditStatus !== "cleared" && status !== "cleared" && (
                     <div className="flex flex-wrap items-center gap-2">
                       <input
                         value={checkNotes[check.id] || ""}
                         onChange={(e) =>
                           setCheckNotes((prev) => ({ ...prev, [check.id]: e.target.value }))
                         }
-                        placeholder="Auditor note (optional)"
+                        placeholder="Note (needed to return)"
                         className={cn(inputCls, "min-w-0 sm:max-w-[260px]")}
                       />
                       <button
@@ -1371,13 +1370,13 @@ export default function ProjectCompletionAuditTab({
             })
           )}
           {auditStatus === "cleared" && (
-            <p className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1.5">
+            <p className="text-xs text-emerald-700 font-semibold flex items-center gap-1.5">
               <Check className="w-3.5 h-3.5" /> Audit cleared — the final bill can be created
               below.
             </p>
           )}
           {auditStatus === "returned" && (
-            <p className="text-[11px] text-rose-700 font-semibold">
+            <p className="text-xs text-rose-700 font-semibold">
               Audit returned — fix the returned checks and resubmit work completion.
             </p>
           )}
@@ -1387,12 +1386,12 @@ export default function ProjectCompletionAuditTab({
       {/* Final bill + party ledger */}
       <div id="project-completion-create" className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden scroll-mt-24">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center gap-2">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
             <Scale className="w-4 h-4 text-[#0D7A5F]" />
-            Final Bill & Party Ledger
+            Final bill
           </h3>
           <span className="ml-auto flex flex-wrap items-center gap-2">
-            {retentionAlreadyBilled && statusChip("Retention Billed", "bg-blue-100 text-blue-800")}
+            {retentionAlreadyBilled && statusChip("Retention billed", "bg-blue-100 text-blue-800")}
             {(canManage || canBill) && ledger.retention > 0 && !retentionAlreadyBilled && (
               <span className="flex flex-col items-end gap-1">
                 <button
@@ -1402,13 +1401,8 @@ export default function ProjectCompletionAuditTab({
                   onClick={handleRetentionBill}
                   className={btnGhost}
                 >
-                  <Receipt className="w-3.5 h-3.5" /> Retention Bill
+                  <Receipt className="w-3.5 h-3.5" /> Bill retention
                 </button>
-                {!finalBillInvoiceId && (
-                  <span className="max-w-[260px] text-right text-[11px] font-semibold text-amber-700">
-                    Blocked: retention is billed after the final bill{defectPeriodEnd ? ` (defect period ends ${formatDate(defectPeriodEnd)})` : ""}.
-                  </span>
-                )}
               </span>
             )}
             {canBill && !finalBillInvoiceId && (
@@ -1423,25 +1417,17 @@ export default function ProjectCompletionAuditTab({
                       ? "Audit must be cleared before the final bill"
                       : "Nothing left to bill"
                 }
-                onClick={() => {
+                onClick={async () => {
                   if (
-                    window.confirm(
-                      `Create the final bill of ${formatCurrency(ledger.remainingToBill)} (contract ${formatCurrency(ledger.contract)} - retention ${formatCurrency(ledger.retention)} - invoiced ${formatCurrency(ledger.invoiced)})? Retention is billed separately.`
-                    )
+                    (await askConfirm(
+                      `Create the final bill of ${formatCurrency(ledger.remainingToBill)} (contract ${formatCurrency(ledger.contract)} - retention ${formatCurrency(ledger.retention)} - invoiced ${formatCurrency(ledger.invoiced)})? Retention is billed separately.`, { confirmLabel: "Create final bill" }))
                   )
                     postProjects("create_final_bill", {}, "Final bill created — sent to Head of Accounts for approval.");
                 }}
                 className={btnPrimary}
               >
-                <Receipt className="w-3.5 h-3.5" /> Create Final Bill
+                <Receipt className="w-3.5 h-3.5" /> Make final bill
               </button>
-              {!canCreateFinalBill && (
-                <span className="max-w-[260px] text-right text-[11px] font-semibold text-amber-700">
-                  {auditStatus !== "cleared" && completionStatus !== "auditor_approved"
-                    ? "Blocked: audit must be cleared (or completion auditor-approved) before the final bill."
-                    : "Nothing left to bill."}
-                </span>
-              )}
               </span>
             )}
             {finalBillPending && statusChip(`Final Bill Pending Head Approval${project.finalBillRequestedBy ? ` (${project.finalBillRequestedBy})` : ""}`, "bg-amber-100 text-amber-800")}
@@ -1450,8 +1436,8 @@ export default function ProjectCompletionAuditTab({
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => {
-                    if (window.confirm(`Approve and post the final bill of ${formatCurrency(ledger.remainingToBill)}?`))
+                  onClick={async () => {
+                    if ((await askConfirm(`Approve and post the final bill of ${formatCurrency(ledger.remainingToBill)}?`, { confirmLabel: "Approve and post" })))
                       postProjects("approve_final_bill", {}, "Final bill approved and posted.");
                   }}
                   className={btnPrimary}
@@ -1468,7 +1454,7 @@ export default function ProjectCompletionAuditTab({
                 </button>
               </>
             )}
-            {finalBillInvoiceId && statusChip("Final Bill Created", "bg-blue-100 text-blue-800")}
+            {finalBillInvoiceId && statusChip("Final bill made", "bg-blue-100 text-blue-800")}
             <button
               type="button"
               className={btnGhost}
@@ -1501,48 +1487,33 @@ export default function ProjectCompletionAuditTab({
         <div className="p-4">
           <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden">
             {[
-              { label: "Contract Value", value: ledger.contract, bold: true },
-              { label: "Advance Received", value: ledger.advance },
-              { label: "Invoiced So Far (progress bills)", value: ledger.invoiced },
+              { label: "Contract value", value: ledger.contract, bold: true },
+              { label: "Billed so far", value: ledger.invoiced },
+              ...(!finalBillInvoiceId || ledger.remainingToBill !== 0
+                ? [{
+                    label: ledger.remainingToBill < 0 ? "Billed more than the contract allows" : "Left for the final bill",
+                    value: Math.abs(ledger.remainingToBill),
+                    cls: ledger.remainingToBill < 0 ? "text-rose-700" : undefined,
+                  }]
+                : []),
               {
-                label: finalBillInvoiceId
-                  ? "Final Bill"
-                  : ledger.remainingToBill < 0
-                    ? "Final Bill (OVER-BILLED — invoiced exceeds contract minus retention)"
-                    : "Final Bill (contract - retention - invoiced)",
-                value: ledger.remainingToBill,
-                cls: ledger.remainingToBill < 0 ? "text-rose-700" : undefined,
-              },
-              {
-                label: `Retention Held${ledger.retentionPercent > 0 ? ` (${ledger.retentionPercent}%)` : ""}${(ledger as any).retentionBilled > 0 ? ` · billed ${formatCurrency((ledger as any).retentionBilled)}` : ""}`,
+                label: `Retention still held${ledger.retentionPercent > 0 ? ` (${ledger.retentionPercent}%)` : ""}`,
                 value: (ledger as any).retentionHeldNow ?? ledger.retention,
               },
-              { label: "Total Received from Party", value: ledger.received },
-              {
-                label: "Balance Receivable (invoiced incl. tax − paid)",
-                value: ledger.balanceReceivable,
-                bold: true,
-                cls: ledger.balanceReceivable > 0 ? "text-[#0D7A5F]" : "text-[#18181B]",
-              },
-              {
-                label: "Excess Advance — Liability (advance not yet adjusted against bills)",
-                value: ledger.excessAdvance,
-                cls: ledger.excessAdvance > 0 ? "text-rose-700" : "text-[#18181B]",
-              },
+              ...(ledger.advance > 0 ? [{ label: "Advance received", value: ledger.advance }] : []),
+              { label: "Received from client", value: ledger.received },
+              { label: "Client still owes (with tax)", value: ledger.balanceReceivable, bold: true },
+              ...(ledger.excessAdvance > 0
+                ? [{ label: "Advance not yet used against a bill", value: ledger.excessAdvance, cls: "text-rose-700" }]
+                : []),
               ...(ledger.overReceived > 0
-                ? [
-                    {
-                      label: "Over-Received vs Contract (refund / adjust)",
-                      value: ledger.overReceived,
-                      cls: "text-rose-700",
-                    },
-                  ]
+                ? [{ label: "Received more than the contract", value: ledger.overReceived, cls: "text-rose-700" }]
                 : []),
             ].map((row) => (
               <div key={row.label} className="px-3 py-2.5 flex items-center gap-3">
                 <span
                   className={cn(
-                    "text-xs flex-1 min-w-0",
+                    "text-sm flex-1 min-w-0",
                     row.bold ? "font-bold text-[#18181B]" : "font-semibold text-[#52525B]"
                   )}
                 >
@@ -1550,7 +1521,7 @@ export default function ProjectCompletionAuditTab({
                 </span>
                 <span
                   className={cn(
-                    "font-mono text-xs shrink-0 whitespace-nowrap",
+                    "tabular-nums text-sm shrink-0 whitespace-nowrap",
                     row.bold ? "font-bold" : "font-semibold",
                     row.cls || "text-[#18181B]"
                   )}
@@ -1560,37 +1531,24 @@ export default function ProjectCompletionAuditTab({
               </div>
             ))}
           </div>
-          <p className="text-[11px] text-[#A1A1AA] mt-2">
-            {canBill
-              ? auditStatus === "cleared" || completionStatus === "auditor_approved"
-                ? "Audit is cleared — the final bill covers the remaining contract value; retention is billed separately when the defect period ends."
-                : "The final bill unlocks once the audit is cleared."
-              : "Final bill is created by Accounts (create-bill permission) after audit clearance."}
-          </p>
+          {!finalBillInvoiceId && auditStatus !== "cleared" && completionStatus !== "auditor_approved" && (
+            <p className="text-sm text-[#71717A] mt-3">The final bill can be made once the audit is cleared.</p>
+          )}
         </div>
       </div>
 
       {/* Documents grouped by kind */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
-            <FileText className="w-4 h-4 text-[#0D7A5F]" />
-            Project Document Register
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
-              {documents.length}
-            </span>
-          </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5 break-words">
-            Every project document in one place — survey to retention. Signed WCC, MIR and DC
-            feed the completion gate above.
-          </p>
-        </div>
+      <details
+        className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden"
+        open={gate.missing.length > 0 && canAddDocument && completionStatus === "none"}
+      >
+        <summary className="cursor-pointer p-4 text-sm font-semibold text-[#18181B]">Files ({documents.length})</summary>
         <div className="p-4 space-y-4">
           {groupedDocs.map((group) => (
             <div key={group.kind}>
-              <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
+              <h4 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
                 {group.label}
-                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
+                <span className="text-[11px] tabular-nums px-1.5 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B]">
                   {group.docs.length}
                 </span>
                 {canAddDocument && (
@@ -1601,14 +1559,14 @@ export default function ProjectCompletionAuditTab({
                       document.getElementById("project-completion-doc-create")?.scrollIntoView({ behavior: "smooth", block: "center" });
                       window.setTimeout(() => docTitleInputRef.current?.focus({ preventScroll: true }), 350);
                     }}
-                    className="text-[10px] font-bold text-[#0D7A5F] hover:underline normal-case tracking-normal"
+                    className="h-9 px-2 text-sm font-semibold text-[#0D7A5F] hover:underline normal-case tracking-normal"
                   >
                     Add here
                   </button>
                 )}
               </h4>
               {group.docs.length === 0 ? (
-                <p className="text-[11px] text-[#A1A1AA] italic mt-1">No documents yet.</p>
+                <p className="text-xs text-[#A1A1AA] italic mt-1">No documents yet.</p>
               ) : (
                 <div className="divide-y divide-[#F4F4F5] border border-[#E4E4E7] rounded-lg overflow-hidden mt-1.5">
                   {group.docs.map((doc) => {
@@ -1618,13 +1576,13 @@ export default function ProjectCompletionAuditTab({
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-bold text-[#18181B] min-w-0 break-words">{doc.title}</span>
                           {doc.revisionNo ? (
-                            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B]">
+                            <span className="text-[11px] tabular-nums px-1.5 py-0.5 rounded bg-[#F4F4F5] text-[#52525B]">
                               Rev {doc.revisionNo}
                             </span>
                           ) : null}
                           <span
                             className={cn(
-                              "text-[10px] font-bold px-2 py-0.5 rounded-full capitalize",
+                              "text-[11px] font-bold px-2 py-0.5 rounded-full capitalize",
                               status === "approved"
                                 ? "bg-emerald-100 text-emerald-800"
                                 : status === "rejected"
@@ -1639,7 +1597,7 @@ export default function ProjectCompletionAuditTab({
                               href={safeHref(doc.url) as string}
                               target="_blank"
                               rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0D7A5F] hover:underline"
+                              className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D7A5F] hover:underline"
                             >
                               <ExternalLink className="w-3 h-3" /> Open file
                             </a>
@@ -1666,19 +1624,19 @@ export default function ProjectCompletionAuditTab({
                                             : "Document approved."
                                       );
                                     }}
-                                    className={cn(btnGhost, "h-7 px-2 text-[11px] text-emerald-700 border-emerald-200 hover:bg-emerald-50")}
+                                    className={cn(btnGhost, "h-9 px-3 text-sm text-emerald-700 border-emerald-200 hover:bg-emerald-50")}
                                   >
                                     <Check className="w-3 h-3" /> {status === "am_approved" ? "Approve (PM step 2)" : doc.kind === "drawing" || doc.kind === "as_built" ? "Approve (AM step 1)" : "Approve"}
                                   </button>
                                   <button
                                     type="button"
                                     disabled={busy}
-                                    onClick={() => {
+                                    onClick={async () => {
                                       // Drawing rejects need a reason at
                                       // either step (draftsman loop).
                                       const isDrawing = doc.kind === "drawing" || doc.kind === "as_built";
                                       const reason = isDrawing
-                                        ? window.prompt(`Reason for rejecting "${doc.title}" at ${status === "am_approved" ? "PM step 2" : "AM step 1"} (required — the draftsman sees it):`, "")
+                                        ? (await askText(`Why is "${doc.title}" being rejected?\nThe draughtsman will see this reason.`, { confirmLabel: "Reject", danger: true, required: true }))
                                         : null;
                                       if (isDrawing && !reason?.trim()) return;
                                       postProjects(
@@ -1687,21 +1645,21 @@ export default function ProjectCompletionAuditTab({
                                         "Document rejected with reason."
                                       );
                                     }}
-                                    className={cn(btnGhost, "h-7 px-2 text-[11px] text-rose-700 border-rose-200 hover:bg-rose-50")}
+                                    className={cn(btnGhost, "h-9 px-3 text-sm text-rose-700 border-rose-200 hover:bg-rose-50")}
                                   >
                                     <X className="w-3 h-3" /> Reject
                                   </button>
                                 </>
                               )}
                             {status === "rejected" && (
-                              <span className="text-[11px] font-semibold text-rose-700">Rejected — upload a corrected document below.</span>
+                              <span className="text-xs font-semibold text-rose-700">Rejected — upload a corrected document below.</span>
                             )}
                             {canDocsApprove && status !== "rejected" && !doc.signedByName && (
                               <button
                                 type="button"
                                 disabled={busy}
                                 onClick={() => handleSign(doc)}
-                                className={cn(btnGhost, "h-7 px-2 text-[11px]")}
+                                className={cn(btnGhost, "h-9 px-3 text-sm")}
                               >
                                 <PenLine className="w-3 h-3" /> Sign
                               </button>
@@ -1709,8 +1667,8 @@ export default function ProjectCompletionAuditTab({
                           </span>
                         </div>
                         {(doc.notes || doc.signedByName || doc.uploadedBy || doc.createdAt) && (
-                          <p className="text-[11px] text-[#71717A] mt-0.5 break-words">
-                            {doc.notes && <span>{doc.notes} </span>}
+                          <p className="text-xs text-[#71717A] mt-0.5 break-words">
+                            {doc.notes && <span>{readableNote(doc.notes)} </span>}
                             {doc.signedByName && (
                               <span className="text-emerald-700 font-semibold">
                                 Signed by {doc.signedByName}
@@ -1731,7 +1689,7 @@ export default function ProjectCompletionAuditTab({
 
           {/* Add document */}
           <div id="project-completion-doc-create" className="pt-3 border-t border-dashed border-[#E4E4E7] scroll-mt-24">
-            <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
+            <h4 className="text-sm font-semibold text-[#18181B] mb-2">
               Add Document
             </h4>
             {canAddDocument ? (
@@ -1807,17 +1765,8 @@ export default function ProjectCompletionAuditTab({
                   </label>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    value={docUrl.startsWith("data:") ? "" : docUrl}
-                    onChange={(e) => {
-                      setDocUrl(e.target.value);
-                      setDocFileName("");
-                    }}
-                    placeholder="…or paste file URL"
-                    className={cn(inputCls, "min-w-0 sm:max-w-[320px]")}
-                  />
                   {docFileName && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
+                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 min-w-0 max-w-full [overflow-wrap:anywhere]">
                       <Check className="w-3.5 h-3.5 shrink-0" /> {docFileName}
                       <button
                         type="button"
@@ -1839,13 +1788,15 @@ export default function ProjectCompletionAuditTab({
                 </div>
               </div>
             ) : (
-              <p className="text-[11px] text-[#A1A1AA] italic">
-                Documents are added by the PM/AM, supervisor (site records), store (asset/DC/MIR) or feedback team.
+              <p className="text-xs text-[#A1A1AA] italic">
+                You can view these files but not add to them.
               </p>
             )}
           </div>
         </div>
-      </div>
+      </details>
+      </>
+      )}
     </div>
   );
 }

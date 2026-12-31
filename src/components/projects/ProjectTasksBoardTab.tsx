@@ -21,18 +21,17 @@ import {
   AlertTriangle,
   Check,
   Clock,
-  Layers,
   ListTodo,
   Plus,
-  RefreshCw,
   Send,
   ShieldCheck,
   Users,
   X,
 } from "lucide-react";
-import { cn, formatDate } from "@/lib/utils";
+import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import DateField from "@/components/ui/DateField";
 import { useRole } from "@/contexts/RoleContext";
+import { askConfirm } from "@/lib/dialog";
 
 export interface TasksBoardBoqItem {
   id: string;
@@ -49,7 +48,8 @@ export interface TasksBoardBoqItem {
 interface Props {
   projectId: string;
   boqItems?: TasksBoardBoqItem[];
-  supervisorName?: string | null;
+  /** Site team of the project, to pick who works on a task. */
+  team?: Array<{ employeeId: string; name: string }>;
   permissions?: Partial<Record<string, boolean>>;
   isProjectManager?: boolean;
   onRefresh: () => void;
@@ -57,28 +57,55 @@ interface Props {
 }
 
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-10 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
+  "h-10 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
 const btnGhost =
-  "h-8 px-2.5 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-medium text-[#52525B] inline-flex items-center gap-1.5 transition disabled:opacity-50";
 
 const STATUS_META: Record<string, { label: string; cls: string }> = {
-  Created: { label: "Created (not dispatched)", cls: "bg-[#F4F4F5] text-[#52525B]" },
-  Assigned: { label: "Assigned — awaiting acceptance", cls: "bg-amber-100 text-amber-800" },
-  Accepted: { label: "Accepted by supervisor", cls: "bg-sky-100 text-sky-800" },
+  Created: { label: "Not sent yet", cls: "bg-[#F4F4F5] text-[#52525B]" },
+  Assigned: { label: "Waiting to be accepted", cls: "bg-amber-100 text-amber-800" },
+  Accepted: { label: "Accepted", cls: "bg-sky-100 text-sky-800" },
   InProgress: { label: "In progress", cls: "bg-indigo-100 text-indigo-800" },
-  Completed: { label: "Completed — verify", cls: "bg-violet-100 text-violet-800" },
-  Verified: { label: "Verified", cls: "bg-emerald-100 text-emerald-800" },
+  Completed: { label: "Done, needs checking", cls: "bg-violet-100 text-violet-800" },
+  Verified: { label: "Checked", cls: "bg-emerald-100 text-emerald-800" },
   Cancelled: { label: "Cancelled", cls: "bg-rose-100 text-rose-700" },
 };
 
 const num = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
+const labelCls = "block text-xs font-medium text-[#52525B] mb-1.5";
+
+/** Working span in calendar days, both ends counted. 0 when either date is missing. */
+function daysBetween(start?: string | null, end?: string | null): number {
+  if (!start || !end) return 0;
+  const days = Math.round((new Date(end).getTime() - new Date(start).getTime()) / 86400000) + 1;
+  return days > 0 ? days : 0;
+}
+
+function BudgetForm({ task, busy, onSave, onCancel }: {
+  task: any;
+  busy: boolean;
+  onSave: (values: { labourBudget: string; materialBudget: string }) => void;
+  onCancel: () => void;
+}) {
+  const [labourBudget, setLabour] = useState(String(num(task.labourBudget) || ""));
+  const [materialBudget, setMaterial] = useState(String(num(task.materialBudget) || ""));
+  return (
+    <form className="flex flex-wrap items-end gap-3" onSubmit={(e) => { e.preventDefault(); onSave({ labourBudget, materialBudget }); }}>
+      <label><span className={labelCls}>Labour (PKR)</span><input autoFocus type="number" min="0" step="any" value={labourBudget} onChange={(e) => setLabour(e.target.value)} className={cn(inputCls, "w-36 text-right tabular-nums")} /></label>
+      <label><span className={labelCls}>Material (PKR)</span><input type="number" min="0" step="any" value={materialBudget} onChange={(e) => setMaterial(e.target.value)} className={cn(inputCls, "w-36 text-right tabular-nums")} /></label>
+      <button type="submit" disabled={busy} className={btnPrimary}>Save</button>
+      <button type="button" onClick={onCancel} className={cn(btnGhost, "h-10")}>Cancel</button>
+    </form>
+  );
+}
+
 export default function ProjectTasksBoardTab({
   projectId,
   boqItems = [],
-  supervisorName,
+  team = [],
   permissions,
   isProjectManager,
   onRefresh,
@@ -107,7 +134,10 @@ export default function ProjectTasksBoardTab({
   const [priority, setPriority] = useState("normal");
   const [startDate, setStartDate] = useState("");
   const [dueDate, setDueDate] = useState("");
-  const [estimatedHours, setEstimatedHours] = useState("");
+  const [labourBudget, setLabourBudget] = useState("");
+  const [materialBudget, setMaterialBudget] = useState("");
+  const [people, setPeople] = useState<string[] | null>(null); // null = whole site team
+  const [budgetFor, setBudgetFor] = useState<string | null>(null);
   const [dispatchNow, setDispatchNow] = useState(true);
   const [selected, setSelected] = useState<Record<string, string>>({}); // boqItemId -> qtySlice text ("" = full balance)
 
@@ -164,6 +194,7 @@ export default function ProjectTasksBoardTab({
 
   const accessDenied = board?.accessDenied === true;
   const canWrite = !accessDenied && (board?.canWrite === true || can("projects.tasks") || isProjectManager === true);
+  const canBudget = board?.canBudget === true;
   const tasks: any[] = Array.isArray(board?.tasks) ? board.tasks : [];
   const summary = board?.summary || {};
   const visibleTasks = useMemo(
@@ -214,8 +245,8 @@ export default function ProjectTasksBoardTab({
       boqItemId,
       ...(qty.trim() ? { qtySlice: Number(qty) } : {}),
     }));
-    if (!title.trim()) return showToast("Give the grouped task a title.", "error");
-    if (!boqLines.length) return showToast("Select at least one BOQ line to group into this task.", "error");
+    if (!title.trim()) return showToast("Name the task first.", "error");
+    if (!boqLines.length) return showToast("Tick at least one BOQ item for this task.", "error");
     const ok = await postTask(
       "create_grouped_task",
       {
@@ -225,13 +256,14 @@ export default function ProjectTasksBoardTab({
         priority,
         startDate: startDate || undefined,
         dueDate: dueDate || undefined,
-        estimatedHours: estimatedHours ? Number(estimatedHours) : undefined,
+        ...(canBudget ? { labourBudget, materialBudget } : {}),
+        ...(people && dispatchNow ? { teamEmployeeIds: people } : {}),
         boqLines,
         dispatch: dispatchNow,
       },
       dispatchNow
-        ? "Grouped task dispatched — supervisor and team can accept it in the app."
-        : "Grouped task created. Dispatch it when the team should accept."
+        ? "Task sent. The supervisor and team can accept it in the app."
+        : "Task saved. Send it when the team should start."
     );
     if (ok) {
       setShowCreate(false);
@@ -240,7 +272,9 @@ export default function ProjectTasksBoardTab({
       setSelected({});
       setStartDate("");
       setDueDate("");
-      setEstimatedHours("");
+      setLabourBudget("");
+      setMaterialBudget("");
+      setPeople(null);
     }
   }
 
@@ -252,59 +286,52 @@ export default function ProjectTasksBoardTab({
     setShowCreate(true);
   }
 
-  const kpi = (label: string, value: number, warn = false) => (
-    <div
-      className={cn(
-        "rounded-lg border px-3 py-2 min-w-[110px]",
-        warn && value > 0 ? "border-amber-300 bg-amber-50" : "border-[#E4E4E7] bg-[#FAFAFA]"
-      )}
-    >
-      <div className="text-base font-bold text-[#18181B] leading-tight">{value}</div>
-      <div className="text-[10px] font-semibold uppercase tracking-wide text-[#71717A]">{label}</div>
-    </div>
-  );
+  // Only what needs someone's attention.
+  const alerts = [
+    [num(summary.supervisorPending), "waiting for the supervisor to accept"],
+    [num(summary.overdue), "overdue"],
+    [num(summary.awaitingVerification), "done and waiting to be checked"],
+    [num(summary.issuesOpen), "with a problem reported from site"],
+  ].filter(([n]) => Number(n) > 0);
+  const budgeted = tasks.filter((t) => t.status !== "Cancelled");
+  const budgetTotal = budgeted.reduce((s, t) => s + num(t.labourBudget) + num(t.materialBudget), 0);
 
   return (
     <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden min-w-0 max-w-full">
-      <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+      <div className="px-5 py-4 border-b border-[#E4E4E7] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
-          <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider inline-flex items-center gap-1.5">
-            <Layers className="w-4 h-4 text-[#0D7A5F]" /> Grouped BOQ Tasks — Supervisor + Team Accept
-          </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">
-            Group BOQ lines into a task, dispatch to {supervisorName || "the supervisor"} + team.
-            Each person accepts in Field Companion. Progress derives from BOQ quantities posted daily.
+          <h2 className="text-base font-bold text-[#18181B]">Tasks</h2>
+          <p className="text-sm text-[#71717A] mt-0.5">
+            Pick BOQ items, give them to the team and set the days and budget.
+            {canBudget && budgetTotal > 0 ? ` Budgeted so far: ${formatCurrency(budgetTotal)}.` : ""}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {!accessDenied && (
+        <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
+          {!accessDenied && tasks.length > 0 && (
           <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="bg-white text-xs py-1.5 px-2.5 rounded-lg border border-[#D4D4D8] font-medium text-[#18181B] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none"
+            className={cn(inputCls, "w-44 h-10")}
             aria-label="Filter tasks by status"
           >
-            <option value="ALL">All Statuses</option>
+            <option value="ALL">All tasks</option>
             {Object.entries(STATUS_META).map(([key, meta]) => (
               <option key={key} value={key}>{meta.label}</option>
             ))}
           </select>
           )}
-          <button type="button" className={btnGhost} onClick={() => { load(); if (showDashboard) loadDashboard(); }} disabled={loading || busy}>
-            <RefreshCw className={cn("w-3.5 h-3.5", loading && "animate-spin")} /> Refresh
-          </button>
           {!accessDenied && (
             <button
               type="button"
               className={cn(btnGhost, showDashboard && "border-[#0D7A5F] text-[#0D7A5F]")}
               onClick={() => setShowDashboard((v) => !v)}
             >
-              <Users className="w-3.5 h-3.5" /> PM Dashboard (all projects)
+              <Users className="w-3.5 h-3.5" /> All projects
             </button>
           )}
-          {canWrite && (
+          {canWrite && !showCreate && (
             <button type="button" className={btnPrimary} onClick={() => setShowCreate((v) => !v)}>
-              <Plus className="w-3.5 h-3.5" /> Group BOQ into Task
+              <Plus className="w-4 h-4" /> New task
             </button>
           )}
         </div>
@@ -324,14 +351,11 @@ export default function ProjectTasksBoardTab({
       )}
 
       {!loadError && !accessDenied && (
-        <div className="px-4 pt-4 flex flex-wrap gap-2">
-          {kpi("Open tasks", num(summary.total) - num(summary.byStatus?.Verified))}
-          {kpi("Pending acceptance", num(summary.pendingAcceptance), true)}
-          {kpi("Supervisor not accepted", num(summary.supervisorPending), true)}
-          {kpi("Overdue", num(summary.overdue), true)}
-          {kpi("Awaiting verification", num(summary.awaitingVerification), true)}
-          {kpi("Issues from site", num(summary.issuesOpen), true)}
-        </div>
+        alerts.length > 0 && (
+          <p className="px-5 pt-4 text-sm text-amber-800">
+            {alerts.map(([n, text]) => `${n} ${text}`).join(", ")}.
+          </p>
+        )
       )}
 
       {showDashboard && dashboard && (
@@ -346,7 +370,7 @@ export default function ProjectTasksBoardTab({
           </div>
           <div className="grid md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-[#E4E4E7]">
             <div className="p-4">
-              <h4 className="text-[11px] font-bold uppercase tracking-wide text-[#52525B] mb-2">
+              <h4 className="text-sm font-semibold text-[#52525B] mb-2">
                 Pending acceptance (oldest first)
               </h4>
               {(dashboard.pendingAcceptance || []).length === 0 ? (
@@ -359,7 +383,7 @@ export default function ProjectTasksBoardTab({
                         <span className="font-semibold">{p.name}</span> ({p.role}) — {p.taskTitle}
                         <span className="text-[#A1A1AA]"> · {p.projectNumber || p.projectName}</span>
                       </span>
-                      <span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold",
+                      <span className={cn("shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold",
                         p.daysPending >= 2 ? "bg-rose-100 text-rose-800" : "bg-amber-100 text-amber-800")}>
                         {p.daysPending}d pending
                       </span>
@@ -369,7 +393,7 @@ export default function ProjectTasksBoardTab({
               )}
             </div>
             <div className="p-4">
-              <h4 className="text-[11px] font-bold uppercase tracking-wide text-[#52525B] mb-2">
+              <h4 className="text-sm font-semibold text-[#52525B] mb-2">
                 Supervisor workload
               </h4>
               {(dashboard.supervisorWorkload || []).length === 0 ? (
@@ -393,47 +417,88 @@ export default function ProjectTasksBoardTab({
 
       {canWrite && suggestions.length > 0 && !showCreate && (
         <div className="px-4 pt-3 flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-semibold text-[#71717A]">Suggested groups (ungrouped BOQ):</span>
+          <span className="text-xs font-semibold text-[#71717A]">BOQ items without a task:</span>
           {suggestions.map((group) => (
             <button key={group.category} type="button" className={btnGhost} onClick={() => applySuggestion(group)}>
-              <Layers className="w-3.5 h-3.5" /> {group.suggestedTitle} ({group.lines.length} lines)
+              {group.suggestedTitle} ({group.lines.length})
             </button>
           ))}
         </div>
       )}
 
       {canWrite && showCreate && (
-        <div className="m-4 rounded-xl border border-[#0D7A5F]/30 bg-[#F0FAF6] p-4 space-y-3">
-          <div className="flex items-center justify-between">
-            <h4 className="text-xs font-bold text-[#18181B]">Group BOQ lines into one task</h4>
-            <button type="button" className={btnGhost} onClick={() => setShowCreate(false)}>
-              <X className="w-3.5 h-3.5" /> Close
-            </button>
+        <div className="p-5 border-b border-[#E4E4E7] bg-[#FAFAFA] space-y-4">
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <label className="sm:col-span-2">
+              <span className={labelCls}>Task name</span>
+              <input autoFocus className={inputCls} value={title} onChange={(e) => setTitle(e.target.value)} />
+            </label>
+            <div>
+              <span className={labelCls}>Start</span>
+              <DateField value={startDate} onChange={(e: any) => setStartDate(e.target.value)} className={inputCls} aria-label="Start date" />
+            </div>
+            <div>
+              <span className={labelCls}>Finish{daysBetween(startDate, dueDate) ? ` (${daysBetween(startDate, dueDate)} days)` : ""}</span>
+              <DateField value={dueDate} onChange={(e: any) => setDueDate(e.target.value)} className={inputCls} aria-label="Finish date" />
+            </div>
+            {canBudget && (
+              <>
+                <label>
+                  <span className={labelCls}>Labour budget (PKR)</span>
+                  <input className={cn(inputCls, "text-right tabular-nums")} type="number" min="0" step="any" value={labourBudget} onChange={(e) => setLabourBudget(e.target.value)} />
+                </label>
+                <label>
+                  <span className={labelCls}>Material budget (PKR)</span>
+                  <input className={cn(inputCls, "text-right tabular-nums")} type="number" min="0" step="any" value={materialBudget} onChange={(e) => setMaterialBudget(e.target.value)} />
+                </label>
+                <div>
+                  <span className={labelCls}>Total budget</span>
+                  <p className="h-10 flex items-center text-sm font-bold tabular-nums">{formatCurrency(num(labourBudget) + num(materialBudget))}</p>
+                </div>
+              </>
+            )}
+            <label>
+              <span className={labelCls}>Priority</span>
+              <select className={inputCls} value={priority} onChange={(e) => setPriority(e.target.value)}>
+                <option value="low">Low</option>
+                <option value="normal">Normal</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
+              </select>
+            </label>
+            <label className="sm:col-span-2 lg:col-span-4">
+              <span className={labelCls}>Instructions for the site (optional)</span>
+              <input className={inputCls} value={description} onChange={(e) => setDescription(e.target.value)} />
+            </label>
           </div>
-          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2">
-            <input className={inputCls} placeholder="Task title *" value={title} onChange={(e) => setTitle(e.target.value)} />
-            <select className={inputCls} value={priority} onChange={(e) => setPriority(e.target.value)} aria-label="Priority">
-              <option value="low">Low priority</option>
-              <option value="normal">Normal priority</option>
-              <option value="high">High priority</option>
-              <option value="critical">Critical priority</option>
-            </select>
-            <DateField value={startDate} onChange={(e: any) => setStartDate(e.target.value)} className={inputCls} aria-label="Start date" />
-            <DateField value={dueDate} onChange={(e: any) => setDueDate(e.target.value)} className={inputCls} aria-label="Due date" />
-          </div>
-          <div className="grid sm:grid-cols-2 gap-2">
-            <input className={inputCls} placeholder="Description / site instructions" value={description} onChange={(e) => setDescription(e.target.value)} />
-            <input className={inputCls} type="number" min="0" placeholder="Estimated hours" value={estimatedHours} onChange={(e) => setEstimatedHours(e.target.value)} />
-          </div>
+          {team.length > 0 && (
+            <fieldset>
+              <legend className={labelCls}>Team (the supervisor is always included)</legend>
+              <div className="flex flex-wrap gap-x-5 gap-y-2">
+                {team.map((m) => {
+                  const chosen = people ?? team.map((x) => x.employeeId);
+                  const on = chosen.includes(m.employeeId);
+                  return (
+                    <label key={m.employeeId} className="inline-flex items-center gap-2 text-sm cursor-pointer">
+                      <input type="checkbox" checked={on} className="h-4 w-4 accent-[#0D7A5F]"
+                        onChange={() => setPeople(on ? chosen.filter((id) => id !== m.employeeId) : [...chosen, m.employeeId])} />
+                      {m.name}
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+          )}
+          <p className={cn(labelCls, "mb-0")}>BOQ items in this task</p>
           <div className="max-h-64 overflow-auto rounded-lg border border-[#E4E4E7] bg-white divide-y divide-[#F4F4F5]">
             {contractBoq.length === 0 && (
-              <p className="p-3 text-xs text-[#71717A]">No contract BOQ lines on this project yet — approve/lock the BOQ first.</p>
+              <p className="p-3 text-xs text-[#71717A]">This project has no approved BOQ items yet. Approve the BOQ first.</p>
             )}
             {contractBoq.map((b) => {
               const ungrouped = ungroupedByBoq.get(b.id);
               const checked = b.id in selected;
               return (
-                <label key={b.id} className="flex items-center gap-2.5 px-3 py-2 text-xs hover:bg-[#FAFAFA] cursor-pointer">
+                <label key={b.id} className="flex items-center gap-3 px-3 py-2.5 text-sm hover:bg-[#FAFAFA] cursor-pointer">
                   <input
                     type="checkbox"
                     checked={checked}
@@ -451,52 +516,50 @@ export default function ProjectTasksBoardTab({
                   <span className="font-bold text-[#18181B] shrink-0">{b.itemCode || "BOQ"}</span>
                   <span className="min-w-0 flex-1 truncate text-[#3F3F46]">{b.description}</span>
                   <span className="shrink-0 text-[#71717A]">
-                    {num(b.completedQty)}/{num(b.plannedQty)} {b.unit || ""}
-                    {ungrouped !== undefined && <> · ungrouped {ungrouped}</>}
+                    {ungrouped === undefined ? num(b.plannedQty) : ungrouped > 0 ? ungrouped : "all given"} {ungrouped !== undefined && ungrouped <= 0 ? "" : b.unit || ""}
                   </span>
                   {checked && (
                     <input
-                      className="h-7 w-24 px-2 text-xs border border-[#D4D4D8] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
+                      className="h-8 w-24 px-2 text-sm border border-[#D4D4D8] rounded-md focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
                       type="number"
                       min="0"
                       step="any"
-                      placeholder={ungrouped !== undefined ? `Qty (max ${ungrouped})` : "Qty slice"}
+                      placeholder="All"
                       value={selected[b.id]}
                       onClick={(e) => e.preventDefault()}
                       onChange={(e) => setSelected((prev) => ({ ...prev, [b.id]: e.target.value }))}
-                      aria-label={`Qty slice for ${b.itemCode || "BOQ line"}`}
+                      aria-label={`Quantity for ${b.itemCode || "BOQ line"}`}
                     />
                   )}
                 </label>
               );
             })}
           </div>
-          <p className="text-[11px] text-[#71717A]">
-            Leave qty blank to group the full ungrouped balance. A line can split across tasks by qty slice;
-            total slices can never exceed planned qty.
-          </p>
-          <label className="flex items-center gap-2 text-xs font-semibold text-[#3F3F46] cursor-pointer">
+          <label className="flex items-center gap-2 text-sm text-[#3F3F46] cursor-pointer">
             <input type="checkbox" checked={dispatchNow} onChange={(e) => setDispatchNow(e.target.checked)} className="accent-[#0D7A5F]" />
-            Dispatch immediately to supervisor + team for acceptance in the app
+            Send it to the supervisor and team now
           </label>
-          <button type="button" className={btnPrimary} disabled={busy} onClick={createGroupedTask}>
-            <Send className="w-3.5 h-3.5" /> {dispatchNow ? "Create + Dispatch Task" : "Create Task"}
-          </button>
+          <div className="flex gap-2">
+            <button type="button" className={btnPrimary} disabled={busy} onClick={createGroupedTask}>
+              {busy ? "Saving…" : dispatchNow ? "Create and send" : "Create task"}
+            </button>
+            <button type="button" className={cn(btnGhost, "h-10")} onClick={() => setShowCreate(false)}>Cancel</button>
+          </div>
         </div>
       )}
 
       {!accessDenied && (
       <div className="divide-y divide-[#E4E4E7] mt-2">
         {loading && tasks.length === 0 ? (
-          <p className="py-10 text-center text-xs text-[#71717A]">Loading grouped tasks…</p>
+          <p className="py-10 text-center text-xs text-[#71717A]">Loading tasks…</p>
         ) : visibleTasks.length === 0 ? (
           <div className="py-10 text-center text-xs text-[#71717A]">
             <ListTodo className="w-8 h-8 text-[#A1A1AA] mx-auto mb-2 opacity-50" />
-            <p className="font-semibold text-[#18181B]">No grouped tasks{statusFilter !== "ALL" ? " with this status" : " yet"}</p>
+            <p className="font-semibold text-[#18181B]">No tasks{statusFilter !== "ALL" ? " with this status" : " yet"}</p>
             <p className="mt-0.5">
               {canWrite
-                ? "Group BOQ lines into a task and dispatch it — supervisor and team accept in Field Companion."
-                : "Grouped tasks dispatched by the PM will appear here with acceptance status."}
+                ? "Press New task to give BOQ items to the team."
+                : "Tasks from the project manager appear here."}
             </p>
           </div>
         ) : (
@@ -509,36 +572,62 @@ export default function ProjectTasksBoardTab({
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-bold text-[#18181B]">{task.title}</span>
-                      <span className={cn("rounded-full px-2 py-0.5 text-[10px] font-bold", meta.cls)}>{meta.label}</span>
+                      <span className={cn("rounded-full px-2 py-0.5 text-[11px] font-bold", meta.cls)}>{meta.label}</span>
                       {task.overdue && (
-                        <span className="rounded-full px-2 py-0.5 text-[10px] font-bold bg-rose-100 text-rose-800 inline-flex items-center gap-1">
+                        <span className="rounded-full px-2 py-0.5 text-[11px] font-bold bg-rose-100 text-rose-800 inline-flex items-center gap-1">
                           <Clock className="w-3 h-3" /> Overdue
                         </span>
                       )}
-                      <span className="text-[11px] text-[#A1A1AA] capitalize">{task.priority} priority</span>
-                      {task.dueDate && <span className="text-[11px] text-[#71717A]">Due {formatDate(task.dueDate)}</span>}
+                      {["high", "critical"].includes(task.priority) && <span className="text-xs font-semibold text-rose-700 capitalize">{task.priority} priority</span>}
+                      {task.dueDate && (
+                        <span className="text-sm text-[#71717A]">
+                          {task.startDate ? `${formatDate(task.startDate)} to ${formatDate(task.dueDate)}, ${daysBetween(task.startDate, task.dueDate)} days` : `Finish by ${formatDate(task.dueDate)}`}
+                        </span>
+                      )}
                     </div>
                     {task.description && <p className="text-xs text-[#52525B]">{task.description}</p>}
 
+                    {canBudget && (
+                      budgetFor === task.id ? (
+                        <BudgetForm
+                          task={task}
+                          busy={busy}
+                          onCancel={() => setBudgetFor(null)}
+                          onSave={async (values) => {
+                            if (await postTask("set_task_budget", { taskId: task.id, ...values }, "Budget saved.")) setBudgetFor(null);
+                          }}
+                        />
+                      ) : (
+                        <p className="text-sm text-[#3F3F46]">
+                          {num(task.labourBudget) + num(task.materialBudget) > 0
+                            ? <>Budget <b className="tabular-nums">{formatCurrency(num(task.labourBudget) + num(task.materialBudget))}</b> (labour {formatCurrency(num(task.labourBudget))}, material {formatCurrency(num(task.materialBudget))})</>
+                            : "No budget set"}
+                          {canWrite && !["Verified", "Cancelled"].includes(task.status) && (
+                            <button type="button" onClick={() => setBudgetFor(task.id)} className="ml-2 font-medium text-[#0D7A5F] hover:underline">
+                              {num(task.labourBudget) + num(task.materialBudget) > 0 ? "Change" : "Set budget"}
+                            </button>
+                          )}
+                        </p>
+                      )
+                    )}
                     {task.boqLines.length > 0 ? (
                       <div className="flex flex-wrap gap-1.5">
                         {task.boqLines.map((line: any) => (
-                          <span key={line.boqItemId} className="rounded-md bg-[#F4F4F5] border border-[#E4E4E7] px-2 py-1 text-[11px] text-[#3F3F46]">
+                          <span key={line.boqItemId} className="rounded-md bg-[#F4F4F5] border border-[#E4E4E7] px-2 py-1 text-xs text-[#3F3F46]">
                             <span className="font-bold">{line.itemCode}</span> {line.description}
-                            <span className="text-[#71717A]"> · slice {line.qtySlice} {line.unit} · done {line.completedQty}/{line.plannedQty}</span>
+                            <span className="text-[#71717A]"> · {line.qtySlice} {line.unit}</span>
                           </span>
                         ))}
                       </div>
                     ) : (
-                      <p className="text-[11px] text-[#A1A1AA]">Legacy single-line task (no grouped BOQ lines).</p>
+                      <p className="text-xs text-[#A1A1AA]">Not linked to the BOQ.</p>
                     )}
 
                     <div className="flex items-center gap-2 max-w-md">
                       <div className="h-2 flex-1 rounded-full bg-[#E4E4E7] overflow-hidden">
                         <div className="h-full bg-[#0D7A5F] rounded-full transition-all" style={{ width: `${Math.min(100, Math.max(0, progress))}%` }} />
                       </div>
-                      <span className="text-[11px] font-bold text-[#3F3F46]">{progress}%</span>
-                      <span className="text-[10px] text-[#A1A1AA]">from BOQ qty</span>
+                      <span className="text-xs font-bold text-[#3F3F46]">{progress}%</span>
                     </div>
 
                     {task.assignments.length > 0 ? (
@@ -548,7 +637,7 @@ export default function ProjectTasksBoardTab({
                             key={a.id}
                             title={a.issueNote ? `Issue: ${a.issueNote}` : a.acceptedAt ? `Accepted ${formatDate(a.acceptedAt)}` : "Not accepted yet"}
                             className={cn(
-                              "rounded-full px-2 py-1 text-[11px] font-semibold inline-flex items-center gap-1 border",
+                              "rounded-full px-2 py-1 text-xs font-semibold inline-flex items-center gap-1 border",
                               a.status === "Accepted"
                                 ? "bg-emerald-50 border-emerald-200 text-emerald-800"
                                 : "bg-amber-50 border-amber-200 text-amber-800"
@@ -562,10 +651,10 @@ export default function ProjectTasksBoardTab({
                         ))}
                       </div>
                     ) : (
-                      <p className="text-[11px] text-[#A1A1AA]">Not dispatched — no acceptance roster yet.</p>
+                      <p className="text-xs text-[#A1A1AA]">Not sent to anyone yet.</p>
                     )}
                     {task.assignments.filter((a: any) => a.issueNote).map((a: any) => (
-                      <p key={`issue-${a.id}`} className="text-[11px] text-rose-700">
+                      <p key={`issue-${a.id}`} className="text-xs text-rose-700">
                         Issue from {a.name}: {a.issueNote}
                       </p>
                     ))}
@@ -581,11 +670,11 @@ export default function ProjectTasksBoardTab({
                           onClick={() =>
                             postTask("dispatch_task", { taskId: task.id },
                               task.status === "Created"
-                                ? "Task dispatched — supervisor and team can accept in the app."
-                                : "Roster refreshed — new team members added for acceptance.")
+                                ? "Task sent. The team can accept it in the app."
+                                : "New team members were added to this task.")
                           }
                         >
-                          <Send className="w-3.5 h-3.5" /> {task.status === "Created" ? "Dispatch" : "Re-dispatch / add team"}
+                          <Send className="w-3.5 h-3.5" /> {task.status === "Created" ? "Send to team" : "Add new team members"}
                         </button>
                       )}
                       {task.status === "Completed" && (
@@ -595,7 +684,7 @@ export default function ProjectTasksBoardTab({
                           disabled={busy}
                           onClick={() => postTask("verify_task", { taskId: task.id }, "Task verified.")}
                         >
-                          <ShieldCheck className="w-3.5 h-3.5" /> Verify
+                          <ShieldCheck className="w-3.5 h-3.5" /> Checked, all good
                         </button>
                       )}
                       {!["Verified", "Cancelled"].includes(task.status) && (
@@ -603,13 +692,13 @@ export default function ProjectTasksBoardTab({
                           type="button"
                           className={cn(btnGhost, "text-rose-700 border-rose-200 hover:bg-rose-50")}
                           disabled={busy}
-                          onClick={() => {
-                            if (window.confirm(`Cancel task "${task.title}"? Its BOQ qty slices are freed for regrouping.`)) {
-                              postTask("cancel_task", { taskId: task.id }, "Task cancelled; BOQ qty slices freed.");
+                          onClick={async () => {
+                            if ((await askConfirm(`Cancel task "${task.title}"? Its BOQ items can then go into another task.`, { confirmLabel: "Cancel task", danger: true }))) {
+                              postTask("cancel_task", { taskId: task.id }, "Task cancelled.");
                             }
                           }}
                         >
-                          <X className="w-3.5 h-3.5" /> Cancel
+                          <X className="w-3.5 h-3.5" /> Cancel task
                         </button>
                       )}
                     </div>

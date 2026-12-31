@@ -905,11 +905,11 @@ export class HrmService {
       where.category = filter.category;
     }
     if (filter?.search) {
-      const q = filter.search.toLowerCase();
+      const q = filter.search;
       where.OR = [
-        { tag: { contains: q } },
-        { name: { contains: q } },
-        { category: { contains: q } },
+        { tag: { contains: q, mode: "insensitive" } },
+        { name: { contains: q, mode: "insensitive" } },
+        { category: { contains: q, mode: "insensitive" } },
       ];
     }
 

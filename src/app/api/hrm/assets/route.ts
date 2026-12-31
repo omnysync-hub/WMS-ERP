@@ -1,8 +1,25 @@
 export const dynamic = "force-dynamic";
 import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { listAvailableAssets } from "@/lib/projects/availableAssets";
 import { HrmService } from "@/lib/services/HrmService";
 import { actorHasPermission, requirePermission } from "@/lib/auth/erpActor";
 import { AuditService } from "@/lib/services/AuditService";
+
+async function leadsAnyProject(actorId?: string | null): Promise<boolean> {
+  if (!actorId) return false;
+  const employee = await prisma.employee.findFirst({
+    where: { OR: [{ id: actorId }, { erpUserId: actorId }] },
+    select: { id: true },
+  });
+  if (!employee) return false;
+  const id = employee.id;
+  const project = await prisma.project.findFirst({
+    where: { OR: [{ supervisorId: id }, { managerId: id }, { assistantManagerId: id }, { engineerId: id }] },
+    select: { id: true },
+  });
+  return !!project;
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -13,6 +30,12 @@ export async function GET(req: NextRequest) {
         actorHasPermission(gate.actor, k)
       )
     ) {
+      // A project's supervisor, PM, assistant manager or engineer asks for
+      // tools from the site app: they get the free assets only, no holders.
+      if (gate.error.status === 403 && (await leadsAnyProject(gate.actor?.id))) {
+        const search = new URL(req.url).searchParams.get("search") || undefined;
+        return NextResponse.json({ assets: await listAvailableAssets(search) });
+      }
       return gate.error;
     }
     const { searchParams } = new URL(req.url);

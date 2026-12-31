@@ -20,6 +20,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
+import { askConfirm } from "@/lib/dialog";
 
 interface BOQChangeOrder {
   id: string;
@@ -217,10 +218,9 @@ export default function ProjectChangeOrdersTab({
   async function decideChangeOrder(changeOrderId: string, approve: boolean) {
     if (submitting) return;
     const co = changeOrders.find((c) => c.id === changeOrderId);
-    if (co && !window.confirm(
+    if (co && !(await askConfirm(
       `${approve ? "Approve" : "Reject"} ${co.changeNumber} (${co.amountImpact < 0 ? "−" : "+"}${formatCurrency(Math.abs(co.amountImpact))}, ${co.daysImpact} days)?` +
-        (approve ? ` Baseline moves from R${Math.max(0, currentRevision - 1)} to R${currentRevision}.` : "")
-    )) return;
+        (approve ? ` Baseline moves from R${Math.max(0, currentRevision - 1)} to R${currentRevision}.` : ""), { confirmLabel: approve ? "Approve" : "Reject" }))) return;
     try {
       setSubmitting(true);
       const res = await fetch("/api/projects", {
@@ -254,27 +254,27 @@ export default function ProjectChangeOrdersTab({
       <div className="bg-white p-5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-bold text-[#18181B] min-w-0">BOQ Versioning & Change Orders</h3>
-            <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 shrink-0">
-              Current Baseline: R{Math.max(0, currentRevision - 1)}
+            <h3 className="text-sm font-bold text-[#18181B] min-w-0">Change orders</h3>
+            <span className="text-xs tabular-nums font-bold px-2.5 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200 shrink-0">
+              BOQ R{Math.max(0, currentRevision - 1)}
             </span>
           </div>
           <p className="text-xs text-[#71717A]">
-            Audit history of contractual variation orders, client scope amendments, and approved budget adjustments.
+            Extra or reduced work the client agrees after the BOQ is approved.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-3 self-end md:self-auto max-w-full">
           <div className="text-right">
-            <div className="text-[10px] uppercase font-bold text-[#71717A]">Approved Variations</div>
+            <div className="text-xs font-medium text-[#71717A]">Approved change</div>
             <div className={`text-sm font-bold ${totalVariationsAmount < 0 ? "text-red-700" : "text-emerald-700"}`}>
               {totalVariationsAmount < 0 ? "−" : "+"}{formatCurrency(Math.abs(totalVariationsAmount))}
             </div>
           </div>
 
           {!canManageCO && (
-            <span className="text-[11px] text-[#71717A] italic">
-              View only — creating a change order needs the projects.manage permission.
+            <span className="text-xs text-[#71717A] italic">
+              View only
             </span>
           )}
           {canManageCO && (
@@ -285,7 +285,7 @@ export default function ProjectChangeOrdersTab({
             className="flex items-center gap-1.5 px-3 py-2 bg-[#0D7A5F] hover:bg-[#0A634D] text-white rounded-lg text-xs font-bold transition shadow-xs"
           >
             <Plus className="w-3.5 h-3.5" />
-            <span>Create Change Order</span>
+            <span>New change order</span>
           </button>
           )}
         </div>
@@ -294,17 +294,16 @@ export default function ProjectChangeOrdersTab({
       {/* Change Orders History List */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-xs font-bold text-[#52525B]">Approved Variation Orders Register</h4>
-          <span className="text-xs text-[#71717A]">{changeOrders.length} Logged Variations</span>
+          <h4 className="text-sm font-semibold text-[#52525B]">All change orders</h4>
+          <span className="text-xs text-[#71717A]">{changeOrders.length}</span>
         </div>
 
         {changeOrders.length === 0 ? (
           <div className="p-12 text-center space-y-2">
             <ShieldCheck className="w-8 h-8 text-[#A1A1AA] mx-auto" />
-            <div className="text-xs font-bold text-[#18181B]">Initial Baseline Scope (R0)</div>
+            <div className="text-xs font-bold text-[#18181B]">No change orders</div>
             <p className="text-xs text-[#71717A] max-w-sm mx-auto">
-              No change orders or client variations have been registered yet for this project.
-              {!canManageCO && " Creating one needs the projects.manage permission."}
+              Add one when the client asks for more or less work.
             </p>
           </div>
         ) : (
@@ -316,21 +315,21 @@ export default function ProjectChangeOrdersTab({
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div className="space-y-1 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs font-bold px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
+                        <span className="tabular-nums text-xs font-bold px-2 py-0.5 rounded-md bg-purple-50 text-purple-700 border border-purple-200 shrink-0">
                           {co.changeNumber}
                         </span>
                         <span className="text-sm font-bold text-[#18181B] min-w-0 break-words">{co.title}</span>
                         {co.status === "approved" ? (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
                             Approved
                           </span>
                         ) : co.status === "rejected" ? (
-                          <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">
+                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-red-50 text-red-700 border border-red-200">
                             Rejected
                           </span>
                         ) : (
                           <span className="flex flex-wrap items-center gap-2">
-                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+                            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
                               Pending approval
                             </span>
                             {canApproveCO && (<>
@@ -338,7 +337,7 @@ export default function ProjectChangeOrdersTab({
                               type="button"
                               disabled={submitting}
                               onClick={() => decideChangeOrder(co.id, true)}
-                              className="text-[10px] font-semibold px-2 py-0.5 rounded border border-emerald-300 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                              className="text-[11px] font-semibold px-2 py-0.5 rounded border border-emerald-300 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
                             >
                               Approve
                             </button>
@@ -346,7 +345,7 @@ export default function ProjectChangeOrdersTab({
                               type="button"
                               disabled={submitting}
                               onClick={() => decideChangeOrder(co.id, false)}
-                              className="text-[10px] font-semibold px-2 py-0.5 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
+                              className="text-[11px] font-semibold px-2 py-0.5 rounded border border-red-300 text-red-700 hover:bg-red-50 disabled:opacity-50"
                             >
                               Reject
                             </button>
@@ -363,7 +362,7 @@ export default function ProjectChangeOrdersTab({
                       <div className={`text-sm font-bold ${co.amountImpact < 0 ? "text-red-700" : "text-emerald-700"}`}>
                         {co.amountImpact < 0 ? "−" : "+"}{formatCurrency(Math.abs(co.amountImpact))}
                       </div>
-                      <div className="text-[11px] text-[#71717A]">
+                      <div className="text-xs text-[#71717A]">
                         {co.daysImpact > 0 ? `+${co.daysImpact} days schedule extension` : co.daysImpact < 0 ? `${co.daysImpact} days (acceleration)` : "Zero schedule delay"}
                       </div>
                     </div>
@@ -525,7 +524,7 @@ export default function ProjectChangeOrdersTab({
                     value={item.itemCode}
                     onChange={(e) => handleItemChange(idx, "itemCode", e.target.value)}
                     placeholder="Code"
-                    className="w-28 min-w-0 shrink p-1.5 text-xs bg-white border border-[#D4D4D8] rounded font-mono font-bold text-[#0D7A5F]"
+                    className="w-28 min-w-0 shrink p-1.5 text-xs bg-white border border-[#D4D4D8] rounded tabular-nums font-bold text-[#0D7A5F]"
                   />
                   <input
                     type="text"

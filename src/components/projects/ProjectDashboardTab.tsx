@@ -3,7 +3,7 @@
 // LightCloud project dashboard parity (checklist #59-#61): Income vs Cost,
 // Profit & Loss + View Report, balance-sheet-style project position, Open /
 // Overdue invoices, Dashboard / Sales / Purchase / Other transaction tabs,
-// Record Sales / Record Purchase doors, and Create BOM from the BOQ.
+// Add bill / Add purchase doors, and Material list from the BOQ.
 //
 // Read-only over the project detail payload the workspace already loaded
 // (invoices, requisitions, expenses, boqItems, money rollups) plus the same
@@ -37,8 +37,8 @@ const num = (v: any): number => {
 };
 
 const CARD = "bg-white rounded-2xl border border-[#E4E4E7] p-4 shadow-xs";
-const CARD_LABEL = "text-[10px] font-bold uppercase tracking-widest text-[#71717A]";
-const TH = "px-3 py-2 text-left text-[10px] font-bold uppercase tracking-widest text-[#71717A]";
+const CARD_LABEL = "text-[11px] font-boldst text-[#71717A]";
+const TH = "px-3 py-2 text-left text-[11px] font-boldst text-[#71717A]";
 const TD = "px-3 py-2.5 text-xs text-[#27272A] whitespace-nowrap";
 const BTN =
   "h-9 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs";
@@ -262,13 +262,13 @@ export default function ProjectDashboardTab({
     <div className="space-y-4">
       {/* LightCloud tab strip + record doors (#60) */}
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex gap-1.5 p-1 rounded-xl bg-[#F4F4F5] border border-[#E4E4E7]">
+        <div className="flex max-w-full overflow-x-auto [scrollbar-width:none] gap-1.5 p-1 rounded-xl bg-[#F4F4F5] border border-[#E4E4E7]">
           {(
             [
-              ["dashboard", "Dashboard"],
-              ["sales", "Sales Transactions"],
-              ["purchase", "Purchase Transactions"],
-              ["other", "Other Transactions"],
+              ["dashboard", "Summary"],
+              ["sales", "Sales"],
+              ["purchase", "Purchases"],
+              ["other", "Other"],
             ] as [DashTab, string][]
           ).map(([key, label]) => (
             <button
@@ -276,7 +276,7 @@ export default function ProjectDashboardTab({
               type="button"
               onClick={() => setTab(key)}
               className={cn(
-                "h-8 px-3 rounded-lg text-xs font-bold transition",
+                "h-8 px-3 rounded-lg text-sm font-semibold whitespace-nowrap shrink-0 transition",
                 tab === key ? "bg-[#0D7A5F] text-white shadow-xs" : "text-[#52525B] hover:text-[#18181B]"
               )}
             >
@@ -284,15 +284,15 @@ export default function ProjectDashboardTab({
             </button>
           ))}
         </div>
-        <div className="ml-auto flex flex-wrap gap-2">
+        <div className="sm:ml-auto flex flex-wrap gap-2">
           <Link href={`/projects/billing?project=${encodeURIComponent(projectId)}`} className={BTN}>
-            <Receipt className="w-3.5 h-3.5" /> Record Sales
+            <Receipt className="w-3.5 h-3.5" /> Add bill
           </Link>
           <Link href="/procurement" className={GHOST}>
-            <ShoppingCart className="w-3.5 h-3.5" /> Record Purchase
+            <ShoppingCart className="w-3.5 h-3.5" /> Add purchase
           </Link>
           <button type="button" onClick={() => setShowBom((v) => !v)} className={GHOST}>
-            <Layers className="w-3.5 h-3.5" /> Create BOM
+            <Layers className="w-3.5 h-3.5" /> Material list
           </button>
         </div>
       </div>
@@ -302,7 +302,7 @@ export default function ProjectDashboardTab({
           <div className="flex flex-wrap items-center gap-2 mb-3">
             <div>
               <h3 className="text-sm font-extrabold text-[#18181B]">Bill of Materials from BOQ</h3>
-              <p className="text-[11px] text-[#71717A]">
+              <p className="text-xs text-[#71717A]">
                 {bomRows.length} BOQ line(s), planned quantities. Save it as CSV or print it for store / purchase.
               </p>
             </div>
@@ -389,7 +389,7 @@ export default function ProjectDashboardTab({
                   </div>
                 </div>
               </div>
-              <p className="mt-3 text-[11px] text-[#71717A]">
+              <p className="mt-3 text-xs text-[#71717A]">
                 Collected {formatCurrency(money.collected)} of {formatCurrency(money.income)} invoiced.
                 Cost: {money.costSource}.
                 {money.contract > 0 && <> Contract {formatCurrency(money.contract)}, remaining to bill {formatCurrency(money.remainingToBill)}.</>}
@@ -404,7 +404,7 @@ export default function ProjectDashboardTab({
                   <p className={cn("mt-1.5 text-2xl font-extrabold tabular-nums", money.profit >= 0 ? "text-emerald-700" : "text-rose-600")}>
                     {formatCurrency(money.profit)}
                   </p>
-                  <p className="mt-0.5 text-[11px] text-[#71717A]">
+                  <p className="mt-0.5 text-xs text-[#71717A]">
                     {money.marginPct === null
                       ? "No income invoiced yet — margin appears with the first invoice."
                       : `${money.marginPct.toFixed(1)}% margin on income invoiced to date.`}
@@ -429,8 +429,8 @@ export default function ProjectDashboardTab({
                 >
                   <Download className="w-3.5 h-3.5" /> CSV
                 </button>
-                <Link href={`/projects/cost-analysis?project=${encodeURIComponent(projectId)}`} className={GHOST}>
-                  Cost Analysis <ArrowUpRight className="w-3.5 h-3.5" />
+                <Link href={`/projects/track-control?project=${encodeURIComponent(projectId)}`} className={GHOST}>
+                  Budget control <ArrowUpRight className="w-3.5 h-3.5" />
                 </Link>
               </div>
               {showReport && (
@@ -453,8 +453,8 @@ export default function ProjectDashboardTab({
           {/* Project position — balance-sheet style (#59) */}
           <div className={CARD}>
             <div className="flex items-center justify-between gap-2">
-              <p className={CARD_LABEL}>Project Position (Balance Sheet)</p>
-              <Link href="/accounts" className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0D7A5F] hover:underline">
+              <p className={CARD_LABEL}>Where the money is</p>
+              <Link href="/accounts" className="inline-flex items-center gap-1 text-xs font-bold text-[#0D7A5F] hover:underline">
                 <Landmark className="w-3.5 h-3.5" /> Company balance sheet in Accounts <ArrowUpRight className="w-3 h-3" />
               </Link>
             </div>
@@ -476,7 +476,7 @@ export default function ProjectDashboardTab({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="space-y-4">
             <div className={cn(CARD, "p-0 overflow-hidden")}>
               <div className="flex items-center justify-between px-4 pt-4 pb-2">
                 <p className={CARD_LABEL}>Open Invoices ({money.open.length})</p>
@@ -484,6 +484,7 @@ export default function ProjectDashboardTab({
               </div>
               {invoiceTable(money.open, "No open invoices — everything invoiced is collected.")}
             </div>
+            {money.overdue.length > 0 && (
             <div className={cn(CARD, "p-0 overflow-hidden", money.overdue.length > 0 && "border-rose-200")}>
               <div className="flex items-center justify-between px-4 pt-4 pb-2">
                 <p className={cn(CARD_LABEL, money.overdue.length > 0 && "text-rose-600 inline-flex items-center gap-1")}>
@@ -496,6 +497,7 @@ export default function ProjectDashboardTab({
               </div>
               {invoiceTable(money.overdue, "Nothing overdue. Invoices without a due date never count as overdue.")}
             </div>
+            )}
           </div>
         </>
       )}
@@ -504,8 +506,8 @@ export default function ProjectDashboardTab({
         <div className={cn(CARD, "p-0 overflow-hidden")}>
           <div className="flex items-center justify-between px-4 pt-4 pb-2">
             <p className={CARD_LABEL}>Sales Transactions — project invoices</p>
-            <Link href={`/projects/billing?project=${encodeURIComponent(projectId)}`} className="text-[11px] font-bold text-[#0D7A5F] hover:underline">
-              Record Sales in Progress Billing
+            <Link href={`/projects/billing?project=${encodeURIComponent(projectId)}`} className="text-xs font-bold text-[#0D7A5F] hover:underline">
+              Add bill in Progress Billing
             </Link>
           </div>
           {invoiceTable(money.live, "No invoices raised on this project yet.")}
@@ -516,8 +518,8 @@ export default function ProjectDashboardTab({
         <div className={cn(CARD, "p-0 overflow-hidden")}>
           <div className="flex items-center justify-between px-4 pt-4 pb-2">
             <p className={CARD_LABEL}>Purchase Transactions — requisitions on this project</p>
-            <Link href="/procurement" className="text-[11px] font-bold text-[#0D7A5F] hover:underline">
-              Record Purchase in Procurement
+            <Link href="/procurement" className="text-xs font-bold text-[#0D7A5F] hover:underline">
+              Add purchase in Procurement
             </Link>
           </div>
           <div className="overflow-x-auto">
@@ -555,7 +557,7 @@ export default function ProjectDashboardTab({
         <div className={cn(CARD, "p-0 overflow-hidden")}>
           <div className="flex items-center justify-between px-4 pt-4 pb-2">
             <p className={CARD_LABEL}>Other Transactions — expenses &amp; petty</p>
-            <Link href={`/projects/expenses?project=${encodeURIComponent(projectId)}`} className="text-[11px] font-bold text-[#0D7A5F] hover:underline">
+            <Link href={`/projects/expenses?project=${encodeURIComponent(projectId)}`} className="text-xs font-bold text-[#0D7A5F] hover:underline">
               Open Expenses &amp; Hisaab
             </Link>
           </div>

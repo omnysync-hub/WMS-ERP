@@ -1,10 +1,10 @@
 "use client";
 
 import React, { useEffect, useRef, useState, useMemo } from "react";
-import PageHeader from "@/components/layout/PageHeader";
+import ProjectsList from "@/components/projects/ProjectsList";
+import ProjectPageHeader, { ProjectMenuItem } from "@/components/projects/ProjectPageHeader";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { pktDateString } from "@/lib/pktTime";
-import ProgressRing from "@/components/ui/ProgressRing";
 import SideDrawer from "@/components/ui/SideDrawer";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import ProjectProcurementDrawer from "@/components/projects/ProjectProcurementDrawer";
@@ -29,9 +29,10 @@ import ProjectTasksBoardTab from "@/components/projects/ProjectTasksBoardTab";
 import ProjectCompletionAuditTab from "@/components/projects/ProjectCompletionAuditTab";
 import ProjectDashboardTab from "@/components/projects/ProjectDashboardTab";
 import { useRole } from "@/contexts/RoleContext";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { PROJECT_SECTIONS, projectSectionBySlug, projectSlugForTab, canSeeProjectSection, ProjectTabKey } from "@/components/projects/projectSections";
-import { formatCurrency, formatDate, formatDateTime, cn } from "@/lib/utils";
+import { PROJECT_SECTIONS, projectSectionBySlug, projectSlugForTab, canSeeProjectSection, ProjectSection, ProjectTabKey } from "@/components/projects/projectSections";
+import { formatCurrency, formatDate, cn } from "@/lib/utils";
 import toastNotify from "@/lib/toast";
 import { printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
 import {
@@ -40,40 +41,20 @@ import {
   ListTodo,
   Plus,
   User,
-  ChevronRight,
-  Briefcase,
   Layers,
-  Calendar,
   X,
   Search,
   Edit3,
   Trash2,
-  Download,
-  TrendingUp,
-  AlertCircle,
-  Filter,
   Sparkles,
   Calculator,
   PieChart,
-  ArrowRight,
-  Clock,
-  Building,
-  Check,
-  FileSpreadsheet,
   RefreshCw,
   AlertTriangle,
-  ArrowUpRight,
-  Users,
   ShoppingCart,
-  Receipt,
-  GitBranch,
-  DollarSign,
-  Percent,
-  FileText,
-  Wallet,
-  Send,
 } from "lucide-react";
 import DateField from "@/components/ui/DateField";
+import { askConfirm, askText } from "@/lib/dialog";
 
 interface Customer {
   id: string;
@@ -211,6 +192,7 @@ interface Project {
   hisaabStatus?: string | null; // open | settled
   completionStatus?: string | null; // none | submitted | auditor_approved | auditor_rejected | billed
   finalBillInvoiceId?: string | null;
+  engineerId?: string | null;
   teamMembers?: ProjectTeamMember[];
   documents?: ProjectDocument[];
   expenses?: ProjectExpense[];
@@ -246,6 +228,15 @@ const SAMPLE_MEP_TEMPLATES = [
   { itemCode: "TEST-01", description: "Air balancing, duct pressure leakage test and commissioning sign-off", unit: "lump_sum", plannedQty: 1, unitRate: 2500 },
 ];
 
+/** Work posted on site outranks the stored status, which nobody updates by hand. */
+function boqLineStatus(item: { status?: string | null; completedQty?: number | null; plannedQty?: number | null }): string {
+  const done = Number(item.completedQty) || 0;
+  const planned = Number(item.plannedQty) || 0;
+  if (planned > 0 && done >= planned) return "completed";
+  if (done > 0) return "in_progress";
+  return item.status || "pending";
+}
+
 export default function ProjectsWorkspace({ section = "overview" }: { section?: string }) {
   const { hasPermission, activeUser } = useRole();
   const canManageProjects = hasPermission("projects.manage");
@@ -264,11 +255,9 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   const [technicians, setTechnicians] = useState<Technician[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [, setRefreshing] = useState(false);
 
   // Filters & Tabs
-  const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [searchQuery, setSearchQuery] = useState("");
   const activeTab: ProjectTabKey = (sectionMeta.tab || "flow") as ProjectTabKey;
   const goToTab = (tab: ProjectTabKey, projectId?: string) => {
     const pid = projectId || selectedProjectId;
@@ -320,13 +309,13 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   const [newProjectName, setNewProjectName] = useState("");
   const [newProjectCustomerId, setNewProjectCustomerId] = useState("");
   const [newProjectBudget, setNewProjectBudget] = useState<number | string>("");
-  const [newProjectStatus, setNewProjectStatus] = useState("planning");
   const [newProjectStartDate, setNewProjectStartDate] = useState("");
   const [newProjectEndDate, setNewProjectEndDate] = useState("");
   const [newProjectBoqRows, setNewProjectBoqRows] = useState<Array<{ itemCode: string; description: string; unit: string; plannedQty: number; unitRate: number }>>([
     { itemCode: "BOQ-01", description: "", unit: "unit", plannedQty: 1, unitRate: 0 },
   ]);
-  const [createMode, setCreateMode] = useState<"inquiry" | "project">("project");
+  const [createMode, setCreateMode] = useState<"inquiry" | "project">("inquiry");
+  const [showInitialBoq, setShowInitialBoq] = useState(false);
   const [newInquiry, setNewInquiry] = useState({ siteAddress: "", scope: "", contactName: "", contactPhone: "", surveyDate: "", surveyNotes: "" });
 
   // 2. Edit Project
@@ -520,37 +509,6 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     }
   }
 
-  async function handleSelectProject(id: string) {
-    setSelectedProjectId(id);
-    try {
-      window.localStorage.setItem(selectionKey, id);
-      const url = new URL(window.location.href);
-      url.searchParams.set("project", id);
-      router.push(`${url.pathname}?${url.searchParams.toString()}`, { scroll: false });
-    } catch {}
-    // Per-project UI state never leaks across a switch.
-    setSelectedBoqIds([]);
-    setBoqSearch("");
-    setTaskStatusFilter("ALL");
-    setShowProcurementDrawer(false);
-    setShowBoqProgressModal(false);
-    setSelectedBoqForProgress(null);
-    const seq = ++loadSeq.current;
-    try {
-      const res = await fetch(`/api/projects?id=${id}`);
-      if (seq !== loadSeq.current) return;
-      if (res.ok) {
-        const detail = await res.json();
-        if (seq !== loadSeq.current) return;
-        setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, ...detail } : p)));
-      } else {
-        showToast("Project details failed to load — showing list data only.", "error");
-      }
-    } catch (e) {
-      if (seq === loadSeq.current) showToast("Project details failed to load — showing list data only.", "error");
-    }
-  }
-
   useEffect(() => {
     // Legacy consolidated-page links: /projects?tab=boq -> /projects/boq
     try {
@@ -581,8 +539,10 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
 
   const canSeeFinance =
     canManageProjects || hasPermission("projects.hisaab") || hasPermission("projects.create_bill");
+  // The server sends zero rates to site and store users, so leave the columns out for them.
+  const showRates = canSeeFinance || (selectedProject?.boqItems || []).some((i) => Number(i.unitRate) > 0);
   const boqStatus = (selectedProject?.boqStatus || "draft").toLowerCase();
-  const boqLocked = boqStatus === "submitted" || boqStatus === "approved";
+  const boqLocked = ["submitted", "approved", "rejected"].includes(boqStatus);
   const canEditBoq = (canManageProjects || hasPermission("projects.boq_create")) && !boqLocked; // estimator builds lines
   const scheduledBoqItems = useMemo(
     () =>
@@ -671,7 +631,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     : scheduledBOQTotal;
   const varianceBasisLabel = hasTrackTotals
     ? budgetHeadsTotal > 0 ? "approved budget heads" : "quoted cost"
-    : "planned BOQ (fallback)";
+    : "the BOQ total";
 
   const costVariance = useMemo(() => {
     if (hasTrackTotals) return trackTotals!.variance;
@@ -693,76 +653,9 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     return effectiveContract - actualCostTotal;
   }, [effectiveContract, hasForecastMargin, trackTotals, actualCostTotal]);
 
-  const marginPercent = useMemo(() => {
-    return effectiveContract > 0 ? Math.round((projectedMargin / effectiveContract) * 100) : 0;
-  }, [projectedMargin, effectiveContract]);
-
-  const budgetVariance = useMemo(() => {
-    if (!selectedProject) return 0;
-    return (selectedProject.totalBudget || 0) - scheduledBOQTotal;
-  }, [selectedProject, scheduledBOQTotal]);
-
-  const completedTasksCount = useMemo(() => {
-    if (!selectedProject?.tasks) return 0;
-    return selectedProject.tasks.filter(
-      (t) => t.status === "Verified" || t.status === "Completed"
-    ).length;
-  }, [selectedProject]);
-
   const totalTasksCount = useMemo(() => {
     return selectedProject?.tasks?.length || 0;
   }, [selectedProject]);
-
-  const milestoneProgress = useMemo(() => {
-    if (totalTasksCount === 0) return 0;
-    return Math.round((completedTasksCount / totalTasksCount) * 100);
-  }, [completedTasksCount, totalTasksCount]);
-
-  // Global Aggregate KPI Metrics
-  const globalKpis = useMemo(() => {
-    const totalProjects = projects.length;
-    const activeProjects = projects.filter((p) => (p.status || "").toLowerCase() === "active").length;
-    const planningProjects = projects.filter((p) => (p.status || "").toLowerCase() === "planning").length;
-    const totalBudgetSum = projects.reduce((sum, p) => sum + (Number(p.totalBudget) || 0), 0);
-    const totalBOQSum = projects.reduce((sum, p) => {
-      const pSum = (p.boqItems || [])
-        .filter((it: any) => !(Number(it.version) === 0 && it.changeOrderRef))
-        .reduce((s, it) => s + Math.max(0, Number(it.plannedQty) || 0) * (Number(it.unitRate) || 0), 0);
-      return sum + pSum;
-    }, 0);
-
-    const allTasks = projects.flatMap((p) => p.tasks || []);
-    const completedAllTasks = allTasks.filter(
-      (t) => t.status === "Verified" || t.status === "Completed"
-    ).length;
-    const overallVelocity = allTasks.length > 0 ? Math.round((completedAllTasks / allTasks.length) * 100) : 0;
-
-    return {
-      totalProjects,
-      activeProjects,
-      planningProjects,
-      totalBudgetSum,
-      totalBOQSum,
-      totalTasksCount: allTasks.length,
-      overallVelocity,
-    };
-  }, [projects]);
-
-  // Filtered Projects for directory
-  const filteredProjects = useMemo(() => {
-    return projects.filter((proj) => {
-      const matchesStatus =
-        statusFilter === "all" ||
-        proj.status?.toLowerCase() === statusFilter.toLowerCase();
-      const q = searchQuery.toLowerCase().trim();
-      const matchesSearch =
-        !q ||
-        (proj.name || "").toLowerCase().includes(q) ||
-        (proj.projectNumber || "").toLowerCase().includes(q) ||
-        (proj.customer?.name || "").toLowerCase().includes(q);
-      return matchesStatus && matchesSearch;
-    });
-  }, [projects, statusFilter, searchQuery]);
 
   // Filtered BOQ items
   const filteredBOQItems = useMemo(() => {
@@ -779,9 +672,9 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
 
   // Filtered Tasks
   const filteredTasks = useMemo(() => {
-    if (!selectedProject?.tasks) return [];
-    if (taskStatusFilter === "ALL") return selectedProject.tasks;
-    return selectedProject.tasks.filter((t) => t.status === taskStatusFilter);
+    // Grouped BOQ tasks have their own board; listing them here too showed them twice.
+    const single = (selectedProject?.tasks || []).filter((t: any) => !t.groupTitle);
+    return taskStatusFilter === "ALL" ? single : single.filter((t) => t.status === taskStatusFilter);
   }, [selectedProject, taskStatusFilter]);
 
   // Customer options for SearchableSelect
@@ -839,13 +732,13 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   }, []);
 
   const handleOpenCreateProject = () => {
-    setCreateMode(inquiryOnlyUi ? "inquiry" : "project");
+    setCreateMode(canInquiry ? "inquiry" : "project");
+    setShowInitialBoq(false);
     setNewInquiry({ siteAddress: "", scope: "", contactName: "", contactPhone: "", surveyDate: "", surveyNotes: "" });
     setNewProjectName("");
-    setNewProjectCustomerId(customers[0]?.id || "");
+    setNewProjectCustomerId("");
     setNewProjectBudget("");
-    setNewProjectStatus("planning");
-    setNewProjectStartDate(pktDateString());
+        setNewProjectStartDate(pktDateString());
     const nextMonth = new Date();
     nextMonth.setMonth(nextMonth.getMonth() + 1);
     setNewProjectEndDate(pktDateString(nextMonth));
@@ -880,7 +773,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     e.preventDefault();
     if (submitting) return;
     if (!newProjectName.trim() || !newProjectCustomerId) {
-      showToast("Please provide project name and select a customer.", "error");
+      showToast("Enter the project name and pick the client.", "error");
       return;
     }
     const inquiryMode = createMode === "inquiry" || inquiryOnlyUi;
@@ -891,7 +784,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         return;
       }
     } else if (!(Number(newProjectBudget) > 0)) {
-      showToast("Contract budget must be greater than 0.", "error");
+      showToast("Enter the contract value.", "error");
       return;
     }
     if (newProjectStartDate && newProjectEndDate && newProjectEndDate < newProjectStartDate) {
@@ -937,7 +830,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         : {
             name: newProjectName.trim(),
             customerId: newProjectCustomerId,
-            status: newProjectStatus,
+            status: "planning",
             totalBudget: Number(newProjectBudget),
             startDate: newProjectStartDate || null,
             endDate: newProjectEndDate || null,
@@ -957,8 +850,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
 
       const created = await res.json();
       setShowNewProjectModal(false);
-      showToast(inquiryMode ? `Inquiry ${created.projectNumber} logged.` : `Commercial project ${created.projectNumber} created successfully!`, "success");
-      await loadData(created.id);
+      showToast(`${created.projectNumber} created.`, "success");
+      router.push(`/projects/flow?project=${encodeURIComponent(created.id)}`);
     } catch (err: any) {
       showToast(err.message, "error");
     } finally {
@@ -994,7 +887,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     }
     const current = projects.find((p) => p.id === editProjectId);
     if (current && (current.status || "").toLowerCase() === "completed" && editProjectStatus !== "completed" &&
-        !window.confirm(`Move this project back from Completed to ${editProjectStatus}?`)) return;
+        !(await askConfirm(`Move this project back from Completed to ${editProjectStatus}?`, { confirmLabel: "Move back" }))) return;
 
     try {
       setSubmitting(true);
@@ -1023,31 +916,6 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
       await loadData(editProjectId);
     } catch (err: any) {
       showToast(err.message, "error");
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleQuickStatusChange = async (newStatus: string) => {
-    if (!selectedProject || submitting) return;
-    if ((selectedProject.status || "").toLowerCase() === "completed" && newStatus !== "completed" &&
-        !window.confirm(`Move this project back from Completed to ${newStatus}?`)) return;
-    try {
-      setSubmitting(true);
-      const res = await fetch("/api/projects", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action: "update_project",
-          id: selectedProject.id,
-          status: newStatus,
-        }),
-      });
-      if (!res.ok) throw new Error("Failed to change project status");
-      showToast(`Project status set to "${newStatus}"`, "info");
-      await loadData(selectedProject.id);
-    } catch (e: any) {
-      showToast(e.message, "error");
     } finally {
       setSubmitting(false);
     }
@@ -1305,10 +1173,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     // only; loading them with costRate 0 blocked revision submit with
     // COST_MISSING on every line. Seed cost from a markup the user
     // confirms here, and tell them to edit real costs before submit.
-    const markupInput = window.prompt(
-      "Template lines have sale rates only. Enter markup % on cost to seed placeholder cost rates (edit each line's real cost before submitting the BOQ revision):",
-      "25"
-    );
+    const markupInput = (await askText(
+      "Template lines have sale rates only. Enter markup % on cost to seed placeholder cost rates (edit each line's real cost before submitting the BOQ revision):", { confirmLabel: "Load items", defaultValue: "25", required: true, singleLine: true }));
     if (markupInput === null) return;
     const markupPercent = Number(markupInput);
     if (!Number.isFinite(markupPercent) || markupPercent <= 0 || markupPercent > 500) {
@@ -1547,7 +1413,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     if (!editingTask || !editTaskTitle.trim()) return;
     if (!validateTaskFields(editTaskStatus, editTaskTechnicianId, editTaskStartDate, editTaskDueDate, editTaskHours)) return;
     if (editingTask.status === "Verified" && editTaskStatus !== "Verified" &&
-        !window.confirm("This task is Verified — changing its status removes verification. Continue?")) return;
+        !(await askConfirm("This task is Verified — changing its status removes verification. Continue?", { confirmLabel: "Change status" }))) return;
 
     try {
       setSubmitting(true);
@@ -1598,7 +1464,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         return;
       }
       if (task.status === "Verified" && newStatus !== "Verified" &&
-          !window.confirm("This task is Verified — changing its status removes verification. Continue?")) return;
+          !(await askConfirm("This task is Verified — changing its status removes verification. Continue?", { confirmLabel: "Change status" }))) return;
     }
     try {
       setSubmitting(true);
@@ -1644,10 +1510,6 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
     }
   };
 
-  // Section-aware header primary (F-07): the section's own create sits at the
-  // top of the page, not buried below selector + summary + financial strip.
-  // BOQ/Tasks open their modal directly; other sections scroll to (and focus)
-  // their create form/button, which carries the matching anchor id.
   const isSupervisorOfSelected = !!activeUser?.linkedEmployee?.id && !!selectedProject && activeUser.linkedEmployee.id === selectedProject.supervisorId;
   const isPmOfSelected = !!activeUser?.linkedEmployee?.id && !!selectedProject && activeUser.linkedEmployee.id === selectedProject.managerId;
   // PM can open Petty Cash Daily for review even without a
@@ -1655,89 +1517,23 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   // (slice24 #16) — no web exception.
   const effectiveSectionAllowed =
     sectionAllowed || (activeTab === "pettyCash" && isPmOfSelected);
-  const scrollToCreate = (id: string) => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
-    const focusable = el.querySelector<HTMLElement>(
-      "input:not([type='hidden']):not(:disabled), select:not(:disabled), textarea:not(:disabled), button:not(:disabled)"
-    );
-    window.setTimeout(() => focusable?.focus({ preventScroll: true }), 350);
-  };
-  const sectionPrimaryAction: { label: string; onClick: () => void } | null = (() => {
-    if (isOverview || !selectedProject || !effectiveSectionAllowed) return null;
-    switch (activeTab) {
-      case "boq":
-        return canEditBoq ? { label: "Add BOQ Item", onClick: handleOpenAddBOQ } : null;
-      case "tasks":
-      case "gantt":
-        return canTasks ? { label: "Add Task", onClick: () => handleOpenAddTask() } : null;
-      case "flow":
-        return canManageProjects || hasPermission("projects.assign_team")
-          ? { label: "Project Flow Actions", onClick: () => scrollToCreate("project-flow-create") }
-          : null;
-      case "revisions":
-        return canManageProjects || hasPermission("projects.boq_create") ? { label: "New BOQ Revision", onClick: () => scrollToCreate("project-revision-create") } : null;
-      case "changeOrders":
-        return canManageProjects ? { label: "Create Change Order", onClick: () => scrollToCreate("project-change-order-create") } : null;
-      case "dailyProgress":
-        // Supervisor/team post in Field Companion; web is PM/AM review.
-        return canTasks
-          ? { label: "Post Daily Progress", onClick: () => scrollToCreate("project-daily-progress-create") }
-          : null;
-      case "material":
-        // Supervisor raises material requests in Field Companion only;
-        // a web header button here was a dead end for PM/manage (QA D10).
-        return null;
-      case "pettyCash":
-        return hasPermission("projects.petty_cash") || canManageProjects || isPmOfSelected
-          ? { label: "Issue Petty Cash", onClick: () => scrollToCreate("project-petty-create") }
-          : null; // supervisor petty entry is app-only
-      case "expenses":
-        return hasPermission("projects.expenses") || canManageProjects || isPmOfSelected
-          ? { label: "Add Expense", onClick: () => scrollToCreate("project-expense-create") }
-          : null;
-      case "billing":
-        return canManageProjects
-          ? {
-              label: "Add Milestone",
-              // Open the form, not just scroll to the section — scroll-only
-              // read as a dead button (pass5-07 P2). ProjectBillingTab
-              // listens for this event.
-              onClick: () => {
-                scrollToCreate("project-billing-create");
-                window.dispatchEvent(
-                  new CustomEvent("wms:open-add-milestone", {
-                    detail: { projectId: selectedProject.id },
-                  })
-                );
-              },
-            }
-          : hasPermission("projects.create_bill")
-            ? { label: "Create Final Invoice", onClick: () => scrollToCreate("project-billing-final") }
-            : null;
-      case "team":
-        return hasPermission("projects.assign_team")
-          ? { label: "Add Team Member", onClick: () => scrollToCreate("project-team-create") }
-          : null;
-      case "documents":
-        return canManageProjects
-          ? { label: "Add Document", onClick: () => scrollToCreate("project-document-create") }
-          : hasPermission("projects.delivery_order")
-            ? { label: "Create Delivery Order", onClick: () => scrollToCreate("project-do-create") }
-            : null;
-      case "trackControl":
-        return canManageProjects ? { label: "Log Overrun Issue", onClick: () => scrollToCreate("project-track-create") } : null;
-      case "completionAudit":
-        return hasPermission("projects.create_bill")
-          ? { label: "Create Final Bill", onClick: () => scrollToCreate("project-completion-create") }
-          : canManageProjects || isPmOfSelected
-            ? { label: "Add Document", onClick: () => scrollToCreate("project-completion-doc-create") }
-            : null;
-      default:
-        return null;
-    }
-  })();
+  // Tabs follow the same permissions; the project's own PM also reviews petty cash.
+  const canSeeSection = (sec: ProjectSection) =>
+    canSeeProjectSection(sec, hasPermission) || (sec.tab === "pettyCash" && isPmOfSelected);
+  const canCreateProject = canManageProjects || canInquiry;
+  const projectMenu: ProjectMenuItem[] = !selectedProject ? [] : [
+    ...(canManageProjects ? [{ label: "Edit project", onClick: () => handleOpenEditProject(selectedProject) }] : []),
+    ...(showRates ? [
+      { label: "Print BOQ", onClick: handlePrintBOQ },
+      { label: "Download BOQ (CSV)", onClick: handleExportBOQToCSV },
+    ] : []),
+    ...(canManageProjects ? [{
+      label: "Delete project",
+      danger: true,
+      onClick: () => { setProjectToDelete(selectedProject); setShowDeleteProjectModal(true); },
+    }] : []),
+  ];
+  const showMoneyStrip = canSeeFinance && activeTab === "flow"; // Money pages carry their own totals
 
   // Direct-URL shell (QA 2026-12-25 P2-5): a role with no projects.view
   // and no section permission (e.g. purchasing) gets a clean denied
@@ -1752,624 +1548,69 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
   }
 
   return (
-    <div className="space-y-6 w-full min-w-0 max-w-7xl mx-auto pb-16">
-      {/* Enterprise Page Header */}
-      <PageHeader
-        breadcrumbs={[{ label: "Commercial Operations" }, { label: "Projects & BOQ" }, ...(isOverview ? [] : [{ label: sectionMeta.label }])]}
-        title={isOverview ? "Project Management & BOQ Schedules" : sectionMeta.label}
-        subtitle={isOverview ? "Commercial contracts, Bill of Quantities (BOQ) item schedules, cost variance tracking, and milestone task state-machines" : "Projects & BOQ — pick a project below, it stays selected across every section"}
-        badge={
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-            <FolderKanban className="w-3.5 h-3.5 text-[#0D7A5F]" />
-            Enterprise Commercial Hub
-          </span>
-        }
-        actions={
-          <div className="flex items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => loadData(selectedProjectId || undefined)}
-              disabled={refreshing}
-              className="h-9 px-3 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50"
-              title="Refresh projects data"
-            >
-              <RefreshCw className={cn("w-3.5 h-3.5", refreshing && "animate-spin text-[#0D7A5F]")} />
-              <span>Refresh</span>
-            </button>
-            {effectiveSectionAllowed && sectionPrimaryAction && (
-            <button
-              type="button"
-              onClick={sectionPrimaryAction.onClick}
-              className="h-9 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{sectionPrimaryAction.label}</span>
-            </button>
-            )}
-            {isOverview && effectiveSectionAllowed && (canManageProjects || hasPermission("projects.inquiry")) && (
+    <div className="space-y-5 w-full min-w-0 max-w-7xl mx-auto pb-16">
+      {isOverview ? (
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-xl font-bold text-[#18181B]">Projects</h1>
+          {canCreateProject && (
             <button
               type="button"
               onClick={handleOpenCreateProject}
-              className={isOverview
-                ? "h-9 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
-                : "h-9 px-3 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#52525B] inline-flex items-center gap-1.5 transition shadow-xs"}
+              className="h-10 px-4 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-[#0D7A5F]"
             >
-              <Plus className="w-4 h-4" />
-              <span>{inquiryOnlyUi ? "Log Project Inquiry" : "New Commercial Project"}</span>
+              <Plus className="w-4 h-4" /> {inquiryOnlyUi ? "New inquiry" : "New project"}
             </button>
-            )}
-          </div>
-        }
-      />
+          )}
+        </header>
+      ) : selectedProject ? (
+        <ProjectPageHeader project={selectedProject as any} section={sectionMeta} canSee={canSeeSection} menu={projectMenu} />
+      ) : null}
 
       {loadError && (
-        <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-4 text-xs font-semibold">
-          {loadError}
+        <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-xl p-4 text-sm font-medium flex flex-wrap items-center justify-between gap-3">
+          <span>{loadError}</span>
+          <button type="button" className="font-semibold underline" onClick={() => loadData(selectedProjectId || undefined)}>Try again</button>
         </div>
       )}
       {!effectiveSectionAllowed ? (
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-xs text-[#71717A] shadow-xs">
-          <h3 className="text-sm font-bold text-[#18181B]">Not available for your role</h3>
-          <p className="mt-1">The {sectionMeta.label} section needs a permission your role does not hold. Ask admin if you need access.</p>
+        <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-sm text-[#71717A]">
+          <h2 className="font-bold text-[#18181B]">Not available for your role</h2>
+          <p className="mt-1">Ask an admin if you need to see {sectionMeta.label}.</p>
         </div>
+      ) : isOverview ? (
+        <>
+          <ProjectsOverrunList hideWhenEmpty showToast={showToast} onSelectProject={(id) => { setSelectedProjectId(id); goToTab("trackControl", id); }} />
+          {!loadError && (
+            <ProjectsList
+              projects={projects as any}
+              loading={loading}
+              showMoney={canSeeFinance}
+              createLabel={inquiryOnlyUi ? "New inquiry" : "New project"}
+              onCreate={canCreateProject ? handleOpenCreateProject : undefined}
+            />
+          )}
+        </>
       ) : (
       <>
-      {isOverview && <ProjectsOverrunList hideWhenEmpty showToast={showToast} onSelectProject={(id) => { setSelectedProjectId(id); goToTab("trackControl", id); }} />}
-
-      {/* High-Level Executive KPI Stat Cards */}
-      {isOverview && (
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
-          <div>
-            <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
-              Active Contracts
-            </span>
-            <div className="text-2xl font-black text-[#18181B] mt-1 tracking-tight">
-              {globalKpis.activeProjects}
-              <span className="text-xs font-medium text-[#71717A] ml-1.5">
-                / {globalKpis.totalProjects} total
-              </span>
-            </div>
-            <span className="text-[11px] text-[#0D7A5F] font-semibold mt-0.5 block">
-              {globalKpis.planningProjects} in planning phase
-            </span>
-          </div>
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-[#0D7A5F]">
-            <FolderKanban className="w-5 h-5" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
-          <div>
-            <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
-              Total Project Budget
-            </span>
-            <div className="text-2xl font-black text-[#18181B] mt-1 tracking-tight">
-              {canSeeFinance ? formatCurrency(globalKpis.totalBudgetSum) : "—"}
-            </div>
-            <span className="text-[11px] text-[#71717A] font-medium mt-0.5 block">
-              Sum of project budgets (not contract value)
-            </span>
-          </div>
-          <div className="w-10 h-10 rounded-xl bg-sky-50 border border-sky-100 flex items-center justify-center text-sky-600">
-            <Calculator className="w-5 h-5" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
-          <div>
-            <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
-              Scheduled BOQ Value
-            </span>
-            <div className="text-2xl font-black text-[#0D7A5F] mt-1 tracking-tight">
-              {canSeeFinance ? formatCurrency(globalKpis.totalBOQSum) : "—"}
-            </div>
-            <span className="text-[11px] text-[#52525B] font-semibold mt-0.5 block">
-              {!canSeeFinance ? (
-                <span className="text-[#71717A]">Finance figures need a finance permission</span>
-              ) : globalKpis.totalBudgetSum >= globalKpis.totalBOQSum ? (
-                <span className="text-emerald-700">Under overall budget headroom</span>
-              ) : (
-                <span className="text-rose-600">BOQ exceeds total project budgets</span>
-              )}
-            </span>
-          </div>
-          <div className="w-10 h-10 rounded-xl bg-emerald-50 border border-emerald-100 flex items-center justify-center text-[#0D7A5F]">
-            <Layers className="w-5 h-5" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-4.5 shadow-xs flex items-center justify-between min-w-0">
-          <div>
-            <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider block">
-              Task Completion
-            </span>
-            <div className="text-2xl font-black text-[#18181B] mt-1 tracking-tight">
-              {globalKpis.overallVelocity}%
-            </div>
-            <span className="text-[11px] text-[#71717A] font-medium mt-0.5 block">
-              {globalKpis.totalTasksCount} total milestone tasks
-            </span>
-          </div>
-          <div className="w-10 h-10 rounded-xl bg-violet-50 border border-violet-100 flex items-center justify-center text-violet-600">
-            <TrendingUp className="w-5 h-5" />
-          </div>
-        </div>
-      </div>
-
-      )}
-
-      {/* Project selector — section pages only; selection persists via
-          ?project= + localStorage across every Projects page. */}
-      {!isOverview && (
-        <div className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs flex flex-col sm:flex-row sm:items-center gap-3 min-w-0">
-          <span className="text-[11px] font-bold text-[#71717A] uppercase tracking-wider shrink-0">Project</span>
-          <div className="flex-1 min-w-0">
-            <SearchableSelect
-              value={selectedProjectId || ""}
-              onChange={(val) => { if (val) handleSelectProject(val); }}
-              placeholder="Select project..."
-              searchPlaceholder="Search contract, PRJ#, client..."
-              options={projects.map((p) => ({ value: p.id, label: `${p.projectNumber} — ${p.name}${p.customer?.name ? ` (${p.customer.name})` : ""}` }))}
-            />
-          </div>
-          {selectedProject && <StatusBadge status={selectedProject.status} />}
-        </div>
-      )}
-
-      {/* Main workspace: directory + summary on Overview, full-width section page otherwise */}
-      <div className={cn("grid grid-cols-1 gap-6 min-w-0", isOverview && "lg:grid-cols-12")}>
-        {/* ================================================================= */}
-        {/* LEFT COLUMN: COMMERCIAL CONTRACTS DIRECTORY                       */}
-        {/* ================================================================= */}
-        {isOverview && (
-        <div className="lg:col-span-4 space-y-4 min-w-0">
-          <div className="bg-white rounded-xl border border-[#E4E4E7] p-4 shadow-xs space-y-3.5 min-w-0 max-w-full">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
-                <Briefcase className="w-4 h-4 text-[#0D7A5F]" />
-                Commercial Directory
-              </h3>
-              <span className="text-xs font-mono font-bold text-[#71717A] bg-[#F4F4F5] px-2 py-0.5 rounded-full">
-                {filteredProjects.length}
-              </span>
-            </div>
-
-            {/* Search Input */}
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search contract, PRJ#, client..."
-                className="w-full pl-9 pr-8 py-1.5 text-xs bg-[#FAFAFA] border border-[#E4E4E7] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery("")}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#A1A1AA] hover:text-[#18181B]"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-
-            {/* Status Filter Tabs */}
-            <div className="flex flex-wrap items-center gap-1 pb-1 text-[11px] border-b border-[#E4E4E7]">
-              {[
-                { key: "all", label: "All" },
-                { key: "planning", label: "Planning" },
-                { key: "active", label: "Active" },
-                { key: "completed", label: "Completed" },
-                { key: "on_hold", label: "On Hold" },
-              ].map((tab) => (
-                <button
-                  type="button"
-                  key={tab.key}
-                  onClick={() => setStatusFilter(tab.key)}
-                  className={cn(
-                    "px-2.5 py-1 rounded-md font-semibold transition whitespace-nowrap",
-                    statusFilter === tab.key
-                      ? "bg-[#18181B] text-white"
-                      : "text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5]"
-                  )}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-
-            {/* Projects List */}
-            <div className="space-y-2.5 max-h-[640px] overflow-y-auto pr-1">
-              {loading ? (
-                <div className="py-12 text-center text-xs text-[#71717A]">
-                  <RefreshCw className="w-5 h-5 animate-spin mx-auto text-[#0D7A5F] mb-2" />
-                  Loading commercial projects...
-                </div>
-              ) : filteredProjects.length === 0 ? (
-                <div className="py-10 text-center text-xs text-[#71717A] border border-dashed border-[#E4E4E7] rounded-xl p-4">
-                  <p className="font-semibold text-[#18181B]">No matching contracts found</p>
-                  <p className="text-[11px] mt-1 text-[#71717A]">
-                    {searchQuery || statusFilter !== "all"
-                      ? "No projects match the current search/filter."
-                      : canManageProjects
-                        ? "Click '+ New Commercial Project' to start"
-                        : canInquiry
-                          ? "Click '+ Log Project Inquiry' to log the first inquiry. Projects are membership-scoped: you see projects you created, are assigned to, or must approve."
-                          : "No projects visible to you. Projects are membership-scoped — you see projects you created, are assigned to (PM/AM/supervisor/team), or have a BOQ revision waiting for your approval. Ask the project manager to add you to the team if you expect to see one."}
-                  </p>
-                  {(searchQuery || statusFilter !== "all") && (
-                    <button
-                      type="button"
-                      onClick={() => { setSearchQuery(""); setStatusFilter("all"); }}
-                      className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#D4D4D8] bg-white text-xs font-semibold hover:bg-[#F4F4F5] transition"
-                    >
-                      Clear search & filter
-                    </button>
-                  )}
-                  {(canManageProjects || canInquiry) && !searchQuery && statusFilter === "all" && projects.length === 0 && (<button
-                    type="button"
-                    onClick={handleOpenCreateProject}
-                    className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold hover:bg-[#0A624C] transition"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Create First Project
-                  </button>)}
-                </div>
-              ) : (
-                filteredProjects.map((proj) => {
-                  const isSelected = selectedProjectId === proj.id;
-                  const boqSum = (proj.boqItems || [])
-                    .filter((it: any) => !(Number(it.version) === 0 && it.changeOrderRef))
-                    .reduce((s, it) => s + Math.max(0, Number(it.plannedQty) || 0) * (Number(it.unitRate) || 0), 0);
-                  const tasksDone = (proj.tasks || []).filter(
-                    (t) => t.status === "Verified" || t.status === "Completed"
-                  ).length;
-                  const tasksTotal = (proj.tasks || []).length;
-                  const pct = tasksTotal > 0 ? Math.round((tasksDone / tasksTotal) * 100) : 0;
-
-                  return (
-                    <div
-                      key={proj.id}
-                      onClick={() => handleSelectProject(proj.id)}
-                      className={cn(
-                        "w-full text-left rounded-xl border p-3.5 transition shadow-xs cursor-pointer relative group",
-                        isSelected
-                          ? "bg-white border-[#0D7A5F] ring-1.5 ring-[#0D7A5F]"
-                          : "bg-white border-[#E4E4E7] hover:border-[#D4D4D8] hover:bg-[#FAFAFA]"
-                      )}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="font-mono font-bold text-xs text-[#0D7A5F] bg-emerald-50 px-2 py-0.5 rounded border border-emerald-100">
-                          {proj.projectNumber}
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <StatusBadge status={proj.status} />
-                          {/* Quick Card Action Buttons */}
-                          {canManageProjects && (<>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleOpenEditProject(proj);
-                            }}
-                            className="opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-visible:opacity-100 p-1 hover:bg-[#F4F4F5] rounded text-[#71717A] hover:text-[#18181B] transition"
-                            title="Edit Project"
-                            aria-label="Edit Project"
-                          >
-                            <Edit3 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setProjectToDelete(proj);
-                              setShowDeleteProjectModal(true);
-                            }}
-                            className="opacity-100 lg:opacity-0 lg:group-hover:opacity-100 focus-visible:opacity-100 p-1 hover:bg-rose-50 rounded text-[#71717A] hover:text-rose-600 transition"
-                            title="Delete Project"
-                            aria-label="Delete Project"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button></>)}
-                        </div>
-                      </div>
-
-                      <h4 className="text-xs font-bold text-[#18181B] mt-2 leading-snug break-words">
-                        {proj.name}
-                      </h4>
-                      <p className="text-[11px] text-[#71717A] mt-0.5 flex items-center gap-1 truncate">
-                        <Building className="w-3 h-3 text-[#A1A1AA] shrink-0" />
-                        <span>Client: {proj.customer?.name || "Unassigned"}</span>
-                      </p>
-
-                      {/* Mini Progress & Budget Bar */}
-                      <div className="mt-3 pt-2.5 border-t border-[#E4E4E7] space-y-1.5 text-xs">
-                        {canSeeFinance && (<>
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-[#71717A]">Budget:</span>
-                          <span className="font-mono font-bold text-[#18181B]">
-                            {formatCurrency(proj.totalBudget)}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-[#71717A]">BOQ Scheduled:</span>
-                          <span className="font-mono font-semibold text-[#0D7A5F]">
-                            {formatCurrency(boqSum)}
-                          </span>
-                        </div>
-                        </>)}
-
-                        {/* Visual Task Velocity Micro Bar */}
-                        <div className="pt-1 flex items-center justify-between text-[10px] text-[#71717A]">
-                          <span>{tasksDone}/{tasksTotal} Tasks Done</span>
-                          <span className="font-mono font-bold text-[#18181B]">{pct}%</span>
-                        </div>
-                        <div className="w-full bg-[#F4F4F5] rounded-full h-1.5 overflow-hidden">
-                          <div
-                            className="bg-[#0D7A5F] h-full rounded-full transition-all duration-300"
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        </div>
-
-        )}
-
-        {/* Selected project summary + this section's page content */}
-        <div className={cn("space-y-6 min-w-0 max-w-full", isOverview && "lg:col-span-8")}>
+      <div className="grid grid-cols-1 gap-6 min-w-0">
+        <div className="space-y-5 min-w-0 max-w-full">
           {selectedProject ? (
             <>
-              {/* Project Overview Master Card */}
-              <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs min-w-0 max-w-full">
-                <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-5 pb-5 border-b border-[#E4E4E7]">
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="font-mono font-bold text-xs text-[#0D7A5F] bg-emerald-50 px-2.5 py-0.5 rounded-full border border-emerald-200">
-                        {selectedProject.projectNumber}
-                      </span>
-                      {/* Interactive Status Changer (manage only) */}
-                      {!canManageProjects ? <StatusBadge status={selectedProject.status} /> : (
-                      <select
-                        value={selectedProject.status}
-                        onChange={(e) => handleQuickStatusChange(e.target.value)}
-                        className="bg-white text-xs py-0.5 px-2 rounded-lg border border-[#D4D4D8] font-semibold text-[#18181B] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none"
-                      >
-                        <option value="planning">Status: Planning</option>
-                        <option value="active">Status: Active</option>
-                        <option value="completed">Status: Completed</option>
-                        <option value="on_hold">Status: On Hold</option>
-                      </select>
-                      )}
+              {showMoneyStrip && (
+                <dl className="bg-white rounded-xl border border-[#E4E4E7] grid grid-cols-2 lg:grid-cols-4 divide-[#E4E4E7] max-lg:gap-y-4 py-4 lg:divide-x">
+                  {[
+                    { label: "Contract", value: Number(selectedProject.contractValue) > 0 ? formatCurrency(Number(selectedProject.contractValue)) : "Not set", hint: scheduledBOQTotal > 0 ? `BOQ ${formatCurrency(scheduledBOQTotal)}` : "No BOQ items yet" },
+                    { label: "Budget", value: budgetHeadsTotal > 0 ? formatCurrency(budgetHeadsTotal) : "Not set", hint: budgetHeadsTotal > 0 ? (trackTotals!.budgetHeadsApproved ? "Approved" : "Not approved yet") : "Set it in Budget & team" },
+                    { label: "Spent", value: formatCurrency(actualCostTotal), hint: hasTrackTotals && trackTotals!.committed > 0 ? `${formatCurrency(trackTotals!.committed)} more committed` : trackFetchFailed ? "BOQ costs only" : "All costs so far" },
+                    { label: costVariance >= 0 ? "Left to spend" : "Over budget", value: varianceBasis > 0 ? formatCurrency(Math.abs(costVariance)) : "—", hint: varianceBasis > 0 ? `Against ${varianceBasisLabel}` : "Needs a budget", bad: varianceBasis > 0 && costVariance < 0 },
+                  ].map((f) => (
+                    <div key={f.label} className="px-5 min-w-0">
+                      <dt className="text-xs font-medium text-[#71717A]">{f.label}</dt>
+                      <dd className={cn("text-lg font-semibold tabular-nums mt-0.5 break-words", f.bad ? "text-rose-700" : "text-[#18181B]")}>{f.value}</dd>
+                      <dd className="text-xs text-[#71717A] mt-0.5">{f.hint}</dd>
                     </div>
-
-                    <h2 className="text-lg font-bold text-[#18181B] mt-2 break-words">
-                      {selectedProject.name}
-                    </h2>
-
-                    <div className="flex items-center gap-4 text-xs text-[#52525B] mt-1.5 flex-wrap">
-                      <span className="flex items-center gap-1.5">
-                        <Building className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                        <span>Client: </span>
-                        <strong className="text-[#18181B]">{selectedProject.customer?.name}</strong>
-                      </span>
-                      {selectedProject.customer?.phone && (
-                        <span className="text-[#71717A] text-[11px]">
-                          ({selectedProject.customer.phone})
-                        </span>
-                      )}
-                      <span className="flex items-center gap-1.5 text-[11px] text-[#71717A]">
-                        <Calendar className="w-3.5 h-3.5 text-[#A1A1AA]" />
-                        <span>
-                          {formatDate(selectedProject.startDate)} → {formatDate(selectedProject.endDate)}
-                        </span>
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Actions & Progress */}
-                  <div className="flex flex-wrap items-center gap-4 shrink-0 min-w-0">
-                    <div className="text-center">
-                      <ProgressRing
-                        percentage={milestoneProgress}
-                        label="Task Rate"
-                        sublabel={`${completedTasksCount} of ${totalTasksCount} tasks verified`}
-                        size={100}
-                      />
-                    </div>
-
-                    <div className="flex flex-col gap-1.5">
-                      {(isOverview || activeTab === "boq" || activeTab === "revisions") && hasPermission("estimates.create") && (
-                      <button
-                        type="button"
-                        onClick={() => router.push("/estimates/estimates?create=boq")}
-                        className="px-3 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs"
-                        title="Create a new BOQ document in Estimates & Billing, then convert it to a project"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Create New BOQ
-                      </button>
-                      )}
-                      {(isOverview || activeTab === "boq") && canEditBoq && (
-                      <button
-                        type="button"
-                        onClick={handleOpenAddBOQ}
-                        className="px-3 py-1.5 rounded-lg border border-[#0D7A5F]/40 bg-emerald-50 hover:bg-emerald-100 text-xs font-semibold text-[#0D7A5F] inline-flex items-center gap-1.5 transition shadow-xs"
-                        title="Add one BOQ line item to this selected project"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                        Add BOQ Item
-                      </button>
-                      )}
-                      {isOverview && canManageProjects && (
-                      <button
-                        type="button"
-                        onClick={() => handleOpenEditProject(selectedProject)}
-                        className="px-3 py-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
-                      >
-                        <Edit3 className="w-3.5 h-3.5 text-[#71717A]" />
-                        Edit Project
-                      </button>
-                      )}
-                      {(isOverview || activeTab === "boq" || activeTab === "revisions") && (<>
-                      <button
-                        type="button"
-                        onClick={handleExportBOQToCSV}
-                        className="px-3 py-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
-                      >
-                        <Download className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                        Export BOQ CSV
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handlePrintBOQ}
-                        className="px-3 py-1.5 rounded-lg border border-[#E4E4E7] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
-                      >
-                        Print BOQ
-                      </button>
-                      </>)}
-                      {isOverview && canManageProjects && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProjectToDelete(selectedProject);
-                          setShowDeleteProjectModal(true);
-                        }}
-                        className="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-rose-700 inline-flex items-center gap-1.5 transition"
-                      >
-                        <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                        Delete
-                      </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Financial Headroom & Variance Strip (finance roles only) */}
-                {canSeeFinance && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6 gap-3 pt-4 text-xs min-w-0">
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider">
-                        Contract Value
-                      </span>
-                      <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200">
-                        R{Math.max(0, (selectedProject.revision || 1) - 1)}
-                      </span>
-                    </div>
-                    <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">
-                      {formatCurrency(effectiveContract)}
-                    </span>
-                    <span className="text-[10px] text-[#71717A] mt-0.5 block">
-                      {selectedProject.contractValue
-                        ? `Retention: ${selectedProject.retentionPercent || 0}%`
-                        : "Contract not set — budget/BOQ fallback shown"}
-                    </span>
-                  </div>
-
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                      {hasTrackTotals
-                        ? trackTotals!.budgetHeadsApproved
-                          ? "Approved Budget Heads"
-                          : "Budget Heads (Track & Control)"
-                        : "Project Budget"}
-                    </span>
-                    <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block break-words">
-                      {formatCurrency(hasTrackTotals ? budgetHeadsTotal : selectedProject.totalBudget || 0)}
-                    </span>
-                    <span className="text-[10px] text-[#71717A] mt-0.5 block">
-                      {hasTrackTotals
-                        ? trackTotals!.hasBudgetHeads
-                          ? "Material + labour + petty + transport + other"
-                          : "No budget heads set yet"
-                        : trackFetchFailed
-                        ? "Budget heads unavailable — project budget shown"
-                        : "Loading budget heads…"}
-                    </span>
-                  </div>
-
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                      Planned BOQ Value
-                    </span>
-                    <span className="font-mono font-bold text-sm text-[#0D7A5F] mt-1 block break-words">
-                      {formatCurrency(scheduledBOQTotal)}
-                    </span>
-                    <span className="text-[10px] text-[#71717A] mt-0.5 block">
-                      {scheduledBoqItems.length} scheduled items at sale rates
-                    </span>
-                  </div>
-
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                      {hasTrackTotals ? "Actual Cost (Track & Control)" : "Actual Cost (BOQ only)"}
-                    </span>
-                    <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block break-words">
-                      {formatCurrency(actualCostTotal)}
-                    </span>
-                    <span className="text-[10px] text-[#71717A] mt-0.5 block">
-                      {hasTrackTotals
-                        ? `Exposure (actual + committed) ${formatCurrency(trackTotals!.exposure)} · forecast ${formatCurrency(trackTotals!.forecastFinalCost)}`
-                        : trackFetchFailed
-                        ? "Track & Control unavailable — BOQ actual only"
-                        : "Loading Track & Control…"}
-                    </span>
-                  </div>
-
-                  <div
-                    className={cn(
-                      "rounded-xl p-3 border min-w-0",
-                      costVariance >= 0
-                        ? "bg-emerald-50/70 border-emerald-200 text-emerald-900"
-                        : "bg-rose-50 border-rose-200 text-rose-900"
-                    )}
-                  >
-                    <span className="text-[10px] font-bold uppercase tracking-wider block">
-                      {costVariance >= 0 ? (hasTrackTotals && budgetHeadsTotal > 0 ? "Budget Headroom" : "Cost Savings Margin") : "Cost Overrun"}
-                    </span>
-                    <div className="flex items-center gap-1.5 mt-1">
-                      <span className="font-mono font-bold text-sm">
-                        {costVariance >= 0 ? `+${formatCurrency(costVariance)}` : `-${formatCurrency(Math.abs(costVariance))}`}
-                      </span>
-                    </div>
-                    <span className="text-[10px] font-medium opacity-80 mt-0.5 block">
-                      {varianceBasis > 0
-                        ? `${Math.abs(Math.round((costVariance / varianceBasis) * 100))}% vs ${varianceBasisLabel}`
-                        : "0%"}
-                    </span>
-                  </div>
-
-                  <div className="bg-[#FAFAFA] rounded-xl p-3 border border-[#E4E4E7] min-w-0">
-                    <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">
-                      Projected Margin % of Contract
-                    </span>
-                    <span className="font-mono font-bold text-sm text-teal-800 mt-1 block">
-                      {formatCurrency(projectedMargin)}
-                    </span>
-                    <span className="text-[10px] font-bold text-emerald-700 mt-0.5 block">
-                      {hasForecastMargin
-                        ? `${marginPercent}% of contract vs forecast final cost`
-                        : `${marginPercent}% of contract vs actual cost so far (no forecast yet)`}
-                    </span>
-                  </div>
-                </div>
-                )}
-              </div>
-
-              {!isOverview && (
-                <div className="flex items-center gap-2 min-w-0">
-                  <h3 className="text-sm font-bold text-[#18181B] truncate">{sectionMeta.label}</h3>
-                  <span className="text-[10px] font-bold uppercase tracking-wider text-[#71717A] bg-[#F4F4F5] px-2 py-0.5 rounded-full shrink-0">{sectionMeta.group}</span>
-                </div>
+                  ))}
+                </dl>
               )}
 
               {/* ============================================================= */}
@@ -2390,27 +1631,29 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         : "bg-[#F4F4F5] text-[#52525B]";
                     return (
                       <div className="px-4 py-3 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-wrap items-center gap-2">
-                        <span className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider">
+                        <span className="text-xs font-bold text-[#18181B]">
                           BOQ Approval
                         </span>
                         <span
                           className={cn(
-                            "text-[10px] font-bold px-2 py-0.5 rounded-full capitalize",
+                            "text-[11px] font-bold px-2 py-0.5 rounded-full capitalize",
                             chipCls
                           )}
                         >
                           {boqStatus}
                         </span>
-                        <span className="text-[11px] text-[#71717A]">
+                        <span className="text-xs text-[#71717A]">
                           {boqStatus === "approved"
-                            ? "This BOQ is approved and read-only — changes go through BOQ Revisions & Variations. Progress updates stay available."
+                            ? "Locked. To change it, make a new revision or a change order."
                             : boqStatus === "submitted"
-                            ? "Revision submitted / manager-approved — read-only until client lock."
-                            : "Draft BOQ — snapshot it as R0 in BOQ Revisions and send for Manager approval."}
+                            ? "Sent for approval. It cannot be edited until that is decided."
+                            : boqStatus === "rejected"
+                            ? "Not accepted. Make a new revision with the changes."
+                            : "Add the items, then make a revision and send it to the manager."}
                         </span>
-                        <span className="ml-auto text-[11px] font-semibold text-[#0D7A5F]">
-                          Approval runs through BOQ Revisions (R0 → Manager → Client lock)
-                        </span>
+                        <Link href={`/projects/boq-revisions?project=${encodeURIComponent(selectedProject.id)}`} className="ml-auto text-xs font-semibold text-[#0D7A5F] hover:underline">
+                          Revisions &amp; approval
+                        </Link>
                       </div>
                     );
                   })()}
@@ -2425,7 +1668,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                           value={boqSearch}
                           onChange={(e) => setBoqSearch(e.target.value)}
                           placeholder="Search BOQ code, description..."
-                          className="w-full pl-9 pr-7 py-1.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]"
+                          className="w-full h-9 pl-9 pr-7 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]"
                         />
                         {boqSearch && (
                           <button
@@ -2481,7 +1724,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                   <div className="max-w-full overflow-x-auto">
                     <table className="w-full min-w-[900px] text-left text-xs border-collapse">
                       <thead>
-                        <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
+                        <tr className="border-b border-[#E4E4E7] text-xs font-semibold text-[#71717A] bg-[#F4F4F5]">
                           <th className="py-2.5 px-3 text-center w-10">
                             <input
                               type="checkbox"
@@ -2511,9 +1754,13 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                           <th className="py-2.5 px-2.5 min-w-[160px]">Description & Scope</th>
                           <th className="py-2.5 px-2.5 text-center">Unit</th>
                           <th className="py-2.5 px-2.5 text-center">Planned Qty</th>
-                          <th className="py-2.5 px-2.5 text-right">Unit Rate</th>
-                          <th className="py-2.5 px-2.5 text-right">Planned Total</th>
-                          <th className="py-2.5 px-2.5 text-right">Actual Incurred</th>
+                          {showRates && (
+                            <>
+                              <th className="py-2.5 px-2.5 text-right">Rate</th>
+                              <th className="py-2.5 px-2.5 text-right">Total</th>
+                              <th className="py-2.5 px-2.5 text-right">Spent</th>
+                            </>
+                          )}
                           <th className="py-2.5 px-2.5 text-center">Status</th>
                           <th className="py-2.5 px-2.5 text-center">Tasks</th>
                           <th className="py-2.5 px-2.5 text-right sticky right-0 bg-[#F4F4F5]">Actions</th>
@@ -2524,14 +1771,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                           <tr>
                             <td colSpan={11} className="py-12 text-center text-xs text-[#71717A]">
                               <p className="font-semibold text-[#18181B]">No BOQ items found</p>
-                              <p className="text-[11px] mt-0.5">
+                              <p className="text-xs mt-0.5">
                                 {boqSearch.trim() && (selectedProject.boqItems?.length || 0) > 0
                                   ? <>No items match &quot;{boqSearch.trim()}&quot;.</>
                                   : boqLocked
                                     ? <>BOQ is {boqStatus} and read-only.</>
                                     : canManageProjects
                                       ? <>Add items manually or use &quot;Load Template&quot; to populate standard MEP scopes.</>
-                                      : <>Your role can view the BOQ but not add items — that needs the projects.manage permission.</>}
+                                      : <>The project manager adds the items.</>}
                               </p>
                               {boqSearch.trim() && (selectedProject.boqItems?.length || 0) > 0 && (
                                 <button
@@ -2590,42 +1837,44 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                     className="rounded border-[#D4D4D8] text-[#0D7A5F] focus:ring-[#0D7A5F]"
                                   />
                                 </td>
-                                <td className="py-3 px-2.5 font-mono font-bold text-[#18181B]">
+                                <td className="py-3 px-2.5 tabular-nums font-bold text-[#18181B]">
                                   <div className="flex items-center gap-1.5">
                                     <span>{item.itemCode}</span>
                                     {item.version && item.version > 1 && (
-                                      <span className="text-[9px] font-mono px-1 py-0.2 rounded bg-purple-50 text-purple-700 border border-purple-200">
+                                      <span className="text-[11px] tabular-nums px-1 py-0.2 rounded bg-purple-50 text-purple-700 border border-purple-200">
                                         v{item.version}
                                       </span>
                                     )}
                                   </div>
-                                  <div className="text-[10px] uppercase font-semibold text-[#71717A] mt-0.5">
+                                  <div className="text-[11px] uppercase font-semibold text-[#71717A] mt-0.5">
                                     {item.category || "material"}
                                   </div>
                                 </td>
                                 <td className="py-3 px-2.5">
                                   <p className="font-medium text-[#18181B]">{item.description}</p>
                                   {item.changeOrderRef && (
-                                    <span className="text-[10px] text-purple-700 font-mono">
+                                    <span className="text-[11px] text-purple-700 tabular-nums">
                                       Variation: {item.changeOrderRef}
                                     </span>
                                   )}
                                 </td>
                                 <td className="py-3 px-2.5 text-center">
-                                  <span className="font-mono text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
+                                  <span className="tabular-nums text-[11px] font-bold uppercase px-2 py-0.5 rounded bg-[#F4F4F5] text-[#52525B] border border-[#E4E4E7]">
                                     {item.unit}
                                   </span>
                                 </td>
-                                <td className="py-3 px-2.5 text-center font-mono font-bold text-[#18181B]">
+                                <td className="py-3 px-2.5 text-center tabular-nums font-bold text-[#18181B]">
                                   {item.plannedQty}
                                 </td>
-                                <td className="py-3 px-2.5 text-right font-mono text-[#52525B]">
+                                {showRates && (
+                                <>
+                                <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap text-[#52525B]">
                                   {formatCurrency(item.unitRate)}
                                 </td>
-                                <td className="py-3 px-2.5 text-right font-mono font-bold text-[#0D7A5F]">
+                                <td className="py-3 px-2.5 text-right tabular-nums whitespace-nowrap font-bold text-[#0D7A5F]">
                                   {formatCurrency(rowTotal)}
                                 </td>
-                                <td className="py-3 px-2.5 text-right font-mono">
+                                <td className="py-3 px-2.5 text-right tabular-nums">
                                   {item.actualCost !== undefined && item.actualCost > 0 ? (
                                     <div>
                                       <span
@@ -2636,37 +1885,39 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                       >
                                         {formatCurrency(item.actualCost)}
                                       </span>
-                                      <div className="text-[10px] text-[#71717A]">
+                                      <div className="text-[11px] text-[#71717A]">
                                         Qty: {item.actualQty ?? 0}
                                       </div>
                                     </div>
                                   ) : (
-                                    <span className="text-[#A1A1AA] italic text-[11px]">-</span>
+                                    <span className="text-[#A1A1AA] text-xs">—</span>
                                   )}
                                 </td>
+                                </>
+                                )}
                                 <td className="py-3 px-2.5 text-center">
                                   <span
                                     className={cn(
-                                      "text-[10px] font-bold px-2 py-0.5 rounded-full capitalize inline-block",
-                                      item.status === "completed"
+                                      "text-[11px] font-bold px-2 py-0.5 rounded-full capitalize inline-block",
+                                      boqLineStatus(item) === "completed"
                                         ? "bg-emerald-100 text-emerald-800"
-                                        : item.status === "procuring"
+                                        : boqLineStatus(item) === "procuring"
                                         ? "bg-amber-100 text-amber-800"
-                                        : item.status === "in_progress"
+                                        : boqLineStatus(item) === "in_progress"
                                         ? "bg-blue-100 text-blue-800"
                                         : "bg-[#F4F4F5] text-[#52525B]"
                                     )}
                                   >
-                                    {item.status || "pending"}
+                                    {boqLineStatus(item).replace(/_/g, " ")}
                                   </span>
                                   {item.completedQty !== undefined && item.completedQty > 0 && (
-                                    <div className="text-[10px] text-[#71717A] mt-0.5 font-mono">
+                                    <div className="text-[11px] text-[#71717A] mt-0.5 tabular-nums">
                                       {item.completedQty}/{item.plannedQty} {item.unit}
                                     </div>
                                   )}
                                   {item.overrunStatus === "pending" && (
                                     <div className="mt-1.5 space-y-1">
-                                      <span className="inline-block text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                                      <span className="inline-block text-[11px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
                                         Overrun pending: qty {item.pendingActualQty ?? "—"}
                                         {item.pendingActualCost !== undefined &&
                                         item.pendingActualCost !== null
@@ -2684,7 +1935,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                                 "Overrun approved."
                                               )
                                             }
-                                            className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 transition"
+                                            className="text-[11px] font-bold px-2 py-0.5 rounded bg-emerald-600 text-white hover:bg-emerald-700 transition"
                                           >
                                             Approve
                                           </button>
@@ -2697,7 +1948,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                                 "Overrun rejected."
                                               )
                                             }
-                                            className="text-[10px] font-bold px-2 py-0.5 rounded bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 transition"
+                                            className="text-[11px] font-bold px-2 py-0.5 rounded bg-white border border-rose-200 text-rose-700 hover:bg-rose-50 transition"
                                           >
                                             Reject
                                           </button>
@@ -2708,7 +1959,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                 </td>
                                 <td className="py-3 px-2.5 text-center">
                                   {tasksCount > 0 ? (
-                                    <span className="inline-flex items-center gap-1 font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                    <span className="inline-flex items-center gap-1 tabular-nums text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
                                       <CheckCircle2 className="w-3 h-3 text-[#0D7A5F]" />
                                       {tasksCount}
                                     </span>
@@ -2716,13 +1967,13 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                     <button
                                       type="button"
                                       onClick={() => handleOpenAddTask(item.id)}
-                                      className="text-[10px] text-[#71717A] hover:text-[#0D7A5F] underline"
+                                      className="h-8 px-2 text-xs font-medium text-[#0D7A5F] hover:underline"
                                       title="Create task for this item"
                                     >
                                       + Task
                                     </button>
                                   ) : (
-                                    <span className="text-[10px] text-[#A1A1AA]">0</span>
+                                    <span className="text-[11px] text-[#A1A1AA]">0</span>
                                   )}
                                 </td>
                                 <td className="py-3 px-2.5 text-right sticky right-0 bg-white">
@@ -2734,7 +1985,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                         setSelectedBoqForProgress(item);
                                         setShowBoqProgressModal(true);
                                       }}
-                                      className="p-1 hover:bg-teal-50 rounded text-teal-600 hover:text-teal-800 transition"
+                                      className="h-8 w-8 flex items-center justify-center hover:bg-teal-50 rounded-lg text-teal-600 hover:text-teal-800 transition"
                                       title="Update Actuals & Consumption"
                                       aria-label="Update Actuals & Consumption"
                                     >
@@ -2745,7 +1996,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                     <button
                                       type="button"
                                       onClick={() => handleOpenAddTask(item.id)}
-                                      className="p-1 hover:bg-[#F4F4F5] rounded text-[#71717A] hover:text-[#0D7A5F] transition"
+                                      className="h-8 w-8 flex items-center justify-center hover:bg-[#F4F4F5] rounded-lg text-[#71717A] hover:text-[#0D7A5F] transition"
                                       title="Add Task for this BOQ Item"
                                       aria-label="Add Task for this BOQ Item"
                                     >
@@ -2775,7 +2026,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                       <Trash2 className="w-3.5 h-3.5" />
                                     </button>
                                     </>)}
-                                    {!canManageProjects && !canTasks && <span className="text-[10px] text-[#A1A1AA]">View only</span>}
+                                    {!canManageProjects && !canTasks && <span className="text-[11px] text-[#A1A1AA]">View only</span>}
                                   </div>
                                 </td>
                               </tr>
@@ -2783,21 +2034,21 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                           })
                         )}
                       </tbody>
-                      {filteredBOQItems.length > 0 && (
+                      {showRates && filteredBOQItems.length > 0 && (
                         <tfoot>
                           <tr className="border-t-2 border-[#E4E4E7] bg-[#FAFAFA] font-bold text-xs text-[#18181B]">
-                            <td className="py-3 px-2.5 uppercase text-[11px]" colSpan={4}>
+                            <td className="py-3 px-2.5 uppercase text-xs" colSpan={4}>
                               {boqSearch.trim()
-                                ? `Filtered Items (${filteredBOQItems.length} of ${scheduledBoqItems.length} scheduled)`
-                                : `Total Scheduled Items (${scheduledBoqItems.length})`}
+                                ? `${filteredBOQItems.length} of ${scheduledBoqItems.length} items`
+                                : `${scheduledBoqItems.length} ${scheduledBoqItems.length === 1 ? "item" : "items"}`}
                             </td>
-                            <td className="py-3 px-2.5 text-center font-mono text-[#71717A]" title="Quantities use mixed units and are not summed">
+                            <td className="py-3 px-2.5 text-center tabular-nums text-[#71717A]" title="Quantities use mixed units and are not summed">
                               —
                             </td>
-                            <td className="py-3 px-2.5 text-right text-[11px] text-[#71717A]">
-                              {boqSearch.trim() ? "Filtered Sum:" : "Scheduled Sum:"}
+                            <td className="py-3 px-2.5 text-right whitespace-nowrap text-xs text-[#71717A]">
+                              {boqSearch.trim() ? "Shown" : "Total"}
                             </td>
-                            <td className="py-3 px-2.5 text-right font-mono text-[#0D7A5F] text-sm font-black">
+                            <td className="py-3 px-2.5 text-right whitespace-nowrap tabular-nums text-[#0D7A5F] text-sm font-black">
                               {formatCurrency(
                                 (boqSearch.trim() ? filteredBOQItems : scheduledBoqItems).reduce(
                                   (s, it) => s + (Number(it.plannedQty) || 0) * (Number(it.unitRate) || 0),
@@ -2805,8 +2056,8 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                 )
                               )}
                               {boqSearch.trim() && (
-                                <span className="block text-[10px] font-semibold text-[#71717A]">
-                                  Scheduled total {formatCurrency(scheduledBOQTotal)}
+                                <span className="block text-[11px] font-semibold text-[#71717A]">
+                                  All items {formatCurrency(scheduledBOQTotal)}
                                 </span>
                               )}
                             </td>
@@ -2824,15 +2075,22 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               {/* ============================================================= */}
               {!isOverview && activeTab === "tasks" && (
                 <>
-                <div className="mb-4"><ProjectTasksBoardTab key={selectedProject.id} projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>
+                <div className="mb-4"><ProjectTasksBoardTab key={selectedProject.id} projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} team={(selectedProject.teamMembers || []).filter((m) => ![selectedProject.managerId, selectedProject.assistantManagerId, selectedProject.engineerId, selectedProject.supervisorId].includes(m.employeeId)).map((m) => ({ employeeId: m.employeeId, name: m.employee?.name || "Team member" }))} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>
+                {filteredTasks.length === 0 && taskStatusFilter === "ALL" ? (
+                  canTasks && (
+                    <button type="button" onClick={() => handleOpenAddTask()} className="inline-flex min-h-[40px] items-center gap-1.5 text-sm font-medium text-[#0D7A5F] hover:underline">
+                      <Plus className="w-4 h-4" /> Add a small task that is not in the BOQ
+                    </button>
+                  )
+                ) : (
                 <div key={selectedProject.id} className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden min-w-0 max-w-full">
                   <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                     <div>
-                      <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                        Milestone Task Execution
+                      <h3 className="text-sm font-semibold text-[#18181B]">
+                        Single tasks
                       </h3>
-                      <p className="text-[11px] text-[#71717A] mt-0.5">
-                        State machine: Created → Assigned → InProgress → Completed → Verified.
+                      <p className="text-xs text-[#71717A] mt-0.5">
+                        Small jobs that are not part of a BOQ group above.
                       </p>
                     </div>
 
@@ -2857,10 +2115,10 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                       <button
                         type="button"
                         onClick={() => handleOpenAddTask()}
-                        className="h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
+                        className="h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-medium text-[#52525B] inline-flex items-center gap-1.5 transition"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        <span>Add Task</span>
+                        <span>Add small task</span>
                       </button>
                       )}
                     </div>
@@ -2870,24 +2128,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                     {filteredTasks.length === 0 ? (
                       <div className="py-12 text-center text-xs text-[#71717A]">
                         <ListTodo className="w-8 h-8 text-[#A1A1AA] mx-auto mb-2 opacity-50" />
-                        <p className="font-semibold text-[#18181B]">No milestone tasks found</p>
-                        <p className="text-[11px] mt-0.5">
+                        <p className="font-semibold text-[#18181B]">No single tasks</p>
+                        <p className="text-xs mt-0.5">
                           {taskStatusFilter !== "ALL"
                             ? `No tasks currently with status "${taskStatusFilter}"`
                             : canTasks
-                              ? "Create execution tasks linked to your BOQ schedule to track job milestones."
-                              : "Your role can view tasks but not create them — that needs the projects.tasks (or projects.manage) permission."}
+                              ? "Group BOQ lines above for normal work. Use a single task for anything extra."
+                              : "Nobody has added one."}
                         </p>
-                        {canTasks && taskStatusFilter === "ALL" && (
-                        <button
-                          type="button"
-                          onClick={() => handleOpenAddTask()}
-                          className="mt-3 px-3 py-1.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-semibold hover:bg-[#0A624C] transition inline-flex items-center gap-1.5"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          Add First Task
-                        </button>
-                        )}
                       </div>
                     ) : (
                       filteredTasks.map((task) => (
@@ -2897,21 +2145,21 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         >
                           <div className="space-y-1 min-w-0 flex-1">
                             <div className="flex items-center gap-2 flex-wrap min-w-0">
-                              <h4 className="text-xs font-bold text-[#18181B] break-words min-w-0">{task.title}</h4>
+                              <h4 className="text-sm font-semibold text-[#18181B] break-words min-w-0">{task.title}</h4>
                               {task.boqItem && (
-                                <span className="font-mono text-[10px] font-bold text-[#0D7A5F] bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                                <span className="tabular-nums text-[11px] font-bold text-[#0D7A5F] bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
                                   Linked: {task.boqItem.itemCode}
                                 </span>
                               )}
                             </div>
 
                             {task.description && (
-                              <p className="text-[11px] text-[#52525B] max-w-xl break-words">
+                              <p className="text-xs text-[#52525B] max-w-xl break-words">
                                 {task.description}
                               </p>
                             )}
 
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#71717A] pt-0.5">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#71717A] pt-0.5">
                               <span className="flex items-center gap-1">
                                 <User className="w-3 h-3 text-[#A1A1AA]" />
                                 <span>
@@ -2933,7 +2181,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                             <select
                               value={task.status}
                               disabled={!canTasks || submitting}
-                              title={canTasks ? undefined : "Changing task status needs the projects.tasks (or projects.manage) permission"}
+                              title={canTasks ? undefined : "You can view tasks but not change them"}
                               onChange={(e) => handleUpdateTaskStatus(task.id, e.target.value)}
                               className="bg-white text-xs py-1 px-2 rounded-lg border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] font-semibold"
                               aria-label={`Status for ${task.title}`}
@@ -2972,6 +2220,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                     )}
                   </div>
                 </div>
+                )}
               </>)}
 
               {/* ============================================================= */}
@@ -2991,14 +2240,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                       { label: "Approved Budget Heads", value: hasTrackTotals ? budgetHeadsTotal : null },
                     ].map((k) => (
                       <div key={k.label} className="bg-white rounded-xl border border-[#E4E4E7] p-3 shadow-xs">
-                        <span className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider block">{k.label}</span>
-                        <span className="font-mono font-bold text-sm text-[#18181B] mt-1 block">
+                        <span className="text-[11px] font-bold text-[#71717A] block">{k.label}</span>
+                        <span className="tabular-nums font-bold text-sm text-[#18181B] mt-1 block">
                           {k.value === null ? (trackFetchFailed ? "Unavailable" : "Loading…") : formatCurrency(k.value)}
                         </span>
                       </div>
                     ))}
                   </div>
-                  <p className="text-[11px] text-[#71717A]">
+                  <p className="text-xs text-[#71717A]">
                     {hasTrackTotals
                       ? "Figures from Track & Control. Full per-item / per-head breakdown is in the Track & Control section."
                       : trackFetchFailed
@@ -3009,11 +2258,11 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                     {/* Top 5 High Value BOQ Items */}
                     <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-4 min-w-0 max-w-full">
                       <div className="flex items-center justify-between">
-                        <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
+                        <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
                           <PieChart className="w-4 h-4 text-[#0D7A5F]" />
                           Highest Value BOQ Items
                         </h3>
-                        <span className="text-[11px] text-[#71717A]">By scheduled total</span>
+                        <span className="text-xs text-[#71717A]">By scheduled total</span>
                       </div>
 
                       <div className="space-y-3">
@@ -3038,7 +2287,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                   <span className="font-semibold text-[#18181B] truncate min-w-0 flex-1">
                                     {idx + 1}. {item.itemCode} - {item.description}
                                   </span>
-                                  <span className="font-mono font-bold text-[#0D7A5F] shrink-0 whitespace-nowrap">
+                                  <span className="tabular-nums font-bold text-[#0D7A5F] shrink-0 whitespace-nowrap">
                                     {formatCurrency(val)} ({share}%)
                                   </span>
                                 </div>
@@ -3057,11 +2306,11 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                     {/* Milestone State Machine Distribution */}
                     <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-4 min-w-0 max-w-full">
                       <div className="flex items-center justify-between">
-                        <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-2">
+                        <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
                           <CheckCircle2 className="w-4 h-4 text-[#0D7A5F]" />
                           Milestone Task Breakdown
                         </h3>
-                        <span className="text-[11px] text-[#71717A]">Workflow lifecycle</span>
+                        <span className="text-xs text-[#71717A]">Workflow lifecycle</span>
                       </div>
 
                       <div className="space-y-3 text-xs">
@@ -3079,7 +2328,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                                   <StatusBadge status={st} />
                                   <span className="text-[#52525B] font-medium">{st}</span>
                                 </div>
-                                <span className="font-mono font-bold text-[#18181B] shrink-0 whitespace-nowrap">
+                                <span className="tabular-nums font-bold text-[#18181B] shrink-0 whitespace-nowrap">
                                   {count} tasks ({pct}%)
                                 </span>
                               </div>
@@ -3217,10 +2466,10 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               {!isOverview && activeTab === "flow" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectFlowTab key={selectedProject.id} projectId={selectedProject.id} project={selectedProject as any} fallbackEmployees={technicians as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
               {!isOverview && activeTab === "revisions" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectBoqRevisionsTab key={selectedProject.id} projectId={selectedProject.id} project={selectedProject as any} boqItemCount={scheduledBoqItems.length} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
               {!isOverview && activeTab === "trackControl" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectTrackControlTab key={selectedProject.id} projectId={selectedProject.id} project={selectedProject as any} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
-              {!isOverview && activeTab === "pettyCash" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectPettyCashTab key={selectedProject.id} projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isSupervisor={isSupervisorOfSelected} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {!isOverview && activeTab === "pettyCash" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectPettyCashTab key={selectedProject.id} stage={(selectedProject as any).stage} projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isSupervisor={isSupervisorOfSelected} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
               {!isOverview && activeTab === "material" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectMaterialTab key={selectedProject.id} projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isSupervisor={isSupervisorOfSelected} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
-              {!isOverview && activeTab === "dailyProgress" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectDailyProgressTab key={selectedProject.id} projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isSupervisor={isSupervisorOfSelected} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
-              {!isOverview && activeTab === "completionAudit" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectCompletionAuditTab key={selectedProject.id} projectId={selectedProject.id} defectPeriodEnd={selectedProject.defectPeriodEnd} retentionMilestoneStatus={selectedProject.milestones?.find((m) => m.title === "Retention release")?.status} documents={selectedProject.documents || []} projectStatus={selectedProject.status} stage={(selectedProject as any).stage} completionStatus={(selectedProject as any).completionStatus} auditStatus={(selectedProject as any).auditStatus} finalBillInvoiceId={(selectedProject as any).finalBillInvoiceId} contractValue={selectedProject.contractValue} invoicedAmount={selectedProject.invoicedAmount} paidAmount={selectedProject.paidAmount} advanceAmount={(selectedProject as any).advanceAmount} retentionPercent={selectedProject.retentionPercent} retentionAmount={(selectedProject as any).retentionAmount} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {!isOverview && activeTab === "dailyProgress" && (<div key={selectedProject.id} className="min-w-0 max-w-full"><ProjectDailyProgressTab key={selectedProject.id} stage={(selectedProject as any).stage} projectId={selectedProject.id} boqItems={selectedProject.boqItems || []} isSupervisor={isSupervisorOfSelected} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
+              {!isOverview && (activeTab === "completionAudit" || activeTab === "tools") && (<div key={`${selectedProject.id}-${activeTab}`} className="min-w-0 max-w-full"><ProjectCompletionAuditTab toolsOnly={activeTab === "tools"} projectId={selectedProject.id} defectPeriodEnd={selectedProject.defectPeriodEnd} retentionMilestoneStatus={selectedProject.milestones?.find((m) => m.title === "Retention release")?.status} documents={selectedProject.documents || []} projectStatus={selectedProject.status} stage={(selectedProject as any).stage} completionStatus={(selectedProject as any).completionStatus} auditStatus={(selectedProject as any).auditStatus} finalBillInvoiceId={(selectedProject as any).finalBillInvoiceId} contractValue={selectedProject.contractValue} invoicedAmount={selectedProject.invoicedAmount} paidAmount={selectedProject.paidAmount} advanceAmount={(selectedProject as any).advanceAmount} retentionPercent={selectedProject.retentionPercent} retentionAmount={(selectedProject as any).retentionAmount} isProjectManager={isPmOfSelected} onRefresh={() => loadData(selectedProject.id)} showToast={showToast} /></div>)}
             </>
           ) : loading ? (
             <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-xs text-[#71717A] shadow-xs" aria-busy="true">
@@ -3228,22 +2477,11 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               <h3 className="text-sm font-bold text-[#18181B]">Loading projects…</h3>
             </div>
           ) : (
-            <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-xs text-[#71717A] shadow-xs">
-              <FolderKanban className="w-10 h-10 text-[#A1A1AA] mx-auto mb-3 opacity-60" />
-              <h3 className="text-sm font-bold text-[#18181B]">No Project Selected</h3>
-              <p className="text-xs text-[#71717A] mt-1 max-w-sm mx-auto">
-                {canManageProjects
-                  ? "Select a commercial project above or from the Overview directory, or create a new project contract to begin."
-                  : "Select a commercial project above or from the Overview directory. Creating a new project needs the projects.manage permission."}
-              </p>
-              {canManageProjects && (<button
-                type="button"
-                onClick={handleOpenCreateProject}
-                className="mt-4 px-4 py-2 rounded-lg bg-[#0D7A5F] text-white text-xs font-bold hover:bg-[#0A624C] transition inline-flex items-center gap-1.5"
-              >
-                <Plus className="w-4 h-4" />
-                Create New Project
-              </button>)}
+            <div className="bg-white rounded-xl border border-[#E4E4E7] p-12 text-center text-sm text-[#71717A]">
+              <h2 className="font-bold text-[#18181B]">Open a project first</h2>
+              <button type="button" onClick={() => router.push("/projects")} className="mt-3 font-semibold text-[#0D7A5F] hover:underline">
+                Go to all projects
+              </button>
             </div>
           )}
         </div>
@@ -3258,10 +2496,9 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         title={
           <div className="flex items-center gap-2">
             <FolderKanban className="w-4 h-4 text-[#0D7A5F]" />
-            <span>{createMode === "inquiry" || inquiryOnlyUi ? "Log Project Inquiry" : "Create Commercial Project"}</span>
+            <span>New project</span>
           </div>
         }
-        subtitle={createMode === "inquiry" || inquiryOnlyUi ? "Stage 1 inquiry: client, site, scope, contact. A PRJ code is created; BOQ comes next." : "Initialize commercial contract scope, client details, and optional initial BOQ schedule"}
         width="max-w-2xl"
         footer={
           <div className="flex items-center justify-end gap-2.5 w-full">
@@ -3278,7 +2515,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               disabled={submitting}
               className="px-5 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-bold transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
             >
-              {createMode === "inquiry" || inquiryOnlyUi ? "Log Inquiry — creates PRJ code" : "Create Project"}
+              {submitting ? "Creating…" : "Create project"}
             </button>
           </div>
         }
@@ -3286,11 +2523,11 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
         <form id="create-project-form" onSubmit={handleCreateProjectSubmit} className="space-y-4">
           <div>
             <label className="text-xs font-semibold text-[#52525B] block mb-1">
-              Project Name / Contract Scope *
+              Project name *
             </label>
             <input
               type="text"
-              placeholder="e.g. Al-Barsha Commercial Complex HVAC Fitout"
+              placeholder="e.g. Giga Mall food court HVAC"
               value={newProjectName}
               onChange={(e) => setNewProjectName(e.target.value)}
               className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B]"
@@ -3299,46 +2536,39 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
           </div>
 
           {canManageProjects && canInquiry && (
-            <div className="flex gap-2">
-              {(["inquiry", "project"] as const).map((m) => (
-                <button key={m} type="button" onClick={() => setCreateMode(m)}
-                  className={createMode === m ? "px-3 py-1.5 rounded-lg bg-[#0D7A5F] text-white text-xs font-bold" : "px-3 py-1.5 rounded-lg border border-[#D4D4D8] text-xs font-semibold text-[#52525B]"}>
-                  {m === "inquiry" ? "Log Inquiry (stage 1)" : "New Project (contract)"}
-                </button>
-              ))}
-            </div>
+            <fieldset>
+              <legend className="text-xs font-semibold text-[#52525B] mb-1">Where does it stand?</legend>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {([
+                  { m: "inquiry", title: "Client is asking", note: "Prepare a BOQ first" },
+                  { m: "project", title: "Price already agreed", note: "Contract value is known" },
+                ] as const).map(({ m, title, note }) => (
+                  <label key={m} className={cn("flex gap-2.5 p-3 rounded-lg border cursor-pointer", createMode === m ? "border-[#0D7A5F] bg-emerald-50/50" : "border-[#D4D4D8] hover:bg-[#FAFAFA]")}>
+                    <input type="radio" name="createMode" className="mt-0.5 accent-[#0D7A5F]" checked={createMode === m} onChange={() => setCreateMode(m)} />
+                    <span className="text-sm">
+                      <span className="block font-semibold text-[#18181B]">{title}</span>
+                      <span className="block text-xs text-[#71717A]">{note}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
           )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">
-                Client / Customer *
+                Client *
               </label>
               <SearchableSelect
                 value={newProjectCustomerId}
                 onChange={(val) => setNewProjectCustomerId(val)}
-                placeholder="Select commercial customer..."
+                placeholder="Pick the client"
                 searchPlaceholder="Search client by name/phone..."
                 options={customerOptions}
               />
             </div>
 
-            {!(createMode === "inquiry" || inquiryOnlyUi) && (
-            <div>
-              <label className="text-xs font-semibold text-[#52525B] block mb-1">
-                Project Status
-              </label>
-              <select
-                value={newProjectStatus}
-                onChange={(e) => setNewProjectStatus(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-medium"
-              >
-                <option value="planning">Planning</option>
-                <option value="active">Active Execution</option>
-                <option value="on_hold">On Hold</option>
-              </select>
-            </div>
-            )}
           </div>
 
           {(createMode === "inquiry" || inquiryOnlyUi) ? (
@@ -3372,7 +2602,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
           <>
           <div>
             <label className="text-xs font-semibold text-[#52525B] block mb-1">
-              Contract Budget (PKR) *
+              Contract value (PKR) *
             </label>
             <input
               type="number"
@@ -3381,7 +2611,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               placeholder="e.g. 150000"
               value={newProjectBudget}
               onChange={(e) => setNewProjectBudget(e.target.value)}
-              className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+              className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
               required
             />
           </div>
@@ -3409,20 +2639,16 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
             </div>
           </div>
 
-          {/* Initial BOQ Schedule Rows Builder */}
+          {!showInitialBoq ? (
+            <button type="button" onClick={() => setShowInitialBoq(true)} className="text-sm font-semibold text-[#0D7A5F] hover:underline">
+              Add BOQ items now (optional)
+            </button>
+          ) : (
           <div className="pt-3 border-t border-[#E4E4E7] space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold text-[#18181B] uppercase tracking-wider flex items-center gap-1.5">
-                <Layers className="w-3.5 h-3.5 text-[#0D7A5F]" />
-                Initial BOQ Items (Optional)
-              </span>
-              <button
-                type="button"
-                onClick={handleAddBoqRowInNewProject}
-                className="text-[11px] font-semibold text-[#0D7A5F] hover:underline inline-flex items-center gap-1"
-              >
-                <Plus className="w-3 h-3" />
-                Add Row
+              <span className="text-sm font-semibold text-[#18181B]">BOQ items</span>
+              <button type="button" onClick={handleAddBoqRowInNewProject} className="text-sm font-semibold text-[#0D7A5F] hover:underline inline-flex items-center gap-1">
+                <Plus className="w-3.5 h-3.5" /> Add row
               </button>
             </div>
 
@@ -3442,7 +2668,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         next[idx].itemCode = e.target.value;
                         setNewProjectBoqRows(next);
                       }}
-                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-[11px] font-mono font-bold"
+                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-xs tabular-nums font-bold"
                     />
                   </div>
                   <div className="col-span-2 sm:col-span-4">
@@ -3455,7 +2681,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         next[idx].description = e.target.value;
                         setNewProjectBoqRows(next);
                       }}
-                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-[11px]"
+                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-xs"
                     />
                   </div>
                   <div className="col-span-1 sm:col-span-2">
@@ -3466,7 +2692,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         next[idx].unit = e.target.value;
                         setNewProjectBoqRows(next);
                       }}
-                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-[11px]"
+                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-xs"
                     >
                       {COMMON_UNITS.map((u) => (
                         <option key={u} value={u}>
@@ -3487,7 +2713,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         next[idx].plannedQty = e.target.value as unknown as number;
                         setNewProjectBoqRows(next);
                       }}
-                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-[11px] font-mono text-center"
+                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-xs tabular-nums text-center"
                     />
                   </div>
                   <div className="col-span-1 sm:col-span-2">
@@ -3502,7 +2728,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                         next[idx].unitRate = e.target.value as unknown as number;
                         setNewProjectBoqRows(next);
                       }}
-                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-[11px] font-mono text-right"
+                      className="w-full bg-white p-1.5 rounded border border-[#D4D4D8] text-xs tabular-nums text-right"
                     />
                   </div>
                   <div className="col-span-1 text-center">
@@ -3520,6 +2746,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               ))}
             </div>
           </div>
+          )}
           </>
           )}
         </form>
@@ -3596,7 +2823,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 required
                 value={editProjectBudget}
                 onChange={(e) => setEditProjectBudget(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
               />
             </div>
             <div>
@@ -3685,7 +2912,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 type="text"
                 value={boqItemCode}
                 onChange={(e) => setBoqItemCode(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
                 required
               />
             </div>
@@ -3733,7 +2960,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 placeholder="1"
                 value={boqPlannedQty}
                 onChange={(e) => setBoqPlannedQty(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
                 required
               />
             </div>
@@ -3748,7 +2975,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 placeholder="0"
                 value={boqUnitRate}
                 onChange={(e) => setBoqUnitRate(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
                 required
               />
             </div>
@@ -3759,14 +2986,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               <label className="text-xs font-semibold text-[#52525B] block mb-1">Cost Rate (PKR)</label>
               <input type="number" step="any" min="0" placeholder="800" value={boqCostRate}
                 onChange={(e) => { setBoqCostRate(e.target.value); setBoqMarginPercent(""); }}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold" />
             </div>
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">Markup % on Cost</label>
               <input type="number" step="any" placeholder={Number(boqCostRate) > 0 && Number(boqUnitRate) > 0 ? (((Number(boqUnitRate) - Number(boqCostRate)) / Number(boqCostRate)) * 100).toFixed(1) : "25"}
                 value={boqMarginPercent}
                 onChange={(e) => { setBoqMarginPercent(e.target.value); setBoqCostRate(""); }}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold" />
             </div>
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">Category</label>
@@ -3778,12 +3005,12 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               </select>
             </div>
           </div>
-          <p className="text-[11px] text-[#71717A]">Enter cost or markup % — the other is derived from the sale rate. Cost is required before a revision can be submitted.</p>
+          <p className="text-xs text-[#71717A]">Enter cost or markup % — the other is derived from the sale rate. Cost is required before a revision can be submitted.</p>
 
           {/* Live Calculated Amount */}
           <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 flex items-center justify-between text-xs">
             <span className="font-semibold text-emerald-900">Total Scheduled Amount:</span>
-            <span className="font-mono font-black text-sm text-[#0D7A5F]">
+            <span className="tabular-nums font-black text-sm text-[#0D7A5F]">
               {formatCurrency((Number(boqPlannedQty) || 0) * (Number(boqUnitRate) || 0))}
             </span>
           </div>
@@ -3834,7 +3061,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 type="text"
                 value={editBoqItemCode}
                 onChange={(e) => setEditBoqItemCode(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
                 required
               />
             </div>
@@ -3883,7 +3110,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 min="0.01"
                 value={editBoqPlannedQty}
                 onChange={(e) => setEditBoqPlannedQty(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
                 required
               />
             </div>
@@ -3897,7 +3124,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                 min="0"
                 value={editBoqUnitRate}
                 onChange={(e) => setEditBoqUnitRate(e.target.value)}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold"
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold"
                 required
               />
             </div>
@@ -3908,14 +3135,14 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               <label className="text-xs font-semibold text-[#52525B] block mb-1">Cost Rate (PKR)</label>
               <input type="number" step="any" min="0" placeholder="800" value={editBoqCostRate}
                 onChange={(e) => { setEditBoqCostRate(e.target.value); setEditBoqMarginPercent(""); }}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold" />
             </div>
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">Markup % on Cost</label>
               <input type="number" step="any" placeholder={Number(editBoqCostRate) > 0 && Number(editBoqUnitRate) > 0 ? (((Number(editBoqUnitRate) - Number(editBoqCostRate)) / Number(editBoqCostRate)) * 100).toFixed(1) : "25"}
                 value={editBoqMarginPercent}
                 onChange={(e) => { setEditBoqMarginPercent(e.target.value); setEditBoqCostRate(""); }}
-                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] font-mono font-bold" />
+                className="w-full bg-[#FAFAFA] p-2 rounded-lg text-xs border border-[#D4D4D8] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none text-[#18181B] tabular-nums font-bold" />
             </div>
             <div>
               <label className="text-xs font-semibold text-[#52525B] block mb-1">Category</label>
@@ -3927,11 +3154,11 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
               </select>
             </div>
           </div>
-          <p className="text-[11px] text-[#71717A]">Enter cost or markup % — the other is derived from the sale rate. Cost is required before a revision can be submitted.</p>
+          <p className="text-xs text-[#71717A]">Enter cost or markup % — the other is derived from the sale rate. Cost is required before a revision can be submitted.</p>
 
           <div className="p-3 bg-emerald-50 rounded-lg border border-emerald-200 flex items-center justify-between text-xs">
             <span className="font-semibold text-emerald-900">Total Scheduled Amount:</span>
-            <span className="font-mono font-black text-sm text-[#0D7A5F]">
+            <span className="tabular-nums font-black text-sm text-[#0D7A5F]">
               {formatCurrency((Number(editBoqPlannedQty) || 0) * (Number(editBoqUnitRate) || 0))}
             </span>
           </div>

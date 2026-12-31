@@ -3166,8 +3166,8 @@ export default function AccountsPage() {
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-[11px] text-[#71717A] font-mono">{formatDateTime(je.date)}</span>
                         <button type="button" onClick={() => setPrintEntry(je)}
-                          className="text-[10px] font-bold text-[#3F3F46] bg-[#F4F4F5] hover:bg-[#E4E4E7] px-2 py-0.5 rounded border border-[#E4E4E7]">
-                          Print voucher
+                          className="h-9 text-sm font-semibold text-[#3F3F46] bg-white hover:bg-[#F4F4F5] px-3 rounded-lg border border-[#D4D4D8]">
+                          View / Print voucher
                         </button>
                         {canPostEntries && (!je.status || je.status === "posted") && (
                           <button

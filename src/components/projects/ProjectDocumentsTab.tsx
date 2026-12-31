@@ -12,10 +12,11 @@ import {
   ClipboardList,
   Trash2,
 } from "lucide-react";
-import { cn, formatDate } from "@/lib/utils";
+import { cn, formatDate, readableNote } from "@/lib/utils";
 import { useRole } from "@/contexts/RoleContext";
 import DateField from "@/components/ui/DateField";
 import { safeHref, isValidFileUrl, readUploadAsDataUrl, UPLOAD_ACCEPT, printDocument, escapeHtml } from "@/components/projects/projectUiUtils";
+import { askConfirm, askText } from "@/lib/dialog";
 
 export interface ProjectDocument {
   id: string;
@@ -84,13 +85,13 @@ const KIND_META: Record<string, { label: string; cls: string }> = Object.fromEnt
 );
 
 const selectCls =
-  "h-8 px-2 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]";
+  "h-9 px-2 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]";
 const inputCls =
-  "h-8 px-2.5 text-xs bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
+  "h-9 px-3 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B] w-full";
 const btnPrimary =
-  "h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
+  "h-9 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-sm font-semibold inline-flex items-center gap-1.5 transition shadow-xs disabled:opacity-50";
 const btnGhost =
-  "h-7 px-2 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-[11px] font-semibold text-[#52525B] inline-flex items-center gap-1 transition disabled:opacity-50";
+  "h-9 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-sm font-semibold text-[#52525B] inline-flex items-center gap-1 transition disabled:opacity-50";
 
 export default function ProjectDocumentsTab({
   projectId,
@@ -198,7 +199,7 @@ export default function ProjectDocumentsTab({
 
   const handleDeleteDocument = async (doc: ProjectDocument) => {
     if (busy) return;
-    if (!window.confirm(`Delete "${doc.title}"? This removes the mistaken upload permanently. Approved/signed documents cannot be deleted.`)) return;
+    if (!(await askConfirm(`Delete "${doc.title}"? This removes the mistaken upload permanently. Approved/signed documents cannot be deleted.`, { confirmLabel: "Delete", danger: true }))) return;
     try {
       setBusy(true);
       const res = await fetch(`/api/projects?id=${encodeURIComponent(doc.id)}&entity=document`, { method: "DELETE" });
@@ -269,7 +270,7 @@ export default function ProjectDocumentsTab({
       showToast("Attach the document file before signing it.", "error");
       return;
     }
-    const name = window.prompt(`Sign-off name for "${doc.title}" (site owner / client rep):`, "");
+    const name = (await askText(`Who signed "${doc.title}"?\nName of the site owner or client representative.`, { confirmLabel: "Sign", required: true, singleLine: true }));
     if (name === null) return;
     if (!name.trim()) {
       showToast("Signer name is required.", "error");
@@ -345,7 +346,7 @@ export default function ProjectDocumentsTab({
         ? "bg-sky-100 text-sky-800"
         : "bg-amber-100 text-amber-800";
     return (
-      <span className={cn("text-[10px] font-bold px-2 py-0.5 rounded-full capitalize", cls)}>
+      <span className={cn("text-[11px] font-bold px-2 py-0.5 rounded-full capitalize", cls)}>
         {label}
       </span>
     );
@@ -356,46 +357,25 @@ export default function ProjectDocumentsTab({
       {/* ============================ DOCUMENTS ============================ */}
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
             <FileText className="w-4 h-4 text-[#0D7A5F]" />
-            Project Documents — Drawings, WCC & MIR
+            Documents
           </h3>
-          <p className="text-[11px] text-[#71717A] mt-0.5">
-            The draftsman uploads drawings; the Assistant Manager approves first (step 1),
-            then the Project Manager approves (step 2) — either can reject with a reason —
-            then client approval is recorded. Work Completion Certificates (WCC) and
-            Material Inspection Reports (MIR) are signed off by the site owner / client.
-            {identity.isEngineer ? " You are the assigned draftsman on this project." : ""}
-            {identity.isAM ? " You are the Assistant Manager — drawing step-1 approvals below are yours." : ""}
-            {identity.isPM ? " You are the Project Manager — drawing step-2 approvals (after AM) below are yours." : ""}
+          <p className="text-sm text-[#71717A] mt-0.5">
+            Drawings go to the Assistant Manager, then the Project Manager, then the client.
           </p>
           {(pendingDrawingsAm.length > 0 || pendingDrawingsPm.length > 0) && (
-            <p className="mt-2 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
-              {pendingDrawingsAm.length > 0 && `${pendingDrawingsAm.length} drawing${pendingDrawingsAm.length === 1 ? "" : "s"} waiting for AM approval (step 1). `}
-              {pendingDrawingsPm.length > 0 && `${pendingDrawingsPm.length} drawing${pendingDrawingsPm.length === 1 ? "" : "s"} AM-approved, waiting for PM approval (step 2).`}
+            <p className="mt-2 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+              {pendingDrawingsAm.length > 0 && `${pendingDrawingsAm.length} drawing${pendingDrawingsAm.length === 1 ? "" : "s"} waiting for the Assistant Manager. `}
+              {pendingDrawingsPm.length > 0 && `${pendingDrawingsPm.length} drawing${pendingDrawingsPm.length === 1 ? "" : "s"} waiting for the Project Manager.`}
             </p>
-          )}
-          {(canAddDocument || canCreateDo) && (
-            <div className="mt-2 flex flex-wrap gap-2">
-              {canAddDocument && (
-                <button type="button" className={btnPrimary} onClick={() => document.getElementById("project-document-create")?.scrollIntoView({ behavior: "smooth", block: "center" })}>
-                  <Plus className="w-3.5 h-3.5" /> Add Document
-                </button>
-              )}
-              {canCreateDo && (
-                <button type="button" className={btnGhost} onClick={() => document.getElementById("project-do-create")?.scrollIntoView({ behavior: "smooth", block: "center" })}>
-                  <Truck className="w-3.5 h-3.5" /> Create Delivery Order
-                </button>
-              )}
-            </div>
           )}
         </div>
 
         <div className="p-4 space-y-4">
           {documents.length === 0 ? (
             <p className="text-xs text-[#71717A] italic">
-              No documents registered for this project yet.
-              {!canAddDocument && " Adding one needs the projects.manage permission."}
+              No documents yet.
             </p>
           ) : (
             <div className="divide-y divide-[#E4E4E7] border border-[#E4E4E7] rounded-lg overflow-hidden">
@@ -436,7 +416,7 @@ export default function ProjectDocumentsTab({
                     <div className="flex flex-wrap items-center gap-2">
                       <span
                         className={cn(
-                          "text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase tracking-wide",
+                          "text-[11px] font-bold px-1.5 py-0.5 rounded border",
                           meta.cls
                         )}
                       >
@@ -456,7 +436,7 @@ export default function ProjectDocumentsTab({
                           : doc.status === "pending_approval" ? "Awaiting AM approval"
                           : (doc.revisionNo ?? 0) < maxRev ? "Superseded" : "Pending";
                         return (
-                          <span className="text-[10px] font-semibold text-[#52525B]">
+                          <span className="text-[11px] font-semibold text-[#52525B]">
                             {doc.drawingType || "other"} · {doc.drawingNo || "no sheet no."} · R{doc.revisionNo ?? 0}
                             {doc.source && doc.source !== "shop" ? ` · ${doc.source}` : ""}
                             {doc.clientApprovedBy ? ` · Client approved: ${doc.clientApprovedBy}` : ""}
@@ -470,7 +450,7 @@ export default function ProjectDocumentsTab({
                           href={safeHref(doc.url) as string}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0D7A5F] hover:underline"
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#0D7A5F] hover:underline"
                         >
                           <ExternalLink className="w-3 h-3" /> Open file
                         </a>
@@ -498,8 +478,8 @@ export default function ProjectDocumentsTab({
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() => {
-                                const reason = window.prompt(`Reason for rejecting "${doc.title}"${drawingStep ? ` at ${drawingStep === "am" ? "AM step 1" : "PM step 2"}` : ""} (required — the draftsman sees it):`, "");
+                              onClick={async () => {
+                                const reason = (await askText(`Reason for rejecting "${doc.title}"${drawingStep ? ` at ${drawingStep === "am" ? "AM step 1" : "PM step 2"}` : ""} (required — the draftsman sees it):`, { confirmLabel: "Reject", danger: true, required: true }));
                                 if (!reason?.trim()) return;
                                 postAction("reject_document", { documentId: doc.id, reason: reason.trim() }, "Document rejected with reason.");
                               }}
@@ -510,14 +490,14 @@ export default function ProjectDocumentsTab({
                           </>
                         )}
                         {status === "rejected" && (
-                          <span className="text-[11px] font-semibold text-rose-700">Rejected — upload a corrected document below.</span>
+                          <span className="text-xs font-semibold text-rose-700">Rejected — upload a corrected document below.</span>
                         )}
                         {doc.kind === "drawing" && status === "approved" && !doc.clientApprovedBy && (canApproveDocs || identity.isPM) && (
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => {
-                              const name = window.prompt("Client representative who approved this drawing:", "");
+                            onClick={async () => {
+                              const name = (await askText("Who approved this drawing for the client?", { confirmLabel: "Record approval", required: true, singleLine: true }));
                               if (!name?.trim()) return;
                               postAction("client_approve_document", { documentId: doc.id, clientApprovedBy: name.trim() }, "Client drawing approval recorded.");
                             }}
@@ -528,10 +508,10 @@ export default function ProjectDocumentsTab({
                         )}
                         {doc.kind === "drawing" && status === "approved" && !doc.clientApprovedBy && (canApproveDocs || identity.isPM) && (
                           <button type="button" disabled={busy} className={btnGhost}
-                            onClick={() => {
-                              const name = window.prompt("Client representative who rejected this drawing:", "");
+                            onClick={async () => {
+                              const name = (await askText("Who rejected this drawing for the client?", { confirmLabel: "Next", required: true, singleLine: true }));
                               if (!name?.trim()) return;
-                              const reason = window.prompt("Client rejection reason (required):", "");
+                              const reason = (await askText("Why did the client reject it?", { confirmLabel: "Record rejection", danger: true, required: true }));
                               if (!reason?.trim()) return;
                               postAction("client_reject_document", { documentId: doc.id, clientRejectedBy: name.trim(), reason: reason.trim() }, "Client rejection recorded — site stays on previous client-approved revision.");
                             }}>
@@ -579,10 +559,10 @@ export default function ProjectDocumentsTab({
                       </span>
                     </div>
                     {(doc.notes || doc.signedByName || doc.createdAt || doc.uploadedBy) && (
-                      <p className="text-[11px] text-[#71717A] break-words">
+                      <p className="text-xs text-[#71717A] break-words">
                         {isTeamAllocation
                           ? <span>{allocSummary} </span>
-                          : doc.notes && <span>{doc.notes} </span>}
+                          : doc.notes && <span>{readableNote(doc.notes)} </span>}
                         {doc.uploadedBy && <span>Uploaded by {doc.uploadedBy}. </span>}
                         {doc.approvedBy && status === "approved" && <span>PM approved by {doc.approvedBy}. </span>}
                         {doc.signedByName && (
@@ -602,14 +582,11 @@ export default function ProjectDocumentsTab({
 
           {/* Add document */}
           <div id="project-document-create" className="pt-3 border-t border-dashed border-[#E4E4E7] scroll-mt-24">
-            <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
-              Add Document
+            {canAddDocument && (
+            <>
+            <h4 className="text-sm font-semibold text-[#18181B] mb-2">
+              Add a document
             </h4>
-            {!canAddDocument ? (
-              <p className="text-[11px] text-[#A1A1AA] italic">
-                You can view documents but need the projects.manage permission to add one.
-              </p>
-            ) : (
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
               <select value={docKind} onChange={(e) => { setDocKind(e.target.value); setDocSubtype(""); }} className={cn(selectCls, "w-full min-w-0 sm:col-span-2")}>
                 {DOC_KIND_OPTIONS.map(([kind, label]) => (
@@ -651,7 +628,7 @@ export default function ProjectDocumentsTab({
                     <option value="other">Other drawing</option>
                   </select>
                   <input value={drawingNo} onChange={(e) => setDrawingNo(e.target.value.toUpperCase())}
-                    placeholder="Sheet no. e.g. LAY-GF-01 *" className={cn(inputCls, "sm:col-span-2")} aria-label="Drawing number (sheet)" />
+                    placeholder="Sheet no. *" className={cn(inputCls, "sm:col-span-2")} aria-label="Drawing number (sheet)" />
                   <select value={drawingSource} onChange={(e) => setDrawingSource(e.target.value)} className={cn(selectCls, "w-full min-w-0 sm:col-span-2")} aria-label="Drawing source">
                     <option value="shop">Shop drawing (ours)</option>
                     <option value="client">From client</option>
@@ -666,14 +643,8 @@ export default function ProjectDocumentsTab({
                 className={cn(inputCls, "sm:col-span-4")}
               />
               <span className="sm:col-span-3 flex items-center gap-1.5 min-w-0">
-                <input
-                  value={docUrl.startsWith("data:") ? "" : docUrl}
-                  onChange={(e) => setDocUrl(e.target.value)}
-                  placeholder={["wcc", "mir", "drawing", "as_built"].includes(docKind) ? "File URL (required)" : "File URL (optional)"}
-                  className={cn(inputCls, "min-w-0")}
-                />
-                <label className={cn(btnGhost, "shrink-0 cursor-pointer")}>
-                  Upload
+                <label className={cn(btnGhost, "w-full justify-center cursor-pointer", docUrl && "border-emerald-300 text-emerald-700")}>
+                  {docUrl ? "File chosen" : ["wcc", "mir", "drawing", "as_built"].includes(docKind) ? "Choose file (required)" : "Choose file"}
                   <input
                     type="file"
                     accept={UPLOAD_ACCEPT}
@@ -702,39 +673,36 @@ export default function ProjectDocumentsTab({
                 <Plus className="w-3.5 h-3.5" /> Add
               </button>
             </div>
+            </>
             )}
           </div>
         </div>
       </div>
 
       {/* ========================= DELIVERY ORDERS ========================= */}
+      {deliveryOrders.length > 0 && (
       <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
         <div className="p-4 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-          <h3 className="text-xs font-bold text-[#18181B] flex items-center gap-2">
+          <h3 className="text-sm font-semibold text-[#18181B] flex items-center gap-2">
             <Truck className="w-4 h-4 text-[#0D7A5F]" />
-            Delivery Orders (DO) — History (dispatch via Material → Issue DC)
+            Earlier delivery orders
           </h3>
         </div>
         <div className="p-4 space-y-4">
-          {deliveryOrders.length === 0 ? (
-            <p className="text-xs text-[#71717A] italic">
-              No delivery orders on this project. Material dispatch is recorded in Material Requests → Issue DC (stock + signed DC).
-            </p>
-          ) : (
             <div className="space-y-2">
               {deliveryOrders.map((d) => (
                 <div key={d.id} className="border border-[#E4E4E7] rounded-lg px-3 py-2.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-xs font-bold text-[#18181B]">
+                    <span className="tabular-nums text-xs font-bold text-[#18181B]">
                       {d.doNumber || "DO"}
                     </span>
                     {d.status && (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] capitalize">
+                      <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-[#F4F4F5] text-[#52525B] capitalize">
                         {d.status.replace(/_/g, " ")}
                       </span>
                     )}
                     {d.createdAt && (
-                      <span className="text-[11px] text-[#71717A]">{formatDate(d.createdAt)}</span>
+                      <span className="text-xs text-[#71717A]">{formatDate(d.createdAt)}</span>
                     )}
                     <button
                       type="button"
@@ -750,90 +718,19 @@ export default function ProjectDocumentsTab({
                   </div>
                   <ul className="mt-1.5 space-y-0.5">
                     {(d.items || []).map((it, idx) => (
-                      <li key={idx} className="text-[11px] text-[#52525B] flex flex-wrap items-center gap-1.5">
+                      <li key={idx} className="text-xs text-[#52525B] flex flex-wrap items-center gap-1.5">
                         <ClipboardList className="w-3 h-3 text-[#A1A1AA] shrink-0" />
-                        <span className="min-w-0 break-words">{it.description}</span> — <span className="font-mono font-bold shrink-0">{it.qty} {it.unit}</span>
+                        <span className="min-w-0 break-words">{it.description}</span> — <span className="tabular-nums font-bold shrink-0">{it.qty} {it.unit}</span>
                       </li>
                     ))}
                   </ul>
-                  {d.notes && <p className="text-[11px] text-[#71717A] mt-1">{d.notes}</p>}
+                  {d.notes && <p className="text-xs text-[#71717A] mt-1">{d.notes}</p>}
                 </div>
               ))}
             </div>
-          )}
-
-          {canCreateDo ? (
-            <div id="project-do-create" className="pt-3 border-t border-dashed border-[#E4E4E7] scroll-mt-24">
-              <h4 className="text-[11px] font-bold text-[#18181B] uppercase tracking-wider mb-2">
-                New Delivery Order
-              </h4>
-              <div className="space-y-2">
-                {doRows.map((row, idx) => (
-                  <div key={idx} className="grid grid-cols-12 gap-2">
-                    <input
-                      value={row.description}
-                      onChange={(e) =>
-                        setDoRows((prev) => prev.map((r, i) => (i === idx ? { ...r, description: e.target.value } : r)))
-                      }
-                      placeholder="Material description"
-                      className={cn(inputCls, "col-span-12 sm:col-span-6 min-w-0")}
-                    />
-                    <input
-                      type="number"
-                      min="0.01"
-                      step="any"
-                      value={row.qty}
-                      onChange={(e) =>
-                        setDoRows((prev) => prev.map((r, i) => (i === idx ? { ...r, qty: e.target.value } : r)))
-                      }
-                      placeholder="Qty"
-                      className={cn(inputCls, "col-span-4 sm:col-span-2 min-w-0")}
-                    />
-                    <input
-                      value={row.unit}
-                      onChange={(e) =>
-                        setDoRows((prev) => prev.map((r, i) => (i === idx ? { ...r, unit: e.target.value } : r)))
-                      }
-                      placeholder="Unit"
-                      className={cn(inputCls, "col-span-4 sm:col-span-2 min-w-0")}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setDoRows((prev) => prev.filter((_, i) => i !== idx))}
-                      disabled={doRows.length === 1}
-                      className={cn(btnGhost, "col-span-4 sm:col-span-2 justify-center whitespace-nowrap")}
-                    >
-                      <X className="w-3 h-3" /> Remove
-                    </button>
-                  </div>
-                ))}
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2">
-                <input value={doReceiver} onChange={(e) => setDoReceiver(e.target.value)} placeholder="Receiver name" className={inputCls} />
-                <DateField value={doDate} onChange={(e) => setDoDate(e.target.value)} className={inputCls} aria-label="Delivery date" />
-                <input value={doNotes} onChange={(e) => setDoNotes(e.target.value)} placeholder="Notes (BOQ/material ref)" className={inputCls} />
-              </div>
-              <p className="text-[11px] text-[#71717A] mt-1.5">DO status stays &quot;issued&quot; here; signed delivery challans are recorded against material requests in the Material tab.</p>
-              <div className="flex flex-wrap items-center gap-2 mt-3">
-                <button
-                  type="button"
-                  onClick={() => setDoRows((prev) => [...prev, { description: "", qty: "1", unit: "pcs" }])}
-                  className={btnGhost}
-                >
-                  <Plus className="w-3 h-3" /> Add Row
-                </button>
-                <button type="button" onClick={handleCreateDo} disabled={busy} className={btnPrimary}>
-                  <Truck className="w-3.5 h-3.5" /> Create DO
-                </button>
-              </div>
-            </div>
-          ) : (
-            <p className="text-[11px] text-[#A1A1AA] italic">
-              You can view delivery orders but need the projects.delivery_order permission to create one.
-            </p>
-          )}
         </div>
       </div>
+      )}
     </div>
   );
 }

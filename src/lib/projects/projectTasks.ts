@@ -23,6 +23,7 @@
  * progressPercent is synced from the derived value on read so the
  * Gantt / Overview agree; PM Verify stays manual.
  */
+import { MobilePushService } from "@/lib/services/MobilePushService";
 import { prisma } from "@/lib/prisma";
 import { pktDayFromString, pktStartOfDay } from "@/lib/pktTime";
 
@@ -84,6 +85,50 @@ export async function ensureTaskSchema(): Promise<void> {
     );
   }
   schemaChecked = true;
+}
+
+let budgetColumnsSeen = false;
+/** Budget columns come from 2026-12-31-task-budgets.sql; without it, no budgets. */
+async function hasBudgetColumns(): Promise<boolean> {
+  if (budgetColumnsSeen) return true;
+  const rows = await db.$queryRawUnsafe(
+    `SELECT count(*)::int AS n FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'ProjectTask'
+        AND column_name IN ('labourBudget', 'materialBudget')`
+  ).catch(() => null);
+  budgetColumnsSeen = rows?.[0]?.n === 2;
+  return budgetColumnsSeen;
+}
+
+const MAX_TASK_BUDGET = 1_000_000_000;
+function budgetAmount(v: unknown, label: string): number {
+  if (v === undefined || v === null || v === "") return 0;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0 || n > MAX_TASK_BUDGET) {
+    throw new TaskError(`${label} must be an amount from 0 to ${MAX_TASK_BUDGET.toLocaleString("en-PK")}.`);
+  }
+  return round2(n);
+}
+
+export async function setTaskBudget(taskId: string, input: { labourBudget?: unknown; materialBudget?: unknown }, actorName: string) {
+  await ensureTaskSchema();
+  if (!(await hasBudgetColumns())) {
+    throw new TaskError("Task budgets are not switched on in this database yet.", 503, "TASK_BUDGET_SCHEMA_MISSING");
+  }
+  const t = await taskRow(taskId);
+  if (!t) throw new TaskError("Task not found.", 404);
+  if (["Verified", "Cancelled"].includes(t.status)) {
+    throw new TaskError(`This task is ${String(t.status).toLowerCase()}, so its budget cannot change.`, 409);
+  }
+  const labour = budgetAmount(input.labourBudget, "Labour budget");
+  const material = budgetAmount(input.materialBudget, "Material budget");
+  await db.$executeRawUnsafe(
+    `UPDATE "ProjectTask" SET "labourBudget" = $2, "materialBudget" = $3 WHERE "id" = $1`,
+    taskId, labour, material
+  );
+  await stageEvent(t.projectId, t.projectStage, "task_budget_set", actorName,
+    `Budget for ${t.title}: labour PKR ${labour.toLocaleString("en-PK")}, material PKR ${material.toLocaleString("en-PK")}`);
+  return getTask(taskId, true);
 }
 
 async function stageEvent(projectId: string, stage: string, action: string, actor: string, notes: string) {
@@ -193,7 +238,8 @@ function presentTask(t: any, lines: any[], assignments: any[], seeRates: boolean
   const derived = derivedProgress(lines);
   const roster = assignments.map((a) => presentAssignment(a, now));
   const supervisor = roster.find((a) => a.role === "supervisor") || null;
-  const due = t.dueDate ? new Date(t.dueDate).getTime() : null;
+  // A task is late only once its due day is over, not the morning of it.
+  const due = t.dueDate ? new Date(t.dueDate).getTime() + 86400000 : null;
   return {
     id: t.id,
     projectId: t.projectId,
@@ -220,6 +266,13 @@ function presentTask(t: any, lines: any[], assignments: any[], seeRates: boolean
     verifiedBy: t.verifiedBy || null,
     createdAt: iso(t.createdAt),
     boqLines: lines.map((l) => presentLine(l, seeRates)),
+    ...(seeRates && t.labourBudget !== undefined
+      ? {
+          labourBudget: num(t.labourBudget),
+          materialBudget: num(t.materialBudget),
+          boqValue: round2(lines.reduce((s, l) => s + (num(l.qtySlice) || num(l.plannedQty)) * num(l.unitRate), 0)),
+        }
+      : {}),
     assignments: roster,
     supervisor,
     acceptance: {
@@ -253,6 +306,8 @@ export interface CreateGroupedTaskInput {
   startDate?: unknown;
   dueDate?: unknown;
   estimatedHours?: unknown;
+  labourBudget?: unknown;
+  materialBudget?: unknown;
   boqLines: Array<{ boqItemId: string; qtySlice?: unknown }>;
   dispatch?: boolean;
   supervisorId?: string;
@@ -282,6 +337,10 @@ export async function createGroupedTask(input: CreateGroupedTaskInput) {
   if (startDate && dueDate && dueDate < startDate) throw new TaskError("dueDate cannot be before startDate.");
   const estimatedHours = input.estimatedHours === undefined ? 0 : num(input.estimatedHours);
   if (!(estimatedHours >= 0)) throw new TaskError("estimatedHours must be >= 0.");
+
+  const labourBudget = budgetAmount(input.labourBudget, "Labour budget");
+  const materialBudget = budgetAmount(input.materialBudget, "Material budget");
+  const saveBudget = labourBudget + materialBudget > 0 && (await hasBudgetColumns());
 
   const project = await db.project.findUnique({ where: { id: projectId } });
   if (!project) throw new TaskError("Project not found.", 404);
@@ -346,9 +405,15 @@ export async function createGroupedTask(input: CreateGroupedTaskInput) {
       created.id,
       str(input.groupTitle) || title
     );
+    if (saveBudget) {
+      await tx.$executeRawUnsafe(
+        `UPDATE "ProjectTask" SET "labourBudget" = $2, "materialBudget" = $3 WHERE "id" = $1`,
+        created.id, labourBudget, materialBudget
+      );
+    }
     for (const s of slices) {
       await tx.$executeRawUnsafe(
-        `INSERT INTO "ProjectTaskBoqItem" ("taskId", "boqItemId", "qtySlice") VALUES ($1, $2, $3)`,
+        `INSERT INTO "ProjectTaskBoqItem" ("id", "taskId", "boqItemId", "qtySlice") VALUES (gen_random_uuid()::text, $1, $2, $3)`,
         created.id, s.boqItemId, s.qtySlice
       );
     }
@@ -453,8 +518,8 @@ export async function dispatchTask(
     for (const r of roster) {
       // Re-dispatch only ADDS new members; accepted rows are never reset.
       await tx.$executeRawUnsafe(
-        `INSERT INTO "ProjectTaskAssignment" ("taskId", "employeeId", "role")
-         VALUES ($1, $2, $3) ON CONFLICT ("taskId", "employeeId") DO NOTHING`,
+        `INSERT INTO "ProjectTaskAssignment" ("id", "taskId", "employeeId", "role")
+         VALUES (gen_random_uuid()::text, $1, $2, $3) ON CONFLICT ("taskId", "employeeId") DO NOTHING`,
         taskId, r.employeeId, r.role
       );
     }
@@ -470,7 +535,32 @@ export async function dispatchTask(
   });
   await stageEvent(t.projectId, t.projectStage, "task_dispatched", opts.actorName,
     `Task dispatched to supervisor + ${teamIds.length} team member(s): ${t.title}`);
+  await tellRoster(taskId, t);
   return getTask(taskId, true);
+}
+
+/** Phone alert for everyone who still has to accept. A failed alert never blocks the task. */
+async function tellRoster(taskId: string, t: any) {
+  try {
+    const waiting = await db.$queryRawUnsafe(
+      `SELECT "employeeId" FROM "ProjectTaskAssignment" WHERE "taskId" = $1 AND "status" <> 'Accepted'`,
+      taskId
+    );
+    await Promise.all(waiting.map((r: any) =>
+      MobilePushService.sendAppRequest({
+        recipientId: r.employeeId,
+        senderName: "Projects",
+        senderRole: "manager",
+        type: "GENERAL_MESSAGE",
+        title: "Project work to accept",
+        body: t.title,
+        priority: "high",
+        payload: { projectId: t.projectId, taskId },
+      })
+    ));
+  } catch (e: any) {
+    console.warn("[projectTasks] phone alert not sent:", e?.message);
+  }
 }
 
 async function myAssignment(taskId: string, employeeId: string) {
@@ -495,8 +585,8 @@ export async function acceptTask(taskId: string, employeeId: string, actorName: 
     // supervisor, matching dispatch semantics).
     const role = str(t.projectSupervisorId) === employeeId ? "supervisor" : "team";
     await db.$executeRawUnsafe(
-      `INSERT INTO "ProjectTaskAssignment" ("taskId", "employeeId", "role")
-       VALUES ($1, $2, $3) ON CONFLICT ("taskId", "employeeId") DO NOTHING`,
+      `INSERT INTO "ProjectTaskAssignment" ("id", "taskId", "employeeId", "role")
+       VALUES (gen_random_uuid()::text, $1, $2, $3) ON CONFLICT ("taskId", "employeeId") DO NOTHING`,
       taskId, employeeId, role
     );
     mine = await myAssignment(taskId, employeeId);
@@ -541,8 +631,8 @@ export async function issueTask(taskId: string, employeeId: string, note: string
   if (!mine && str(t.assignedTechnicianId) === employeeId) {
     const role = str(t.projectSupervisorId) === employeeId ? "supervisor" : "team";
     await db.$executeRawUnsafe(
-      `INSERT INTO "ProjectTaskAssignment" ("taskId", "employeeId", "role")
-       VALUES ($1, $2, $3) ON CONFLICT ("taskId", "employeeId") DO NOTHING`,
+      `INSERT INTO "ProjectTaskAssignment" ("id", "taskId", "employeeId", "role")
+       VALUES (gen_random_uuid()::text, $1, $2, $3) ON CONFLICT ("taskId", "employeeId") DO NOTHING`,
       taskId, employeeId, role
     );
     mine = await myAssignment(taskId, employeeId);
@@ -674,6 +764,7 @@ export async function boardForProject(projectId: string, seeRates: boolean) {
   const active = presented.filter((t: any) => t.status !== "Cancelled");
   return {
     tasks: presented,
+    canBudget: seeRates && (await hasBudgetColumns()),
     summary: {
       total: active.length,
       grouped: active.filter((t: any) => t.boqLines.length > 0).length,

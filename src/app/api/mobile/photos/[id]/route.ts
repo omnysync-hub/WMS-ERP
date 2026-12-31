@@ -41,7 +41,8 @@ async function projectMemberCanSee(req: NextRequest, id: string): Promise<boolea
   const resolved = await resolveJobsActor(req);
   if (resolved.error || !resolved.actor?.id || resolved.actor.role === "anonymous") return false;
   const ref = `${JOB_PHOTO_URL_PREFIX}${id}`;
-  const [entry, material, progress] = await Promise.all([
+  const [slipEntry, entry, material, progress] = await Promise.all([
+    db.pettyCashEntry.findFirst({ where: { receiptUrl: ref }, select: { projectId: true } }).catch(() => null),
     db.projectPettyCashEntry.findFirst({ where: { receiptUrl: ref }, select: { projectId: true } }).catch(() => null),
     db.projectMaterialRequest.findFirst({
       where: { OR: [{ signedDcUrl: ref }, { mirSignedUrl: ref }] },
@@ -52,7 +53,7 @@ async function projectMemberCanSee(req: NextRequest, id: string): Promise<boolea
       select: { projectId: true },
     }).catch(() => null),
   ]);
-  const projectId = entry?.projectId || material?.projectId || progress?.projectId;
+  const projectId = slipEntry?.projectId || entry?.projectId || material?.projectId || progress?.projectId;
   if (!projectId) return false;
   const byId = await prisma.employee.findUnique({ where: { id: resolved.actor.id }, select: { id: true } });
   const employeeId = byId?.id ||

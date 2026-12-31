@@ -101,7 +101,8 @@ export async function GET(req: NextRequest) {
       });
       historyLogs = UnifiedAttendanceService.mergeIntoHistoryLogs(
         logs,
-        devicePunches
+        devicePunches,
+        { includePendingReview: isMobile && !!caller && !caller.isAdminOrHr }
       ).slice(0, limit);
     }
 

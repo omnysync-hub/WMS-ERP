@@ -19,14 +19,17 @@ import {
   isSanePositiveAmount,
   isSaneQty,
   MAX_PROJECT_AMOUNT,
+  openPettySlips,
   overrunGate,
   parsePktDate,
+  pettySlipTotals,
   postProjectExpenseGl,
   retentionOf,
   retentionWrite,
 } from "@/lib/projects/projectMoney";
 import { headForCategory } from "@/lib/projects/trackControl";
 import { pktDateString, pktTodayStart } from "@/lib/pktTime";
+import { isStoreViewer, STORE_PROJECT_WHERE } from "@/lib/projects/storeAccess";
 import { PROJECT_DOC_KINDS, DRAWING_TYPES, DOC_SUBTYPES, FILE_REQUIRED_DOC_KINDS, DRAWING_AM_APPROVED_STATUS, canonicalDocKind, documentGateMissing, drawingAmApprover, drawingApprovalStep, filterDocumentsForSite, isDrawingKind, wccMirGateMissing, wccMirGateSummary, wirBlockers } from "@/lib/projects/projectDocs";
 import { normalizeBoqMargin } from "@/lib/projects/boqMargin";
 import { maybeStartExecution } from "@/lib/projects/executionStart";
@@ -44,10 +47,12 @@ const bad = (msg: string) => NextResponse.json({ error: msg }, { status: 400 });
 /** Pending change-order BOQ lines (version 0 + CO ref) are not contract BOQ yet. */
 const isPendingCoItem = (i: any) => Number(i?.version) === 0 && !!i?.changeOrderRef;
 /** BOQ edits freeze once submitted for approval, not only once approved (M2). */
-const boqFrozen = (boqStatus: unknown) => ["submitted", "approved"].includes(String(boqStatus));
+const boqFrozen = (boqStatus: unknown) => ["submitted", "approved", "rejected"].includes(String(boqStatus));
 const boqFrozenMsg = (boqStatus: unknown) =>
   boqStatus === "submitted"
     ? "BOQ is submitted for approval — it cannot be edited underneath the approver. Reject it back to draft first."
+    : boqStatus === "rejected"
+    ? "This BOQ was rejected. Make a new revision with the changes."
     : "BOQ is approved — changes go through a change order.";
 const PROJECT_STATUSES = ["planning", "active", "completed", "on_hold"];
 const BOQ_CATEGORIES = ["material", "labour", "labor", "subcontract", "equipment", "transport", "petty_cash", "other"];
@@ -88,6 +93,7 @@ async function completionGateMissing(projectId: string): Promise<string[]> {
   missing.push(...wccMirGateMissing(documents, materials));
   if (assets.length) missing.push(`${assets.length} asset(s) not returned: ${assets.map((a: any) => a.assetName).join(", ")}`);
   if (pettyDays.length) missing.push(`Petty cash not fully closed: ${pettyDays.length} day(s) not cleared / claim paid — finish them in the Petty Cash tab first`);
+  missing.push(...(await openPettySlips(projectId)));
   missing.push(...wirBlockers(progressRows));
   // Register documents the material/petty/asset records cannot prove:
   // test reports, warranty certs, as-builts, snag closure (slice20).
@@ -319,6 +325,9 @@ async function ownProjectIds(actor: ErpActor, employeeId: string | null) {
   //    allowInquiryDoor path, not blanket own-scope.
   //  - approver history: the manager who approved a revision keeps
   //    read-only visibility after client lock (was hidden post-lock).
+  const storeDoor = isStoreViewer((k) => actorHasPermission(actor, k))
+    ? await prisma.project.findMany({ where: STORE_PROJECT_WHERE as any, select: { id: true } })
+    : [];
   const [inquiryDoor, approverHistory] = await Promise.all([
     actorHasPermission(actor, "projects.manage") || actorHasPermission(actor, "projects.boq_approve")
       ? prisma.project.findMany({
@@ -365,6 +374,7 @@ async function ownProjectIds(actor: ErpActor, employeeId: string | null) {
       ...new Set([
         ...approvableRevisions.map((e: any) => e.projectId),
         ...inquiryDoor.map((e: any) => e.id),
+        ...storeDoor.map((e) => e.id),
         ...approverHistory.map((e: any) => e.projectId),
       ]),
     ],
@@ -432,6 +442,8 @@ function isMoneyMaskedViewer(
   if (canSeeCosts) return false;
   // BOQ approver/manager on the team is not site-only (fix D, QA 01).
   if (actorHasPermission(actor, "projects.boq_approve") || actorHasPermission(actor, "projects.manage")) return false;
+  // The store reads running projects to issue material, never their money.
+  if (isStoreViewer((k) => actorHasPermission(actor, k))) return true;
   const role = (actor.role || "").toLowerCase();
   if (["draftsman", "engineer", "supervisor"].includes(role)) return true;
   if (employeeId) {
@@ -453,17 +465,19 @@ function maskProjectMoney<T extends Record<string, any>>(row: T): T {
   out.advanceAdjustedAmount = 0;
   out.retentionAmount = 0;
   out.expensesTotal = 0;
+  out.finalBillAmount = 0;
   if (Array.isArray(out.boqItems)) {
     out.boqItems = out.boqItems.map((it: any) => ({
-      ...it, costRate: undefined, marginPercent: undefined, actualCost: undefined,
+      // Quantity x rate would give the contract value away.
+      ...it, unitRate: 0, costRate: undefined, marginPercent: undefined, actualCost: undefined,
       tasks: Array.isArray(it.tasks)
-        ? it.tasks.map((t: any) => (t.boqItem ? { ...t, boqItem: { ...t.boqItem, costRate: undefined, marginPercent: undefined } } : t))
+        ? it.tasks.map((t: any) => (t.boqItem ? { ...t, boqItem: { ...t.boqItem, unitRate: 0, costRate: undefined, marginPercent: undefined } } : t))
         : it.tasks,
     }));
   }
   if (Array.isArray(out.tasks)) {
     out.tasks = out.tasks.map((t: any) =>
-      t.boqItem ? { ...t, boqItem: { ...t.boqItem, costRate: undefined, marginPercent: undefined, actualCost: undefined } } : t
+      t.boqItem ? { ...t, boqItem: { ...t.boqItem, unitRate: 0, costRate: undefined, marginPercent: undefined, actualCost: undefined } } : t
     );
   }
   if (Array.isArray(out.milestones)) {
@@ -746,7 +760,8 @@ async function fetchProjectDetail(id: string) {
   const pettyEntries = await (prisma as any).projectPettyCashEntry.findMany({ where: { projectId: id }, select: { amount: true } }).catch(() => []);
   const entrySpends = pettyEntries.reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
   const legacySpends = expenses.filter((e) => e.kind === "petty_spend").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
-  const pettySpends = entrySpends > 0 ? entrySpends : legacySpends;
+  const slips = await pettySlipTotals(id);
+  const pettySpends = (entrySpends > 0 ? entrySpends : legacySpends) + slips.spent;
   const paidAmount = await projectPaidToDate(id);
 
   const paidInvoiceNumbers = new Set(
@@ -771,7 +786,7 @@ async function fetchProjectDetail(id: string) {
     invoices,
     requisitions,
     expensesTotal,
-    pettyBalance: round2(pettyTopups - pettySpends),
+    pettyBalance: round2(pettyTopups + slips.given - pettySpends),
     // Module 03: WCC/MIR final-bill gate + BOQ-vs-quotation distinction.
     billingGate: billingGate
       ? { ...billingGate, finalBillDocumentsReady: billingGate.ready }
@@ -3439,7 +3454,12 @@ export async function POST(req: NextRequest) {
           (kind === "petty_statement" && (has("projects.petty_cash") || has("projects.hisaab") || has("projects.expenses"))) ||
           (kind === "audit" && has("projects.audit_completion")) ||
           (["final_bill", "party_ledger", "retention", "po"].includes(kind) && (has("projects.hisaab") || has("projects.create_bill")));
-        if (!kindAllowed) {
+        // Site staff: finishing papers come from the supervisor only; being
+        // on the team is not enough (client flow: team only does the work).
+        const siteStaffBlocked =
+          actor.role === "technician" && !isPm && !isAm && !isEngineer &&
+          !(isSupervisor && ["test_report", "snag", "as_built", "warranty", "attendance", "daily_progress", "wir", "dc", "mir"].includes(kind));
+        if (!kindAllowed || siteStaffBlocked) {
           return permissionDenied(actor, `projects.manage' (or the role that owns '${kind}' documents`);
         }
       }
@@ -4003,11 +4023,12 @@ export async function POST(req: NextRequest) {
       const boqPlannedTotal = currentBoq.reduce((s: number, i: any) => s + (Number(i.plannedQty) || 0) * (Number(i.unitRate) || 0), 0);
       const boqActualTotal = currentBoq.reduce((s: number, i: any) => s + (Number(i.actualCost) || 0), 0);
       const expensesTotal = project.expenses.filter((e: any) => e.kind === "expense").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
-      const pettyTopups = project.expenses.filter((e: any) => e.kind === "petty_topup").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
+      const slips = await pettySlipTotals(projectId);
+      const pettyTopups = slips.given + project.expenses.filter((e: any) => e.kind === "petty_topup").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
       const legacyPettySpends = project.expenses.filter((e: any) => e.kind === "petty_spend").reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
       const pettyEntries = await (prisma as any).projectPettyCashEntry.findMany({ where: { projectId }, select: { amount: true } }).catch(() => []);
       const entrySpends = pettyEntries.reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0);
-      const pettySpends = entrySpends > 0 ? entrySpends : legacyPettySpends;
+      const pettySpends = (entrySpends > 0 ? entrySpends : legacyPettySpends) + slips.spent;
       const paidAmount = await projectPaidToDate(projectId);
       return NextResponse.json({
         projectId: project.id,
@@ -4062,6 +4083,8 @@ export async function POST(req: NextRequest) {
       if ((project as any).hisaabStatus === "settled") return bad("Hisaab is already settled.");
       const openPetty = await (prisma as any).projectPettyCashDay.count({ where: { projectId, status: { notIn: ["cleared", "claim_paid"] } } }).catch(() => 0);
       if (openPetty > 0) return bad(`Hisaab cannot settle while ${openPetty} petty cash day(s) are not cleared / claim paid.`);
+      const openSlips = await openPettySlips(projectId);
+      if (openSlips.length) return bad(`Hisaab cannot settle yet. ${openSlips.join(". ")}.`);
       if (!["auditor_approved", "billed"].includes(String((project as any).completionStatus))) {
         return bad("Hisaab can only settle after completion audit approval.");
       }
