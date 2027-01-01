@@ -3,7 +3,8 @@
 import React, { useState, useEffect, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
-import { AgeRing, Count, Dot, Empty, IconChip, Initials, Kpi, look, Meter, Ring, Spark, Split, Status, tab, tabRow, TrendChart } from "@/components/ui/Look";
+import { AgeRing, Count, Dot, Empty, IconChip, Initials, Kpi, look, Meter, Ring, seg, segGroup, Spark, Split, Status, tab, tabRow, TrendChart } from "@/components/ui/Look";
+import { AttendanceMonth, CashPlan, WeekPlan } from "@/components/dashboards/PlanCharts";
 import PageHeader from "@/components/layout/PageHeader";
 import ProgressRing from "@/components/ui/ProgressRing";
 import MiniBarChart from "@/components/ui/MiniBarChart";
@@ -69,6 +70,7 @@ function DashboardsContent() {
   const tabParam = searchParams.get("tab") as TabKey | null;
 
   const [activeTab, setActiveTab] = useState<TabKey>("approvals");
+  const [techView, setTechView] = useState<"score" | "week">("score");
   const [approvals, setApprovals] = useState<any>(null);
   const [timeRange, setTimeRange] = useState("this_month");
   const [loading, setLoading] = useState(true);
@@ -155,6 +157,12 @@ function DashboardsContent() {
   const feedback = stats?.feedback || {};
   const projects = stats?.projects || {};
 
+  const techSwitch = (
+    <div role="group" aria-label="Technician view" className={segGroup}>
+      <button type="button" aria-pressed={techView === "score"} onClick={() => setTechView("score")} className={seg(techView === "score")}>Scorecard</button>
+      <button type="button" aria-pressed={techView === "week"} onClick={() => setTechView("week")} className={seg(techView === "week")}>Week plan</button>
+    </div>
+  );
   const busiest = Math.max(0, ...(technicians.leaderboard || []).map((t: any) => t.activeJobsCount || 0));
   const departments = (Object.entries(hrm.deptCounts || {}) as Array<[string, number]>).sort((a, b) => b[1] - a[1]);
   const allProjects = (projects.activeProjects || 0) + (projects.completedProjects || 0);
@@ -1230,6 +1238,8 @@ function DashboardsContent() {
             <Kpi label="Dispatch map" value="Live" visual={<IconChip tone="green"><MapPin /></IconChip>} note={<Link href="/dispatch" className={look.link}>Open live radar view</Link>} />
           </div>
 
+          {techView === "week" ? <WeekPlan again={stats}>{techSwitch}</WeekPlan> : <>
+          {techSwitch}
           <div className={`${look.panel} overflow-hidden`}>
             <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
               <div>
@@ -1290,6 +1300,7 @@ function DashboardsContent() {
               {(technicians.leaderboard || []).length === 0 && !loading && <Empty icon={<Users />} title="No technicians yet">Add them in Users and Roles.</Empty>}
             </div>
           </div>
+          </>}
         </div>
       )}
 
@@ -1303,6 +1314,8 @@ function DashboardsContent() {
             <Kpi label="Collected" value={formatCurrency(finance.totalPaid || 0)} visual={<Ring value={finance.totalInvoiced ? ((finance.totalPaid || 0) / finance.totalInvoiced) * 100 : 0} size={44} label="Share of invoices collected" />} note="Straight to bank or cash" />
             <Kpi label="Still to collect" value={formatCurrency(finance.totalUnpaid || 0)} visual={<IconChip tone="amber"><Clock /></IconChip>} note="Unpaid customer balances" />
           </div>
+
+          <CashPlan again={stats} />
 
           <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,4fr)]">
             <div className={`${look.panel} px-5 py-4`}>
@@ -1460,6 +1473,8 @@ function DashboardsContent() {
               </div>
             </div>
           </div>
+
+          <AttendanceMonth again={stats} />
         </div>
       )}
 

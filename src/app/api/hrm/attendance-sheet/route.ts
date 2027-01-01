@@ -312,6 +312,7 @@ export async function GET(req: NextRequest) {
         source: punchSource,
         daysInMonth,
         countedThrough: countedThroughStr >= monthStartStr ? countedThroughStr : null,
+        weeklyOffDay,
         employees: registerEmployees,
         limitations: [
           ...(punchSource !== "combined"

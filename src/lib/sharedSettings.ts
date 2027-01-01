@@ -58,6 +58,9 @@ export const SCALAR_SETTING_PERMISSIONS: Record<string, string[]> = {
   mobile_latest_version: ["settings.accounting"],
   mobile_latest_build: ["settings.accounting"],
   mobile_update_url: ["settings.accounting"],
+  // Time after which an arrival counts as late, "HH:MM", in the dashboard's
+  // attendance picture only. Empty = nobody is marked late. Payroll never reads it.
+  attendance_late_after: ["hrm.manage_employees", "hrm.attendance", "settings.accounting"],
 };
 
 export const SCALAR_SETTING_KEYS = Object.keys(SCALAR_SETTING_PERMISSIONS);

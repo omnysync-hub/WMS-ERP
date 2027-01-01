@@ -150,6 +150,10 @@ function validateScalar(key: string, value: unknown): string | null {
       return "Enter an https URL or a site path like /download/workman-mobile.apk.";
     }
   }
+  if (key === "attendance_late_after") {
+    if (!trimmed) return null; // empty clears: nobody is marked late
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(trimmed)) return "Enter a time like 09:15.";
+  }
   if (key === "deposit_into_posting") {
     if (!trimmed) return null; // empty clears back to the default
     if (trimmed !== "cash_on_hand" && trimmed !== "selected_account") {
