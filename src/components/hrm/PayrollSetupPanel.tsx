@@ -1,9 +1,10 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { formatCurrency } from "@/lib/utils";
+import { cn, formatCurrency } from "@/lib/utils";
+import { look, SearchBox } from "@/components/ui/Look";
 import { notify } from "@/lib/notify";
-import { Search, Save, Loader2, Info } from "lucide-react";
+import { Save, Loader2, Info } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
 
 interface PayrollSetupPanelProps {
@@ -125,62 +126,49 @@ export default function PayrollSetupPanel({ employees, onSaved }: PayrollSetupPa
   if (!hasPermission("hrm.payroll")) return null;
   return (
     <div className="space-y-4">
-      <div className="bg-blue-50 border border-blue-200 rounded-xl p-3.5 flex items-start gap-2 text-[11px] text-blue-900 leading-relaxed">
-        <Info className="w-4 h-4 shrink-0 mt-0.5" />
-        <div>
-          <p className="font-bold">Where each deduction comes from</p>
-          <p>
-            <strong>Advance recovery</strong> — approved advances, capped per Settings → Payroll.
-            <strong> Fines</strong> — HRM → Fines. <strong>Income tax &amp; EOBI</strong> — the
-            monthly amounts below (manual mode), or auto slabs / fixed / % modes in
-            <strong> Settings → Payroll</strong>. <strong>Absent deduction</strong> — on/off +
-            basis in Settings → Payroll, overridable when generating. Employees with no
-            salary are excluded from payroll until a salary is set here.
-          </p>
-        </div>
-      </div>
+      <details className={cn(look.panel, "px-5 py-3 text-sm text-[#52525B]")}>
+        <summary className="flex cursor-pointer items-center gap-2 font-medium text-[#18181B]"><Info className="h-4 w-4 text-[#0D7A5F]" /> Where each deduction comes from</summary>
+        <ul className="mt-2 list-disc space-y-1 pl-5 leading-6">
+          <li>Advances: approved advances, up to the limit in Settings, Payroll.</li>
+          <li>Fines: from HRM, Fines.</li>
+          <li>Income tax and EOBI: the monthly amounts below, or the rule chosen in Settings, Payroll.</li>
+          <li>Absent days: on or off in Settings, Payroll. Can be changed for each run.</li>
+          <li>People with no salary are left out of payroll until one is set here.</li>
+        </ul>
+      </details>
 
       <div className="flex items-center justify-between gap-3 flex-wrap">
-        <div className="relative">
-          <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-          <input
-            type="text"
-            placeholder="Search employee..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="h-9 pl-8 pr-3 bg-white border border-[#E4E4E7] rounded-lg text-xs w-64 focus:outline-none focus:border-[#0D7A5F]"
-          />
-        </div>
+        <SearchBox value={search} onChange={setSearch} placeholder="Search employee" className="w-full sm:w-64" />
         <div className="flex items-center gap-3">
-          <span className="text-[11px] text-[#71717A] font-semibold">
-            {employees.length} active · {noSalary} without salary · {zeroTax} with PKR 0 tax
+          <span className="text-[13px] text-[#63636B]">
+            {employees.length} active, {noSalary} without salary, {zeroTax} with PKR 0 tax
           </span>
           <button
             type="button"
             disabled={saving || dirtyEmployees.length === 0}
             onClick={() => save(dirtyEmployees)}
-            className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-zinc-300 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition"
+            className={look.primary}
           >
-            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+            {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
             Save all changes ({dirtyEmployees.length})
           </button>
         </div>
       </div>
 
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+      <div className={cn(look.panel, "overflow-hidden")}>
         <div className="overflow-x-auto max-h-[560px]">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7] sticky top-0">
+          <table className="w-full">
+            <thead className="sticky top-0 z-10">
               <tr>
-                <th className="p-3 font-semibold">Employee</th>
-                <th className="p-3 font-semibold">Monthly Salary (PKR)</th>
-                <th className="p-3 font-semibold">Income Tax / Month</th>
-                <th className="p-3 font-semibold">EOBI Employee / Month</th>
-                <th className="p-3 font-semibold">EOBI Employer / Month</th>
-                <th className="p-3 font-semibold text-right">Save</th>
+                <th className={look.th}>Employee</th>
+                <th className={look.th}>Monthly Salary (PKR)</th>
+                <th className={look.th}>Income Tax / Month</th>
+                <th className={look.th}>EOBI Employee / Month</th>
+                <th className={look.th}>EOBI Employer / Month</th>
+                <th className={look.th}>Save</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#E4E4E7]">
+            <tbody className="divide-y divide-[#F0F1F4]">
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="p-8 text-center text-[#71717A]">
@@ -190,25 +178,25 @@ export default function PayrollSetupPanel({ employees, onSaved }: PayrollSetupPa
               ) : (
                 filtered.map((emp) => (
                   <tr key={emp.id} className={`hover:bg-[#F9FAFB] transition ${isDirty(emp) ? "bg-amber-50/60" : ""}`}>
-                    <td className="p-3">
-                      <p className="font-bold text-[#18181B]">{emp.name}</p>
-                      <p className="text-[10px] text-[#71717A]">
-                        {emp.designation || emp.role} · {emp.department}
+                    <td className={look.td}>
+                      <p className="font-medium text-[#18181B]">{emp.name}</p>
+                      <p className="text-[13px] text-[#63636B]">
+                        {emp.designation || emp.role}, {emp.department}
                         {!(Number(rowState(emp).salary) > 0) && (
-                          <span className="ml-1 text-amber-700 font-bold">· excluded from payroll</span>
+                          <span className="ml-1 font-medium text-[#8A5200]">Not on payroll</span>
                         )}
                       </p>
                     </td>
-                    <td className="p-3">{field(emp, "salary")}</td>
-                    <td className="p-3">{field(emp, "monthlyIncomeTax")}</td>
-                    <td className="p-3">{field(emp, "eobiEmployeeShare")}</td>
-                    <td className="p-3">{field(emp, "eobiEmployerShare")}</td>
-                    <td className="p-3 text-right">
+                    <td className={look.td}>{field(emp, "salary")}</td>
+                    <td className={look.td}>{field(emp, "monthlyIncomeTax")}</td>
+                    <td className={look.td}>{field(emp, "eobiEmployeeShare")}</td>
+                    <td className={look.td}>{field(emp, "eobiEmployerShare")}</td>
+                    <td className={cn(look.td, "text-right")}>
                       <button
                         type="button"
                         disabled={saving || !isDirty(emp)}
                         onClick={() => save([emp])}
-                        className="px-2.5 py-1 bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] disabled:opacity-40 text-[#18181B] rounded-lg text-xs font-semibold transition"
+                        className={look.btn}
                       >
                         Save
                       </button>
@@ -219,9 +207,9 @@ export default function PayrollSetupPanel({ employees, onSaved }: PayrollSetupPa
             </tbody>
           </table>
         </div>
-        <div className="p-3 border-t border-[#EDEDED] text-[11px] text-[#71717A]">
-          Total monthly gross (salaried staff):{" "}
-          <strong className="font-mono text-[#18181B]">
+        <div className="p-3 border-t border-[#EDEDED] text-[13px] text-[#63636B]">
+          Total salaries each month:{" "}
+          <strong className="tabular-nums text-[#18181B]">
             {formatCurrency(
               employees.reduce((s, e) => s + Math.max(0, Number(rowState(e).salary) || 0), 0)
             )}

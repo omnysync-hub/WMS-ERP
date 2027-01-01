@@ -3,28 +3,20 @@
 import React, { useState } from "react";
 import SideDrawer from "@/components/ui/SideDrawer";
 import {
-  CheckCircle2,
-  XCircle,
-  FileText,
-  ShoppingCart,
-  Receipt,
   AlertTriangle,
-  Clock,
-  Eye,
-  Send,
-  Building,
-  DollarSign,
-  ShieldCheck,
-  Scale,
-  RefreshCw,
-  Search,
   Check,
+  CheckCircle2,
+  ChevronRight,
+  Eye,
+  ShieldCheck,
+  XCircle,
 } from "lucide-react";
 import { formatCurrency, formatDateTime, cn } from "@/lib/utils";
 
 import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
 import toast from "@/lib/toast";
+import { Dot, Empty, look, Ref, SearchBox, seg, segGroup, Two } from "@/components/ui/Look";
 
 interface ProcurementApprovalsTabProps {
   prs: any[];
@@ -224,374 +216,117 @@ export default function ProcurementApprovalsTab({
     }
   };
 
+  const q = search.trim().toLowerCase();
+  const hit = (...words: any[]) => !q || words.some((w) => String(w ?? "").toLowerCase().includes(q));
+  const shownPrs = pendingPrs.filter((p) => hit(p.prNumber, p.site, p.department, p.requestedBy, p.notes, p.priority));
+  const shownPos = pendingPos.filter((p) => hit(p.poNumber, p.supplierName, p.paymentTerms, p.poType));
+  const shownBills = pendingBills.filter((i) => hit(i.invoiceNumber, i.referenceNumber, i.vendor?.name, i.po?.poNumber, i.matchNotes));
+
+  /** On "All", an empty list only takes a few words. Its own switch still opens it. */
+  const show = (id: "prs" | "pos" | "bills", allowed: boolean, rows: any[]) =>
+    allowed && (activeCategory === id || (activeCategory === "all" && rows.length > 0));
+  const clear = [canApprovePr && pendingPrs.length === 0 && "requisitions", canApprovePo && pendingPos.length === 0 && "purchase orders", canApproveInvoice && pendingBills.length === 0 && "supplier bills"].filter(Boolean) as string[];
+  const clearWords = clear.join(" and ").replace(/^./, (c) => c.toUpperCase());
+  const nothing = activeCategory === "all" && !shownPrs.length && !shownPos.length && !shownBills.length;
+  const day = (d: any) => new Date(d).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Karachi" });
+
+  const switches = [
+    { id: "all" as const, label: "All", count: totalPendingCount, on: true },
+    { id: "prs" as const, label: "Requisitions", count: pendingPrs.length, on: canApprovePr },
+    { id: "pos" as const, label: "Orders", count: pendingPos.length, on: canApprovePo },
+    { id: "bills" as const, label: "Bills", count: pendingBills.length, on: canApproveInvoice },
+  ].filter((s) => s.on);
+
+  const section = (title: string, link: string, open: (() => void) | undefined, head: string[], rows: React.ReactNode[], none: string) => (
+    <div className={cn(look.panel, "overflow-hidden")}>
+      <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
+        <h3 className={look.title}>{title}</h3>
+        {open && <button type="button" onClick={open} className={cn("inline-flex items-center gap-1 text-[13px]", look.link)}>{link}<ChevronRight className="h-4 w-4" aria-hidden /></button>}
+      </div>
+      {rows.length === 0 ? (
+        <Empty icon={<CheckCircle2 />} title={q ? "Nothing matches your search" : none} />
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[820px]">
+            <thead>
+              <tr>
+                {head.map((h) => <th key={h} className={cn(look.th, h === "Amount" && "text-right")}>{h}</th>)}
+                <th className={look.th}><span className="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody>{rows}</tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+  const buttons = (inspect: () => void, approve: () => void, allowed: boolean, reject?: () => void) => (
+    <td className={look.td}>
+      <span className="flex justify-end gap-2">
+        <button type="button" onClick={inspect} className={look.btn}><Eye className="h-4 w-4" /> Inspect</button>
+        {reject && <button type="button" onClick={reject} disabled={isSubmitting || !allowed} title={allowed ? undefined : "Missing permission"} className={cn(look.btn, "text-[#B01E42]")}>Reject</button>}
+        <button type="button" onClick={approve} disabled={isSubmitting || !allowed} title={allowed ? undefined : "Missing permission"} className={look.primary}><Check className="h-4 w-4" /> Approve</button>
+      </span>
+    </td>
+  );
+
   return (
-    <div className="space-y-5">
-
-      {/* Filter Tabs & Search */}
-      <div className="bg-white border border-[#EDEDED] p-3 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs">
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-          <button
-            onClick={() => setActiveCategory("all")}
-            className={cn(
-              "px-3 py-1.5 rounded-lg text-xs font-bold transition",
-              activeCategory === "all"
-                ? "bg-[#0D7A5F] text-white"
-                : "text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B]"
-            )}
-          >
-            All Pending ({totalPendingCount})
-          </button>
-          {canApprovePr && (
-          <button
-            onClick={() => setActiveCategory("prs")}
-            className={cn(
-              "px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5",
-              activeCategory === "prs"
-                ? "bg-amber-600 text-white"
-                : "text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B]"
-            )}
-          >
-            <FileText className="w-3 h-3" /> PR Approvals ({pendingPrs.length})
-          </button>
-          )}
-          {canApprovePo && (
-          <button
-            onClick={() => setActiveCategory("pos")}
-            className={cn(
-              "px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5",
-              activeCategory === "pos"
-                ? "bg-blue-600 text-white"
-                : "text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B]"
-            )}
-          >
-            <ShoppingCart className="w-3 h-3" /> PO Approvals ({pendingPos.length})
-          </button>
-          )}
-          {canApproveInvoice && (
-          <button
-            onClick={() => setActiveCategory("bills")}
-            className={cn(
-              "px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5",
-              activeCategory === "bills"
-                ? "bg-purple-600 text-white"
-                : "text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#18181B]"
-            )}
-          >
-            <Receipt className="w-3 h-3" /> Bill Approvals ({pendingBills.length})
-          </button>
-          )}
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className={segGroup}>
+          {switches.map((s) => (
+            <button key={s.id} type="button" aria-pressed={activeCategory === s.id} onClick={() => setActiveCategory(s.id)} className={seg(activeCategory === s.id)}>{s.label} {s.count}</button>
+          ))}
         </div>
-
-        <div className="relative w-full sm:w-64">
-          <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[#71717A] pointer-events-none" />
-          <input
-            type="text"
-            placeholder="Search pending approvals..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-9 pr-3 py-1 bg-[#F8FAFC] border border-[#D4D4D8] rounded-lg text-xs text-[#18181B] focus:bg-white focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
-          />
-        </div>
+        <SearchBox value={search} onChange={setSearch} placeholder="Search pending approvals" className="w-full sm:w-64" />
       </div>
 
-      {/* Main Approvals Queue Content */}
-      <div className="space-y-4">
-        {/* 1. PR APPROVALS SECTION */}
-        {canApprovePr && (activeCategory === "all" || activeCategory === "prs") && (
-          <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
-            <div className="px-4 py-3 bg-[#F8FAFC] border-b border-[#EDEDED] flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <FileText className="w-4 h-4 text-amber-600" />
-                <h4 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  Purchase Requisitions Awaiting Approval ({pendingPrs.length})
-                </h4>
-              </div>
-              {onNavigateToPr && (
-                <button
-                  onClick={onNavigateToPr}
-                  className="text-[11px] text-[#0D7A5F] hover:underline font-semibold"
-                >
-                  View All PRs &rarr;
-                </button>
-              )}
-            </div>
+      {nothing && (
+        <div className={look.panel}>
+          <Empty icon={<CheckCircle2 />} title={q ? "Nothing matches your search" : "Nothing is waiting for you"}>
+            {q ? "Try a number, supplier or person." : "New requisitions, orders and bills show here for approval."}
+          </Empty>
+        </div>
+      )}
 
-            {pendingPrs.length === 0 ? (
-              <div className="py-6 text-center text-xs text-[#A1A1AA]">
-                No purchase requisitions currently awaiting approval.
-              </div>
-            ) : (
-              <div className="divide-y divide-[#EDEDED]">
-                {pendingPrs.map((pr) => (
-                  <div
-                    key={pr.id}
-                    className="p-4 hover:bg-[#FAFAFA] transition flex flex-col md:flex-row md:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-xs text-[#18181B]">
-                          {pr.prNumber}
-                        </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded font-mono font-bold uppercase bg-amber-50 text-amber-700 border border-amber-200">
-                          {pr.priority}
-                        </span>
-                        <span className="text-[10px] text-[#71717A] font-mono">
-                          {formatDateTime(pr.createdAt)}
-                        </span>
-                      </div>
+      {show("prs", canApprovePr, shownPrs) && section("Requisitions waiting for approval", "View all requisitions", onNavigateToPr, ["Request", "For", "Items", "Priority"], shownPrs.map((pr) => (
+        <tr key={pr.id} className={look.row}>
+          <td className={look.td}><Two main={<Ref>{pr.prNumber}</Ref>} sub={formatDateTime(pr.createdAt)} /></td>
+          <td className={look.td}><Two main={pr.site || pr.department} sub={pr.requestedBy} /></td>
+          <td className={look.td}><Two main={`${pr.items?.length || 0} ${pr.items?.length === 1 ? "item" : "items"}`} sub={pr.notes && <span className="line-clamp-1 max-w-56">{pr.notes}</span>} title={pr.notes || undefined} /></td>
+          <td className={look.td}><Dot tone={/urgent|high/i.test(pr.priority || "") ? "red" : "grey"}>{pr.priority}</Dot></td>
+          {buttons(() => setInspectItem({ type: "pr", data: pr }), () => handleApprovePr(pr.id), canApprovePr, () => setRejectItem({ type: "pr", id: pr.id, refNumber: pr.prNumber }))}
+        </tr>
+      )), "No requisitions are waiting")}
 
-                      <div className="text-xs text-[#18181B] flex flex-wrap gap-x-4 gap-y-1">
-                        <span>
-                          <strong>Target:</strong> {pr.site || pr.department}
-                        </span>
-                        <span>
-                          <strong>Requisitioner:</strong> {pr.requestedBy}
-                        </span>
-                        <span>
-                          <strong>Items:</strong> {pr.items?.length || 0} material line(s)
-                        </span>
-                      </div>
+      {show("pos", canApprovePo, shownPos) && section("Purchase orders waiting for approval", "View all orders", onNavigateToPo, ["Order", "Supplier", "Items", "Amount"], shownPos.map((po) => (
+        <tr key={po.id} className={look.row}>
+          <td className={look.td}><Two main={<Ref>{po.poNumber}</Ref>} sub={`${day(po.createdAt)}, ${po.poType || "standard"}`} /></td>
+          <td className={look.td}><Two main={po.supplierName} sub={po.paymentTerms} /></td>
+          <td className={look.td}>{po.items?.length || 0}</td>
+          <td className={cn(look.td, "text-right tabular-nums")}><Two main={formatCurrency(po.totalAmount || 0)} sub={`Net ${formatCurrency(po.netPayable || po.totalAmount || 0)}`} /></td>
+          {buttons(() => setInspectItem({ type: "po", data: po }), () => handleApprovePo(po.id), canApprovePo, () => setRejectItem({ type: "po", id: po.id, refNumber: po.poNumber }))}
+        </tr>
+      )), "No purchase orders are waiting")}
 
-                      {pr.notes && (
-                        <p className="text-[11px] text-[#71717A] line-clamp-1 italic">
-                          &ldquo;{pr.notes}&rdquo;
-                        </p>
-                      )}
-                    </div>
+      {show("bills", canApproveInvoice, shownBills) && section("Supplier bills waiting for payment approval", "View 3-way match", onNavigateToInvoice, ["Bill", "Supplier", "Amount", "What is wrong"], shownBills.map((inv) => {
+        const fine = inv.matchStatus === "matched";
+        const words = fine ? "Order, goods and bill match" : !inv.po ? "No PO to match against" : inv.matchStatus === "pending_match" ? "Not matched yet" : "Bill does not match";
+        return (
+          <tr key={inv.id} className={look.row}>
+            <td className={look.td}><Two main={<Ref>{inv.invoiceNumber}</Ref>} sub={inv.referenceNumber} /></td>
+            <td className={look.td}><Two main={inv.vendor?.name} sub={inv.po?.poNumber || "Direct bill, no PO"} /></td>
+            <td className={cn(look.td, "whitespace-nowrap text-right font-semibold tabular-nums")}>{formatCurrency(inv.totalAmount)}</td>
+            <td className={look.td}>
+              <Dot tone={fine ? "green" : inv.po && inv.matchStatus === "pending_match" ? "amber" : "red"} className="whitespace-nowrap">{words}</Dot>
+              {inv.matchNotes && inv.po && !fine && <span title={inv.matchNotes} className="line-clamp-1 max-w-64 text-[13px] text-[#63636B]">{inv.matchNotes}</span>}
+            </td>
+            {buttons(() => setInspectItem({ type: "bill", data: inv }), () => handleApproveBill(inv.id), canApproveInvoice)}
+          </tr>
+        );
+      }), "No supplier bills are waiting")}
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        onClick={() => setInspectItem({ type: "pr", data: pr })}
-                        className="px-2.5 py-1.5 rounded-lg border border-[#D4D4D8] text-xs font-semibold text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5] transition"
-                      >
-                        <Eye className="w-3.5 h-3.5 inline mr-1" /> Inspect
-                      </button>
-
-                      <button
-                        onClick={() =>
-                          setRejectItem({
-                            type: "pr",
-                            id: pr.id,
-                            refNumber: pr.prNumber,
-                          })
-                        }
-                        disabled={isSubmitting || !canApprovePr}
-                        title={!canApprovePr ? "Missing permission: procurement.pr.approve" : undefined}
-                        className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-bold transition flex items-center gap-1 disabled:opacity-50"
-                      >
-                        <XCircle className="w-3.5 h-3.5" /> Reject
-                      </button>
-
-                      <button
-                        onClick={() => handleApprovePr(pr.id)}
-                        disabled={isSubmitting || !canApprovePr}
-                        title={!canApprovePr ? "Missing permission" : undefined}
-                        className="px-3.5 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0B6851] text-white text-xs font-bold shadow-2xs transition flex items-center gap-1.5"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Approve PR
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* 2. PO APPROVALS SECTION */}
-        {canApprovePo && (activeCategory === "all" || activeCategory === "pos") && (
-          <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
-            <div className="px-4 py-3 bg-[#F8FAFC] border-b border-[#EDEDED] flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ShoppingCart className="w-4 h-4 text-blue-600" />
-                <h4 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  Purchase Orders Awaiting Manager Approval ({pendingPos.length})
-                </h4>
-              </div>
-              {onNavigateToPo && (
-                <button
-                  onClick={onNavigateToPo}
-                  className="text-[11px] text-[#0D7A5F] hover:underline font-semibold"
-                >
-                  View All POs &rarr;
-                </button>
-              )}
-            </div>
-
-            {pendingPos.length === 0 ? (
-              <div className="py-6 text-center text-xs text-[#A1A1AA]">
-                No purchase orders currently awaiting approval.
-              </div>
-            ) : (
-              <div className="divide-y divide-[#EDEDED]">
-                {pendingPos.map((po) => (
-                  <div
-                    key={po.id}
-                    className="p-4 hover:bg-[#FAFAFA] transition flex flex-col md:flex-row md:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-xs text-[#18181B]">
-                          {po.poNumber}
-                        </span>
-                        <span className="text-[10px] px-2 py-0.5 rounded font-mono font-bold uppercase bg-blue-50 text-blue-700 border border-blue-200">
-                          {po.poType} PO
-                        </span>
-                        <span className="text-[10px] text-[#71717A] font-mono">
-                          {new Date(po.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
-                        </span>
-                      </div>
-
-                      <div className="text-xs text-[#18181B] flex flex-wrap gap-x-4 gap-y-1">
-                        <span>
-                          <strong>Supplier:</strong> {po.supplierName}
-                        </span>
-                        <span>
-                          <strong>Terms:</strong> {po.paymentTerms}
-                        </span>
-                        <span>
-                          <strong>Items:</strong> {po.items?.length || 0} line item(s)
-                        </span>
-                      </div>
-
-                      <div className="text-xs font-mono font-bold text-emerald-800">
-                        Total Value: {formatCurrency(po.totalAmount || 0)} (Net Payable: {formatCurrency(po.netPayable || po.totalAmount)})
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        onClick={() => setInspectItem({ type: "po", data: po })}
-                        className="px-2.5 py-1.5 rounded-lg border border-[#D4D4D8] text-xs font-semibold text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5] transition"
-                      >
-                        <Eye className="w-3.5 h-3.5 inline mr-1" /> Inspect
-                      </button>
-
-                      <button
-                        onClick={() =>
-                          setRejectItem({
-                            type: "po",
-                            id: po.id,
-                            refNumber: po.poNumber,
-                          })
-                        }
-                        disabled={isSubmitting || !canApprovePo}
-                        title={!canApprovePo ? "Missing permission: procurement.po.approve" : undefined}
-                        className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-xs font-bold transition flex items-center gap-1"
-                      >
-                        <XCircle className="w-3.5 h-3.5" /> Reject
-                      </button>
-
-                      <button
-                        onClick={() => handleApprovePo(po.id)}
-                        disabled={isSubmitting || !canApprovePo}
-                        title={!canApprovePo ? "Missing permission" : undefined}
-                        className="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-2xs transition flex items-center gap-1.5"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Approve Purchase Order
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* 3. SUPPLIER BILL (INVOICE) APPROVALS SECTION */}
-        {canApproveInvoice && (activeCategory === "all" || activeCategory === "bills") && (
-          <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
-            <div className="px-4 py-3 bg-[#F8FAFC] border-b border-[#EDEDED] flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Receipt className="w-4 h-4 text-purple-600" />
-                <h4 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  Supplier Bills (3-Way Match) Awaiting Payment Approval ({pendingBills.length})
-                </h4>
-              </div>
-              {onNavigateToInvoice && (
-                <button
-                  onClick={onNavigateToInvoice}
-                  className="text-[11px] text-[#0D7A5F] hover:underline font-semibold"
-                >
-                  View 3-Way Match &rarr;
-                </button>
-              )}
-            </div>
-
-            {pendingBills.length === 0 ? (
-              <div className="py-6 text-center text-xs text-[#A1A1AA]">
-                No vendor bills currently awaiting payment authorization.
-              </div>
-            ) : (
-              <div className="divide-y divide-[#EDEDED]">
-                {pendingBills.map((inv) => (
-                  <div
-                    key={inv.id}
-                    className="p-4 hover:bg-[#FAFAFA] transition flex flex-col md:flex-row md:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-xs text-[#18181B]">
-                          {inv.invoiceNumber}
-                        </span>
-                        <span
-                          className={cn(
-                            "text-[10px] px-2 py-0.5 rounded font-mono font-bold uppercase",
-                            inv.matchStatus === "matched"
-                              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                              : "bg-rose-50 text-rose-700 border border-rose-200 "
-                          )}
-                        >
-                          {inv.matchStatus === "matched" ? "Matched" : "Variance Alert"}
-                        </span>
-                        <span className="text-[10px] text-[#71717A] font-mono">
-                          Ref: {inv.referenceNumber}
-                        </span>
-                      </div>
-
-                      <div className="text-xs text-[#18181B] flex flex-wrap gap-x-4 gap-y-1">
-                        <span>
-                          <strong>Vendor:</strong> {inv.vendor?.name}
-                        </span>
-                        <span>
-                          <strong>PO Ref:</strong> {inv.po?.poNumber || "Direct"}
-                        </span>
-                        <span>
-                          <strong>Billed Amount:</strong> {formatCurrency(inv.totalAmount)}
-                        </span>
-                      </div>
-
-                      {inv.matchNotes && (
-                        <p className="text-[11px] text-[#71717A] font-mono line-clamp-1">
-                          {inv.matchNotes}
-                        </p>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        onClick={() => setInspectItem({ type: "bill", data: inv })}
-                        className="px-2.5 py-1.5 rounded-lg border border-[#D4D4D8] text-xs font-semibold text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5] transition"
-                      >
-                        <Eye className="w-3.5 h-3.5 inline mr-1" /> Inspect 3-Way
-                      </button>
-
-                      <button
-                        onClick={() => handleApproveBill(inv.id)}
-                        disabled={isSubmitting || !canApproveInvoice}
-                        title={!canApproveInvoice ? "Missing permission" : undefined}
-                        className="px-3.5 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0B6851] text-white text-xs font-bold shadow-2xs transition flex items-center gap-1.5"
-                      >
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Approve Bill for AP
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      {activeCategory === "all" && !nothing && !q && clear.length > 0 && <p className={cn("flex items-center gap-2", look.sub)}><CheckCircle2 className="h-4 w-4 text-[#0D7A5F]" aria-hidden />{clearWords}: all clear.</p>}
 
       {/* ========================================================================= */}
       {/* INSPECT DETAIL MODAL                                                      */}

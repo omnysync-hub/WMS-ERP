@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useCallback, useMemo, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
-import { Count, IconChip, Kpi, look, tab as tabCls, tabRow, type Tone } from "@/components/ui/Look";
+import { Count, IconChip, Kpi, StatLine, look, tab as tabCls, tabRow, type Tone } from "@/components/ui/Look";
 import PageHeader from "@/components/layout/PageHeader";
 import type { ProcurementStage } from "@/components/procurement/ProcurementProcessPipeline";
 import VendorsTab from "@/components/procurement/VendorsTab";
@@ -425,14 +425,18 @@ function ProcurementPageContent() {
       />
 
       <div className="space-y-4">
-        <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
-          {roleChips.filter((chip) => canSeeTab(chip.tab)).map((chip) => {
-            const Icon = chip.icon || FileText;
-            const busy = Number(chip.value) > 0;
-            const tone: Tone = busy && chip.tone === "red" ? "red" : busy && chip.tone === "amber" ? "amber" : chip.tone === "red" ? "green" : "blue";
-            return <Kpi key={chip.key} label={chip.label} value={chip.value} note={chip.hint} visual={<IconChip tone={tone}><Icon /></IconChip>} onClick={() => goQueue(chip.tab, chip.filter)} />;
-          })}
-        </div>
+        {["approvals", "grns", "vendors", "reports"].includes(activeTab) ? (
+          <StatLine items={roleChips.filter((chip) => canSeeTab(chip.tab)).map((chip) => ({ key: chip.key, label: chip.label, value: chip.value, hint: chip.hint, alert: chip.tone === "red" && Number(chip.value) > 0, onClick: () => goQueue(chip.tab, chip.filter) }))} />
+        ) : (
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+            {roleChips.filter((chip) => canSeeTab(chip.tab)).map((chip) => {
+              const Icon = chip.icon || FileText;
+              const busy = Number(chip.value) > 0;
+              const tone: Tone = busy && chip.tone === "red" ? "red" : busy && chip.tone === "amber" ? "amber" : chip.tone === "red" ? "green" : "blue";
+              return <Kpi key={chip.key} label={chip.label} value={chip.value} note={chip.hint} visual={<IconChip tone={tone}><Icon /></IconChip>} onClick={() => goQueue(chip.tab, chip.filter)} />;
+            })}
+          </div>
+        )}
 
         {queueFilter && (
           <div className="flex items-center gap-2 w-fit text-[13px] text-[#52525B]">

@@ -668,6 +668,7 @@ async function computeDashboardStats(req: NextRequest) {
         unitPrice: p.unitPrice || valuationRate,
         value,
         isLow: effectiveStock <= minLevel,
+        minLevel,
       };
     });
 

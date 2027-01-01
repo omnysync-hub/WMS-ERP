@@ -4,10 +4,11 @@ import React, { useEffect, useState, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
 import PageHeader from "@/components/layout/PageHeader";
-import { Count, Dot, Empty, Kpi, look, Meter, Ring, Split } from "@/components/ui/Look";
+import { Count, Dot, Empty, IconChip, Initials, Kpi, look, Meter, Ring, SearchBox, seg, segGroup, Split, Status, StepLine, tab, tabRow, Two, type Tone } from "@/components/ui/Look";
 import StatusBadge from "@/components/ui/StatusBadge";
 import { useRole } from "@/contexts/RoleContext";
-import { formatCurrency, formatDateTime } from "@/lib/utils";
+import { cn, formatCurrency, formatDateTime } from "@/lib/utils";
+import { formatPktDate, pktDateString } from "@/lib/pktTime";
 import { notify } from "@/lib/notify";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import AddEmployeeDrawer from "@/components/drawers/AddEmployeeDrawer";
@@ -48,6 +49,11 @@ import {
   TrendingDown,
   BarChart3,
   Calendar,
+  Info,
+  Banknote,
+  Wrench,
+  Inbox,
+  ChevronLeft,
   Package,
   UserCheck,
   LifeBuoy,
@@ -329,6 +335,8 @@ function HrmPayrollContent() {
   const [showAdvanceModal, setShowAdvanceModal] = useState(false);
   const [advances, setAdvances] = useState<any[]>([]);
   const [advanceEmpId, setAdvanceEmpId] = useState("");
+  const [employeePage, setEmployeePage] = useState(0);
+  const [showFinesHelp, setShowFinesHelp] = useState(false);
 
   async function loadData() {
     if (!tabAccess[activeTab as HrmTabKey]) return;
@@ -347,7 +355,7 @@ function HrmPayrollContent() {
         if (empData.employees) setEmployees(empData.employees);
         if (treeData.hierarchy) setOrgTree(treeData.hierarchy);
       } else if (activeTab === "leave") {
-        const res = await fetch(`/api/hrm/leave?status=${leaveSubTab === "pending" ? "Pending" : ""}`);
+        const res = await fetch("/api/hrm/leave");
         const data = await res.json();
         if (data.requests) setLeaveRequests(data.requests);
         if (data.leaveTypes) setLeaveTypes(data.leaveTypes);
@@ -357,7 +365,7 @@ function HrmPayrollContent() {
         const empData = await empRes.json();
         if (empData.employees) setEmployees(empData.employees);
       } else if (activeTab === "assets") {
-        const res = await fetch(`/api/hrm/assets?status=${assetSubTab}`);
+        const res = await fetch("/api/hrm/assets?status=All");
         const data = await res.json();
         if (data.assets) setAssets(data.assets);
         const empRes = await fetch("/api/hrm/employees");
@@ -399,6 +407,8 @@ function HrmPayrollContent() {
   useEffect(() => {
     loadData();
   }, [activeTab, employeeSubTab, leaveSubTab, assetSubTab, atsView, attendanceSubTab]);
+
+  useEffect(() => setEmployeePage(0), [employeeSubTab, employeeSearchTerm]);
 
   // Leave approval / rejection
   const handleApproveLeave = async (requestId: string) => {
@@ -715,32 +725,32 @@ function HrmPayrollContent() {
     "company-onboarding": {
       label: "Company Onboarding",
       title: "Company & HR Onboarding",
-      subtitle: "Configure company identity and the HR foundations used across every department",
+      subtitle: "Company details used on every document",
     },
     employees: {
       label: "Employees",
-      title: "Employee Directory & Organization Master",
-      subtitle: "Employee records, departments, designations, pay grades, and reporting hierarchies",
+      title: "Employees",
+      subtitle: "Records, departments, pay grades and who reports to whom",
     },
     leave: {
       label: "Leave Management",
-      title: "Leave Policy & Application Approvals",
-      subtitle: "Review pending employee leave requests, leave quotas, and statutory holiday schedules",
+      title: "Leave",
+      subtitle: "Requests, leave balance and holidays",
     },
     assets: {
       label: "Assets Register",
-      title: "Company Assets & Equipment Tracking",
-      subtitle: "Company vehicle, tools, and hardware asset registry with assignment audit trails",
+      title: "Company Assets",
+      subtitle: "Vehicles, tools and laptops, and who has them",
     },
     recruitment: {
       label: "Recruitment (ATS)",
-      title: "Talent Acquisition & ATS Pipeline",
-      subtitle: "Job requisitions, applicant tracking system, interview stages, and offers",
+      title: "Recruitment",
+      subtitle: "Open roles and each candidate’s stage",
     },
     attendance: {
       label: "Attendance & Face",
-      title: "Geofenced Attendance & Facial Verification",
-      subtitle: "Multi-site geofencing, facial liveness verification, and dual-gate biometric audit logs",
+      title: "Attendance",
+      subtitle: "Face check, site zones and punch records",
     },
     "device-punches": {
       label: "Device Punches",
@@ -749,18 +759,18 @@ function HrmPayrollContent() {
     },
     payroll: {
       label: "Payroll Runs",
-      title: "Automated Monthly Payroll Engine",
-      subtitle: "Salary structure calculations, deductions, allowances, bank disbursements, and payslips",
+      title: "Payroll",
+      subtitle: "Salaries, deductions and payslips",
     },
     advances: {
       label: "Advances",
-      title: "Staff Salary Advance Ledger",
-      subtitle: "Record and manage employee advance disbursements and automated payroll recovery",
+      title: "Salary Advances",
+      subtitle: "Money given early, taken back from salary",
     },
     fines: {
       label: "Fines",
       title: "Staff Fines",
-      subtitle: "Record fines — deducted automatically in the next payroll covering the fine date",
+      subtitle: "Taken from the next salary by itself",
     },
   };
 
@@ -857,8 +867,8 @@ function HrmPayrollContent() {
       )}
       {/* Page Header */}
       <PageHeader
-        clean={activeTab === "analytics"}
-        breadcrumbs={activeTab === "analytics" ? [] : [{ label: "HRM & Workforce" }, { label: currentTabInfo.label }]}
+        clean={activeTab !== "device-punches"}
+        breadcrumbs={activeTab !== "device-punches" ? [] : [{ label: "HRM & Workforce" }, { label: currentTabInfo.label }]}
         title={activeTab === "analytics" ? "Human Resources" : currentTabInfo.title}
         subtitle={activeTab === "analytics" ? undefined : currentTabInfo.subtitle}
         actions={
@@ -871,80 +881,35 @@ function HrmPayrollContent() {
               {canManageEmployees && <button type="button" onClick={() => setShowAddEmployeeDrawer(true)} className={look.primary}><Plus className="h-4 w-4" /> Add Employee</button>}
             </>
           ) : activeTab === "employees" && canManageEmployees ? (
-            <button
-              onClick={() => setShowAddEmployeeDrawer(true)}
-              className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add Employee
-            </button>
+            <button type="button" onClick={() => setShowAddEmployeeDrawer(true)} className={look.primary}><Plus className="h-4 w-4" /> Add Employee</button>
           ) : activeTab === "leave" ? (
-            <div className="flex items-center gap-2">
-              {canManageEmployees && (
-                <button
-                  onClick={() => setShowHrLeaveDrawer(true)}
-                  className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add Leave for Employee
-                </button>
-              )}
-              <button
-                onClick={() => setShowLeaveDrawer(true)}
-                className="h-8 px-3.5 rounded-lg bg-white border border-[#E4E4E7] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
-              >
-                <Calendar className="w-3.5 h-3.5" />
-                Apply for Leave
-              </button>
-            </div>
+            <>
+              <button type="button" onClick={() => setShowLeaveDrawer(true)} className={look.btn}><Calendar className="h-4 w-4" /> Apply for Leave</button>
+              {canManageEmployees && <button type="button" onClick={() => setShowHrLeaveDrawer(true)} className={look.primary}><Plus className="h-4 w-4" /> Add Leave for Employee</button>}
+            </>
           ) : activeTab === "assets" && canManageEmployees ? (
-            <button
-              onClick={() => setShowAddAssetDrawer(true)}
-              className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Package className="w-3.5 h-3.5" />
-              Register Asset
-            </button>
+            <button type="button" onClick={() => setShowAddAssetDrawer(true)} className={look.primary}><Plus className="h-4 w-4" /> Register Asset</button>
           ) : activeTab === "recruitment" && canManageEmployees ? (
-            <div className="flex items-center gap-2">
-              {canManageEmployees && (
-              <button
-                onClick={() => {
-                  setCandidateDefaultStage("Applied");
-                  setShowAddCandidateDrawer(true);
-                }}
-                className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                Add Candidate
-              </button>
-              )}
-              <button
-                onClick={() => setShowNewRequisitionDrawer(true)}
-                className="h-8 px-3.5 rounded-lg bg-white border border-[#E4E4E7] hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-xs"
-              >
-                <Plus className="w-3.5 h-3.5 text-[#71717A]" />
-                Raise Requisition
-              </button>
-            </div>
+            <>
+              <button type="button" onClick={() => setShowNewRequisitionDrawer(true)} className={look.btn}><Plus className="h-4 w-4" /> Raise Requisition</button>
+              <button type="button" onClick={() => { setCandidateDefaultStage("Applied"); setShowAddCandidateDrawer(true); }} className={look.primary}><UserPlus className="h-4 w-4" /> Add Candidate</button>
+            </>
+          ) : activeTab === "attendance" ? (
+            <button type="button" onClick={() => setAttendanceViewMode("manual")} className={look.primary}><Plus className="h-4 w-4" /> Manual Attendance</button>
           ) : activeTab === "payroll" && canPayroll ? (
-            <button
-              onClick={() => setShowCreatePayrollDrawer(true)}
-              className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Play className="w-3.5 h-3.5" />
-              Generate Monthly Draft
-            </button>
+            <button type="button" onClick={() => setShowCreatePayrollDrawer(true)} className={look.primary}><Play className="h-4 w-4" /> Generate Monthly Draft</button>
+          ) : activeTab === "fines" ? (
+            <button type="button" aria-expanded={showFinesHelp} onClick={() => setShowFinesHelp((v) => !v)} className={look.btn}><Info className="h-4 w-4" /> How fines work</button>
           ) : activeTab === "advances" && canAdvances ? (
             <button
+              type="button"
               onClick={() => {
                 if (employees.length > 0 && !advanceEmpId) setAdvanceEmpId(employees[0].id);
                 setShowAdvanceModal(true);
               }}
-              className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
+              className={look.primary}
             >
-              <Plus className="w-3.5 h-3.5" />
-              Issue Staff Advance
+              <Plus className="h-4 w-4" /> Issue Staff Advance
             </button>
           ) : undefined
         }
@@ -1289,338 +1254,177 @@ function HrmPayrollContent() {
       {/* ========================================================================= */}
       {/* TAB 2: EMPLOYEES TABLE & ORG CHART VIEW                                   */}
       {/* ========================================================================= */}
-      {activeTab === "employees" && (
+      {activeTab === "employees" && (() => {
+        const PER_PAGE = 20;
+        const pages = Math.max(1, Math.ceil(filteredEmployees.length / PER_PAGE));
+        const page = Math.min(employeePage, pages - 1);
+        const shown = filteredEmployees.slice(page * PER_PAGE, (page + 1) * PER_PAGE);
+        return (
         <div className="space-y-4">
-          {/* Sub-view switcher: Table vs Org Chart & Search Bar */}
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <div className="flex items-center gap-1.5 bg-[#F4F4F5] p-1 rounded-lg">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className={segGroup} role="group" aria-label="Which employees">
               {(["all", "technicians", "office", "on_leave"] as const).map((st) => (
-                <button
-                  key={st}
-                  onClick={() => setEmployeeSubTab(st)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold capitalize transition ${
-                    employeeSubTab === st
-                      ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                      : "text-[#71717A] hover:text-[#18181B]"
-                  }`}
-                >
-                  {st.replace("_", " ")}
+                <button key={st} type="button" aria-pressed={employeeSubTab === st} onClick={() => setEmployeeSubTab(st)} className={seg(employeeSubTab === st)}>
+                  {st === "on_leave" ? "On leave" : st[0].toUpperCase() + st.slice(1)}
+                  {employeeSubTab === st && <span className="tabular-nums text-[#63636B]">{employees.length}</span>}
                 </button>
               ))}
             </div>
-
-            <div className="flex items-center gap-2.5 flex-1 max-w-lg justify-end">
-              {/* Search Bar for Searching Employees */}
-              <div className="relative w-full max-w-xs">
-                <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  placeholder="Search by name, role, dept, phone..."
-                  value={employeeSearchTerm}
-                  onChange={(e) => setEmployeeSearchTerm(e.target.value)}
-                  className="w-full pl-9 pr-7 py-1.5 rounded-xl border border-[#D4D4D8] text-xs bg-white focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] placeholder:text-zinc-400 transition"
-                />
-                {employeeSearchTerm && (
-                  <button
-                    type="button"
-                    onClick={() => setEmployeeSearchTerm("")}
-                    className="absolute right-2.5 top-2 text-zinc-400 hover:text-zinc-600 text-xs"
-                    title="Clear search"
-                  >
-                    ✕
-                  </button>
-                )}
-              </div>
-
-              <button
-                onClick={() => setIsOrgChartOpen(!isOrgChartOpen)}
-                className={`h-8 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border transition shrink-0 ${
-                  isOrgChartOpen
-                    ? "bg-[#18181B] text-white border-[#18181B]"
-                    : "bg-white text-[#18181B] border-[#E4E4E7] hover:bg-[#F4F4F5]"
-                }`}
-              >
-                <FolderTree className="w-3.5 h-3.5" />
-                {isOrgChartOpen ? "Show Dense Table" : "View Org Hierarchy"}
+            <div className="flex w-full items-center gap-2 sm:w-auto">
+              <SearchBox value={employeeSearchTerm} onChange={setEmployeeSearchTerm} placeholder="Name, role, department, phone" className="flex-1 sm:w-72" />
+              <button type="button" onClick={() => setIsOrgChartOpen(!isOrgChartOpen)} className={look.btn}>
+                {isOrgChartOpen ? <List className="h-4 w-4" /> : <FolderTree className="h-4 w-4" />}
+                {isOrgChartOpen ? "Show list" : "Org chart"}
               </button>
             </div>
           </div>
 
-          {/* Org Chart Tree View */}
           {isOrgChartOpen ? (
-            <div className="bg-white rounded-xl border border-[#E4E4E7] p-6 shadow-xs space-y-4">
-              <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                Organizational Hierarchy & Reporting Lines
-              </h3>
-              <div className="space-y-4">
+            <div className={cn(look.panel, "p-5")}>
+              <h2 className={look.title}>Who reports to whom</h2>
+              <div className="mt-4 space-y-3">
+                {orgTree.length === 0 && <p className={look.sub}>Nobody has a manager set yet.</p>}
                 {orgTree.map((rootNode: any) => (
-                  <div key={rootNode.id} className="p-4 bg-[#F9FAFB] rounded-xl border border-[#EDEDED] space-y-3">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-7 h-7 rounded-full bg-[#18181B] text-white flex items-center justify-center font-bold text-xs">
-                          {rootNode.name[0]}
-                        </div>
-                        <div>
-                          <Link
-                            href={`/hrm/employees/${rootNode.id}`}
-                            className="font-bold text-xs text-[#0D7A5F] hover:underline"
-                          >
-                            {rootNode.name}
-                          </Link>
-                          <span className="text-[11px] text-[#71717A] ml-2">
-                            {rootNode.designation || rootNode.role} ({rootNode.department})
-                          </span>
-                        </div>
-                      </div>
-                      <StatusBadge status={rootNode.status} />
+                  <div key={rootNode.id} className="rounded-xl border border-[#E9EAEE] p-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="flex min-w-0 items-center gap-3">
+                        <Initials name={rootNode.name} />
+                        <Two main={<Link href={`/hrm/employees/${rootNode.id}`} className={look.link}>{rootNode.name}</Link>} sub={`${rootNode.designation || rootNode.role}, ${rootNode.department}`} />
+                      </span>
+                      <Status status={rootNode.status} />
                     </div>
-
-                    {/* Direct Reports */}
-                    {rootNode.directReports && rootNode.directReports.length > 0 && (
-                      <div className="ml-6 pl-4 border-l-2 border-[#0D7A5F]/30 space-y-2">
+                    {rootNode.directReports?.length > 0 && (
+                      <ul className="ml-4 mt-3 border-l-2 border-[#CFE6DE] pl-4">
                         {rootNode.directReports.map((dr: any) => (
-                          <div
-                            key={dr.id}
-                            className="p-2.5 bg-white rounded-lg border border-[#EDEDED] flex items-center justify-between text-xs"
-                          >
-                            <div className="flex items-center gap-2">
-                              <span className="text-[#0D7A5F] font-mono font-bold">↳</span>
-                              <Link
-                                href={`/hrm/employees/${dr.id}`}
-                                className="font-bold text-[#18181B] hover:text-[#0D7A5F]"
-                              >
-                                {dr.name}
-                              </Link>
-                              <span className="text-[11px] text-[#71717A]">
-                                {dr.designation || dr.role}
-                              </span>
-                            </div>
-                            <StatusBadge status={dr.status} />
-                          </div>
+                          <li key={dr.id} className="flex items-center justify-between gap-3 border-t border-[#F0F1F4] py-2 first:border-0">
+                            <Two main={<Link href={`/hrm/employees/${dr.id}`} className={look.link}>{dr.name}</Link>} sub={dr.designation || dr.role} />
+                            <Status status={dr.status} />
+                          </li>
                         ))}
-                      </div>
+                      </ul>
                     )}
                   </div>
                 ))}
               </div>
             </div>
           ) : (
-            /* Dense Employee Table (per 04-DESIGN.md Section 2) */
-            <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+            <div className={cn(look.panel, "overflow-hidden")}>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7]">
-                    <tr>
-                      <th className="p-3 font-semibold">Employee</th>
-                      <th className="p-3 font-semibold">Designation</th>
-                      <th className="p-3 font-semibold">Department</th>
-                      <th className="p-3 font-semibold">Reporting Manager</th>
-                      <th className="p-3 font-semibold">Status</th>
-                      <th className="p-3 font-semibold text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {filteredEmployees.length === 0 ? (
-                      <tr>
-                        <td colSpan={6} className="py-12 px-4 text-center">
-                          <div className="w-10 h-10 rounded-full bg-zinc-100 text-zinc-400 flex items-center justify-center mx-auto mb-2">
-                            <Users className="w-5 h-5" />
-                          </div>
-                          <p className="text-xs font-bold text-zinc-700">No employees found</p>
-                          <p className="text-[11px] text-zinc-400 mt-0.5">
-                            {employeeSearchTerm
-                              ? `No employee records match "${employeeSearchTerm}". Try checking your spelling or clear search.`
-                              : "No employees in this category."}
-                          </p>
-                          {employeeSearchTerm && (
-                            <button
-                              type="button"
-                              onClick={() => setEmployeeSearchTerm("")}
-                              className="mt-2.5 px-3 py-1 rounded-lg border border-zinc-300 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 transition"
-                            >
-                              Clear Search
-                            </button>
-                          )}
+                <table className="w-full">
+                  <thead><tr><th className={look.th}>Employee</th><th className={look.th}>Department</th><th className={look.th}>Reports to</th><th className={look.th}>Status</th><th className={look.th}><span className="sr-only">Open</span></th></tr></thead>
+                  <tbody>
+                    {shown.map((emp) => (
+                      <tr key={emp.id} className={look.row}>
+                        <td className={look.td}>
+                          <span className="flex items-center gap-3">
+                            <Initials name={emp.name} />
+                            <Two main={<Link href={`/hrm/employees/${emp.id}`} className="hover:text-[#0B6B53] hover:underline">{emp.name}</Link>} sub={[emp.designation || emp.role, emp.phone].filter(Boolean).join(", ")} />
+                          </span>
                         </td>
+                        <td className={look.td}>{emp.department}</td>
+                        <td className={look.td}>{emp.reportingManager ? emp.reportingManager.name : <span className="text-[#63636B]">Not set</span>}</td>
+                        <td className={look.td}><Status status={emp.status} /></td>
+                        <td className={cn(look.td, "text-right")}><Link href={`/hrm/employees/${emp.id}`} aria-label={`Profile of ${emp.name}`} className={look.btn}>Profile</Link></td>
                       </tr>
-                    ) : (
-                      filteredEmployees.map((emp) => {
-                        const empInitials = emp.name
-                          .split(" ")
-                          .map((n: string) => n[0])
-                          .join("")
-                          .slice(0, 2)
-                          .toUpperCase();
-                        return (
-                          <tr key={emp.id} className="hover:bg-[#F9FAFB] transition">
-                            <td className="p-3">
-                              <div className="flex items-center gap-2.5">
-                                <div className="w-7 h-7 rounded-full bg-[#0D7A5F] text-white flex items-center justify-center font-bold text-[10px] shrink-0">
-                                  {empInitials}
-                                </div>
-                                <div>
-                                  <Link
-                                    href={`/hrm/employees/${emp.id}`}
-                                    className="font-bold text-[#0D7A5F] hover:underline block"
-                                  >
-                                    {emp.name}
-                                  </Link>
-                                  <span className="text-[10px] text-[#71717A]">{emp.phone}</span>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="p-3 font-semibold text-[#18181B]">{emp.designation || emp.role}</td>
-                            <td className="p-3 text-[#71717A]">{emp.department}</td>
-                            <td className="p-3 font-medium text-[#18181B]">
-                              {emp.reportingManager ? emp.reportingManager.name : <span className="text-[#71717A]">—</span>}
-                            </td>
-                            <td className="p-3">
-                              <StatusBadge status={emp.status} />
-                            </td>
-                            <td className="p-3 text-right">
-                              <Link
-                                href={`/hrm/employees/${emp.id}`}
-                                className="px-2.5 py-1 text-xs font-semibold text-[#0D7A5F] bg-emerald-50 hover:bg-emerald-100 rounded-lg border border-emerald-200 transition inline-flex items-center gap-1"
-                              >
-                                <Eye className="w-3 h-3" />
-                                Profile
-                              </Link>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
+                    ))}
                   </tbody>
                 </table>
               </div>
+              {filteredEmployees.length === 0 && (
+                <Empty icon={<Users />} title="No employees found">
+                  {employeeSearchTerm ? (
+                    <>
+                      <p>Nothing matches &ldquo;{employeeSearchTerm}&rdquo;.</p>
+                      <button type="button" onClick={() => setEmployeeSearchTerm("")} className={cn(look.btn, "mt-3")}>Clear search</button>
+                    </>
+                  ) : "No employees in this group."}
+                </Empty>
+              )}
+              {pages > 1 && (
+                <div className="flex items-center justify-between gap-3 border-t border-[#F0F1F4] px-5 py-3">
+                  <span className={look.sub}>{page * PER_PAGE + 1} to {Math.min((page + 1) * PER_PAGE, filteredEmployees.length)} of {filteredEmployees.length}</span>
+                  <span className="flex gap-2">
+                    <button type="button" disabled={page === 0} onClick={() => setEmployeePage(page - 1)} className={look.btn}>Previous</button>
+                    <button type="button" disabled={page >= pages - 1} onClick={() => setEmployeePage(page + 1)} className={look.btn}>Next</button>
+                  </span>
+                </div>
+              )}
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* TAB 3: LEAVE MANAGEMENT (REQUESTS, APPROVALS, BALANCES & HOLIDAYS)         */}
       {/* ========================================================================= */}
-      {activeTab === "leave" && (
+      {activeTab === "leave" && (() => {
+        const today = pktDateString();
+        const dayOf = (d: any) => pktDateString(new Date(d));
+        const pending = leaveRequests.filter((r) => r.status === "Pending");
+        const away = new Set(leaveRequests.filter((r) => r.status === "Approved" && dayOf(r.startDate) <= today && dayOf(r.endDate) >= today).map((r) => r.employeeId || r.employee?.id));
+        const awayNames = employees.filter((e) => away.has(e.id)).map((e) => e.name);
+        const nextHoliday = [...holidays].filter((h) => dayOf(h.date) >= today).sort((a, b) => +new Date(a.date) - +new Date(b.date))[0];
+        const shown = leaveSubTab === "pending" ? pending : leaveRequests;
+        return (
         <div className="space-y-4">
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <div className="flex items-center gap-1.5 bg-[#F4F4F5] p-1 rounded-lg">
-              <button
-                onClick={() => setLeaveSubTab("pending")}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                  leaveSubTab === "pending"
-                    ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                    : "text-[#71717A] hover:text-[#18181B]"
-                }`}
-              >
-                Pending My Approval ({leaveRequests.filter((r) => r.status === "Pending").length})
-              </button>
-              <button
-                onClick={() => setLeaveSubTab("all")}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                  leaveSubTab === "all"
-                    ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                    : "text-[#71717A] hover:text-[#18181B]"
-                }`}
-              >
-                All Requests ({leaveRequests.length})
-              </button>
-              <button
-                onClick={() => setLeaveSubTab("holidays")}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                  leaveSubTab === "holidays"
-                    ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                    : "text-[#71717A] hover:text-[#18181B]"
-                }`}
-              >
-                Company Holiday Calendar ({holidays.length})
-              </button>
-            </div>
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Kpi label="Waiting for an answer" value={pending.length} note={pending.length ? "Requests to approve" : "Nothing waiting"} visual={<IconChip tone={pending.length ? "amber" : "green"}><Inbox /></IconChip>} onClick={() => setLeaveSubTab("pending")} />
+            <Kpi label="On leave today" value={away.size} unit={employees.length ? `of ${employees.length}` : undefined} note={<span title={awayNames.join(", ")}>{away.size ? awayNames.slice(0, 2).join(", ") + (away.size > 2 ? ` and ${away.size - 2} more` : "") || "Approved leave" : "Everyone is available"}</span>} visual={<Ring value={employees.length ? (away.size / employees.length) * 100 : 0} size={36} stroke={5} tone="blue" label="On leave today" />} />
+            <Kpi label="Next holiday" value={<span className="block max-w-[14rem] truncate" title={nextHoliday?.name}>{nextHoliday ? nextHoliday.name : "\u2014"}</span>} note={nextHoliday ? formatPktDate(nextHoliday.date) : "None added yet"} visual={<IconChip tone="blue"><CalendarDays /></IconChip>} onClick={() => setLeaveSubTab("holidays")} />
+          </div>
+
+          <div className={tabRow}>
+            <button type="button" onClick={() => setLeaveSubTab("pending")} className={tab(leaveSubTab === "pending")}>Waiting <Count tone={pending.length ? "amber" : "grey"}>{pending.length}</Count></button>
+            <button type="button" onClick={() => setLeaveSubTab("all")} className={tab(leaveSubTab === "all")}>All requests <Count>{leaveRequests.length}</Count></button>
+            <button type="button" onClick={() => setLeaveSubTab("holidays")} className={tab(leaveSubTab === "holidays")}>Company holidays <Count>{holidays.length}</Count></button>
           </div>
 
           {leaveSubTab === "holidays" ? (
-            <div className="bg-white rounded-xl border border-[#E4E4E7] p-5 shadow-xs space-y-3">
-              <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                Company Holiday Calendar
-              </h3>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {holidays.map((h) => (
-                  <div
-                    key={h.id}
-                    className="p-3 bg-[#F9FAFB] rounded-xl border border-[#EDEDED] flex items-center justify-between text-xs"
-                  >
-                    <div>
-                      <p className="font-bold text-[#18181B]">{h.name}</p>
-                      <p className="text-[11px] text-[#71717A]">{h.description}</p>
-                    </div>
-                    <span className="font-mono font-bold text-[#0D7A5F] bg-white px-2.5 py-1 rounded border">
-                      {formatDateTime(h.date)}
-                    </span>
-                  </div>
-                ))}
-              </div>
+            <div className={cn(look.panel, "overflow-hidden")}>
+              {holidays.length === 0 ? <Empty icon={<CalendarDays />} title="No holidays yet">Add them in Company Onboarding.</Empty> : (
+                <div className="overflow-x-auto">
+                  <table className="w-full">
+                    <thead><tr><th className={look.th}>Holiday</th><th className={look.th}>Date</th><th className={look.th}>Note</th></tr></thead>
+                    <tbody>
+                      {holidays.map((h) => (
+                        <tr key={h.id} className={cn(look.row, dayOf(h.date) < today && "text-[#63636B]")}>
+                          <td className={cn(look.td, "font-medium")}>{h.name}</td>
+                          <td className={cn(look.td, "whitespace-nowrap")}>{formatPktDate(h.date)}</td>
+                          <td className={look.td}>{h.description || "\u2014"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           ) : (
-            <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+            <div className={cn(look.panel, "overflow-hidden")}>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7]">
-                    <tr>
-                      <th className="p-3 font-semibold">Employee</th>
-                      <th className="p-3 font-semibold">Leave Type</th>
-                      <th className="p-3 font-semibold">Dates (Duration)</th>
-                      <th className="p-3 font-semibold">Reason</th>
-                      <th className="p-3 font-semibold">Status</th>
-                      <th className="p-3 font-semibold text-right">Approval Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {leaveRequests.map((req) => (
-                      <tr key={req.id} className="hover:bg-[#F9FAFB] transition">
-                        <td className="p-3 font-bold text-[#18181B]">{req.employee?.name}</td>
-                        <td className="p-3 font-semibold text-[#0D7A5F]">{req.leaveType?.name}</td>
-                        <td className="p-3">
-                          <span className="font-mono text-[#18181B]">
-                            {formatDateTime(req.startDate)} → {formatDateTime(req.endDate)}
-                          </span>
-                          <span className="text-[10px] text-[#71717A] block font-bold">
-                            {req.daysCount} working days
-                          </span>
-                        </td>
-                        <td className="p-3 text-[#52525B] max-w-xs truncate">{req.reason}</td>
-                        <td className="p-3">
-                          <StatusBadge status={req.status} />
+                <table className="w-full">
+                  <thead><tr><th className={look.th}>Employee</th><th className={look.th}>Leave type</th><th className={look.th}>Dates</th><th className={look.th}>Reason</th><th className={look.th}>Status</th><th className={look.th}><span className="sr-only">Answer</span></th></tr></thead>
+                  <tbody>
+                    {shown.map((req) => (
+                      <tr key={req.id} className={look.row}>
+                        <td className={look.td}><span className="flex items-center gap-3"><Initials name={req.employee?.name} /><Two main={req.employee?.name} sub={req.employee?.designation || undefined} /></span></td>
+                        <td className={look.td}>{req.leaveType?.name}</td>
+                        <td className={cn(look.td, "whitespace-nowrap")}><Two main={dayOf(req.startDate) === dayOf(req.endDate) ? formatPktDate(req.startDate) : `${formatPktDate(req.startDate)} to ${formatPktDate(req.endDate)}`} sub={`${req.daysCount} working day${Number(req.daysCount) === 1 ? "" : "s"}`} /></td>
+                        <td className={cn(look.td, "min-w-40 max-w-xs")}><span className="line-clamp-2" title={req.reason}>{req.reason}</span></td>
+                        <td className={look.td}>
+                          <Status status={req.status} />
                           {Number(req.unpaidDays || req.overEntitlementDays || 0) > 0 && (
-                            <span className="ml-1.5 inline-flex px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200" title="Days beyond leave entitlement (unpaid)">
-                              {Number(req.unpaidDays || req.overEntitlementDays)}d over entitlement · unpaid
-                            </span>
+                            <span className="block text-[13px] text-[#8A5200]" title="Days beyond the leave allowed (unpaid)">{Number(req.unpaidDays || req.overEntitlementDays)} days over, unpaid</span>
                           )}
                         </td>
-                        <td className="p-3 text-right">
-                          {req.status === "Pending" &&
-                          (canManageEmployees || req.employee?.reportingManagerId === activeUser?.id) ? (
-                            <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                onClick={() => handleApproveLeave(req.id)}
-                                className="px-2.5 py-1 text-xs font-bold text-white bg-[#0D7A5F] hover:bg-[#0A624C] rounded-lg shadow-2xs transition"
-                              >
-                                Approve
-                              </button>
-                              <button
-                                onClick={() => handleRejectLeave(req.id)}
-                                className="px-2 py-1 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-lg border border-rose-200 transition"
-                              >
-                                Reject
-                              </button>
-                            </div>
-                          ) : req.status === "Pending" ? (
-                            <span className="text-[11px] text-[#71717A]">
-                              Awaiting HR / reporting manager
+                        <td className={cn(look.td, "text-right")}>
+                          {req.status === "Pending" && (canManageEmployees || req.employee?.reportingManagerId === activeUser?.id) ? (
+                            <span className="inline-flex gap-2">
+                              <button type="button" onClick={() => handleRejectLeave(req.id)} className={look.btn}>Reject</button>
+                              <button type="button" onClick={() => handleApproveLeave(req.id)} className={look.primary}>Approve</button>
                             </span>
                           ) : (
-                            <span className="text-[11px] text-[#71717A]">
-                              {req.approvedBy ? `By ${req.approvedBy}` : "Processed"}
-                            </span>
+                            <span className={look.sub}>{req.status === "Pending" ? "Waiting for HR or their manager" : req.approvedBy ? `By ${req.approvedBy}` : "Done"}</span>
                           )}
                         </td>
                       </tr>
@@ -1628,96 +1432,55 @@ function HrmPayrollContent() {
                   </tbody>
                 </table>
               </div>
+              {shown.length === 0 && <Empty icon={<Calendar />} title={leaveSubTab === "pending" ? "Nothing to approve" : "No leave requests yet"}>New leave requests from the app and office show here.</Empty>}
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* TAB 4: ASSETS MANAGEMENT REGISTER                                         */}
       {/* ========================================================================= */}
-      {activeTab === "assets" && (
+      {activeTab === "assets" && (() => {
+        const n = (s: string) => assets.filter((a) => a.status === s).length;
+        const withStaff = n("Assigned"), inStore = n("In Storage"), repair = n("Under Repair");
+        const shown = assetSubTab === "All" ? assets : assets.filter((a) => a.status === assetSubTab);
+        const words: Record<string, [string, Tone]> = { Assigned: ["With staff", "blue"], "In Storage": ["In store", "green"], "Under Repair": ["Under repair", "amber"] };
+        return (
         <div className="space-y-4">
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <div className="flex items-center gap-1.5 bg-[#F4F4F5] p-1 rounded-lg">
-              {(["All", "Assigned", "In Storage", "Under Repair"] as const).map((st) => (
-                <button
-                  key={st}
-                  onClick={() => setAssetSubTab(st)}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                    assetSubTab === st
-                      ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                      : "text-[#71717A] hover:text-[#18181B]"
-                  }`}
-                >
-                  {st}
-                </button>
-              ))}
-            </div>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Kpi label="All assets" value={assets.length} note="Registered items" visual={<Split className="max-w-28" label={`${withStaff} with staff, ${inStore} in store, ${repair} under repair`} parts={[{ value: withStaff, tone: "blue" }, { value: inStore, tone: "green" }, { value: repair, tone: "amber" }]} />} onClick={() => setAssetSubTab("All")} />
+            <Kpi label="With staff" value={withStaff} note="Handed over" visual={<IconChip tone="blue"><UserCheck /></IconChip>} onClick={() => setAssetSubTab("Assigned")} />
+            <Kpi label="In store" value={inStore} note="Ready to give out" visual={<IconChip tone="green"><Package /></IconChip>} onClick={() => setAssetSubTab("In Storage")} />
+            <Kpi label="Under repair" value={repair} note={repair ? "Not usable now" : "None"} visual={<IconChip tone={repair ? "amber" : "grey"}><Wrench /></IconChip>} onClick={() => setAssetSubTab("Under Repair")} />
           </div>
 
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+          <div className={segGroup} role="group" aria-label="Which assets">
+            {(["All", "Assigned", "In Storage", "Under Repair"] as const).map((st) => (
+              <button key={st} type="button" aria-pressed={assetSubTab === st} onClick={() => setAssetSubTab(st)} className={seg(assetSubTab === st)}>{words[st]?.[0] || "All"}</button>
+            ))}
+          </div>
+
+          <div className={cn(look.panel, "overflow-hidden")}>
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7]">
-                  <tr>
-                    <th className="p-3 font-semibold">Asset Tag</th>
-                    <th className="p-3 font-semibold">Name & Description</th>
-                    <th className="p-3 font-semibold">Category</th>
-                    <th className="p-3 font-semibold">Current Possession</th>
-                    <th className="p-3 font-semibold">Status</th>
-                    <th className="p-3 font-semibold text-right">Handover Action</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E4E4E7]">
-                  {assets.map((ast) => {
-                    const currentAssignment = ast.assignments?.[0];
+              <table className="w-full">
+                <thead><tr><th className={look.th}>Asset</th><th className={look.th}>Category</th><th className={look.th}>Who has it</th><th className={look.th}>Status</th><th className={look.th}><span className="sr-only">Hand over</span></th></tr></thead>
+                <tbody>
+                  {shown.map((ast) => {
+                    const holder = ast.status === "Assigned" ? ast.assignments?.[0]?.employee : null;
+                    const [word, tone] = words[ast.status] || [ast.status, "grey" as Tone];
                     return (
-                      <tr key={ast.id} className="hover:bg-[#F9FAFB] transition">
-                        <td className="p-3 font-mono font-bold text-[#18181B]">{ast.tag}</td>
-                        <td className="p-3 font-bold text-[#18181B]">
-                          {ast.name}
-                          {ast.registrationNo ? (
-                            <span className="block text-[11px] font-mono font-bold text-[#0D7A5F]">
-                              Reg: {ast.registrationNo}
-                            </span>
-                          ) : null}
-                        </td>
-                        <td className="p-3 text-[#71717A]">{ast.category}</td>
-                        <td className="p-3">
-                          {ast.status === "Assigned" && currentAssignment ? (
-                            <Link
-                              href={`/hrm/employees/${currentAssignment.employee?.id}`}
-                              className="font-semibold text-[#0D7A5F] hover:underline block"
-                            >
-                              {currentAssignment.employee?.name}
-                            </Link>
+                      <tr key={ast.id} className={look.row}>
+                        <td className={look.td}><Two main={ast.name} sub={[ast.tag, ast.registrationNo && `Reg. ${ast.registrationNo}`].filter(Boolean).join(", ")} /></td>
+                        <td className={look.td}>{ast.category}</td>
+                        <td className={look.td}>{holder ? <span className="flex items-center gap-2"><Initials name={holder.name} size={26} /><Link href={`/hrm/employees/${holder.id}`} className={look.link}>{holder.name}</Link></span> : "Warehouse"}</td>
+                        <td className={look.td}><Dot tone={tone} className="whitespace-nowrap">{word}</Dot></td>
+                        <td className={cn(look.td, "text-right")}>
+                          {!canManageEmployees ? null : ast.status === "Assigned" ? (
+                            <button type="button" onClick={() => handleReturnAsset(ast.id)} className={look.btn}><RotateCcw className="h-4 w-4" /> Return Asset</button>
                           ) : (
-                            <span className="text-[#71717A]">In Warehouse Storage</span>
-                          )}
-                        </td>
-                        <td className="p-3">
-                          <StatusBadge status={ast.status} />
-                        </td>
-                        <td className="p-3 text-right">
-                          {!canManageEmployees ? (
-                            <span className="text-[11px] text-[#71717A]">—</span>
-                          ) : ast.status === "Assigned" ? (
-                            <button
-                              onClick={() => handleReturnAsset(ast.id)}
-                              className="px-2.5 py-1 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-lg border border-amber-200 transition inline-flex items-center gap-1"
-                            >
-                              <RotateCcw className="w-3 h-3" />
-                              Return Asset
-                            </button>
-                          ) : (
-                            <button
-                              onClick={() => setAssignTargetAsset(ast)}
-                              className="px-2.5 py-1 text-xs font-semibold text-white bg-[#0D7A5F] hover:bg-[#0A624C] rounded-lg transition inline-flex items-center gap-1"
-                            >
-                              <UserCheck className="w-3 h-3" />
-                              Assign Staff
-                            </button>
+                            <button type="button" onClick={() => setAssignTargetAsset(ast)} className={look.primary}><UserCheck className="h-4 w-4" /> Assign Staff</button>
                           )}
                         </td>
                       </tr>
@@ -1726,166 +1489,65 @@ function HrmPayrollContent() {
                 </tbody>
               </table>
             </div>
+            {shown.length === 0 && <Empty icon={<Package />} title={assets.length ? "None here" : "No assets yet"}>{assets.length ? "No asset has this status." : "Register vehicles, tools and laptops to know who has them."}</Empty>}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================================= */}
       {/* TAB 5: RECRUITMENT / ATS (KANBAN PIPELINE & REQUISITIONS)                  */}
       {/* ========================================================================= */}
       {activeTab === "recruitment" && (
         <div className="space-y-4">
-          {/* Top Controls & Filter Bar */}
-          <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-xs flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 flex-wrap">
-              <div className="flex items-center gap-1 bg-[#F4F4F5] p-1 rounded-lg">
-                <button
-                  onClick={() => setAtsView("pipeline")}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                    atsView === "pipeline"
-                      ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                      : "text-[#71717A] hover:text-[#18181B]"
-                  }`}
-                >
-                  Candidate Pipeline (Kanban)
-                </button>
-                <button
-                  onClick={() => setAtsView("requisitions")}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                    atsView === "requisitions"
-                      ? "bg-white text-[#18181B] shadow-2xs font-bold"
-                      : "text-[#71717A] hover:text-[#18181B]"
-                  }`}
-                >
-                  Job Requisitions ({requisitions.length})
-                </button>
-              </div>
-
-              {atsView === "pipeline" && (
-                <div className="flex items-center gap-2 flex-wrap">
-                  {/* Requisition Filter */}
-                  <select
-                    value={selectedRequisitionFilter}
-                    onChange={(e) => setSelectedRequisitionFilter(e.target.value)}
-                    className="h-8 px-2.5 bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-xs font-medium text-[#18181B] focus:outline-hidden"
-                  >
-                    <option value="all">All Requisitions ({candidates.length})</option>
-                    {requisitions.map((req) => (
-                      <option key={req.id} value={req.id}>
-                        {req.role} ({req.requisitionNumber})
-                      </option>
-                    ))}
-                  </select>
-
-                  {/* Candidate Search */}
-                  <div className="relative">
-                    <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="text"
-                      placeholder="Search candidate, phone, email..."
-                      value={candidateSearch}
-                      onChange={(e) => setCandidateSearch(e.target.value)}
-                      className="h-8 pl-8 pr-2.5 bg-[#F4F4F5] border border-[#E4E4E7] rounded-lg text-xs placeholder:text-[#71717A] text-[#18181B] focus:outline-hidden w-52 md:w-64"
-                    />
-                    {candidateSearch && (
-                      <button
-                        onClick={() => setCandidateSearch("")}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-[#71717A] hover:text-[#18181B]"
-                      >
-                        ✕
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className={segGroup} role="group" aria-label="Candidates or open roles">
+              <button type="button" aria-pressed={atsView === "pipeline"} onClick={() => setAtsView("pipeline")} className={seg(atsView === "pipeline")}>Candidates <span className="tabular-nums text-[#63636B]">{candidates.length}</span></button>
+              <button type="button" aria-pressed={atsView === "requisitions"} onClick={() => setAtsView("requisitions")} className={seg(atsView === "requisitions")}>Open roles <span className="tabular-nums text-[#63636B]">{requisitions.length}</span></button>
             </div>
+            {atsView === "pipeline" && (
+              <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                <select aria-label="Role" value={selectedRequisitionFilter} onChange={(e) => setSelectedRequisitionFilter(e.target.value)} className={cn(look.input, "!h-9 flex-1 sm:w-52 sm:flex-none")}>
+                  <option value="all">All roles</option>
+                  {requisitions.map((req) => <option key={req.id} value={req.id}>{req.role} ({req.requisitionNumber})</option>)}
+                </select>
+                <SearchBox value={candidateSearch} onChange={setCandidateSearch} placeholder="Candidate, phone, email" className="flex-1 sm:w-60" />
+              </div>
+            )}
           </div>
 
           {atsView === "requisitions" ? (
-            <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
+            <div className={cn(look.panel, "overflow-hidden")}>
               <div className="overflow-x-auto">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7]">
-                    <tr>
-                      <th className="p-3 font-semibold">Req #</th>
-                      <th className="p-3 font-semibold">Role Title</th>
-                      <th className="p-3 font-semibold">Department</th>
-                      <th className="p-3 font-semibold">Headcount</th>
-                      <th className="p-3 font-semibold">Candidates</th>
-                      <th className="p-3 font-semibold">Justification</th>
-                      <th className="p-3 font-semibold">Status</th>
-                      <th className="p-3 font-semibold text-right">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {requisitions.length === 0 ? (
-                      <tr>
-                        <td colSpan={8} className="p-8 text-center text-xs text-[#71717A]">
-                          No job requisitions found. Raise a requisition to start hiring.
-                        </td>
-                      </tr>
-                    ) : (
-                      requisitions.map((req) => {
-                        const reqCandidatesCount = candidates.filter((c) => c.requisitionId === req.id).length;
-                        return (
-                          <tr key={req.id} className="hover:bg-[#F9FAFB] transition">
-                            <td className="p-3 font-mono font-bold text-[#18181B]">{req.requisitionNumber}</td>
-                            <td className="p-3 font-bold text-[#18181B]">{req.role}</td>
-                            <td className="p-3 text-[#71717A]">{req.department}</td>
-                            <td className="p-3 font-mono font-bold">{req.headcount}</td>
-                            <td className="p-3">
-                              <span
-                                onClick={() => {
-                                  setSelectedRequisitionFilter(req.id);
-                                  setAtsView("pipeline");
-                                }}
-                                className="inline-flex items-center gap-1 cursor-pointer font-bold text-[#0D7A5F] hover:underline"
-                              >
-                                {reqCandidatesCount} applicant{reqCandidatesCount === 1 ? "" : "s"}
-                              </span>
-                            </td>
-                            <td className="p-3 text-[#52525B] max-w-xs truncate">{req.reason}</td>
-                            <td className="p-3">
-                              <StatusBadge status={req.status} />
-                            </td>
-                            <td className="p-3 text-right">
-                              <div className="flex items-center justify-end gap-1.5">
-                                {req.status === "Draft" && canManageEmployees ? (
-                                  <button
-                                    onClick={() => handleApproveRequisition(req.id)}
-                                    className="px-2.5 py-1 text-xs font-bold text-white bg-[#0D7A5F] hover:bg-[#0A624C] rounded-lg transition"
-                                  >
-                                    Approve Requisition
-                                  </button>
-                                ) : req.status === "Draft" ? (
-                                  <span className="text-[11px] text-[#71717A]">Awaiting HR approval</span>
-                                ) : (
-                                  <>
-                                    <span className="text-[11px] text-emerald-800 font-bold mr-2">
-                                      ✓ {req.approvedBy || "Approved"}
-                                    </span>
-                                    <button
-                                      onClick={() => {
-                                        setSelectedRequisitionFilter(req.id);
-                                        setCandidateDefaultStage("Applied");
-                                        setShowAddCandidateDrawer(true);
-                                      }}
-                                      className="px-2 py-1 text-[11px] font-semibold text-[#0D7A5F] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition inline-flex items-center gap-1"
-                                    >
-                                      <Plus className="w-3 h-3" />
-                                      Add Candidate
-                                    </button>
-                                  </>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })
-                    )}
+                <table className="w-full">
+                  <thead><tr><th className={look.th}>Role</th><th className={look.th}>Department</th><th className={cn(look.th, "!text-right")}>People needed</th><th className={look.th}>Candidates</th><th className={look.th}>Why</th><th className={look.th}>Status</th><th className={look.th}><span className="sr-only">Next step</span></th></tr></thead>
+                  <tbody>
+                    {requisitions.map((req) => {
+                      const count = candidates.filter((c) => c.requisitionId === req.id).length;
+                      return (
+                        <tr key={req.id} className={look.row}>
+                          <td className={look.td}><Two main={req.role} sub={req.requisitionNumber} /></td>
+                          <td className={look.td}>{req.department}</td>
+                          <td className={cn(look.td, "text-right tabular-nums")}>{req.headcount}</td>
+                          <td className={look.td}><button type="button" onClick={() => { setSelectedRequisitionFilter(req.id); setAtsView("pipeline"); }} className={cn(look.link, "whitespace-nowrap")}>{count} candidate{count === 1 ? "" : "s"}</button></td>
+                          <td className={cn(look.td, "min-w-40 max-w-xs")}><span className="line-clamp-2" title={req.reason}>{req.reason}</span></td>
+                          <td className={look.td}><Status status={req.status} />{req.status !== "Draft" && req.approvedBy && <span className="block text-[13px] text-[#63636B]">By {req.approvedBy}</span>}</td>
+                          <td className={cn(look.td, "text-right")}>
+                            {req.status === "Draft" && canManageEmployees ? (
+                              <button type="button" onClick={() => handleApproveRequisition(req.id)} className={look.primary}>Approve</button>
+                            ) : req.status === "Draft" ? (
+                              <span className={look.sub}>Waiting for HR</span>
+                            ) : (
+                              <button type="button" onClick={() => { setSelectedRequisitionFilter(req.id); setCandidateDefaultStage("Applied"); setShowAddCandidateDrawer(true); }} className={look.btn}><Plus className="h-4 w-4" /> Add Candidate</button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
+              {requisitions.length === 0 && <Empty icon={<Briefcase />} title="No open roles yet">Raise a requisition to start hiring.</Empty>}
             </div>
           ) : (
             /* Kanban Pipeline Board */
@@ -1906,83 +1568,50 @@ function HrmPayrollContent() {
               const stages = ["Applied", "Screening", "Interview", "Offer", "Hired"] as const;
 
               return (
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 items-start">
+                <div className="grid grid-cols-1 items-start gap-3 sm:grid-cols-2 lg:grid-cols-5">
                   {stages.map((stage) => {
                     const stageCandidates = filteredCandidates.filter((c) => c.stage === stage);
                     return (
-                      <div
-                        key={stage}
-                        className="bg-[#F9FAFB] rounded-xl border border-[#EDEDED] p-3 space-y-3 min-h-[460px] flex flex-col justify-between"
-                      >
-                        <div className="space-y-3">
-                          <div className="flex items-center justify-between pb-2 border-b border-[#E4E4E7]">
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-bold text-xs text-[#18181B]">{stage}</span>
-                              <span className="text-[10px] font-mono font-bold bg-white px-2 py-0.5 rounded border border-[#E4E4E7] text-[#71717A]">
-                                {stageCandidates.length}
-                              </span>
-                            </div>
-                            {canManageEmployees && (
-                              <button
-                                onClick={() => {
-                                  setCandidateDefaultStage(stage);
-                                  setShowAddCandidateDrawer(true);
-                                }}
-                                className="w-5 h-5 rounded hover:bg-white text-zinc-500 hover:text-emerald-700 flex items-center justify-center transition border border-transparent hover:border-[#E4E4E7]"
-                                title={`Add candidate to ${stage}`}
-                              >
-                                <Plus className="w-3.5 h-3.5" />
-                              </button>
-                            )}
-                          </div>
-
-                          <div className="space-y-2.5">
+                      <section key={stage} aria-label={`${stage}: ${stageCandidates.length}`} className="min-w-0 rounded-[14px] border border-[#E9EAEE] bg-[#FBFBFC] p-3 lg:min-h-[320px]">
+                        <span aria-hidden className={cn("block h-1.5 rounded-full", stage === "Applied" ? "bg-[#4A80F0]" : stage === "Screening" ? "bg-[#8B6FE8]" : stage === "Interview" ? "bg-[#E59A1C]" : "bg-[#0D9A75]")} />
+                        <div className="mt-2.5 flex h-8 items-center justify-between">
+                          <span className="flex items-center gap-2 text-sm font-medium text-[#18181B]">{stage} <Count>{stageCandidates.length}</Count></span>
+                          {canManageEmployees && (
+                            <button type="button" onClick={() => { setCandidateDefaultStage(stage); setShowAddCandidateDrawer(true); }} aria-label={`Add candidate to ${stage}`} title={`Add candidate to ${stage}`} className="grid h-8 w-8 place-items-center rounded-lg text-[#63636B] transition hover:bg-[#ECEDF1] hover:text-[#18181B] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"><Plus className="h-4 w-4" /></button>
+                          )}
+                        </div>
+                        <div>
+                          <div className="mt-2 space-y-2.5">
                             {stageCandidates.length === 0 ? (
-                              <div className="border border-dashed border-[#D4D4D8] rounded-xl p-4 text-center space-y-2 bg-white/60">
-                                <p className="text-[11px] text-[#A1A1AA]">No candidates in {stage}</p>
-                                {canManageEmployees && (
-                                  <button
-                                    onClick={() => {
-                                      setCandidateDefaultStage(stage);
-                                      setShowAddCandidateDrawer(true);
-                                    }}
-                                    className="px-2.5 py-1 text-[11px] font-semibold text-[#0D7A5F] hover:bg-emerald-50 rounded-md border border-[#0D7A5F]/20 transition inline-flex items-center gap-1"
-                                  >
-                                    <Plus className="w-3 h-3" />
-                                    Add Candidate
-                                  </button>
-                                )}
-                              </div>
+                              <p className="py-6 text-center text-[13px] text-[#63636B] lg:py-12">No candidates</p>
                             ) : (
                               stageCandidates.map((cand) => (
                                 <div
                                   key={cand.id}
-                                  className="bg-white p-3 rounded-xl border border-[#EDEDED] shadow-2xs hover:border-[#0D7A5F]/60 transition space-y-2"
+                                  className="space-y-2 rounded-xl border border-[#E9EAEE] bg-white p-3"
                                 >
                                   <div className="flex items-start justify-between gap-1">
                                     <div>
                                       <Link
                                         href={`/hrm/recruitment/candidates/${cand.id}`}
-                                        className="font-bold text-xs text-[#18181B] hover:text-[#0D7A5F] transition"
+                                        className="text-sm font-medium text-[#18181B] hover:text-[#0B6B53] hover:underline"
                                       >
                                         {cand.name}
                                       </Link>
-                                      <p className="text-[11px] text-[#71717A] truncate">
+                                      <p className="text-[13px] text-[#63636B]">
                                         {cand.requisition?.role || "General Applicant"}
                                       </p>
                                     </div>
-                                    <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 shrink-0">
+                                    <span className="shrink-0 rounded-full bg-[#F1F2F5] px-2 py-px text-xs text-[#52525B]">
                                       {cand.requisition?.department || "HR"}
                                     </span>
                                   </div>
 
-                                  <div className="text-[10px] text-[#71717A] space-y-0.5 pt-1 border-t border-[#F4F4F5]">
-                                    <div className="flex items-center justify-between">
-                                      <span>{cand.phone}</span>
-                                      {cand.email && <span className="truncate max-w-[110px]">{cand.email}</span>}
-                                    </div>
+                                  <div className="space-y-0.5 text-[13px] text-[#63636B]">
+                                    <p>{cand.phone}</p>
+                                    {cand.email && <p className="truncate" title={cand.email}>{cand.email}</p>}
                                     {cand.notes && (
-                                      <p className="text-[10px] text-zinc-500 italic line-clamp-1 pt-0.5">
+                                      <p className="line-clamp-2" title={cand.notes}>
                                         &ldquo;{cand.notes}&rdquo;
                                       </p>
                                     )}
@@ -1990,27 +1619,27 @@ function HrmPayrollContent() {
 
                                   {/* ATS Stage Transition Actions (mutations require hrm.manage_employees) */}
                                   {canManageEmployees && (
-                                  <div className="pt-2 border-t border-[#F4F4F5] space-y-1.5">
+                                  <div className="space-y-1.5 border-t border-[#F0F1F4] pt-2">
                                     {stage === "Applied" && (
                                       <button
                                         onClick={() => handleUpdateCandidateStage(cand.id, "Screening")}
-                                        className="w-full py-1 px-2 rounded-lg bg-zinc-50 hover:bg-emerald-50 text-zinc-700 hover:text-emerald-700 border border-zinc-200 hover:border-emerald-300 text-[11px] font-semibold transition flex items-center justify-center gap-1"
+                                        className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg border border-[#DFE1E6] bg-white px-2 text-[13px] font-medium text-[#27272A] transition hover:bg-[#F6F7F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                                       >
                                         Move to Screening →
                                       </button>
                                     )}
 
                                     {stage === "Screening" && (
-                                      <div className="grid grid-cols-2 gap-1.5">
+                                      <div className="grid gap-1.5">
                                         <button
                                           onClick={() => handleUpdateCandidateStage(cand.id, "Applied")}
-                                          className="py-1 px-1.5 rounded-lg bg-zinc-50 hover:bg-zinc-100 text-zinc-600 border border-zinc-200 text-[10px] font-semibold transition"
+                                          className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg border border-[#DFE1E6] bg-white px-2 text-[13px] font-medium text-[#27272A] transition hover:bg-[#F6F7F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                                         >
                                           ← Applied
                                         </button>
                                         <button
                                           onClick={() => handleUpdateCandidateStage(cand.id, "Interview")}
-                                          className="py-1 px-1.5 rounded-lg bg-zinc-50 hover:bg-emerald-50 text-zinc-700 hover:text-emerald-700 border border-zinc-200 hover:border-emerald-300 text-[10px] font-semibold transition"
+                                          className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg border border-[#DFE1E6] bg-white px-2 text-[13px] font-medium text-[#27272A] transition hover:bg-[#F6F7F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                                         >
                                           Interview →
                                         </button>
@@ -2018,16 +1647,16 @@ function HrmPayrollContent() {
                                     )}
 
                                     {stage === "Interview" && (
-                                      <div className="grid grid-cols-2 gap-1.5">
+                                      <div className="grid gap-1.5">
                                         <button
                                           onClick={() => handleUpdateCandidateStage(cand.id, "Screening")}
-                                          className="py-1 px-1.5 rounded-lg bg-zinc-50 hover:bg-zinc-100 text-zinc-600 border border-zinc-200 text-[10px] font-semibold transition"
+                                          className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg border border-[#DFE1E6] bg-white px-2 text-[13px] font-medium text-[#27272A] transition hover:bg-[#F6F7F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                                         >
                                           ← Screening
                                         </button>
                                         <button
                                           onClick={() => handleUpdateCandidateStage(cand.id, "Offer")}
-                                          className="py-1 px-1.5 rounded-lg bg-zinc-50 hover:bg-emerald-50 text-zinc-700 hover:text-emerald-700 border border-zinc-200 hover:border-emerald-300 text-[10px] font-semibold transition"
+                                          className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg border border-[#DFE1E6] bg-white px-2 text-[13px] font-medium text-[#27272A] transition hover:bg-[#F6F7F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                                         >
                                           Offer →
                                         </button>
@@ -2035,18 +1664,18 @@ function HrmPayrollContent() {
                                     )}
 
                                     {stage === "Offer" && (
-                                      <div className="grid grid-cols-2 gap-1.5">
+                                      <div className="grid gap-1.5">
                                         <button
                                           onClick={() => handleUpdateCandidateStage(cand.id, "Interview")}
-                                          className="py-1 px-1.5 rounded-lg bg-zinc-50 hover:bg-zinc-100 text-zinc-600 border border-zinc-200 text-[10px] font-semibold transition"
+                                          className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg border border-[#DFE1E6] bg-white px-2 text-[13px] font-medium text-[#27272A] transition hover:bg-[#F6F7F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
                                         >
                                           ← Interview
                                         </button>
                                         <button
                                           onClick={() => handleUpdateCandidateStage(cand.id, "Hired")}
-                                          className="py-1 px-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold shadow-2xs transition"
+                                          className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg bg-[#0D7A5F] px-2 text-[13px] font-semibold text-white transition hover:bg-[#0A624C] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F] focus-visible:ring-offset-2"
                                         >
-                                          ✓ Mark Hired
+                                          Mark Hired
                                         </button>
                                       </div>
                                     )}
@@ -2068,14 +1697,14 @@ function HrmPayrollContent() {
                                             });
                                             setShowAddEmployeeDrawer(true);
                                           }}
-                                          className="w-full py-1.5 px-2 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-[11px] font-bold shadow-xs transition flex items-center justify-center gap-1.5"
+                                          className="inline-flex min-h-9 w-full items-center justify-center gap-1 rounded-lg bg-[#0D7A5F] px-2 text-[13px] font-semibold text-white transition hover:bg-[#0A624C] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F] focus-visible:ring-offset-2"
                                         >
-                                          <UserPlus className="w-3.5 h-3.5" />
+                                          <UserPlus className="h-4 w-4" />
                                           Onboard as Employee
                                         </button>
                                         <button
                                           onClick={() => handleUpdateCandidateStage(cand.id, "Offer")}
-                                          className="w-full text-center text-[10px] text-zinc-400 hover:text-zinc-600 py-0.5 transition"
+                                          className="w-full py-1.5 text-center text-[13px] text-[#63636B] hover:text-[#18181B] hover:underline"
                                         >
                                           ← Revert to Offer
                                         </button>
@@ -2089,22 +1718,7 @@ function HrmPayrollContent() {
                           </div>
                         </div>
 
-                        {/* Column footer */}
-                        {canManageEmployees && (
-                          <div className="pt-2 border-t border-[#E4E4E7]/60 text-center">
-                            <button
-                              onClick={() => {
-                                setCandidateDefaultStage(stage);
-                                setShowAddCandidateDrawer(true);
-                              }}
-                              className="text-[11px] text-[#71717A] hover:text-[#0D7A5F] font-medium transition inline-flex items-center gap-1"
-                            >
-                              <Plus className="w-3 h-3" />
-                              Add candidate
-                            </button>
-                          </div>
-                        )}
-                      </div>
+                      </section>
                     );
                   })}
                 </div>
@@ -2120,82 +1734,14 @@ function HrmPayrollContent() {
       {/* TAB 7: ATTENDANCE & BIOMETRICS & GEOFENCE REVIEW                         */}
       {/* ========================================================================= */}
       {activeTab === "attendance" && (
-        <div className="space-y-6">
-          {/* Sub-navigation for Attendance */}
-          <div className="flex items-center gap-2 border-b border-zinc-200 pb-3 flex-wrap">
-            <button
-              type="button"
-              onClick={() => setAttendanceViewMode("sheet")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                attendanceViewMode === "sheet"
-                  ? "bg-[#0D7A5F] text-white shadow-xs"
-                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-              }`}
-            >
-              <Calendar className="w-3.5 h-3.5" />
-              Detailed Attendance Sheet
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAttendanceViewMode("register")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                attendanceViewMode === "register"
-                  ? "bg-[#0D7A5F] text-white shadow-xs"
-                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-              }`}
-            >
-              <CalendarDays className="w-3.5 h-3.5" />
-              Monthly Register
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAttendanceRecordOpen(true)}
-              className="px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-            >
-              <CalendarDays className="w-3.5 h-3.5" />
-              Employee Record
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAttendanceViewMode("manual")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                attendanceViewMode === "manual"
-                  ? "bg-[#0D7A5F] text-white shadow-xs"
-                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-              }`}
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Manual Attendance
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAttendanceViewMode("sites")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                attendanceViewMode === "sites"
-                  ? "bg-[#0D7A5F] text-white shadow-xs"
-                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-              }`}
-            >
-              <MapPin className="w-3.5 h-3.5" />
-              Geofence Sites ({zones.length})
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAttendanceViewMode("logs")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                attendanceViewMode === "logs"
-                  ? "bg-[#0D7A5F] text-white shadow-xs"
-                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5" />
-              Raw Audit Logs
-            </button>
+        <div className="space-y-4">
+          <div className={tabRow}>
+            <button type="button" onClick={() => setAttendanceViewMode("sheet")} className={tab(attendanceViewMode === "sheet")}>Daily sheet</button>
+            <button type="button" onClick={() => setAttendanceViewMode("register")} className={tab(attendanceViewMode === "register")}>Monthly register</button>
+            <button type="button" onClick={() => setAttendanceRecordOpen(true)} className={tab(attendanceRecordOpen)}>Employee record</button>
+            <button type="button" onClick={() => setAttendanceViewMode("sites")} className={tab(attendanceViewMode === "sites")}>Site zones <Count>{zones.length}</Count></button>
+            <button type="button" onClick={() => setAttendanceViewMode("logs")} className={tab(attendanceViewMode === "logs")}>Raw punches {flaggedCount > 0 && <Count tone="amber">{flaggedCount}</Count>}</button>
+            {attendanceViewMode === "manual" && <button type="button" className={tab(true)}>Manual attendance</button>}
           </div>
 
           <EmployeeAttendanceRecordDrawer
@@ -2219,198 +1765,45 @@ function HrmPayrollContent() {
           )}
 
           {attendanceViewMode === "logs" && (
-            /* Attendance Audit Log Table & Flagged Review Console */
-            <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden flex flex-col w-full">
-              <div className="p-4 border-b border-[#E4E4E7] flex items-center justify-between flex-wrap gap-2">
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => setAttendanceSubTab("all")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition ${
-                      attendanceSubTab === "all"
-                        ? "bg-[#0D7A5F] text-white shadow-xs"
-                        : "bg-[#F4F4F5] text-[#71717A] hover:text-[#18181B]"
-                    }`}
-                  >
-                    All Immutable Logs ({attendanceLogs.length})
-                  </button>
-                  <button
-                    onClick={() => setAttendanceSubTab("flagged")}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                      attendanceSubTab === "flagged"
-                        ? "bg-amber-600 text-white shadow-xs"
-                        : "bg-[#F4F4F5] text-[#71717A] hover:text-[#18181B]"
-                    }`}
-                  >
-                    <AlertCircle className="w-3.5 h-3.5" />
-                    Flagged for Review
-                    {flaggedCount > 0 && (
-                      <span
-                        className={`ml-1 px-1.5 py-0.2 rounded-full text-[10px] ${
-                          attendanceSubTab === "flagged"
-                            ? "bg-white text-amber-700"
-                            : "bg-amber-100 text-amber-800"
-                        }`}
-                      >
-                        {flaggedCount}
-                      </span>
-                    )}
-                  </button>
-                </div>
+            <div className="space-y-3">
+              <div className={segGroup} role="group" aria-label="Which punches">
+                <button type="button" aria-pressed={attendanceSubTab === "all"} onClick={() => setAttendanceSubTab("all")} className={seg(attendanceSubTab === "all")}>All punches</button>
+                <button type="button" aria-pressed={attendanceSubTab === "flagged"} onClick={() => setAttendanceSubTab("flagged")} className={seg(attendanceSubTab === "flagged")}>To check {flaggedCount > 0 && <Count tone="amber">{flaggedCount}</Count>}</button>
               </div>
-
-              {attendanceSubTab === "flagged" && (
-                <div className="bg-amber-50 border-b border-amber-100 px-4 py-2 text-[11px] text-amber-800 flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>
-                    The entries below were automatically flagged by server-side verification (outside geofence, implausible travel speed, or PIN override after face failure).
-                  </span>
-                </div>
-              )}
-
-              <div className="overflow-x-auto max-h-[480px]">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-[#F4F4F5] text-[#71717A] sticky top-0">
-                    <tr>
-                      <th className="p-3">Time</th>
-                      <th className="p-3">Staff</th>
-                      <th className="p-3">Zone / GPS</th>
-                      {attendanceSubTab === "flagged" ? (
-                        <>
-                          <th className="p-3">Flag Reason</th>
-                          <th className="p-3 text-right">Action</th>
-                        </>
-                      ) : (
-                        <>
-                          <th className="p-3">Face</th>
-                          <th className="p-3">Liveness</th>
-                          <th className="p-3">Geofence</th>
-                          <th className="p-3">Outcome</th>
-                          <th className="p-3 text-right">Review</th>
-                        </>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
-                    {attendanceLogs.length === 0 ? (
+              {attendanceSubTab === "flagged" && <p className={look.sub}>Marked by the system: outside the site zone, moved too fast between punches, or a PIN used after the face check failed.</p>}
+              <div className={cn(look.panel, "overflow-hidden")}>
+                <div className="max-h-[560px] overflow-auto">
+                  <table className="w-full">
+                    <thead className="sticky top-0 z-10">
                       <tr>
-                        <td
-                          colSpan={attendanceSubTab === "flagged" ? 5 : 8}
-                          className="p-8 text-center text-[#71717A]"
-                        >
-                          {attendanceSubTab === "flagged"
-                            ? "No flagged entries requiring review. All punches are within authorized boundaries."
-                            : "No attendance records found."}
-                        </td>
+                        <th className={look.th}>Person</th><th className={look.th}>Time</th><th className={look.th}>Site</th>
+                        {attendanceSubTab === "flagged" ? <th className={look.th}>Why it was marked</th> : <><th className={look.th}>Face</th><th className={look.th}>Real person</th><th className={look.th}>Zone</th><th className={look.th}>Result</th></>}
+                        <th className={look.th}><span className="sr-only">Check</span></th>
                       </tr>
-                    ) : (
-                      attendanceLogs.map((lg) => (
-                        <tr key={lg.id} className="hover:bg-[#F9FAFB]">
-                          <td className="p-3 font-mono">{formatDateTime(lg.timestamp)}</td>
-                          <td className="p-3">
-                            <div className="font-semibold text-[#18181B]">{lg.employee?.name}</div>
-                            <div className="text-[10px] text-[#71717A]">{lg.employee?.role || lg.employee?.designation}</div>
-                            {lg.source === "manual" && (
-                              <span className="inline-flex items-center px-1.5 py-0.5 mt-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[9px] font-bold">
-                                MANUAL{lg.createdBy ? ` · ${lg.createdBy}` : ""}
-                              </span>
-                            )}
-                            {lg.source === "machine" && (
-                              <span className="inline-flex items-center px-1.5 py-0.5 mt-0.5 rounded bg-blue-50 border border-blue-200 text-blue-800 text-[9px] font-bold">
-                                MACHINE
-                              </span>
-                            )}
-                          </td>
-                          <td className="p-3">
-                            {lg.source === "manual" ? (
-                              <div className="text-[11px] text-[#71717A]">HR-entered — no GPS</div>
-                            ) : (
-                              <>
-                                <div className="font-semibold text-[#18181B]">{lg.geofenceZone?.name || "Nearest Zone"}</div>
-                                <div className="text-[10px] text-[#71717A] font-mono">
-                                  {lg.lat != null ? `${Number(lg.lat).toFixed(4)}, ${Number(lg.lng).toFixed(4)}` : "—"}
-                                </div>
-                              </>
-                            )}
-                          </td>
+                    </thead>
+                    <tbody>
+                      {attendanceLogs.map((lg) => (
+                        <tr key={lg.id} className={look.row}>
+                          <td className={look.td}><Two main={lg.employee?.name} sub={<>{lg.employee?.role || lg.employee?.designation}{lg.source === "manual" ? <span className="text-[#8A5200]">, entered by {lg.createdBy || "HR"}</span> : lg.source === "machine" ? ", from machine" : ""}</>} /></td>
+                          <td className={cn(look.td, "whitespace-nowrap")}>{formatDateTime(lg.timestamp)}</td>
+                          <td className={look.td}>{lg.source === "manual" ? <span className="text-[#63636B]">Entered by HR, no GPS</span> : <Two main={lg.geofenceZone?.name || "Nearest zone"} sub={lg.lat != null ? `${Number(lg.lat).toFixed(4)}, ${Number(lg.lng).toFixed(4)}` : undefined} />}</td>
                           {attendanceSubTab === "flagged" ? (
-                            <>
-                              <td className="p-3 max-w-[280px]">
-                                <div className="p-1.5 bg-amber-50 text-amber-900 border border-amber-200 rounded text-[11px] leading-tight">
-                                  {lg.flagReason || "Flagged by security heuristics"}
-                                </div>
-                              </td>
-                              <td className="p-3 text-right">
-                                <button
-                                  onClick={() => setResolveTargetLog(lg)}
-                                  className="px-2.5 py-1 bg-[#18181B] hover:bg-[#27272A] text-white font-semibold rounded text-[11px] transition shadow-2xs"
-                                >
-                                  Resolve Flag
-                                </button>
-                              </td>
-                            </>
+                            <td className={cn(look.td, "min-w-52 max-w-sm")}>{lg.flagReason || "Marked by the system"}</td>
                           ) : (
                             <>
-                              <td className="p-3 font-mono font-bold">
-                                {lg.source === "manual" || lg.faceMatchScore == null
-                                  ? "—"
-                                  : lg.faceMatchScore > 1
-                                    ? `${Number(lg.faceMatchScore).toFixed(1)}%`
-                                    : `${(Number(lg.faceMatchScore) * 100).toFixed(1)}%`}
-                              </td>
-                              <td className="p-3 font-mono">
-                                {lg.livenessScore != null
-                                  ? `${(Number(lg.livenessScore) * 100).toFixed(0)}%`
-                                  : "—"}
-                              </td>
-                              <td className="p-3">
-                                {lg.source === "manual" ? (
-                                  <span className="px-2 py-0.5 rounded-full font-bold text-[10px] bg-amber-100 text-amber-800">
-                                    MANUAL
-                                  </span>
-                                ) : (
-                                  <span
-                                    className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                                      lg.withinGeofence
-                                        ? "bg-emerald-100 text-emerald-800"
-                                        : "bg-rose-100 text-rose-800"
-                                    }`}
-                                  >
-                                    {lg.withinGeofence ? "INSIDE" : "OUTSIDE"}
-                                  </span>
-                                )}
-                              </td>
-                              <td className="p-3">
-                                <span
-                                  className={`px-2 py-0.5 rounded-full font-bold text-[10px] ${
-                                    lg.flaggedForReview
-                                      ? "bg-amber-100 text-amber-800"
-                                      : lg.result === "pass"
-                                      ? "bg-emerald-100 text-emerald-800"
-                                      : "bg-rose-100 text-rose-800"
-                                  }`}
-                                >
-                                  {lg.flaggedForReview ? "FLAGGED" : lg.result?.toUpperCase()}
-                                </span>
-                              </td>
-                              <td className="p-3 text-right">
-                                {lg.flaggedForReview ? (
-                                  <button
-                                    onClick={() => setResolveTargetLog(lg)}
-                                    className="px-2 py-1 bg-amber-100 hover:bg-amber-200 text-amber-900 font-bold rounded text-[10px] transition"
-                                  >
-                                    Review
-                                  </button>
-                                ) : (
-                                  <span className="text-[10px] text-[#A1A1AA]">Clean</span>
-                                )}
-                              </td>
+                              <td className={cn(look.td, "tabular-nums")}>{lg.source === "manual" || lg.faceMatchScore == null ? "\u2014" : lg.faceMatchScore > 1 ? `${Number(lg.faceMatchScore).toFixed(1)}%` : `${(Number(lg.faceMatchScore) * 100).toFixed(1)}%`}</td>
+                              <td className={cn(look.td, "tabular-nums")}>{lg.livenessScore != null ? `${(Number(lg.livenessScore) * 100).toFixed(0)}%` : "\u2014"}</td>
+                              <td className={look.td}>{lg.source === "manual" ? <Dot tone="amber">Manual</Dot> : <Dot tone={lg.withinGeofence ? "green" : "red"}>{lg.withinGeofence ? "Inside" : "Outside"}</Dot>}</td>
+                              <td className={look.td}><Dot tone={lg.flaggedForReview ? "amber" : lg.result === "pass" ? "green" : "red"}>{lg.flaggedForReview ? "To check" : lg.result === "pass" ? "Pass" : lg.result ? lg.result[0].toUpperCase() + lg.result.slice(1) : "\u2014"}</Dot></td>
                             </>
                           )}
+                          <td className={cn(look.td, "text-right")}>{(attendanceSubTab === "flagged" || lg.flaggedForReview) && <button type="button" onClick={() => setResolveTargetLog(lg)} className={look.btn}>Check</button>}</td>
                         </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {attendanceLogs.length === 0 && <Empty icon={<Clock />} title={attendanceSubTab === "flagged" ? "Nothing to check" : "No punches yet"}>{attendanceSubTab === "flagged" ? "Every punch is inside its site zone." : "Punches from the app and the machines show here."}</Empty>}
               </div>
             </div>
           )}
@@ -2506,35 +1899,18 @@ function HrmPayrollContent() {
       {/* ========================================================================= */}
       {/* TAB 8: PAYROLL RUNS (DETAILED BREAKDOWN & 3-STAGE WORKFLOW)                */}
       {/* ========================================================================= */}
-      {activeTab === "payroll" && (
+      {activeTab === "payroll" && (() => {
+        const latest = payrollRuns[0];
+        const at = !latest ? 0 : latest.status === "Draft" ? 1 : latest.status === "Paid" ? 5 : 3;
+        const drafts = payrollRuns.filter((r) => r.status === "Draft").length;
+        const year = pktDateString().slice(0, 4);
+        const paidThisYear = payrollRuns.filter((r) => r.status === "Paid" && pktDateString(new Date(r.paidAt || r.createdAt)).startsWith(year)).reduce((n, r) => n + Number(r.totalNet || 0), 0);
+        const salaried = employees.filter((e) => Number(e.salary) > 0).length;
+        return (
         <div className="space-y-4">
-          <div className="flex items-center gap-2 border-b border-zinc-200 pb-3 flex-wrap">
-            <button
-              type="button"
-              onClick={() => setPayrollSubTab("cycles")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                payrollSubTab === "cycles"
-                  ? "bg-[#0D7A5F] text-white shadow-xs"
-                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-              }`}
-            >
-              <CreditCard className="w-3.5 h-3.5" />
-              Payroll Cycles
-            </button>
-            {canPayroll && (
-            <button
-              type="button"
-              onClick={() => setPayrollSubTab("setup")}
-              className={`px-4 py-2 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                payrollSubTab === "setup"
-                  ? "bg-[#0D7A5F] text-white shadow-xs"
-                  : "bg-white text-zinc-600 border border-zinc-200 hover:bg-zinc-50"
-              }`}
-            >
-              <DollarSign className="w-3.5 h-3.5" />
-              Payroll Setup (Salary, Tax &amp; EOBI)
-            </button>
-            )}
+          <div className={tabRow}>
+            <button type="button" onClick={() => setPayrollSubTab("cycles")} className={tab(payrollSubTab === "cycles")}>Payroll cycles</button>
+            {canPayroll && <button type="button" onClick={() => setPayrollSubTab("setup")} className={tab(payrollSubTab === "setup")}>Payroll setup</button>}
           </div>
 
           {payrollSubTab === "setup" && canPayroll ? (
@@ -2544,290 +1920,123 @@ function HrmPayrollContent() {
             />
           ) : (
           <>
-          {/* Quick Metrics Header */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
-              <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">Payroll Cycles</span>
-              <p className="text-base font-bold text-[#18181B] font-mono">{payrollRuns.length}</p>
-              <span className="text-[10px] text-[#71717A]">Draft & processed runs</span>
-            </div>
-
-            <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
-              <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">Active Staff Enrolled</span>
-              <p className="text-base font-bold text-[#18181B] font-mono">{employees.length}</p>
-              <span className="text-[10px] text-[#71717A]">Eligible for salary payout</span>
-            </div>
-
-            <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
-              <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">Pending Approval</span>
-              <p className="text-base font-bold text-amber-700 font-mono">
-                {payrollRuns.filter((r) => r.status === "Draft").length}
-              </p>
-              <span className="text-[10px] text-[#71717A]">Draft cycles awaiting signoff</span>
-            </div>
-
-            <div className="bg-emerald-50 p-3.5 rounded-xl border border-emerald-200 shadow-2xs space-y-1">
-              <span className="text-[10px] uppercase font-bold text-emerald-800 tracking-wider">Total Disbursed (YTD)</span>
-              <p className="text-base font-bold text-[#0D7A5F] font-mono">
-                {formatCurrency(
-                  payrollRuns
-                    .filter((r) => r.status === "Paid")
-                    .reduce((acc, curr) => acc + Number(curr.totalNet || 0), 0)
-                )}
-              </p>
-              <span className="text-[10px] text-emerald-700">Processed via WPS transfers</span>
-            </div>
+          <div className={cn(look.panel, "px-5 py-4")}>
+            {latest && <p className="mb-3 text-center text-[13px] text-[#63636B]">{latest.period}</p>}
+            <StepLine steps={["Draft", "Check", "Approve", "Pay", "Payslips"].map((label, i) => ({ label, state: i < at ? "done" as const : i === at ? "now" as const : "todo" as const }))} />
           </div>
 
-          {/* Cycles Table Card */}
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-            <div className="p-4 border-b border-[#E4E4E7] flex items-center justify-between flex-wrap gap-2">
-              <div>
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  Monthly Payroll Cycles (Draft → Approved → Paid)
-                </h3>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  Click on any cycle or &ldquo;View Breakdown&rdquo; to inspect individual employee compensation, attendance records, and payslips.
-                </p>
-              </div>
-            </div>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Kpi label="Payroll cycles" value={payrollRuns.length} note="Drafts and finished" />
+            <Kpi label="Staff on payroll" value={canPayroll ? salaried : employees.length} unit={canPayroll && employees.length ? `of ${employees.length}` : undefined} note={canPayroll && salaried < employees.length ? "The rest have no salary set" : "Can be paid"} visual={canPayroll ? <Ring value={employees.length ? (salaried / employees.length) * 100 : 0} size={36} stroke={5} label="Staff with a salary" /> : undefined} />
+            <Kpi label="Waiting for approval" value={drafts} tone={drafts ? "amber" : undefined} note={drafts ? "Drafts to approve" : "Nothing waiting"} visual={<IconChip tone={drafts ? "amber" : "green"}><Clock /></IconChip>} />
+            <Kpi label="Paid this year" value={formatCurrency(paidThisYear)} note="Bank transfers" />
+          </div>
 
+          <div className={cn(look.panel, "overflow-hidden")}>
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7]">
-                  <tr>
-                    <th className="p-3 font-semibold">Payroll Period</th>
-                    <th className="p-3 font-semibold">Staff Count</th>
-                    <th className="p-3 font-semibold">Gross Salary</th>
-                    <th className="p-3 font-semibold">Advances Recovered</th>
-                    <th className="p-3 font-semibold">Net Payout</th>
-                    <th className="p-3 font-semibold">Status</th>
-                    <th className="p-3 font-semibold text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E4E4E7]">
-                  {payrollRuns.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="p-10 text-center space-y-3">
-                        <div className="w-10 h-10 rounded-full bg-zinc-100 flex items-center justify-center mx-auto text-zinc-400">
-                          <CreditCard className="w-5 h-5" />
-                        </div>
-                        <p className="text-xs font-semibold text-[#18181B]">No payroll cycles generated yet</p>
-                        <p className="text-[11px] text-[#71717A] max-w-sm mx-auto">
-                          {canPayroll
-                            ? "Click below to preview employee attendance, advances, and generate your first monthly payroll draft."
-                            : "Payroll cycles will appear here once they are generated and approved for disbursement."}
-                        </p>
-                        {canPayroll && (
-                          <button
-                            onClick={() => setShowCreatePayrollDrawer(true)}
-                            className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs"
-                          >
-                            <Play className="w-3.5 h-3.5 fill-current" />
-                            Generate First Payroll Draft
-                          </button>
-                        )}
+              <table className="w-full">
+                <thead><tr><th className={look.th}>Month</th><th className={cn(look.th, "!text-right")}>Staff</th><th className={cn(look.th, "!text-right")}>Gross</th><th className={cn(look.th, "!text-right")}>Taken off</th><th className={cn(look.th, "!text-right")}>Net pay</th><th className={look.th}>Status</th><th className={look.th}><span className="sr-only">Next step</span></th></tr></thead>
+                <tbody>
+                  {payrollRuns.map((r) => (
+                    <tr key={r.id} className={cn(look.row, "cursor-pointer")} onClick={() => setSelectedPayrollRunForDetail(r)}>
+                      <td className={cn(look.td, "whitespace-nowrap font-medium")}>{r.period}</td>
+                      <td className={cn(look.td, "text-right tabular-nums")}>{r.payslips?.length || 0}</td>
+                      <td className={cn(look.td, "whitespace-nowrap text-right tabular-nums")}>{formatCurrency(r.totalGross)}</td>
+                      <td className={cn(look.td, "whitespace-nowrap text-right tabular-nums")}>{formatCurrency(r.totalDeductions || 0)}</td>
+                      <td className={cn(look.td, "whitespace-nowrap text-right font-semibold tabular-nums")}>{formatCurrency(r.totalNet)}</td>
+                      <td className={look.td}><Status status={r.status} />{r.status === "Draft" && !canPayroll ? <span className="block text-[13px] text-[#63636B]">Waiting for approval</span> : r.status === "Approved" && !canDisbursePayroll ? <span className="block text-[13px] text-[#63636B]">Waiting to be paid</span> : null}</td>
+                      <td className={cn(look.td, "text-right")} onClick={(e) => e.stopPropagation()}>
+                        <span className="inline-flex gap-2">
+                          <button type="button" onClick={() => setSelectedPayrollRunForDetail(r)} className={look.btn}><Eye className="h-4 w-4" /> View Breakdown</button>
+                          {r.status === "Draft" && canPayroll ? (
+                            <button type="button" onClick={() => handleApprovePayroll(r.id)} className={look.primary}>Approve</button>
+                          ) : r.status === "Approved" && canDisbursePayroll ? (
+                            <button type="button" onClick={() => handleDisbursePayroll(r.id)} className={look.primary}><CreditCard className="h-4 w-4" /> Pay salaries</button>
+                          ) : null}
+                        </span>
                       </td>
                     </tr>
-                  ) : (
-                    payrollRuns.map((r) => {
-                      const staffCount = r.payslips?.length || 0;
-                      return (
-                        <tr
-                          key={r.id}
-                          className="hover:bg-[#F9FAFB] transition cursor-pointer"
-                          onClick={() => setSelectedPayrollRunForDetail(r)}
-                        >
-                          <td className="p-3">
-                            <span className="font-bold text-[#18181B] text-xs hover:text-[#0D7A5F] transition">
-                              {r.period}
-                            </span>
-                          </td>
-                          <td className="p-3">
-                            <span className="inline-flex items-center gap-1 font-mono font-semibold text-[#71717A] bg-zinc-100 px-2 py-0.5 rounded text-[11px]">
-                              <Users className="w-3 h-3 text-[#71717A]" />
-                              {staffCount} staff
-                            </span>
-                          </td>
-                          <td className="p-3 font-mono">{formatCurrency(r.totalGross)}</td>
-                          <td className="p-3 font-mono text-rose-600">
-                            {r.totalDeductions > 0 ? `-${formatCurrency(r.totalDeductions)}` : "PKR 0"}
-                          </td>
-                          <td className="p-3 font-mono font-bold text-emerald-700">{formatCurrency(r.totalNet)}</td>
-                          <td className="p-3">
-                            <StatusBadge status={r.status} />
-                          </td>
-                          <td className="p-3 text-right" onClick={(e) => e.stopPropagation()}>
-                            <div className="flex items-center justify-end gap-2">
-                              <button
-                                onClick={() => setSelectedPayrollRunForDetail(r)}
-                                className="px-2.5 py-1 bg-white hover:bg-[#F4F4F5] border border-[#E4E4E7] text-[#18181B] rounded-lg text-xs font-semibold inline-flex items-center gap-1 transition shadow-2xs hover:border-[#0D7A5F]"
-                              >
-                                <Eye className="w-3 h-3 text-[#0D7A5F]" />
-                                View Breakdown
-                              </button>
-
-                              {r.status === "Draft" && canPayroll ? (
-                                <button
-                                  onClick={() => handleApprovePayroll(r.id)}
-                                  className="px-2.5 py-1 bg-[#18181B] hover:bg-black text-white rounded-lg text-xs font-bold transition shadow-2xs"
-                                >
-                                  Approve
-                                </button>
-                              ) : r.status === "Approved" && canDisbursePayroll ? (
-                                <button
-                                  onClick={() => handleDisbursePayroll(r.id)}
-                                  className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-lg text-xs font-bold transition shadow-2xs inline-flex items-center gap-1"
-                                >
-                                  <CreditCard className="w-3 h-3" />
-                                  Disburse via WPS
-                                </button>
-                              ) : r.status === "Paid" ? (
-                                <span className="text-emerald-800 font-bold text-[11px] inline-flex items-center gap-1">
-                                  <CheckCircle2 className="w-3 h-3" />
-                                  Disbursed
-                                </span>
-                              ) : (
-                                <span className="text-[11px] text-[#71717A]">
-                                  {r.status === "Draft" ? "Awaiting approval" : "Awaiting disbursement"}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
+                  ))}
                 </tbody>
               </table>
             </div>
+            {payrollRuns.length === 0 && (
+              <Empty icon={<Banknote />} title="No payroll yet">
+                <p>{canPayroll ? "The first draft reads attendance, advances and fines by itself." : "Payrolls show here once they are approved."}</p>
+                {canPayroll && <button type="button" onClick={() => setShowCreatePayrollDrawer(true)} className={cn(look.primary, "mt-4")}><Play className="h-4 w-4" /> Generate first draft</button>}
+              </Empty>
+            )}
           </div>
           </>
           )}
         </div>
-      )}
+        );
+      })()}
 
-      {activeTab === "fines" && <FinesPanel />}
+      {activeTab === "fines" && <FinesPanel showHelp={showFinesHelp} />}
 
       {/* ========================================================================= */}
       {/* TAB 9: STAFF ADVANCES LEDGER & DISBURSEMENTS                              */}
       {/* ========================================================================= */}
-      {activeTab === "advances" && (
+      {activeTab === "advances" && (() => {
+        const sum = (list: any[]) => list.reduce((n, a) => n + Number(a.amount || 0), 0);
+        const open = advances.filter((a) => a.status === "approved");
+        const toRecover = sum(open), recovered = sum(advances.filter((a) => a.status === "recovered"));
+        const people = new Set(open.map((a) => a.employeeId)).size;
+        const share = toRecover + recovered > 0 ? (recovered / (toRecover + recovered)) * 100 : 0;
+        return (
         <div className="space-y-4">
-          {/* Quick Metrics */}
-          {(() => {
-            const activeAdvances = advances.filter((a) => a.status === "approved");
-            const recoveredAdvances = advances.filter((a) => a.status === "recovered");
-            const totalOutstanding = activeAdvances.reduce((acc, curr) => acc + Number(curr.amount || 0), 0);
-            const totalRecovered = recoveredAdvances.reduce((acc, curr) => acc + Number(curr.amount || 0), 0);
-            const uniqueStaffCount = new Set(activeAdvances.map((a) => a.employeeId)).size;
+          <div className="grid gap-3 sm:grid-cols-3">
+            <Kpi label="Still to recover" value={formatCurrency(toRecover)} tone={toRecover ? "amber" : undefined} note={`${people} ${people === 1 ? "person" : "people"}`} visual={<Ring value={share} size={36} stroke={5} label="Recovered so far" />} />
+            <Kpi label="Recovered" value={formatCurrency(recovered)} note="Taken from salaries" />
+            <Kpi label="Advances given" value={advances.length} note="Posted to account 11202" />
+          </div>
 
-            return (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">
-                    Outstanding Advances
-                  </span>
-                  <p className="text-base font-bold text-amber-700 font-mono">{formatCurrency(totalOutstanding)}</p>
-                  <span className="text-[10px] text-[#71717A]">{uniqueStaffCount} staff with active balance</span>
-                </div>
-
-                <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">
-                    Total Advances Recovered
-                  </span>
-                  <p className="text-base font-bold text-[#0D7A5F] font-mono">{formatCurrency(totalRecovered)}</p>
-                  <span className="text-[10px] text-[#71717A]">Recovered via payroll deductions</span>
-                </div>
-
-                <div className="bg-white p-3.5 rounded-xl border border-[#E4E4E7] shadow-2xs space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-[#71717A] tracking-wider">
-                    Total Advances Recorded
-                  </span>
-                  <p className="text-base font-bold text-[#18181B] font-mono">{advances.length}</p>
-                  <span className="text-[10px] text-[#71717A]">Ledger entries on Account 11202 (Employee Advances)</span>
-                </div>
-              </div>
-            );
-          })()}
-
-          {/* Advances Ledger Table */}
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-            <div className="p-4 border-b border-[#E4E4E7] flex items-center justify-between flex-wrap gap-2">
-              <div>
-                <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                  Staff Salary Advance Ledger
-                </h3>
-                <p className="text-[11px] text-[#71717A] mt-0.5">
-                  Staff advances are automatically debited to Account 11202 (Employee Advances Receivable) and recovered in monthly payroll runs.
-                </p>
-              </div>
+          <div className={cn(look.panel, "overflow-hidden")}>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
+              <h2 className={look.title}>Advance ledger</h2>
+              <p className={look.sub}>Recovered in the monthly payroll by itself</p>
             </div>
-
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left">
-                <thead className="bg-[#F4F4F5] text-[#71717A] border-b border-[#E4E4E7]">
-                  <tr>
-                    <th className="p-3 font-semibold">Date</th>
-                    <th className="p-3 font-semibold">Employee</th>
-                    <th className="p-3 font-semibold">Department</th>
-                    <th className="p-3 font-semibold">Advance Amount</th>
-                    <th className="p-3 font-semibold">Reason / Purpose</th>
-                    <th className="p-3 font-semibold">Status</th>
-                    <th className="p-3 font-semibold text-right">Approved By</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E4E4E7]">
-                  {advances.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="p-10 text-center space-y-3">
-                        <div className="w-10 h-10 rounded-full bg-zinc-100 flex items-center justify-center mx-auto text-zinc-400">
-                          <CreditCard className="w-5 h-5" />
-                        </div>
-                        <p className="text-xs font-semibold text-[#18181B]">No salary advances recorded</p>
-                        <p className="text-[11px] text-[#71717A] max-w-sm mx-auto">
-                          Disburse staff advances safely with automated accounting entries and monthly payroll deduction tracking.
-                        </p>
-                        <button
-                          onClick={() => {
-                            if (employees.length > 0 && !advanceEmpId) setAdvanceEmpId(employees[0].id);
-                            setShowAdvanceModal(true);
-                          }}
-                          className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition shadow-xs"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          Issue First Advance
-                        </button>
-                      </td>
-                    </tr>
-                  ) : (
-                    advances.map((adv) => (
-                      <tr key={adv.id} className="hover:bg-[#F9FAFB] transition">
-                        <td className="p-3 font-mono text-[#71717A]">{formatDateTime(adv.createdAt)}</td>
-                        <td className="p-3">
-                          <p className="font-bold text-[#18181B]">{adv.employee?.name || "Staff"}</p>
-                          <p className="text-[10px] text-[#71717A]">{adv.employee?.designation || adv.employee?.role}</p>
-                        </td>
-                        <td className="p-3 text-[#71717A]">{adv.employee?.department || "Operations"}</td>
-                        <td className="p-3 font-mono font-bold text-amber-700">{formatCurrency(adv.amount)}</td>
-                        <td className="p-3 text-[#52525B] max-w-xs truncate">{adv.notes || "Salary advance"}</td>
-                        <td className="p-3">
-                          <StatusBadge status={adv.status} />
-                        </td>
-                        <td className="p-3 text-right">
-                          <span className="text-[11px] font-semibold text-[#18181B]">
-                            {adv.approvedBy || "Admin"}
-                          </span>
-                        </td>
+              <table className="w-full">
+                <thead><tr><th className={look.th}>Employee</th><th className={look.th}>Date</th><th className={look.th}>Reason</th><th className={cn(look.th, "!text-right")}>Amount</th><th className={look.th}>Recovered</th><th className={look.th}>Status</th><th className={look.th}>Approved by</th></tr></thead>
+                <tbody>
+                  {advances.map((adv) => {
+                    const back = adv.status === "recovered";
+                    return (
+                      <tr key={adv.id} className={look.row}>
+                        <td className={look.td}><span className="flex items-center gap-3"><Initials name={adv.employee?.name || "Staff"} /><Two main={adv.employee?.name || "Staff"} sub={[adv.employee?.department || "Operations", adv.employee?.designation || adv.employee?.role].filter(Boolean).join(", ")} /></span></td>
+                        <td className={cn(look.td, "whitespace-nowrap")}>{formatDateTime(adv.createdAt)}</td>
+                        <td className={cn(look.td, "min-w-40 max-w-xs")}><span className="line-clamp-2" title={adv.notes || undefined}>{adv.notes || "Salary advance"}</span></td>
+                        <td className={cn(look.td, "whitespace-nowrap text-right font-semibold tabular-nums")}>{formatCurrency(adv.amount)}</td>
+                        <td className={look.td}><span className="flex min-w-32 items-center gap-2"><Meter value={back ? 100 : 0} label="Recovered" className="max-w-20" /><span className="whitespace-nowrap text-[13px] text-[#63636B]">{back ? "All" : "Not yet"}</span></span></td>
+                        <td className={look.td}><Status status={adv.status} /></td>
+                        <td className={look.td}>{adv.approvedBy || "Admin"}</td>
                       </tr>
-                    ))
-                  )}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
+            {advances.length === 0 && (
+              <Empty icon={<CreditCard />} title="No salary advances yet">
+                <p>Money given early is taken back in the monthly payroll by itself.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (employees.length > 0 && !advanceEmpId) setAdvanceEmpId(employees[0].id);
+                    setShowAdvanceModal(true);
+                  }}
+                  className={cn(look.primary, "mt-4")}
+                >
+                  <Plus className="h-4 w-4" /> Issue first advance
+                </button>
+              </Empty>
+            )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* DRAWERS & MODALS */}
       <AddEmployeeDrawer

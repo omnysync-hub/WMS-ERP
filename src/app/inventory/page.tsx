@@ -7,7 +7,7 @@ import StatusBadge from "@/components/ui/StatusBadge";
 import { cn, formatCurrency, formatDateTime, formatStockUnitName } from "@/lib/utils";
 import SideDrawer from "@/components/ui/SideDrawer";
 import RowMenu from "@/components/ui/RowMenu";
-import { Count, Dot, Empty, Kpi, look, Meter, Ring, seg, segGroup, tab as tabCls, tabRow } from "@/components/ui/Look";
+import { Count, Dot, Empty, Initials, Kpi, look, Meter, Ref, Ring, seg, Status, segGroup, tab as tabCls, tabRow } from "@/components/ui/Look";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import {
   FormField,
@@ -1398,6 +1398,9 @@ export default function InventoryPurchasingPage() {
     }
   };
 
+  const toIssue = techRequests.filter((r: any) => ["pending", "partially_issued"].includes(String(r.status || "").toLowerCase())).length;
+  const toCheck = techReturns.filter((r: any) => r.status === "Pending").length;
+
   const tabs: Array<{ id: string; label: string; icon: React.ReactNode; badge?: string; count?: number }> = [
     { id: "stock", label: "Stock Levels", icon: <Package className="w-3.5 h-3.5" />, badge: lowStockCount > 0 ? `${lowStockCount} low` : undefined },
     // The Storekeeper Queue tab is only offered to roles holding one of the
@@ -1798,154 +1801,129 @@ export default function InventoryPurchasingPage() {
 
       {/* TAB 2: STOREKEEPER QUEUE */}
       {activeTab === "storekeeper" && canUseStorekeeperQueue && (
-        <div className="space-y-6">
-          {/* Pending Technician Requests */}
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-              <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                Field Technician Material Requests (Queue to Fulfill)
-              </h3>
-            </div>
+        <div className="space-y-4">
+          <div className="grid gap-4 md:grid-cols-2">
+            {[
+              { n: toIssue, icon: <Package />, some: toIssue === 1 ? "1 request to hand out" : `${toIssue} requests to hand out`, none: "No parts to hand out", todo: "Give the part to the technician, then issue it.", idle: "Requests from technicians in the field show here." },
+              { n: toCheck, icon: <RotateCcw />, some: toCheck === 1 ? "1 return to check" : `${toCheck} returns to check`, none: "No returns to check", todo: "Count the part, then put it back in stock.", idle: "Parts sent back from the field show here." },
+            ].map((x) => (
+              <div key={x.none} className={`flex items-center gap-3 rounded-[14px] border px-4 py-3 ${x.n ? "border-[#F3DFB6] bg-[#FFF9EE]" : "border-[#CFE9DF] bg-[#F1FAF6]"}`}>
+                <span aria-hidden className={`[&>svg]:h-5 [&>svg]:w-5 ${x.n ? "text-[#8A5200]" : "text-[#0A624C]"}`}>{x.n ? x.icon : <CheckCircle2 />}</span>
+                <span>
+                  <b className="block text-sm font-semibold text-[#18181B]">{x.n ? x.some : x.none}</b>
+                  <span className="text-[13px] text-[#52525B]">{x.n ? x.todo : x.idle}</span>
+                </span>
+              </div>
+            ))}
+          </div>
 
-            {techRequests.length === 0 ? (
-              <p className="text-xs text-[#71717A] p-8 text-center">
-                No open inventory requests from field technicians.
-              </p>
-            ) : (
+          {techRequests.length > 0 && (
+            <div className={`${look.panel} overflow-hidden`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
+                <h3 className={look.title}>Asked for by technicians</h3>
+                <span className={look.sub}>Hand out the part, then issue it here</span>
+              </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="w-full min-w-[820px]">
                   <thead>
-                    <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
-                      <th className="py-2.5 px-4">Technician</th>
-                      <th className="py-2.5 px-4">Requested Item</th>
-                      <th className="py-2.5 px-4 text-center">Qty</th>
-                      <th className="py-2.5 px-4">Job Reference</th>
-                      <th className="py-2.5 px-4 text-center">Status</th>
-                      <th className="py-2.5 px-4 text-right">Action</th>
+                    <tr>
+                      <th className={look.th}>Item</th>
+                      <th className={look.th}>Technician</th>
+                      <th className={look.th}>Job</th>
+                      <th className={look.th}>Quantity</th>
+                      <th className={look.th}>Status</th>
+                      <th className={look.th}><span className="sr-only">Actions</span></th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
+                  <tbody>
                     {techRequests.map((req) => (
-                      <tr key={req.id} className="hover:bg-[#FAFAFA]">
-                        <td className="py-3 px-4 font-bold text-[#18181B]">{req.technician?.name}</td>
-                        <td className="py-3 px-4 font-medium text-[#18181B]">{req.item}</td>
-                        <td className="py-3 px-4 text-center font-mono font-bold">{req.qtyRequested}</td>
-                        <td className="py-3 px-4 font-mono text-[#0D7A5F]">{req.job?.jobNumber || "—"}</td>
-                        <td className="py-3 px-4 text-center"><StatusBadge status={req.status} /></td>
-                        <td className="py-3 px-4 text-right">
+                      <tr key={req.id} className={look.row}>
+                        <td className={`${look.td} font-medium text-[#18181B]`}>{req.item}</td>
+                        <td className={look.td}><span className="flex items-center gap-2.5"><Initials name={req.technician?.name} size={28} />{req.technician?.name}</span></td>
+                        <td className={look.td}><Ref className="!text-[#0B6B53]">{req.job?.jobNumber}</Ref></td>
+                        <td className={`${look.td} tabular-nums`}>{req.qtyRequested}</td>
+                        <td className={look.td}><Status status={req.status} /></td>
+                        <td className={look.td}>
+                          <span className="flex justify-end gap-2">
                           {["pending", "partially_issued"].includes(String(req.status || "").toLowerCase()) ? (
                             canFulfillRequests ? (
-                              req.job?.hasAssignedTechnician === false ? (
-                                <span className="inline-flex flex-col items-end gap-0.5">
-                                  <button
-                                    type="button"
-                                    disabled
-                                    title="No technician assigned to this job"
-                                    className="h-8 px-3 rounded-lg bg-[#E4E4E7] text-[#71717A] text-xs font-semibold inline-flex items-center gap-1.5 cursor-not-allowed"
-                                  >
-                                    <Package className="w-3.5 h-3.5" />
-                                    Issue & Deduct Stock
-                                  </button>
-                                  <span className="text-[10px] font-medium text-rose-600">
-                                    No technician assigned
+                              <>
+                                {req.job?.hasAssignedTechnician === false ? (
+                                  <span className="flex flex-col items-end gap-1">
+                                    <button type="button" disabled title="No technician assigned to this job" className={look.primary}><Package className="h-4 w-4" /> Issue & Deduct Stock</button>
+                                    <span className="text-[13px] text-[#B01E42]">No technician assigned</span>
                                   </span>
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => handleRejectRequest(req)}
-                                  className="h-8 px-3 rounded-lg border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-semibold inline-flex items-center gap-1.5 transition"
-                                >
-                                  Reject
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleFulfillRequestClick(req)}
-                                  className="h-8 px-3 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
-                                >
-                                  <Package className="w-3.5 h-3.5" />
-                                  Issue & Deduct Stock
-                                </button>
-                                </span>
-                              )
+                                ) : (
+                                  <>
+                                    <button type="button" onClick={() => handleRejectRequest(req)} className={`${look.btn} text-[#B01E42]`}>Reject</button>
+                                    <button type="button" onClick={() => handleFulfillRequestClick(req)} className={look.primary}><Package className="h-4 w-4" /> Issue & Deduct Stock</button>
+                                  </>
+                                )}
+                              </>
                             ) : (
-                              <span className="text-xs text-[#71717A] font-medium">Awaiting storekeeper</span>
+                              <span className={look.sub}>Waiting for the storekeeper</span>
                             )
                           ) : (
-                            <span className="text-xs text-emerald-700 font-semibold">✓ Issued</span>
+                            <Dot tone="green">Issued</Dot>
                           )}
+                          </span>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            )}
-          </div>
-
-          {/* Pending Technician Returns */}
-          <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-            <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7]">
-              <h3 className="text-xs font-bold text-[#18181B] uppercase tracking-wider">
-                Field Material Returns (Awaiting Physical Verification)
-              </h3>
             </div>
+          )}
 
-            {techReturns.length === 0 ? (
-              <p className="text-xs text-[#71717A] p-8 text-center">
-                No returned materials pending physical inspection.
-              </p>
-            ) : (
+          {techReturns.length > 0 && (
+            <div className={`${look.panel} overflow-hidden`}>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
+                <h3 className={look.title}>Returned from the field</h3>
+                <span className={look.sub}>Waiting for a physical check</span>
+              </div>
               <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
+                <table className="w-full min-w-[820px]">
                   <thead>
-                    <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
-                      <th className="py-2.5 px-4">Technician</th>
-                      <th className="py-2.5 px-4">Returned Item</th>
-                      <th className="py-2.5 px-4 text-center">Qty Returned</th>
-                      <th className="py-2.5 px-4">Job Reference</th>
-                      <th className="py-2.5 px-4 text-center">Status</th>
-                      <th className="py-2.5 px-4 text-right">Action</th>
+                    <tr>
+                      <th className={look.th}>Item</th>
+                      <th className={look.th}>Technician</th>
+                      <th className={look.th}>Job</th>
+                      <th className={look.th}>Quantity</th>
+                      <th className={look.th}>Status</th>
+                      <th className={look.th}><span className="sr-only">Actions</span></th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[#E4E4E7]">
+                  <tbody>
                     {techReturns.map((ret) => (
-                      <tr key={ret.id} className="hover:bg-[#FAFAFA]">
-                        <td className="py-3 px-4 font-bold text-[#18181B]">{ret.technician?.name}</td>
-                        <td className="py-3 px-4 font-medium text-[#18181B]">{ret.item}</td>
-                        <td className="py-3 px-4 text-center font-mono font-bold">{ret.qtyReturned}</td>
-                        <td className="py-3 px-4 font-mono text-[#0D7A5F]">{ret.job?.jobNumber || "—"}</td>
-                        <td className="py-3 px-4 text-center"><StatusBadge status={ret.status} /></td>
-                        <td className="py-3 px-4 text-right">
+                      <tr key={ret.id} className={look.row}>
+                        <td className={`${look.td} font-medium text-[#18181B]`}>{ret.item}</td>
+                        <td className={look.td}><span className="flex items-center gap-2.5"><Initials name={ret.technician?.name} size={28} />{ret.technician?.name}</span></td>
+                        <td className={look.td}><Ref className="!text-[#0B6B53]">{ret.job?.jobNumber}</Ref></td>
+                        <td className={`${look.td} tabular-nums`}>{ret.qtyReturned}</td>
+                        <td className={look.td}><Dot tone={ret.status === "Pending" ? "amber" : "green"} className="whitespace-nowrap">{ret.status === "Pending" ? "To check" : ret.status}</Dot></td>
+                        <td className={look.td}>
+                          <span className="flex justify-end gap-2">
                           {ret.status === "Pending" ? (
                             canAcknowledgeReturns ? (
-                              <button
-                                type="button"
-                                onClick={() => setReturnConfirm(ret)}
-                                className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]"
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                Acknowledge & Restock
-                              </button>
+                              <button type="button" onClick={() => setReturnConfirm(ret)} className={look.primary}><RotateCcw className="h-4 w-4" /> Acknowledge & Restock</button>
                             ) : (
-                              <span className="text-xs text-[#71717A] font-medium">Awaiting storekeeper</span>
+                              <span className={look.sub}>Waiting for the storekeeper</span>
                             )
                           ) : (
-                            <span className="text-xs text-emerald-700 font-semibold">✓ Restocked</span>
+                            <Dot tone="green">Restocked</Dot>
                           )}
+                          </span>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
-
-
 
       {/* =================================================================== */}
       {/* CONFIRMATION MODAL: ISSUE & DEDUCT STOCK (Storekeeper Queue)        */}

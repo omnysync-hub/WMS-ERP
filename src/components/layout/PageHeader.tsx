@@ -47,6 +47,8 @@ interface PageHeaderProps {
   extraActions?: React.ReactNode;
   /** The calmer header: bigger name, no line under it, 36px buttons. */
   clean?: boolean;
+  /** Rare page actions, kept under the 3 dots. */
+  menuItems?: { label: string; onClick: () => void; danger?: boolean; disabled?: boolean }[];
 }
 
 export default function PageHeader({
@@ -64,6 +66,7 @@ export default function PageHeader({
   onImport,
   extraActions,
   clean,
+  menuItems,
 }: PageHeaderProps) {
   const [isViewDropdownOpen, setIsViewDropdownOpen] = useState(false);
   const [isKebabOpen, setIsKebabOpen] = useState(false);
@@ -296,6 +299,20 @@ export default function PageHeader({
                   >
                     <span>Print View</span>
                   </button>
+                  {menuItems?.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      disabled={item.disabled}
+                      onClick={() => {
+                        setIsKebabOpen(false);
+                        item.onClick();
+                      }}
+                      className={`w-full text-left px-3 py-1.5 flex items-center gap-2 disabled:opacity-50 ${item.danger ? "text-[#B01E42] hover:bg-[#FCE4EA]" : "text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5]"}`}
+                    >
+                      <span>{item.label}</span>
+                    </button>
+                  ))}
                 </div>
               </>
             )}

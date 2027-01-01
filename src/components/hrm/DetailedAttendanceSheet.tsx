@@ -2,28 +2,21 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import {
-  Calendar,
-  Clock,
-  CheckCircle2,
   AlertCircle,
-  Search,
-  Filter,
+  AlertTriangle,
+  Calendar,
+  CalendarRange,
+  ChevronLeft,
+  ChevronRight,
   Download,
   FileSpreadsheet,
   FileText,
-  RefreshCw,
-  User,
   MapPin,
-  ChevronLeft,
-  ChevronRight,
-  ShieldCheck,
-  Briefcase,
-  LogOut,
-  LogIn,
-  Eye,
-  AlertTriangle,
+  RefreshCw,
 } from "lucide-react";
-import { formatDateTime } from "@/lib/utils";
+import { cn, formatDateTime } from "@/lib/utils";
+import { Dot, Empty, Initials, look, Meter, Ring, SearchBox, Two, type Tone } from "@/components/ui/Look";
+import Popover, { popItem } from "@/components/ui/Popover";
 import { pktDateString } from "@/lib/pktTime";
 import DateField from "@/components/ui/DateField";
 
@@ -357,552 +350,139 @@ export default function DetailedAttendanceSheet() {
   const rangeExcelHref = `/api/hrm/attendance-sheet/export?kind=range&${rangeHrefParams.toString()}`;
   const rangePdfHref = `/hrm/attendance-report/print?${rangeHrefParams.toString()}`;
 
+  const present = summary ? summary.totalEmployees - summary.absent : 0;
+  const groups: Array<{ key: string; label: string; value: number; tone: Tone }> = summary ? [
+    { key: "available", label: "Ready", value: summary.availableAndReady, tone: "green" },
+    { key: "on_job", label: "On a job", value: summary.onJob, tone: "blue" },
+    { key: "checked_out", label: "Checked out", value: summary.checkedOut, tone: "amber" },
+    { key: "absent", label: "Not checked in", value: summary.absent, tone: "grey" },
+    { key: "flagged", label: "To check", value: summary.flaggedCount, tone: "red" },
+  ] : [];
+  const duty = (r: AttendanceRecord): [string, Tone] =>
+    r.dutyStatus === "Available & Ready" ? ["Ready", "green"]
+    : r.dutyStatus === "On Job" ? [`On a job${r.activeJob?.jobNumber ? `, ${r.activeJob.jobNumber}` : ""}`, "blue"]
+    : r.dutyStatus === "Checked Out" ? ["Checked out", "amber"]
+    : r.dutyStatus === "On Leave" ? ["On leave", "violet"]
+    : ["Not checked in", "grey"];
+
   return (
-    <div className="space-y-6">
-      {/* Top Filter & Date Selector Header */}
-      <div className="bg-white p-5 rounded-xl border border-[#E4E4E7] shadow-xs space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          {/* Date Selector Navigation */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex items-center bg-[#F4F4F5] p-1 rounded-xl border border-[#E4E4E7]">
-              <button
-                type="button"
-                onClick={handlePrevDay}
-                className="p-1.5 hover:bg-white rounded-lg text-zinc-700 transition"
-                title="Previous Day"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <div className="flex items-center gap-2 px-3">
-                <Calendar className="w-4 h-4 text-[#0D7A5F]" />
-                <DateField
-                  value={selectedDate}
-                  onChange={(e) => setSelectedDate(e.target.value)}
-                  className="bg-transparent font-bold text-xs text-zinc-900 border-none outline-none cursor-pointer"
-                />
-              </div>
-              <button
-                type="button"
-                onClick={handleNextDay}
-                className="p-1.5 hover:bg-white rounded-lg text-zinc-700 transition"
-                title="Next Day"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleToday}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition ${
-                selectedDate === getTodayStr()
-                  ? "bg-[#0D7A5F] text-white border-[#0D7A5F]"
-                  : "bg-white text-zinc-700 border-zinc-300 hover:bg-zinc-50"
-              }`}
-            >
-              Today
-            </button>
-          </div>
-
-          {/* Action buttons (Export, Refresh) */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={handleExportCSV}
-              disabled={records.length === 0}
-              className="px-3.5 py-2 bg-white hover:bg-zinc-50 border border-zinc-300 text-zinc-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-50"
-            >
-              <Download className="w-3.5 h-3.5 text-zinc-500" />
-              Export CSV Sheet
-            </button>
-            <a
-              href={dailyExcelHref}
-              className="px-3.5 py-2 bg-white hover:bg-zinc-50 border border-zinc-300 text-zinc-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-zinc-500" />
-              Export Excel Sheet
-            </a>
-            <a
-              href={dailyPdfHref}
-              target="_blank"
-              rel="noreferrer"
-              className="px-3.5 py-2 bg-white hover:bg-zinc-50 border border-zinc-300 text-zinc-700 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
-            >
-              <FileText className="w-3.5 h-3.5 text-zinc-500" />
-              Export PDF Sheet
-            </a>
-            {/* Item 14: range attendance report (per employee, per day) */}
-            <div className="flex items-center gap-1.5 bg-[#F9FAFB] border border-zinc-200 rounded-lg px-2 py-1">
-              <DateField
-                value={rangeFrom}
-                onChange={(e) => setRangeFrom(e.target.value)}
-                className="bg-transparent text-[11px] font-semibold text-zinc-800 border-none outline-none"
-                title="Report from"
-              />
-              <span className="text-zinc-400 text-[11px]">→</span>
-              <DateField
-                value={rangeTo}
-                onChange={(e) => setRangeTo(e.target.value)}
-                className="bg-transparent text-[11px] font-semibold text-zinc-800 border-none outline-none"
-                title="Report to"
-              />
-              <select
-                value={rangeSource}
-                onChange={(e) => setRangeSource(e.target.value as "combined" | "geofence" | "machine")}
-                className="bg-transparent text-[11px] font-semibold text-zinc-800 border-none outline-none cursor-pointer"
-                title="Report source"
-              >
-                <option value="combined">Combined</option>
-                <option value="geofence">Geofence (App)</option>
-                <option value="machine">Machine</option>
-              </select>
-              <button
-                type="button"
-                onClick={handleExportRangeCSV}
-                disabled={rangeExporting || !rangeFrom || !rangeTo}
-                className="px-2.5 py-1 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:opacity-50 text-white rounded-md text-[11px] font-bold flex items-center gap-1 transition"
-              >
-                <Download className="w-3 h-3" />
-                {rangeExporting ? "Preparing…" : "Range Report"}
-              </button>
-              <a
-                href={rangeExcelHref}
-                className="px-2.5 py-1 bg-white hover:bg-zinc-50 border border-zinc-300 text-zinc-700 rounded-md text-[11px] font-bold flex items-center gap-1 transition"
-              >
-                <FileSpreadsheet className="w-3 h-3" />
-                Range Excel
-              </a>
-              <a
-                href={rangePdfHref}
-                target="_blank"
-                rel="noreferrer"
-                className="px-2.5 py-1 bg-white hover:bg-zinc-50 border border-zinc-300 text-zinc-700 rounded-md text-[11px] font-bold flex items-center gap-1 transition"
-              >
-                <FileText className="w-3 h-3" />
-                Range PDF
-              </a>
-            </div>
-            <button
-              type="button"
-              onClick={fetchSheet}
-              disabled={loading}
-              className="p-2 bg-white hover:bg-zinc-50 border border-zinc-300 text-zinc-700 rounded-lg text-xs transition"
-              title="Refresh Attendance Data"
-            >
-              <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin text-[#0D7A5F]" : ""}`} />
-            </button>
-          </div>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={handlePrevDay} aria-label="Previous day" className={look.icon}><ChevronLeft className="h-4 w-4" /></button>
+          <span className="block w-36 shrink-0"><DateField value={selectedDate} onChange={(e) => setSelectedDate(e.target.value)} aria-label="Day" className={cn(look.input, "!h-9")} /></span>
+          <button type="button" onClick={handleNextDay} aria-label="Next day" className={look.icon}><ChevronRight className="h-4 w-4" /></button>
+          <button type="button" onClick={handleToday} aria-pressed={selectedDate === getTodayStr()} className={cn(look.btn, selectedDate === getTodayStr() && "border-[#0D7A5F] text-[#0B6B53]")}>Today</button>
+          <Popover align="left" className="w-72 p-3" button={<><CalendarRange className="h-4 w-4" /> Date range</>}>
+            <span className="block text-sm font-medium text-[#18181B]">Report for a range of days</span>
+            <span className="mt-2.5 grid grid-cols-2 gap-2">
+              <span className="block"><span className="mb-1 block text-[13px] text-[#52525B]">From</span><DateField value={rangeFrom} onChange={(e) => setRangeFrom(e.target.value)} aria-label="Report from" className={cn(look.input, "!h-9")} /></span>
+              <span className="block"><span className="mb-1 block text-[13px] text-[#52525B]">To</span><DateField value={rangeTo} onChange={(e) => setRangeTo(e.target.value)} aria-label="Report to" className={cn(look.input, "!h-9")} /></span>
+            </span>
+            <select aria-label="Report source" value={rangeSource} onChange={(e) => setRangeSource(e.target.value as "combined" | "geofence" | "machine")} className={cn(look.input, "mt-2 !h-9")}>
+              <option value="combined">App and machine</option>
+              <option value="geofence">App only (site zone)</option>
+              <option value="machine">Machine only</option>
+            </select>
+            <span className="mt-2 block border-t border-[#F0F1F4] pt-2">
+              <button type="button" onClick={handleExportRangeCSV} disabled={rangeExporting || !rangeFrom || !rangeTo} className={popItem}><Download className="h-4 w-4" /> {rangeExporting ? "Preparing…" : "Range report (CSV)"}</button>
+              <a href={rangeExcelHref} className={popItem}><FileSpreadsheet className="h-4 w-4" /> Range Excel</a>
+              <a href={rangePdfHref} target="_blank" rel="noreferrer" className={popItem}><FileText className="h-4 w-4" /> Range PDF</a>
+            </span>
+          </Popover>
+          <Popover align="left" button={<><Download className="h-4 w-4" /> Export</>}>
+            {(close) => (
+              <>
+                <button type="button" onClick={() => { handleExportCSV(); close(); }} disabled={records.length === 0} className={popItem}><Download className="h-4 w-4" /> This day as CSV</button>
+                <a href={dailyExcelHref} onClick={close} className={popItem}><FileSpreadsheet className="h-4 w-4" /> This day as Excel</a>
+                <a href={dailyPdfHref} onClick={close} target="_blank" rel="noreferrer" className={popItem}><FileText className="h-4 w-4" /> This day as PDF</a>
+              </>
+            )}
+          </Popover>
+          <button type="button" onClick={fetchSheet} disabled={loading} aria-label="Refresh" title="Refresh" className={look.icon}><RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} /></button>
         </div>
-
-        {/* Filter bar: Department, Status, Search */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-zinc-100 text-xs">
-          {/* Department Filter */}
-          <div className="flex items-center gap-2 bg-[#F9FAFB] px-3 py-2 rounded-lg border border-[#EDEDED]">
-            <Filter className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-            <span className="text-zinc-500 font-medium">Dept:</span>
-            <select
-              value={departmentFilter}
-              onChange={(e) => setDepartmentFilter(e.target.value)}
-              className="bg-transparent font-semibold text-zinc-900 border-none outline-none w-full cursor-pointer"
-            >
-              {departments.map((d) => (
-                <option key={d} value={d}>
-                  {d === "all" ? "All Departments" : d}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Status Quick Filter */}
-          <div className="flex items-center gap-2 bg-[#F9FAFB] px-3 py-2 rounded-lg border border-[#EDEDED]">
-            <CheckCircle2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-            <span className="text-zinc-500 font-medium">Duty:</span>
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
-              className="bg-transparent font-semibold text-zinc-900 border-none outline-none w-full cursor-pointer"
-            >
-              <option value="all">All Duty Statuses</option>
-              <option value="available">🟢 Available & Ready</option>
-              <option value="on_job">🔵 On Active Job</option>
-              <option value="checked_out">🟠 Checked Out (Shift Finished)</option>
-              <option value="absent">⚪ Absent / Not Checked In</option>
-              <option value="flagged">🚨 Flagged Punches</option>
-            </select>
-          </div>
-
-          {/* Staff Search */}
-          <div className="flex items-center gap-2 bg-[#F9FAFB] px-3 py-2 rounded-lg border border-[#EDEDED]">
-            <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-            <input
-              type="text"
-              placeholder="Search staff by name or phone..."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              className="bg-transparent font-medium text-zinc-900 placeholder:text-zinc-400 border-none outline-none w-full"
-            />
-          </div>
+        <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <select aria-label="Department" value={departmentFilter} onChange={(e) => setDepartmentFilter(e.target.value)} className={cn(look.input, "!h-9 !w-auto flex-1 sm:flex-none")}>
+            {departments.map((d) => <option key={d} value={d}>{d === "all" ? "All departments" : d}</option>)}
+          </select>
+          <select aria-label="Status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className={cn(look.input, "!h-9 !w-auto flex-1 sm:flex-none")}>
+            <option value="all">All statuses</option>
+            {[["available", "Ready"], ["on_job", "On a job"], ["checked_out", "Checked out"], ["absent", "Not checked in"], ["flagged", "To check"]].map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+          <SearchBox value={searchQuery} onChange={setSearchQuery} placeholder="Name or phone" className="w-full sm:w-44" />
         </div>
       </div>
 
-      {/* Item 13: machine sync freshness + present-now strip */}
-      {summary?.isToday && (
-        <div className="flex items-center gap-2 flex-wrap bg-white border border-[#E4E4E7] rounded-xl px-4 py-2.5 text-[11px] text-zinc-600 shadow-xs">
-          <span className="inline-flex items-center gap-1.5 font-bold text-emerald-800">
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            Present now: {machineSync?.presentNow ?? summary.availableAndReady + summary.onJob} (Available {summary.availableAndReady} · On Job {summary.onJob})
-          </span>
-          <span className="text-zinc-300">|</span>
-          <span>
-            Biometric machine sync:{" "}
-            {machineSync?.lastIngestAt
-              ? `last punches received ${formatDateTime(machineSync.lastIngestAt)}`
-              : "no machine punches received yet"}
-          </span>
-          {machineSync && machineSync.unmappedPunchesForDay > 0 && (
-            <>
-              <span className="text-zinc-300">|</span>
-              <span className="font-semibold text-amber-800">
-                {machineSync.unmappedPunchesForDay} machine punch(es) today are not linked to an employee yet — map the device codes in Device Punches so those people show as present.
-              </span>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Metric KPI Cards */}
       {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-          <div className="bg-white p-4 rounded-xl border border-[#E4E4E7] shadow-xs">
-            <span className="text-[10px] uppercase font-bold text-zinc-500 tracking-wider block">
-              Total Roster
-            </span>
-            <span className="text-xl font-bold font-mono text-zinc-900 mt-1 block">
-              {summary.totalEmployees}
-            </span>
-            <span className="text-[10px] text-zinc-400 mt-0.5 block">Active Personnel</span>
+        <div className="grid gap-3 md:grid-cols-[150px_minmax(0,1fr)]">
+          <div className={cn(look.panel, "grid place-items-center py-3")}>
+            <Ring value={summary.totalEmployees ? (present / summary.totalEmployees) * 100 : 0} size={92} stroke={9} label="Present">
+              <span className="block text-[17px] font-semibold leading-5 tabular-nums text-[#18181B]">{present} / {summary.totalEmployees}</span>
+              <span className="text-xs text-[#63636B]">present</span>
+            </Ring>
           </div>
-
-          <div
-            onClick={() => setStatusFilter("available")}
-            className="bg-emerald-50/50 p-4 rounded-xl border border-emerald-200 shadow-xs cursor-pointer hover:bg-emerald-50 transition"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-[10px] uppercase font-bold text-emerald-800 tracking-wider block">
-                Available & Ready
-              </span>
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            </div>
-            <span className="text-xl font-bold font-mono text-emerald-700 mt-1 block">
-              {summary.availableAndReady}
-            </span>
-            <span className="text-[10px] text-emerald-700 font-medium mt-0.5 block">
-              Ready for dispatch
-            </span>
-          </div>
-
-          <div
-            onClick={() => setStatusFilter("on_job")}
-            className="bg-blue-50/50 p-4 rounded-xl border border-blue-200 shadow-xs cursor-pointer hover:bg-blue-50 transition"
-          >
-            <span className="text-[10px] uppercase font-bold text-blue-800 tracking-wider block">
-              On Active Job
-            </span>
-            <span className="text-xl font-bold font-mono text-blue-700 mt-1 block">
-              {summary.onJob}
-            </span>
-            <span className="text-[10px] text-blue-700 font-medium mt-0.5 block">
-              Performing work
-            </span>
-          </div>
-
-          <div
-            onClick={() => setStatusFilter("checked_out")}
-            className="bg-amber-50/50 p-4 rounded-xl border border-amber-200 shadow-xs cursor-pointer hover:bg-amber-50 transition"
-          >
-            <span className="text-[10px] uppercase font-bold text-amber-800 tracking-wider block">
-              Checked Out
-            </span>
-            <span className="text-xl font-bold font-mono text-amber-700 mt-1 block">
-              {summary.checkedOut}
-            </span>
-            <span className="text-[10px] text-amber-700 font-medium mt-0.5 block">
-              Shift completed
-            </span>
-          </div>
-
-          <div
-            onClick={() => setStatusFilter("absent")}
-            className="bg-zinc-50 p-4 rounded-xl border border-zinc-200 shadow-xs cursor-pointer hover:bg-zinc-100 transition"
-          >
-            <span className="text-[10px] uppercase font-bold text-zinc-500 tracking-wider block">
-              Not Checked In
-            </span>
-            <span className="text-xl font-bold font-mono text-zinc-700 mt-1 block">
-              {summary.absent}
-            </span>
-            <span className="text-[10px] text-zinc-500 mt-0.5 block">Pending check-in</span>
-          </div>
-
-          <div
-            onClick={() => setStatusFilter("flagged")}
-            className="bg-rose-50/50 p-4 rounded-xl border border-rose-200 shadow-xs cursor-pointer hover:bg-rose-50 transition"
-          >
-            <span className="text-[10px] uppercase font-bold text-rose-800 tracking-wider block">
-              Flagged Punches
-            </span>
-            <span className="text-xl font-bold font-mono text-rose-700 mt-1 block">
-              {summary.flaggedCount}
-            </span>
-            <span className="text-[10px] text-rose-700 font-medium mt-0.5 block">
-              Review required
-            </span>
+          <div className={cn(look.panel, "grid grid-cols-2 gap-x-2 gap-y-1 p-2 sm:grid-cols-5")}>
+            {groups.map((g) => (
+              <button key={g.key} type="button" aria-pressed={statusFilter === g.key} onClick={() => setStatusFilter(statusFilter === g.key ? "all" : g.key)} className={cn("flex flex-col justify-center rounded-[10px] px-3 py-2 text-left transition hover:bg-[#F6F7F8] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0D7A5F]", statusFilter === g.key && "bg-[#EEF6F3]")}>
+                <span className="block text-[13px] text-[#52525B]">{g.label}</span>
+                <span className={cn("mb-1.5 mt-0.5 block text-lg font-semibold tabular-nums", g.value ? "text-[#18181B]" : "text-[#71717A]")}>{g.value}</span>
+                <Meter value={summary.totalEmployees ? (g.value / summary.totalEmployees) * 100 : 0} tone={g.tone} label={g.label} />
+              </button>
+            ))}
           </div>
         </div>
       )}
 
-      {/* Error state */}
-      {error && (
-        <div className="p-4 bg-rose-50 border border-rose-200 text-rose-800 text-xs rounded-xl flex items-center gap-2">
-          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      {/* Main Attendance Sheet Table */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        <div className="p-4 border-b border-[#E4E4E7] flex items-center justify-between flex-wrap gap-2">
-          <div className="flex items-center gap-2">
-            <Clock className="w-4 h-4 text-[#0D7A5F]" />
-            <h3 className="text-sm font-bold text-zinc-900">
-              Daily Attendance Sheet ({filteredRecords.length} staff)
-            </h3>
-            <span className="text-xs text-zinc-500 font-medium">
-              — {new Date(selectedDate).toLocaleDateString("en-US", {
-                timeZone: "Asia/Karachi",
-                weekday: "long",
-                month: "short",
-                day: "numeric",
-                year: "numeric",
-              })}
-            </span>
-          </div>
-          {statusFilter !== "all" && (
-            <button
-              onClick={() => setStatusFilter("all")}
-              className="text-xs font-semibold text-[#0D7A5F] hover:underline"
-            >
-              Clear filter ({statusFilter})
-            </button>
+      {summary?.isToday && (
+        <p className={look.sub}>
+          Here now: {machineSync?.presentNow ?? summary.availableAndReady + summary.onJob}. {machineSync?.lastIngestAt ? `Last punch from the machine: ${formatDateTime(machineSync.lastIngestAt)}.` : "No punches from the machine yet."}
+          {machineSync && machineSync.unmappedPunchesForDay > 0 && (
+            <span className="font-medium text-[#8A5200]"> {machineSync.unmappedPunchesForDay} machine punch{machineSync.unmappedPunchesForDay === 1 ? " is" : "es are"} not linked to an employee. Link the codes in Device Punches.</span>
           )}
-        </div>
+        </p>
+      )}
 
+      {error && (
+        <p role="alert" className="flex items-center gap-2 rounded-[10px] bg-[#FCE4EA] px-4 py-3 text-sm text-[#B01E42]"><AlertCircle className="h-4 w-4 shrink-0" /> {error}</p>
+      )}
+
+      <div className={cn(look.panel, "overflow-hidden")}>
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-left">
-            <thead className="bg-[#F4F4F5] text-zinc-600 border-b border-[#E4E4E7]">
-              <tr>
-                <th className="p-3 font-bold">Staff Member</th>
-                <th className="p-3 font-bold">Role & Dept</th>
-                <th className="p-3 font-bold">Duty Status</th>
-                <th className="p-3 font-bold">First Check-In</th>
-                <th className="p-3 font-bold">Last Check-Out</th>
-                <th className="p-3 font-bold">Hours Logged</th>
-                <th className="p-3 font-bold">Geofence Site</th>
-                <th className="p-3 font-bold">Biometric</th>
-                <th className="p-3 font-bold text-right">Punches</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E4E4E7]">
-              {loading ? (
-                <tr>
-                  <td colSpan={9} className="p-12 text-center text-zinc-500">
-                    <RefreshCw className="w-6 h-6 animate-spin text-[#0D7A5F] mx-auto mb-2" />
-                    <span>Loading attendance sheet...</span>
-                  </td>
-                </tr>
-              ) : filteredRecords.length === 0 ? (
-                <tr>
-                  <td colSpan={9} className="p-12 text-center text-zinc-500">
-                    <Calendar className="w-8 h-8 text-zinc-300 mx-auto mb-2" />
-                    <p className="font-semibold text-zinc-700">No attendance records found</p>
-                    <p className="text-[11px] text-zinc-400 mt-1">
-                      No matching staff records found for the selected filters on this date.
-                    </p>
-                  </td>
-                </tr>
-              ) : (
-                filteredRecords.map((r) => (
-                  <tr
-                    key={r.employee.id}
-                    className={`hover:bg-[#F9FAFB] transition ${
-                      r.hasFlag ? "bg-amber-50/30" : ""
-                    }`}
-                  >
-                    {/* Employee Profile */}
-                    <td className="p-3">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-7 h-7 rounded-full bg-zinc-100 border border-zinc-200 flex items-center justify-center font-bold text-zinc-700 text-xs shrink-0">
-                          {r.employee.name.charAt(0).toUpperCase()}
-                        </div>
-                        <div>
-                          <div className="font-bold text-zinc-900">{r.employee.name}</div>
-                          <div className="text-[11px] text-zinc-500 font-mono">
-                            {r.employee.phone}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-
-                    {/* Role & Department */}
-                    <td className="p-3">
-                      <div className="font-semibold text-zinc-800">
-                        {r.employee.designation || r.employee.role}
-                      </div>
-                      <div className="text-[10px] text-zinc-500">{r.employee.department}</div>
-                    </td>
-
-                    {/* Duty Status */}
-                    <td className="p-3">
-                      {r.dutyStatus === "Available & Ready" ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 shadow-2xs">
-                          <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                          Available & Ready
-                        </span>
-                      ) : r.dutyStatus === "On Job" ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800 border border-blue-200">
-                          <Briefcase className="w-3 h-3 text-blue-600" />
-                          On Job ({r.activeJob?.jobNumber || "Active"})
-                        </span>
-                      ) : r.dutyStatus === "Checked Out" ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 border border-amber-200">
-                          <LogOut className="w-3 h-3 text-amber-600" />
-                          Checked Out
-                        </span>
-                      ) : r.dutyStatus === "On Leave" ? (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-purple-100 text-purple-800 border border-purple-200">
-                          On Leave
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-zinc-100 text-zinc-600 border border-zinc-200">
-                          Not Checked In
-                        </span>
-                      )}
-                    </td>
-
-                    {/* First Check-In */}
-                    <td className="p-3">
+          <table className="w-full">
+            <thead><tr><th className={look.th}>Employee</th><th className={look.th}>In</th><th className={look.th}>Out</th><th className={look.th}>Hours</th><th className={look.th}>Site</th><th className={look.th}>Checked by</th><th className={look.th}>Status</th><th className={look.th}><span className="sr-only">Punches</span></th></tr></thead>
+            <tbody>
+              {!loading && filteredRecords.map((r) => {
+                const [word, tone] = duty(r);
+                return (
+                  <tr key={r.employee.id} className={cn(look.row, r.hasFlag && "bg-[#FFFBF2]")}>
+                    <td className={look.td}><span className="flex items-center gap-3"><Initials name={r.employee.name} /><Two title={r.employee.phone} main={r.employee.name} sub={[r.employee.designation || r.employee.role, r.employee.department].filter(Boolean).join(", ")} /></span></td>
+                    <td className={cn(look.td, "whitespace-nowrap tabular-nums")}>{r.firstCheckIn ? r.firstCheckIn.timeStr : "—"}</td>
+                    <td className={cn(look.td, "whitespace-nowrap tabular-nums")}>{r.lastCheckOut ? <Two main={r.lastCheckOut.timeStr} sub={r.lastCheckOut.zoneName !== r.firstCheckIn?.zoneName ? r.lastCheckOut.zoneName : undefined} /> : r.isCheckedIn ? <span className="text-[#0A624C]">Still here</span> : "—"}</td>
+                    <td className={look.td}><span className="flex min-w-32 items-center gap-2"><Meter value={(r.hoursWorkedMinutes / 480) * 100} label="Of an 8 hour day" className="max-w-20" /><span className="whitespace-nowrap text-[13px] tabular-nums">{r.hoursWorkedFormatted}</span></span></td>
+                    <td className={look.td}>{r.firstCheckIn ? <span className={r.firstCheckIn.withinGeofence ? undefined : "font-medium text-[#8A5200]"} title={r.firstCheckIn.withinGeofence ? undefined : "Outside the site zone"}>{r.firstCheckIn.zoneName}</span> : <span className="text-[#63636B]">No punch</span>}</td>
+                    <td className={cn(look.td, "whitespace-nowrap")}>
                       {r.firstCheckIn ? (
-                        <div>
-                          <div className="font-mono font-bold text-zinc-900 flex items-center gap-1">
-                            <LogIn className="w-3 h-3 text-emerald-600" />
-                            {r.firstCheckIn.timeStr}
-                          </div>
-                          <div className="text-[10px] text-zinc-500 truncate max-w-[140px]">
-                            {r.firstCheckIn.zoneName}
-                          </div>
-                        </div>
-                      ) : (
-                        <span className="text-zinc-400 font-mono">—</span>
-                      )}
+                        // Machine punches carry a verify method, not an app face
+                        // score: show it as it came ("Face", "Fingerprint").
+                        r.firstCheckIn.source === "machine" ? r.firstCheckIn.verifyType || "Machine"
+                        : (r.firstCheckIn.faceMatchScore ?? 0) >= 50 ? `Face, ${Math.round(r.firstCheckIn.faceMatchScore ?? 0)}%`
+                        : <span className="inline-flex items-center gap-1 text-[#8A5200]"><AlertTriangle className="h-3.5 w-3.5" /> Backup PIN</span>
+                      ) : <span className="text-[#63636B]">{r.employee.faceEnrolled ? "Face ready" : "Face not added"}</span>}
                     </td>
-
-                    {/* Last Check-Out */}
-                    <td className="p-3">
-                      {r.lastCheckOut ? (
-                        <div>
-                          <div className="font-mono font-bold text-zinc-900 flex items-center gap-1">
-                            <LogOut className="w-3 h-3 text-amber-600" />
-                            {r.lastCheckOut.timeStr}
-                          </div>
-                          <div className="text-[10px] text-zinc-500 truncate max-w-[140px]">
-                            {r.lastCheckOut.zoneName}
-                          </div>
-                        </div>
-                      ) : r.isCheckedIn ? (
-                        <span className="text-emerald-700 font-semibold text-[11px]">
-                          Still on duty
-                        </span>
-                      ) : (
-                        <span className="text-zinc-400 font-mono">—</span>
-                      )}
-                    </td>
-
-                    {/* Hours Logged */}
-                    <td className="p-3">
-                      <span className="font-mono font-bold text-zinc-900">
-                        {r.hoursWorkedFormatted}
-                      </span>
-                    </td>
-
-                    {/* Geofence Site */}
-                    <td className="p-3">
-                      {r.firstCheckIn ? (
-                        <div className="flex items-center gap-1">
-                          <MapPin className="w-3 h-3 text-[#0D7A5F] shrink-0" />
-                          <span
-                            className={`truncate max-w-[130px] font-medium ${
-                              r.firstCheckIn.withinGeofence
-                                ? "text-zinc-800"
-                                : "text-amber-700 font-semibold"
-                            }`}
-                          >
-                            {r.firstCheckIn.zoneName}
-                          </span>
-                        </div>
-                      ) : (
-                        <span className="text-zinc-400">—</span>
-                      )}
-                    </td>
-
-                    {/* Biometric Status */}
-                    <td className="p-3">
-                      {r.firstCheckIn ? (
-                        <div className="flex items-center gap-1">
-                          {r.firstCheckIn.source === "machine" ? (
-                            // Machine punches carry a verify method, not an
-                            // app face score — show it verbatim ("Face",
-                            // "Fingerprint", "Code 1") instead of falling
-                            // through to "Backup PIN" on a null score.
-                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700">
-                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                              {r.firstCheckIn.verifyType || "Machine"}
-                            </span>
-                          ) : (r.firstCheckIn.faceMatchScore ?? 0) >= 50 ? (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700">
-                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-                              {Math.round(r.firstCheckIn.faceMatchScore ?? 0)}% Match
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700">
-                              <AlertTriangle className="w-3 h-3 text-amber-600" />
-                              Backup PIN
-                            </span>
-                          )}
-                        </div>
-                      ) : r.employee.faceEnrolled ? (
-                        <span className="text-[10px] text-zinc-400">Enrolled</span>
-                      ) : (
-                        <span className="text-[10px] text-zinc-300">Unenrolled</span>
-                      )}
-                    </td>
-
-                    {/* Punches Count & Action */}
-                    <td className="p-3 text-right">
-                      <button
-                        type="button"
-                        onClick={() => setInspectRecord(r)}
-                        className="px-2.5 py-1 bg-zinc-100 hover:bg-zinc-200 text-zinc-700 font-bold text-[11px] rounded-lg transition inline-flex items-center gap-1"
-                      >
-                        <Eye className="w-3 h-3 text-zinc-500" />
-                        {r.punchesCount} punch{r.punchesCount === 1 ? "" : "es"}
-                      </button>
-                    </td>
+                    <td className={look.td}><Dot tone={tone} className="whitespace-nowrap">{word}</Dot></td>
+                    <td className={cn(look.td, "text-right")}><button type="button" onClick={() => setInspectRecord(r)} aria-label={`Punches of ${r.employee.name}`} className={look.btn}>{r.punchesCount} punch{r.punchesCount === 1 ? "" : "es"}</button></td>
                   </tr>
-                ))
-              )}
+                );
+              })}
             </tbody>
           </table>
         </div>
+        {loading ? <p className="py-12 text-center text-sm text-[#63636B]">Loading attendance…</p> : filteredRecords.length === 0 && (
+          <Empty icon={<Calendar />} title="Nobody here">
+            <p>No staff match these choices on this day.</p>
+            {statusFilter !== "all" && <button type="button" onClick={() => setStatusFilter("all")} className={cn(look.btn, "mt-3")}>Show everyone</button>}
+          </Empty>
+        )}
       </div>
 
       {/* Detailed Punches Inspection Modal */}
@@ -922,8 +502,7 @@ export default function DetailedAttendanceSheet() {
                   Attendance Punches — {inspectRecord.employee.name}
                 </h4>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  {inspectRecord.employee.designation} • {inspectRecord.employee.department} •{" "}
-                  {selectedDate}
+                  {[inspectRecord.employee.designation, inspectRecord.employee.department, inspectRecord.employee.phone, selectedDate].filter(Boolean).join(", ")}
                 </p>
               </div>
               <button

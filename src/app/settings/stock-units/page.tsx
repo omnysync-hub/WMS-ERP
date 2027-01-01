@@ -8,10 +8,11 @@ import SideDrawer from "@/components/ui/SideDrawer";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
 import { notify } from "@/lib/notify";
 import { useRole } from "@/contexts/RoleContext";
+import { cn } from "@/lib/utils";
+import { Empty, look, SearchBox } from "@/components/ui/Look";
+import Switch from "@/components/ui/Switch";
 import {
-  Layers,
   Plus,
-  Search,
   CheckCircle2,
   Edit2,
   Trash2,
@@ -217,7 +218,7 @@ export default function StockUnitsPage() {
   });
 
   return (
-    <div className="space-y-6 max-w-5xl mx-auto">
+    <div className="mx-auto max-w-7xl space-y-5">
       <ConfirmDialog
         open={!!pendingConfirm}
         title={pendingConfirm?.title || ""}
@@ -228,36 +229,21 @@ export default function StockUnitsPage() {
         onConfirm={() => { const a = pendingConfirm?.action; setPendingConfirm(null); a?.(); }}
       />
       <PageHeader
-        breadcrumbs={[
-          { label: "Settings", href: "/settings" },
-          { label: "Stock Units" },
-        ]}
-        title="Stock Units of Measure (UOM)"
-        subtitle="Manage measurement units for inventory, materials, and services"
+        clean
+        breadcrumbs={[{ label: "Settings", href: "/settings" }, { label: "Stock Units" }]}
+        title="Stock Units"
+        subtitle="How items are counted: pieces, feet, kg"
         actions={
-          <div className="flex items-center gap-2">
-            <Link
-              href="/inventory"
-              className="h-8 px-3 rounded-lg border border-[#D4D4D8] bg-white hover:bg-[#F4F4F5] text-xs font-semibold text-[#18181B] inline-flex items-center gap-1.5 transition shadow-2xs"
-            >
-              <Package className="w-3.5 h-3.5 text-[#0D7A5F]" />
-              Inventory Catalog
-            </Link>
-            <button
-              onClick={handleOpenAdd}
-              disabled={!canWrite} title={!canWrite ? "Needs inventory.stock_units" : undefined}
-              className="h-8 px-3.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A624C] text-xs font-semibold text-white inline-flex items-center gap-1.5 transition shadow-xs"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add New Unit
-            </button>
-          </div>
+          <>
+            <Link href="/inventory" className={look.btn}><Package className="h-4 w-4" /> Inventory Catalog</Link>
+            <button type="button" onClick={handleOpenAdd} disabled={!canWrite} title={!canWrite ? "Your role cannot change units" : undefined} className={look.primary}><Plus className="h-4 w-4" /> Add New Unit</button>
+          </>
         }
       />
 
       {!canWrite && (
-        <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 rounded-xl text-xs font-semibold">
-          Read-only: changing stock units needs the inventory.stock_units permission.
+        <div className="rounded-[14px] bg-[#FDF0D5] px-4 py-3 text-sm text-[#8A5200]">
+          You can look but not change. Changing units needs the stock units permission.
         </div>
       )}
 
@@ -276,105 +262,37 @@ export default function StockUnitsPage() {
         </div>
       )}
 
-      {/* Main Units Table Card */}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs overflow-hidden">
-        {/* Table Filters Header */}
-        <div className="px-5 py-3.5 bg-[#FAFAFA] border-b border-[#E4E4E7] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="relative min-w-[240px] max-w-sm">
-            <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              placeholder="Search units..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-[#D4D4D8] text-xs bg-white text-[#18181B] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
-            />
-          </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <SearchBox value={search} onChange={setSearch} placeholder="Search units" className="w-full sm:w-72" />
+        <span className={look.sub}>{filteredUnits.length === units.length ? `${units.length} unit${units.length === 1 ? "" : "s"}` : `${filteredUnits.length} of ${units.length} units`}</span>
+      </div>
 
-          <span className="text-xs font-mono text-[#71717A]">
-            Showing {filteredUnits.length} of {units.length} units
-          </span>
-        </div>
-
-        {/* Table */}
+      <div className={cn(look.panel, "overflow-hidden")}>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs border-collapse">
-            <thead>
-              <tr className="border-b border-[#E4E4E7] text-[11px] font-semibold text-[#71717A] uppercase tracking-wider bg-[#F4F4F5]">
-                <th className="py-3 px-4 w-16 text-center">#</th>
-                <th className="py-3 px-4">Unit Name</th>
-                <th className="py-3 px-4 text-center w-28">Status</th>
-                <th className="py-3 px-4 text-right w-36">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#E4E4E7] text-[#18181B]">
-              {filteredUnits.length === 0 ? (
-                <tr>
-                  <td colSpan={4} className="py-10 text-center text-[#71717A]">
-                    No stock units found. Click &quot;Add New Unit&quot; to create one.
+          <table className="w-full">
+            <thead><tr><th className={look.th}>Unit</th><th className={look.th}>In use</th><th className={look.th}><span className="sr-only">Change</span></th></tr></thead>
+            <tbody>
+              {filteredUnits.map((u) => (
+                <tr key={u.id} className={look.row}>
+                  <td className={cn(look.td, "font-medium")}>{u.name}</td>
+                  <td className={look.td}>
+                    <span className="flex items-center gap-2.5">
+                      <Switch on={u.status === "Active"} onChange={() => handleToggleStatus(u.id)} disabled={!canWrite} label={`${u.name} can be picked in forms`} />
+                      <span className={u.status === "Active" ? undefined : "text-[#63636B]"}>{u.status === "Active" ? "Active" : "Off"}</span>
+                    </span>
+                  </td>
+                  <td className={cn(look.td, "text-right")}>
+                    <span className="inline-flex gap-2">
+                      <button type="button" onClick={() => handleOpenEdit(u)} disabled={!canWrite} aria-label={`Rename ${u.name}`} title="Rename" className={look.icon}><Edit2 className="h-4 w-4" /></button>
+                      <button type="button" onClick={() => handleDeleteUnit(u)} disabled={!canWrite} aria-label={`Delete ${u.name}`} title="Delete" className={cn(look.icon, "hover:text-[#B01E42]")}><Trash2 className="h-4 w-4" /></button>
+                    </span>
                   </td>
                 </tr>
-              ) : (
-                filteredUnits.map((u, index) => (
-                  <tr key={u.id} className="hover:bg-[#FAFAFA] transition">
-                    <td className="py-3 px-4 text-center font-mono text-[#71717A]">
-                      {index + 1}
-                    </td>
-
-                    <td className="py-3 px-4 font-semibold text-[#18181B] text-sm">
-                      {u.name}
-                    </td>
-
-                    <td className="py-3 px-4 text-center">
-                      <span
-                        className={`text-[10px] px-2.5 py-0.5 rounded-full font-bold border font-mono ${
-                          u.status === "Active"
-                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                            : "bg-zinc-100 text-zinc-600 border-zinc-200"
-                        }`}
-                      >
-                        {u.status}
-                      </span>
-                    </td>
-
-                    <td className="py-3 px-4 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          onClick={() => handleOpenEdit(u)}
-              disabled={!canWrite}
-                          title={!canWrite ? "Needs inventory.stock_units" : "Edit Unit Name"}
-                          className="p-1.5 rounded-lg text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5] transition"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => handleToggleStatus(u.id)}
-              disabled={!canWrite}
-                          title={u.status === "Active" ? "Deactivate Unit" : "Activate Unit"}
-                          className={`text-[11px] px-2 py-1 rounded-md border font-medium transition ${
-                            u.status === "Active"
-                              ? "text-zinc-600 hover:text-zinc-900 border-zinc-200 hover:bg-zinc-100"
-                              : "text-emerald-700 hover:bg-emerald-50 border-emerald-200"
-                          }`}
-                        >
-                          {u.status === "Active" ? "Disable" : "Enable"}
-                        </button>
-                        <button
-                          onClick={() => handleDeleteUnit(u)}
-              disabled={!canWrite}
-                          title="Delete Unit"
-                          className="p-1.5 rounded-lg text-rose-500 hover:text-rose-700 hover:bg-rose-50 transition"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
+              ))}
             </tbody>
           </table>
         </div>
+        {filteredUnits.length === 0 && <Empty title={units.length ? "No unit with that name" : "No units yet"}>{units.length ? "Try another word." : "Add the first one, such as pieces or feet."}</Empty>}
       </div>
 
       {/* CREATE / EDIT UNIT SIDE DRAWER */}

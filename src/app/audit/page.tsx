@@ -3,22 +3,13 @@
 import React, { useState, useEffect, useCallback } from "react";
 import {
   RotateCcw,
-  ShieldCheck,
-  Search,
-  Filter,
-  ArrowUpDown,
   CheckCircle2,
   AlertTriangle,
-  Clock,
-  User,
   RefreshCw,
   Download,
   Eye,
   X,
-  ChevronRight,
-  Database,
   Code2,
-  Sparkles,
   ArrowRight,
   FileText,
 } from "lucide-react";
@@ -27,6 +18,9 @@ import { notify } from "@/lib/notify";
 import { formatPktDate, formatPktDateTime, pktDateString } from "@/lib/pktTime";
 import { useRole } from "@/contexts/RoleContext";
 import ConfirmDialog from "@/components/ui/ConfirmDialog";
+import PageHeader from "@/components/layout/PageHeader";
+import { cn } from "@/lib/utils";
+import { Dot, Empty, Initials, Kpi, look, Ref, Ring, SearchBox, Two } from "@/components/ui/Look";
 
 interface RollbackRecord {
   id: string;
@@ -120,18 +114,54 @@ function formatActionText(action: string): string {
     .replace(/inprogress/gi, "In Progress");
 }
 
+/** "ITEM_DISCOUNT_APPROVED" or "inProgress" as plain words. */
+function plain(raw: unknown): string {
+  const s = String(raw ?? "").trim().replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").replace(/\binprogress\b/gi, "in progress").replace(/\s+/g, " ").toLowerCase();
+  return s ? s[0].toUpperCase() + s.slice(1) : "";
+}
+
+/** Short name of what happened. The number and the two statuses have their own places in the row. */
+function whatHappened(action: string): string {
+  const move = String(action || "").match(/status transition:\s*.+?(?:→|->)\s*[^(]*(?:\((.+)\))?\s*$/i);
+  return plain(move ? move[1] || "Status changed" : formatActionText(action));
+}
+
+const TYPE_WORDS: Record<string, string> = {
+  Job: "Job", InventoryRequest: "Stock request", StockReturn: "Stock return", Discount: "Discount", Expense: "Expense", JournalEntry: "Journal entry",
+};
+
+/** The one thing that changed, short enough for the list: the status if it moved, else the first changed field. */
+function shortChange(before: unknown, after: unknown): { label: string; from: string; to: string } | null {
+  const b = safeParseJson(before), a = safeParseJson(after);
+  if (!a || typeof a !== "object") return null;
+  const was = b && typeof b === "object" ? (b as Record<string, any>) : {};
+  const simple = (v: any) => v === null || v === undefined || typeof v !== "object";
+  const keys = Object.keys(a).filter((k) => simple((a as any)[k]) && simple(was[k]) && !/id$/i.test(k) && String(was[k] ?? "") !== String((a as any)[k] ?? ""));
+  const key = keys.find((k) => k === "status") || keys[0];
+  if (!key) return null;
+  const words = (v: any) => {
+    if (v === null || v === undefined || v === "") return "Empty";
+    if (typeof v === "boolean") return v ? "Yes" : "No";
+    if (typeof v === "number") return isCurrencyField(key) ? `PKR ${v.toLocaleString()}` : v.toLocaleString();
+    if (/^\d{4}-\d{2}-\d{2}T/.test(v)) return formatPktDate(new Date(v));
+    const t = key === "status" ? plain(v) : String(v);
+    return t.length > 24 ? `${t.slice(0, 23)}\u2026` : t;
+  };
+  return { label: key === "status" ? "" : formatFieldKey(key), from: b ? words(was[key]) : "New", to: words((a as any)[key]) };
+}
+
 function formatFieldValue(key: string, value: any): React.ReactNode {
   if (value === null || value === undefined || value === "") {
-    return <span className="text-[#A1A1AA] italic text-[11px]">None / Not set</span>;
+    return <span className="text-[#A1A1AA] italic text-[12px]">None / Not set</span>;
   }
 
   if (typeof value === "boolean") {
     return value ? (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[12px] font-bold bg-[#F6F7F8] text-[#0A624C]">
         Yes
       </span>
     ) : (
-      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-zinc-100 text-zinc-700">
+      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[12px] font-bold bg-zinc-100 text-zinc-700">
         No
       </span>
     );
@@ -152,19 +182,19 @@ function formatFieldValue(key: string, value: any): React.ReactNode {
     const lowerKey = key.toLowerCase();
     if (lowerKey === "status") {
       const statusColors: Record<string, string> = {
-        inprogress: "bg-blue-50 text-blue-700 border-blue-200",
-        assigned: "bg-purple-50 text-purple-700 border-purple-200",
+        inprogress: "bg-[#F6F7F8] text-[#27272A] border-[#E7E9ED]",
+        assigned: "bg-[#F6F7F8] text-[#27272A] border-[#E7E9ED]",
         created: "bg-zinc-100 text-zinc-700 border-zinc-200",
-        completed: "bg-emerald-50 text-emerald-700 border-emerald-200",
-        paused: "bg-amber-50 text-amber-700 border-amber-200",
-        cancelled: "bg-rose-50 text-rose-700 border-rose-200",
+        completed: "bg-[#F6F7F8] text-[#0A624C] border-[#E7E9ED]",
+        paused: "bg-[#FDF0D5] text-[#8A5200] border-[#F3DDB0]",
+        cancelled: "bg-[#F6F7F8] text-[#52525B] border-[#E7E9ED]",
       };
       const colorClass =
         statusColors[value.toLowerCase()] || "bg-zinc-100 text-zinc-800 border-zinc-200";
       const label = value.replace(/([A-Z])/g, " $1").trim();
       return (
         <span
-          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${colorClass}`}
+          className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[12px] font-bold border ${colorClass}`}
         >
           {label}
         </span>
@@ -173,7 +203,7 @@ function formatFieldValue(key: string, value: any): React.ReactNode {
 
     if (lowerKey === "action") {
       return (
-        <span className="font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-md text-[11px]">
+        <span className="font-semibold text-[#27272A] bg-[#F6F7F8] border border-[#E7E9ED] px-2 py-0.5 rounded-md text-[12px]">
           {value.replace(/[_-]+/g, " ").replace(/^\w/, (c) => c.toUpperCase())}
         </span>
       );
@@ -183,7 +213,7 @@ function formatFieldValue(key: string, value: any): React.ReactNode {
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
       return (
         <span
-          className="font-mono text-[10px] text-[#71717A] bg-[#F4F4F5] px-1.5 py-0.5 rounded border border-[#EDEDED]"
+          className="font-mono text-[12px] text-[#71717A] bg-[#F4F4F5] px-1.5 py-0.5 rounded border border-[#EDEDED]"
           title={value}
         >
           #{value.slice(0, 8)}...
@@ -198,12 +228,12 @@ function formatFieldValue(key: string, value: any): React.ReactNode {
   if (typeof value === "object") {
     if (Array.isArray(value)) {
       if (value.length === 0) {
-        return <span className="text-[#A1A1AA] italic text-[11px]">Empty list</span>;
+        return <span className="text-[#A1A1AA] italic text-[12px]">Empty list</span>;
       }
       return (
         <div className="space-y-1">
           {value.map((item, idx) => (
-            <div key={idx} className="p-1.5 bg-white/60 rounded border border-[#EDEDED] text-[11px]">
+            <div key={idx} className="p-1.5 bg-white/60 rounded border border-[#EDEDED] text-[12px]">
               {typeof item === "object" ? JSON.stringify(item) : String(item)}
             </div>
           ))}
@@ -219,7 +249,7 @@ function formatFieldValue(key: string, value: any): React.ReactNode {
             key={subKey}
             className="flex items-center justify-between gap-2 py-1 border-b border-zinc-100 last:border-none"
           >
-            <span className="text-[#71717A] text-[11px] font-medium">{formatFieldKey(subKey)}:</span>
+            <span className="text-[#71717A] text-[12px] font-medium">{formatFieldKey(subKey)}:</span>
             <span className="text-right">{formatFieldValue(subKey, subVal)}</span>
           </div>
         ))}
@@ -242,18 +272,18 @@ function LaymanStateCard({
   data: any;
 }) {
   const isPrior = variant === "prior";
-  const borderColor = isPrior ? "border-emerald-200" : "border-rose-200";
-  const bgHeader = isPrior ? "bg-emerald-50 text-emerald-900" : "bg-rose-50 text-rose-900";
+  const borderColor = isPrior ? "border-[#E7E9ED]" : "border-[#E7E9ED]";
+  const bgHeader = isPrior ? "bg-[#F6F7F8] text-[#0A624C]" : "bg-[#F6F7F8] text-[#52525B]";
   const badgeClass = isPrior
-    ? "bg-emerald-100 text-emerald-800 border-emerald-300"
-    : "bg-rose-100 text-rose-800 border-rose-300";
+    ? "bg-[#F6F7F8] text-[#0A624C] border-[#E7E9ED]"
+    : "bg-[#F6F7F8] text-[#52525B] border-[#E7E9ED]";
 
   if (!data || typeof data !== "object") {
     return (
       <div className={`border ${borderColor} rounded-2xl p-4 bg-white flex flex-col shadow-2xs`}>
         <div className={`p-2.5 rounded-xl ${bgHeader} font-bold text-xs flex items-center justify-between`}>
           <span>{title}</span>
-          <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono border ${badgeClass}`}>{subtitle}</span>
+          <span className={`text-[12px] px-2 py-0.5 rounded-full font-mono border ${badgeClass}`}>{subtitle}</span>
         </div>
         <p className="p-3 text-xs text-[#71717A] italic">No structured data found in snapshot.</p>
       </div>
@@ -268,10 +298,10 @@ function LaymanStateCard({
     <div className={`border ${borderColor} rounded-2xl overflow-hidden bg-white flex flex-col shadow-2xs`}>
       <div className={`p-3.5 border-b ${borderColor} ${bgHeader} flex items-center justify-between`}>
         <div className="flex items-center gap-1.5 font-bold text-xs">
-          {isPrior ? <CheckCircle2 className="w-4 h-4 text-emerald-600" /> : <AlertTriangle className="w-4 h-4 text-rose-600" />}
+          {isPrior ? <CheckCircle2 className="w-4 h-4 text-[#0A624C]" /> : <AlertTriangle className="w-4 h-4 text-[#52525B]" />}
           <span>{title}</span>
         </div>
-        <span className={`text-[10px] px-2 py-0.5 rounded-full font-bold border uppercase tracking-wider ${badgeClass}`}>
+        <span className={`text-[12px] px-2 py-0.5 rounded-full font-bold border ${badgeClass}`}>
           {subtitle}
         </span>
       </div>
@@ -295,8 +325,8 @@ function LaymanStateCard({
         {nestedEntries.map(([nestedKey, nestedVal]) => (
           <div key={nestedKey} className="mt-3 pt-2.5 border-t border-zinc-200">
             <div className="flex items-center gap-1.5 mb-2">
-              <FileText className="w-3.5 h-3.5 text-purple-600" />
-              <span className="text-[11px] uppercase font-bold text-[#18181B] tracking-wider">
+              <FileText className="w-3.5 h-3.5 text-[#27272A]" />
+              <span className="text-[12px] font-semibold text-[#18181B]">
                 {formatFieldKey(nestedKey)}
               </span>
             </div>
@@ -339,25 +369,23 @@ function DifferencesBanner({ beforeObj, afterObj }: { beforeObj: any; afterObj: 
 
   if (diffs.length === 0) {
     return (
-      <div className="p-3 bg-blue-50/80 border border-blue-200 rounded-xl text-blue-900 text-xs flex items-center gap-2">
-        <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
-        <span>Verified state snapshot captured for transaction audit and rollback safety.</span>
+      <div className="p-3 bg-[#F6F7F8] border border-[#E7E9ED] rounded-xl text-[#27272A] text-xs flex items-center gap-2">
+        <span>No simple field changed. The full before and after are below.</span>
       </div>
     );
   }
 
   return (
-    <div className="p-3.5 bg-amber-50/80 border border-amber-200 rounded-xl space-y-2">
-      <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
-        <Sparkles className="w-4 h-4 text-amber-600" />
-        <span>What Changed in this Record (Layman Summary):</span>
+    <div className="p-3.5 bg-[#FDF0D5] border border-[#F3DDB0] rounded-xl space-y-2">
+      <div className="flex items-center gap-1.5 text-xs font-bold text-[#8A5200]">
+        <span>What changed</span>
       </div>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
         {diffs.map((d, i) => (
-          <div key={i} className="bg-white p-2.5 rounded-lg border border-amber-200 shadow-2xs flex items-center justify-between gap-2">
+          <div key={i} className="bg-white p-2.5 rounded-lg border border-[#F3DDB0] shadow-2xs flex items-center justify-between gap-2">
             <span className="font-bold text-[#18181B] text-xs">{d.label}:</span>
             <div className="flex items-center gap-1.5 text-right font-medium">
-              <span className="line-through text-rose-600 font-mono text-xs">
+              <span className="line-through text-[#52525B] font-mono text-xs">
                 {d.before === null || d.before === undefined
                   ? "None"
                   : typeof d.before === "number" && isCurrencyField(d.key)
@@ -365,7 +393,7 @@ function DifferencesBanner({ beforeObj, afterObj }: { beforeObj: any; afterObj: 
                   : String(d.before)}
               </span>
               <ArrowRight className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
-              <span className="text-emerald-700 font-bold font-mono text-xs">
+              <span className="text-[#0A624C] font-bold font-mono text-xs">
                 {d.after === null || d.after === undefined
                   ? "None"
                   : typeof d.after === "number" && isCurrencyField(d.key)
@@ -597,7 +625,7 @@ export default function AuditHubPage() {
   if (!canViewAudit) {
     return (
       <div className="space-y-6 pb-12">
-        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
+        <div className="p-4 bg-[#FDF0D5] border border-[#F3DDB0] rounded-xl text-sm text-[#8A5200]">
           You do not have permission to view the audit log (needs audit.view_logs).
         </div>
       </div>
@@ -605,7 +633,7 @@ export default function AuditHubPage() {
   }
 
   return (
-    <div className="space-y-6 pb-12">
+    <div className="space-y-5 pb-12">
       <ConfirmDialog
         open={confirmClear}
         title="Clear the entire activity log?"
@@ -615,62 +643,30 @@ export default function AuditHubPage() {
         onCancel={() => setConfirmClear(false)}
         onConfirm={() => void handleClearActivities()}
       />
-      {/* Page Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <div className="w-10 h-10 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center font-bold shadow-xs">
-              <RotateCcw className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="text-xl sm:text-2xl font-bold text-[#18181B] tracking-tight">
-                Audit Log & State Rollback Hub
-              </h1>
-              <p className="text-xs text-[#71717A] mt-0.5">
-                Reversible transaction state rollbacks and data mutation audit log.
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* Global Hub Action Buttons */}
-        <div className="flex items-center gap-2 self-start sm:self-auto">
-          {canClearAudit && (
+      <PageHeader
+        clean
+        title="Audit Log"
+        subtitle="Every change, who made it, and undo"
+        menuItems={canClearAudit ? [{ label: "Clear Activity Log", danger: true, disabled: clearing, onClick: () => setConfirmClear(true) }] : undefined}
+        actions={
+          <>
+            <button type="button" onClick={() => fetchRollbacks()} aria-label="Refresh" title="Refresh" data-audit="Button: Refresh Audit Logs" className={look.btn}><RefreshCw className={cn("h-4 w-4", rollbackLoading && "animate-spin")} /></button>
             <button
-              onClick={() => setConfirmClear(true)}
-              disabled={clearing}
-              title="Permanently delete the activity log (audit.clear)"
-              className="px-3 py-1.5 rounded-lg bg-white border border-rose-200 text-xs font-semibold text-rose-700 hover:bg-rose-50 shadow-2xs flex items-center gap-1.5 transition disabled:opacity-50"
+              type="button"
+              onClick={handleExportCSV}
+              disabled={Boolean(loadError) || filteredRollbacks.length === 0}
+              title={loadError ? "The log did not load" : filteredRollbacks.length === 0 ? "Nothing to export" : "Exports the rows shown (100 at most)"}
+              data-audit="Button: Export Audit CSV"
+              className={look.btn}
             >
-              <span>Clear Activity Log</span>
+              <Download className="h-4 w-4" /> Export CSV
             </button>
-          )}
-          <button
-            onClick={handleExportCSV}
-            disabled={Boolean(loadError) || filteredRollbacks.length === 0}
-            title={loadError ? "Audit log did not load" : filteredRollbacks.length === 0 ? "No loaded records to export" : "Export the filtered loaded records (max 100)"}
-            data-audit="Button: Export Audit CSV"
-            className="px-3 py-1.5 rounded-lg bg-white border border-[#EDEDED] text-xs font-semibold text-[#18181B] hover:bg-[#F4F4F5] shadow-2xs flex items-center gap-1.5 transition"
-          >
-            <Download className="w-3.5 h-3.5 text-[#71717A]" />
-            <span>Export CSV</span>
-          </button>
-
-          <button
-            onClick={() => {
-              fetchRollbacks();
-            }}
-            data-audit="Button: Refresh Audit Logs"
-            className="p-1.5 rounded-lg bg-white border border-[#EDEDED] text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5] transition"
-            title="Refresh logs"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
+          </>
+        }
+      />
 
       {loadError && (
-        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-xs flex items-center justify-between" role="alert">
+        <div className="p-3.5 rounded-xl bg-[#F6F7F8] border border-[#E7E9ED] text-[#52525B] text-xs flex items-center justify-between" role="alert">
           <span className="font-medium">Audit log could not load: {loadError}</span>
           <button onClick={() => fetchRollbacks()} className="px-3 py-1.5 rounded-lg bg-rose-700 text-white font-bold">
             Retry
@@ -680,298 +676,90 @@ export default function AuditHubPage() {
 
       {/* Success Alert Banner */}
       {rollbackSuccessMsg && (
-        <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs flex items-center justify-between animate-in fade-in">
+        <div className="p-3.5 rounded-xl bg-[#F6F7F8] border border-[#E7E9ED] text-[#0A624C] text-xs flex items-center justify-between animate-in fade-in">
           <div className="flex items-center gap-2 font-medium">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-[#0A624C] shrink-0" />
             <span>{rollbackSuccessMsg}</span>
           </div>
           <button
             onClick={() => setRollbackSuccessMsg(null)}
-            className="text-emerald-700 hover:text-emerald-900 font-bold p-1"
+            className="text-[#0A624C] hover:text-[#0A624C] font-bold p-1"
           >
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
       )}
 
-      {/* Metric Stats Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-        <div className="bg-white rounded-xl p-4 border border-[#EDEDED] shadow-2xs">
-          <div className="flex items-center justify-between text-[#71717A]">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">
-              Total Logged Mutations
-            </span>
-            <Database className="w-4 h-4 text-purple-500" />
-          </div>
-          <p className="text-2xl font-extrabold text-[#18181B] mt-2 tracking-tight">
-            {rollbacks.length}
-          </p>
-          <p className="text-[10px] text-emerald-600 font-medium mt-0.5 flex items-center gap-1">
-            <CheckCircle2 className="w-3 h-3" />
-            Reversible state snapshots saved
-          </p>
-        </div>
-
-        <div className="bg-white rounded-xl p-4 border border-[#EDEDED] shadow-2xs">
-          <div className="flex items-center justify-between text-[#71717A]">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">
-              Available for Rollback
-            </span>
-            <RotateCcw className="w-4 h-4 text-emerald-600" />
-          </div>
-          <p className="text-2xl font-extrabold text-[#18181B] mt-2 tracking-tight">
-            {activeRollbacksCount}
-          </p>
-          <p className="text-[10px] text-[#71717A] mt-0.5">
-            Active states ready to revert safely
-          </p>
-        </div>
-
-        <div className="bg-white rounded-xl p-4 border border-[#EDEDED] shadow-2xs">
-          <div className="flex items-center justify-between text-[#71717A]">
-            <span className="text-[11px] font-semibold uppercase tracking-wider">
-              Successfully Reverted
-            </span>
-            <AlertTriangle className="w-4 h-4 text-amber-500" />
-          </div>
-          <p className="text-2xl font-extrabold text-[#18181B] mt-2 tracking-tight">
-            {revertedRollbacksCount}
-          </p>
-          <p className="text-[10px] text-amber-600 font-medium mt-0.5">
-            Archived rollback histories
-          </p>
-        </div>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Kpi label="Changes recorded" value={rollbacks.length} note="Saved with a before and after" />
+        <Kpi label="Can be undone" value={activeRollbacksCount} note="Safe to reverse" visual={<Ring value={activeRollbacksCount + revertedRollbacksCount > 0 ? (activeRollbacksCount / (activeRollbacksCount + revertedRollbacksCount)) * 100 : 0} size={36} stroke={5} label="Can be undone" />} />
+        <Kpi label="Already undone" value={revertedRollbacksCount} note="Kept in history" />
       </div>
 
-      {/* Section Header */}
-      <div className="flex items-center justify-between pb-3 border-b border-[#EDEDED]">
-        <div className="flex items-center gap-2">
-          <RotateCcw className="w-4 h-4 text-[#0D7A5F]" />
-          <h2 className="text-sm font-bold text-[#18181B]">State Mutation & Rollback Hub</h2>
-          <span className="text-[10px] bg-[#F4F4F5] px-2 py-0.5 rounded-full text-[#71717A] font-bold">
-            {rollbacks.length} {rollbacks.length === 1 ? "record" : "records"}
-          </span>
-        </div>
-
-        <div className="hidden sm:flex items-center gap-2 text-[11px] text-[#71717A]">
-          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
-          <span>Active Role: <strong className="text-[#18181B]">{currentPersona.name} ({currentPersona.role.toUpperCase()})</strong></span>
-        </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <SearchBox value={rollbackSearch} onChange={setRollbackSearch} placeholder="Reference, action or person" className="w-full sm:w-auto sm:flex-1" />
+        <select aria-label="Type" value={rollbackEntityFilter} onChange={(e) => setRollbackEntityFilter(e.target.value)} className={cn(look.input, "!h-9 !w-auto flex-1 sm:flex-none")}>
+          <option value="ALL">All types</option>
+          {Object.entries(TYPE_WORDS).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+        <select aria-label="Status" value={rollbackStatusFilter} onChange={(e) => setRollbackStatusFilter(e.target.value)} className={cn(look.input, "!h-9 !w-auto flex-1 sm:flex-none")}>
+          <option value="ALL">All statuses</option>
+          <option value="ACTIVE">Not undone</option>
+          <option value="ROLLED_BACK">Undone</option>
+        </select>
       </div>
 
-      {/* ROLLBACK ENGINE */}
-      <div className="space-y-4">
-          {/* Controls Bar: Search & Filters */}
-          <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
-            <div className="flex items-center gap-2 flex-1 max-w-md">
-              <div className="relative flex-1">
-                <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="text"
-                  placeholder="Filter by ref # (e.g. JOB-2026-0001, IR-8821), action, or actor..."
-                  value={rollbackSearch}
-                  onChange={(e) => setRollbackSearch(e.target.value)}
-                  className="w-full pl-9 pr-3 py-1.5 text-xs bg-white border border-[#EDEDED] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#0D7A5F]"
-                />
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 flex-wrap">
-              {/* Entity Filter */}
-              <select
-                value={rollbackEntityFilter}
-                onChange={(e) => setRollbackEntityFilter(e.target.value)}
-                className="text-xs bg-white border border-[#EDEDED] rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]"
-              >
-                <option value="ALL">All Entity Types</option>
-                <option value="Job">Work Order (Job)</option>
-                <option value="InventoryRequest">Inventory Issue</option>
-                <option value="StockReturn">Stock Return</option>
-                <option value="Discount">Item Discount</option>
-                <option value="Expense">Field Expense</option>
-                <option value="JournalEntry">Financial Journal Entry</option>
-              </select>
-
-              {/* Status Filter */}
-              <select
-                value={rollbackStatusFilter}
-                onChange={(e) => setRollbackStatusFilter(e.target.value)}
-                className="text-xs bg-white border border-[#EDEDED] rounded-xl px-2.5 py-1.5 focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]"
-              >
-                <option value="ALL">All Statuses</option>
-                <option value="ACTIVE">Active (Can Revert)</option>
-                <option value="ROLLED_BACK">Reverted (Archived)</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Rollbacks Table */}
-          <div className="bg-white rounded-2xl border border-[#EDEDED] shadow-2xs overflow-hidden">
-            {rollbackLoading ? (
-              <div className="p-12 text-center text-xs text-[#71717A] flex flex-col items-center justify-center gap-2">
-                <RefreshCw className="w-5 h-5 animate-spin text-[#0D7A5F]" />
-                <span>Loading reversible snapshots...</span>
-              </div>
-            ) : filteredRollbacks.length === 0 ? (
-              <div className="p-12 text-center text-xs text-[#71717A]">
-                No mutation records found matching filters.
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="bg-[#F7F7F8] border-b border-[#EDEDED] text-[#71717A] font-semibold uppercase tracking-wider text-[10px]">
-                      <th className="py-3 px-4">Status</th>
-                      <th className="py-3 px-4">Entity Ref</th>
-                      <th className="py-3 px-4">Type & Mutation</th>
-                      <th className="py-3 px-4">Actor</th>
-                      <th className="py-3 px-4">Timestamp</th>
-                      <th className="py-3 px-4 text-center">State Diff</th>
-                      <th className="py-3 px-4 text-right">Reversion Action</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#EDEDED]">
-                    {filteredRollbacks.map((item) => {
-                      const isRolledBack = item.status === "ROLLED_BACK";
-                      const dateObj = new Date(item.timestamp);
-                      const formattedDate = dateObj.toLocaleDateString("en-US", {
-                        timeZone: "Asia/Karachi",
-                        month: "short",
-                        day: "numeric",
-                        year: "numeric",
-                      });
-                      const formattedTime = dateObj.toLocaleTimeString("en-US", {
-                        timeZone: "Asia/Karachi",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      });
-
-                      return (
-                        <tr
-                          key={item.id}
-                          className={`hover:bg-[#F9FAFB] transition ${
-                            isRolledBack ? "opacity-75 bg-[#FAFAFA]" : ""
-                          }`}
-                        >
-                          {/* Status */}
-                          <td className="py-3.5 px-4 whitespace-nowrap">
-                            {isRolledBack ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
-                                <RotateCcw className="w-3 h-3 text-amber-600" />
-                                Reverted
-                              </span>
-                            ) : (
-                              item.canRollback ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                  Active (Reversible)
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-700 border border-zinc-200" title="This mutation is marked non-reversible">
-                                  Active (Non-reversible)
-                                </span>
-                              )
-                            )}
-                          </td>
-
-                          {/* Ref */}
-                          <td className="py-3.5 px-4 whitespace-nowrap">
-                            <span className="font-mono font-bold text-[#18181B] bg-[#F4F4F5] px-2 py-0.5 rounded">
-                              {item.entityNumber}
-                            </span>
-                          </td>
-
-                          {/* Entity Type & Action */}
-                          <td className="py-3.5 px-4">
-                            <div className="font-medium text-[#18181B]">
-                              {item.action}
-                            </div>
-                            <span className="text-[10px] text-[#71717A] uppercase font-mono tracking-wide">
-                              {item.entityType}
-                            </span>
-                          </td>
-
-                          {/* Actor */}
-                          <td className="py-3.5 px-4 whitespace-nowrap">
-                            <div className="flex items-center gap-2">
-                              <div className="w-6 h-6 rounded-md bg-[#27272A] text-white flex items-center justify-center font-bold text-[10px]">
-                                {displayActorName(item.actorName).slice(0, 2).toUpperCase()}
-                              </div>
-                              <div>
-                                <p className="text-xs font-semibold text-[#18181B] leading-none">
-                                  {displayActorName(item.actorName)}
-                                </p>
-                                <p className="text-[10px] text-[#71717A] mt-0.5 leading-none">
-                                  {item.actorRole}
-                                </p>
-                              </div>
-                            </div>
-                          </td>
-
-                          {/* Timestamp */}
-                          <td className="py-3.5 px-4 whitespace-nowrap text-[#71717A]">
-                            <div className="flex items-center gap-1.5 text-xs text-[#18181B]">
-                              <Clock className="w-3.5 h-3.5 text-[#A1A1AA]" />
-                              <span>{formattedTime}</span>
-                            </div>
-                            <span className="text-[10px] text-[#71717A] block mt-0.5">
-                              {formattedDate}
-                            </span>
-                          </td>
-
-                          {/* State Diff Inspection */}
-                          <td className="py-3.5 px-4 text-center whitespace-nowrap">
-                            <button
-                              onClick={() => {
-                                setSelectedRollback(item);
-                                setIsDiffModalOpen(true);
-                              }}
-                              data-audit={`Button: Inspect Diff for ${item.entityNumber}`}
-                              className="px-2.5 py-1 rounded-lg text-xs font-semibold text-purple-700 bg-purple-50 hover:bg-purple-100 border border-purple-200 transition inline-flex items-center gap-1"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                              <span>Compare Diff</span>
-                            </button>
-                          </td>
-
-                          {/* Rollback Trigger */}
-                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                            {isRolledBack ? (
-                              <span className="text-[11px] text-[#71717A] italic">
-                                Reverted on {formatPktDate(new Date(item.rolledBackAt || ""))}
-                              </span>
-                            ) : !item.canRollback ? (
-                              <span className="text-[11px] text-[#71717A] italic" title="This mutation is marked non-reversible">
-                                Non-reversible
-                              </span>
-                            ) : !canRollbackPerm ? (
-                              <span className="text-[11px] text-[#71717A] italic" title="Executing a rollback needs audit.rollback">
-                                Needs audit.rollback
-                              </span>
-                            ) : (
-                              <button
-                                onClick={() => {
-                                  setSelectedRollback(item);
-                                  setRollbackReason(`Reversion initiated by ${currentPersona.name}`);
-                                  setIsDiffModalOpen(true);
-                                }}
-                                data-audit={`Button: Revert ${item.entityNumber}`}
-                                className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-[#0D7A5F] hover:bg-[#0B664F] shadow-xs inline-flex items-center gap-1.5 transition active:scale-95"
-                              >
-                                <RotateCcw className="w-3.5 h-3.5" />
-                                <span>Revert to Prior State</span>
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+      <div className={cn(look.panel, "overflow-hidden")}>
+        <div className="overflow-x-auto">
+          <table className="w-full">
+            <thead><tr><th className={look.th}>What changed</th><th className={look.th}>Before and after</th><th className={look.th}>By</th><th className={look.th}>When</th><th className={look.th}>Status</th><th className={look.th}><span className="sr-only">Compare or undo</span></th></tr></thead>
+            <tbody>
+              {filteredRollbacks.map((item) => {
+                const undone = item.status === "ROLLED_BACK";
+                const change = shortChange(item.stateBefore, item.stateAfter);
+                return (
+                  <tr key={item.id} className={look.row}>
+                    <td className={look.td}><Two main={whatHappened(item.action)} sub={<>{TYPE_WORDS[item.entityType] || plain(item.entityType)} <Ref className="font-normal text-[#63636B]">{item.entityNumber}</Ref></>} /></td>
+                    <td className={look.td}>
+                      {change ? (
+                        <span className="block">
+                          {change.label && <span className="block text-[13px] text-[#63636B]">{change.label}</span>}
+                          <span className="flex items-center gap-1.5 whitespace-nowrap text-[13px]"><span className="rounded-md bg-[#F1F2F5] px-2 py-0.5 text-[#52525B]">{change.from}</span><ArrowRight aria-label="to" className="h-3.5 w-3.5 shrink-0 text-[#71717A]" /><span className="rounded-md bg-[#F1F2F5] px-2 py-0.5 font-medium text-[#18181B]">{change.to}</span></span>
+                        </span>
+                      ) : <span className="text-[13px] text-[#63636B]">{safeParseJson(item.stateAfter)?.status ? "Status did not change" : "Open Compare to see it"}</span>}
+                    </td>
+                    <td className={look.td}><span className="flex items-center gap-2.5"><Initials name={displayActorName(item.actorName)} size={28} /><Two main={displayActorName(item.actorName)} sub={plain(item.actorRole)} /></span></td>
+                    <td className={cn(look.td, "whitespace-nowrap")}>{formatPktDateTime(new Date(item.timestamp))}</td>
+                    <td className={look.td}>
+                      {undone ? <Two main={<Dot tone="amber" className="whitespace-nowrap">Undone</Dot>} sub={item.rolledBackAt ? formatPktDate(new Date(item.rolledBackAt)) : undefined} />
+                        : item.canRollback ? <Dot tone="green" className="whitespace-nowrap">Can undo</Dot>
+                        : <Dot className="whitespace-nowrap">Cannot undo</Dot>}
+                    </td>
+                    <td className={cn(look.td, "text-right")}>
+                      <span className="inline-flex gap-2">
+                        <button type="button" onClick={() => { setSelectedRollback(item); setIsDiffModalOpen(true); }} data-audit={`Button: Inspect Diff for ${item.entityNumber}`} className={look.btn}><Eye className="h-4 w-4" /> Compare</button>
+                        {!undone && item.canRollback && (
+                          <button
+                            type="button"
+                            disabled={!canRollbackPerm}
+                            title={canRollbackPerm ? undefined : "Your role cannot undo changes"}
+                            onClick={() => { setSelectedRollback(item); setRollbackReason(`Reversion initiated by ${currentPersona.name}`); setIsDiffModalOpen(true); }}
+                            data-audit={`Button: Revert ${item.entityNumber}`}
+                            className={look.btn}
+                          >
+                            <RotateCcw className="h-4 w-4" /> Undo
+                          </button>
+                        )}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
+        {rollbackLoading && rollbacks.length === 0 ? <p className="py-12 text-center text-sm text-[#63636B]">Loading changes…</p> : filteredRollbacks.length === 0 && <Empty title="No changes found">Try another word or choose all types.</Empty>}
+      </div>
 
       {/* STATE DIFF & ROLLBACK CONFIRMATION MODAL */}
       {isDiffModalOpen && selectedRollback && (
@@ -984,15 +772,15 @@ export default function AuditHubPage() {
             {/* Modal Header */}
             <div className="p-4 border-b border-[#EDEDED] flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 bg-[#F7F7F8]">
               <div className="flex items-center gap-2.5">
-                <div className="w-9 h-9 rounded-xl bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
+                <div className="w-9 h-9 rounded-xl bg-[#F6F7F8] text-[#27272A] flex items-center justify-center shrink-0">
                   <RotateCcw className="w-4 h-4" />
                 </div>
                 <div>
                   <h3 className="font-bold text-sm text-[#18181B] tracking-tight">
-                    Inspect State Snapshot & Execute Rollback
+                    Compare before and after
                   </h3>
-                  <p className="text-[11px] text-[#71717A]">
-                    Entity: <strong className="text-[#18181B]">{selectedRollback.entityNumber}</strong> ({selectedRollback.entityType})
+                  <p className="text-[12px] text-[#71717A]">
+                    <strong className="text-[#18181B]">{selectedRollback.entityNumber}</strong> ({selectedRollback.entityType})
                   </p>
                 </div>
               </div>
@@ -1009,8 +797,7 @@ export default function AuditHubPage() {
                         : "text-[#71717A] hover:text-[#18181B]"
                     }`}
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-purple-600" />
-                    <span>Plain-Language View</span>
+                    <span>Plain words</span>
                   </button>
                   <button
                     type="button"
@@ -1022,7 +809,7 @@ export default function AuditHubPage() {
                     }`}
                   >
                     <Code2 className="w-3.5 h-3.5 text-[#71717A]" />
-                    <span>Raw JSON</span>
+                    <span>Raw data</span>
                   </button>
                 </div>
 
@@ -1040,35 +827,35 @@ export default function AuditHubPage() {
               {/* Mutation Context Summary */}
               <div className="p-3.5 bg-[#F4F4F5] rounded-xl border border-[#EDEDED] grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="col-span-2 sm:col-span-1">
-                  <span className="text-[10px] uppercase font-bold text-[#71717A]">Action</span>
+                  <span className="text-[13px] text-[#63636B]">Action</span>
                   <p className="font-semibold text-[#18181B] mt-0.5 text-xs leading-snug">
-                    {formatActionText(selectedRollback.action)}
+                    {whatHappened(selectedRollback.action)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase font-bold text-[#71717A]">Logged By</span>
+                  <span className="text-[13px] text-[#63636B]">By</span>
                   <p className="font-semibold text-[#18181B] mt-0.5 text-xs">
                     {displayActorName(selectedRollback.actorName)} ({selectedRollback.actorRole})
                   </p>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase font-bold text-[#71717A]">Snapshot Date</span>
+                  <span className="text-[13px] text-[#63636B]">When</span>
                   <p className="font-semibold text-[#18181B] mt-0.5 text-xs">
                     {formatPktDateTime(new Date(selectedRollback.timestamp))}
                   </p>
                 </div>
                 <div>
-                  <span className="text-[10px] uppercase font-bold text-[#71717A]">Status</span>
+                  <span className="text-[13px] text-[#63636B]">Status</span>
                   <div className="mt-0.5">
                     {selectedRollback.status === "ACTIVE" ? (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
-                        <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                        ACTIVE
+                      <span className="inline-flex items-center gap-1 text-[12px] font-bold px-2 py-0.5 rounded-full bg-[#F6F7F8] text-[#0A624C] border border-[#E7E9ED]">
+                        <CheckCircle2 className="w-3 h-3 text-[#0A624C]" />
+                        {selectedRollback.canRollback ? "Can undo" : "Cannot undo"}
                       </span>
                     ) : (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300">
-                        <AlertTriangle className="w-3 h-3 text-amber-600" />
-                        ROLLED BACK
+                      <span className="inline-flex items-center gap-1 text-[12px] font-bold px-2 py-0.5 rounded-full bg-[#FDF0D5] text-[#8A5200] border border-[#F3DDB0]">
+                        <AlertTriangle className="w-3 h-3 text-[#8A5200]" />
+                        Undone
                       </span>
                     )}
                   </div>
@@ -1087,15 +874,15 @@ export default function AuditHubPage() {
                   {/* Side-by-side formatted cards */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                     <LaymanStateCard
-                      title="State BEFORE (Target of Rollback)"
-                      subtitle="PRIOR — Will Be Restored"
+                      title="Before"
+                      subtitle="Undo brings this back"
                       variant="prior"
                       data={safeParseJson(selectedRollback.stateBefore)}
                     />
 
                     <LaymanStateCard
-                      title="State AFTER (Current Mutated State)"
-                      subtitle="CURRENT — Active Now"
+                      title="After"
+                      subtitle="Now"
                       variant="current"
                       data={safeParseJson(selectedRollback.stateAfter)}
                     />
@@ -1105,15 +892,15 @@ export default function AuditHubPage() {
                 /* View 2: Raw JSON View */
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                   {/* State Before */}
-                  <div className="border border-emerald-200 bg-emerald-50/40 rounded-xl p-3 flex flex-col">
-                    <div className="flex items-center justify-between pb-2 border-b border-emerald-200 text-emerald-800 font-bold text-xs">
+                  <div className="border border-[#E7E9ED] bg-[#F6F7F8] rounded-xl p-3 flex flex-col">
+                    <div className="flex items-center justify-between pb-2 border-b border-[#E7E9ED] text-[#0A624C] font-bold text-xs">
                       <span className="flex items-center gap-1.5">
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        State BEFORE (Target of Rollback)
+                        Before
                       </span>
-                      <span className="text-[10px] uppercase tracking-wider font-mono">PRIOR</span>
+                      <span className="text-[12px] font-mono">Undo brings this back</span>
                     </div>
-                    <pre className="mt-2 text-[11px] font-mono text-emerald-950 whitespace-pre-wrap overflow-x-auto bg-white/70 p-2.5 rounded-lg border border-emerald-100 flex-1">
+                    <pre className="mt-2 text-[12px] font-mono text-[#0A624C] whitespace-pre-wrap overflow-x-auto bg-white/70 p-2.5 rounded-lg border border-[#E7E9ED] flex-1">
                       {(() => {
                         try {
                           return JSON.stringify(JSON.parse(selectedRollback.stateBefore), null, 2);
@@ -1125,15 +912,15 @@ export default function AuditHubPage() {
                   </div>
 
                   {/* State After */}
-                  <div className="border border-rose-200 bg-rose-50/40 rounded-xl p-3 flex flex-col">
-                    <div className="flex items-center justify-between pb-2 border-b border-rose-200 text-rose-800 font-bold text-xs">
+                  <div className="border border-[#E7E9ED] bg-[#F6F7F8] rounded-xl p-3 flex flex-col">
+                    <div className="flex items-center justify-between pb-2 border-b border-[#E7E9ED] text-[#52525B] font-bold text-xs">
                       <span className="flex items-center gap-1.5">
                         <AlertTriangle className="w-3.5 h-3.5" />
-                        State AFTER (Current Mutated State)
+                        After
                       </span>
-                      <span className="text-[10px] uppercase tracking-wider font-mono">CURRENT</span>
+                      <span className="text-[12px] font-mono">Now</span>
                     </div>
-                    <pre className="mt-2 text-[11px] font-mono text-rose-950 whitespace-pre-wrap overflow-x-auto bg-white/70 p-2.5 rounded-lg border border-rose-100 flex-1">
+                    <pre className="mt-2 text-[12px] font-mono text-[#52525B] whitespace-pre-wrap overflow-x-auto bg-white/70 p-2.5 rounded-lg border border-[#E7E9ED] flex-1">
                       {(() => {
                         try {
                           return JSON.stringify(JSON.parse(selectedRollback.stateAfter), null, 2);
@@ -1152,12 +939,12 @@ export default function AuditHubPage() {
                   <div className="p-3 bg-zinc-50 border border-zinc-200 rounded-xl text-xs text-[#52525B] flex items-center gap-2">
                     <RotateCcw className="w-4 h-4 text-[#0D7A5F] shrink-0" />
                     <span>
-                      <strong>Reversion Impact:</strong> Executing rollback will safely revert this record back to the <strong>PRIOR State</strong> above. Any newly updated fields will be returned to their previous values.
+                      Undo puts the record back to <strong>Before</strong>. Anything changed since then goes back too.
                     </span>
                   </div>
 
                   <label className="text-xs font-semibold text-[#18181B] block pt-1">
-                    Reason for Rollback / Reversion:
+                    Why are you undoing this?
                   </label>
                   <input
                     type="text"
@@ -1166,8 +953,8 @@ export default function AuditHubPage() {
                     placeholder="e.g., Job marked complete in error; technician still has 2 AC units to mount tomorrow..."
                     className="w-full text-xs p-2.5 rounded-xl border border-[#EDEDED] focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none"
                   />
-                  <p className="text-[10px] text-[#71717A]">
-                    Reverting will restore the database record safely, restock any inventory if applicable, and log the action in the permanent telemetry trail.
+                  <p className="text-[12px] text-[#71717A]">
+                    Stock goes back too where it applies, and the undo itself is recorded.
                   </p>
                 </div>
               )}
@@ -1194,15 +981,15 @@ export default function AuditHubPage() {
                   ) : (
                     <RotateCcw className="w-3.5 h-3.5" />
                   )}
-                  <span>Confirm & Execute Rollback</span>
+                  <span>Undo this change</span>
                 </button>
               ) : (
                 <span className="text-xs font-medium text-[#71717A]">
                   {selectedRollback.status !== "ACTIVE"
-                    ? "This mutation is already in a reverted state."
+                    ? "This change is already undone."
                     : !selectedRollback.canRollback
-                      ? "This mutation is marked non-reversible."
-                      : "Executing a rollback needs the audit.rollback permission."}
+                      ? "This change cannot be undone."
+                      : "Your role cannot undo changes."}
                 </span>
               )}
             </div>

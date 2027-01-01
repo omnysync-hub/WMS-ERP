@@ -3,25 +3,22 @@
 import MapboxAddressInput from "@/components/maps/MapboxAddressInput";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Building2,
   CheckCircle2,
   Circle,
+  ChevronRight,
   Loader2,
   Save,
-  Users,
-  FolderTree,
   CalendarDays,
-  MapPin,
-  ShieldCheck,
   Pencil,
   Trash2,
   RotateCcw,
   Plus,
   X,
-  Sparkles,
   Calendar,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import Link from "next/link";
+import { look, Ring } from "@/components/ui/Look";
 import { CompanyProfile, EMPTY_COMPANY_PROFILE, normalizeCompanyProfile } from "@/lib/companyProfile";
 import { invalidateCompanyProfile } from "@/hooks/useCompanyProfile";
 import DateField from "@/components/ui/DateField";
@@ -72,8 +69,15 @@ const monthNames = [
   "December",
 ];
 
-const fieldClass =
-  "h-10 w-full rounded-lg border border-zinc-300 bg-white px-3 text-sm text-zinc-900 outline-none transition focus:border-emerald-600 focus:ring-2 focus:ring-emerald-100";
+const shortStep: Record<string, string> = {
+  profile: "Company identity", employees: "Employees added", structure: "Departments defined", leave: "Leave types and holidays", attendance: "Work site or geofence",
+};
+/** Where each missing part is filled in. */
+const addAt: Record<string, string> = {
+  profile: "#company-identity", employees: "/hrm?tab=employees", structure: "/hrm?tab=employees", leave: "#leave-setup", attendance: "/hrm?tab=attendance",
+};
+
+const fieldClass = look.input;
 
 export default function CompanyOnboardingTab() {
   const { hasPermission } = useRole();
@@ -137,10 +141,10 @@ export default function CompanyOnboardingTab() {
   }, [checklist]);
 
   const readinessCards = [
-    { label: "Employees", value: readiness?.employeeCount || 0, icon: Users },
-    { label: "Departments", value: readiness?.departmentCount || 0, icon: FolderTree },
-    { label: "Leave types", value: readiness?.leaveTypeCount || 0, icon: CalendarDays },
-    { label: "Work sites", value: readiness?.geofenceCount || 0, icon: MapPin },
+    { label: "Employees", value: readiness?.employeeCount || 0 },
+    { label: "Departments", value: readiness?.departmentCount || 0 },
+    { label: "Leave types", value: readiness?.leaveTypeCount || 0 },
+    { label: "Work sites", value: readiness?.geofenceCount || 0 },
   ];
 
   const updateField = (field: keyof CompanyProfile, value: string | number) => {
@@ -358,53 +362,42 @@ export default function CompanyOnboardingTab() {
       )}
 
       <div className="grid gap-5 lg:grid-cols-[1.55fr_0.75fr]">
-        <section className="rounded-xl border border-zinc-200 bg-white shadow-sm">
-          <div className="flex items-start justify-between gap-4 border-b border-zinc-200 px-5 py-4">
-            <div>
-              <div className="flex items-center gap-2 text-sm font-bold text-zinc-900">
-                <Building2 className="h-4 w-4 text-emerald-700" /> Company identity
-              </div>
-              <p className="mt-1 text-xs text-zinc-500">Saved once and reused across every department and official document.</p>
-            </div>
-            <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wide text-emerald-700">
-              Single source of truth
-            </span>
-          </div>
-
+        <section className="rounded-[14px] border border-[#E9EAEE] bg-white">
+          <h2 id="company-identity" className={cn(look.title, "scroll-mt-24 px-5 pt-5")}>Company identity</h2>
           <fieldset disabled={!canEditProfile} className="grid gap-4 p-5 md:grid-cols-2">
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               Legal company name <span className="text-red-500">*</span>
               <input className={fieldClass} value={profile.legalName} onChange={(event) => updateField("legalName", event.target.value)} placeholder="Registered legal name" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               Trade / brand name
               <input className={fieldClass} value={profile.tradeName} onChange={(event) => updateField("tradeName", event.target.value)} placeholder="Name shown in the application" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700 md:col-span-2">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A] md:col-span-2">
               Registered address <span className="text-red-500">*</span>
               <MapboxAddressInput className={fieldClass} value={profile.addressText} onChange={(v) => updateField("addressText", v)} placeholder="Complete registered address" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               Company phone <span className="text-red-500">*</span>
               <input className={fieldClass} value={profile.phone} onChange={(event) => updateField("phone", event.target.value)} placeholder="Main contact number" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               Company email <span className="text-red-500">*</span>
               <input className={fieldClass} type="email" value={profile.email} onChange={(event) => updateField("email", event.target.value)} placeholder="accounts@example.com" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               NTN
               <input className={fieldClass} value={profile.ntnNumber} onChange={(event) => updateField("ntnNumber", event.target.value)} placeholder="Optional tax number" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               STRN
               <input className={fieldClass} value={profile.strnNumber} onChange={(event) => updateField("strnNumber", event.target.value)} placeholder="Optional sales-tax number" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               Base currency
               <input className={fieldClass} maxLength={3} value={profile.baseCurrency} onChange={(event) => updateField("baseCurrency", event.target.value.toUpperCase())} placeholder="PKR" />
             </label>
-            <label className="space-y-1.5 text-xs font-semibold text-zinc-700">
+            <label className="space-y-1.5 text-[13px] font-medium text-[#27272A]">
               Fiscal year starts
               <select className={fieldClass} value={profile.fiscalYearStartMonth} onChange={(event) => updateField("fiscalYearStartMonth", Number(event.target.value))}>
                 {monthNames.map((month, index) => <option key={month} value={index + 1}>{month}</option>)}
@@ -412,10 +405,10 @@ export default function CompanyOnboardingTab() {
             </label>
           </fieldset>
 
-          <div className="flex items-center justify-between gap-3 border-t border-zinc-200 bg-zinc-50 px-5 py-4">
-            <p className="text-xs text-zinc-500">Required fields prevent blank or demo information from appearing on official records.</p>
+          <div className="flex items-center justify-between gap-3 border-t border-[#F0F1F4] px-5 py-4">
+            <p className={look.sub}>Fields with * are needed for official papers.</p>
             {canEditProfile ? (
-            <button type="button" onClick={save} disabled={isSaving} className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#0D7A5F] px-4 text-xs font-bold text-white transition hover:bg-[#0A624C] disabled:opacity-60">
+            <button type="button" onClick={save} disabled={isSaving} className={look.primary}>
               {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               Save company profile
             </button>
@@ -426,33 +419,29 @@ export default function CompanyOnboardingTab() {
         </section>
 
         <aside className="space-y-4">
-          <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-xs font-bold uppercase tracking-wide text-zinc-500">Onboarding progress</p>
-                <p className="mt-1 text-3xl font-black text-zinc-900">{completion}%</p>
-              </div>
-              <ShieldCheck className="h-9 w-9 text-emerald-700" />
+          <section className={cn(look.panel, "p-5")}>
+            <div className="text-center">
+              <Ring value={completion} size={116} stroke={13} label="Set up">
+                <span className="block text-xl font-semibold leading-6 text-[#18181B]">{completion}%</span>
+                <span className="text-[13px] text-[#63636B]">set up</span>
+              </Ring>
             </div>
-            <div className="mt-3 h-2 overflow-hidden rounded-full bg-zinc-100">
-              <div className="h-full rounded-full bg-emerald-600 transition-all" style={{ width: `${completion}%` }} />
-            </div>
-            <div className="mt-4 space-y-2.5">
+            <ul className="mt-4 divide-y divide-[#F0F1F4]">
               {checklist.map((item) => (
-                <div key={item.key} className="flex items-start gap-2 text-xs text-zinc-700">
-                  {item.complete ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" /> : <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300" />}
-                  <span>{item.label}</span>
-                </div>
+                <li key={item.key} className="flex min-h-11 items-center gap-2.5 py-1.5 text-sm text-[#27272A]">
+                  {item.complete ? <CheckCircle2 className="h-[18px] w-[18px] shrink-0 text-[#0D9A75]" aria-label="Done" /> : <Circle className="h-[18px] w-[18px] shrink-0 text-[#8A8F99]" aria-label="Missing" />}
+                  <span className="min-w-0 flex-1">{shortStep[item.key] || item.label}</span>
+                  {!item.complete && <Link href={addAt[item.key] || "#company-identity"} aria-label={`Add: ${shortStep[item.key] || item.label}`} className="inline-flex min-h-9 items-center gap-1 text-[13px] font-medium text-[#0B6B53] hover:underline">Add <ChevronRight className="h-3.5 w-3.5" /></Link>}
+                </li>
               ))}
-            </div>
+            </ul>
           </section>
 
-          <section className="grid grid-cols-2 gap-3">
-            {readinessCards.map(({ label, value, icon: Icon }) => (
-              <div key={label} className="rounded-xl border border-zinc-200 bg-white p-3 shadow-sm">
-                <Icon className="h-4 w-4 text-emerald-700" />
-                <p className="mt-2 text-xl font-black text-zinc-900">{value}</p>
-                <p className="text-[11px] font-medium text-zinc-500">{label}</p>
+          <section className={cn(look.panel, "grid grid-cols-2 gap-x-4 gap-y-4 p-5")}>
+            {readinessCards.map(({ label, value }) => (
+              <div key={label}>
+                <p className="text-[13px] text-[#52525B]">{label}</p>
+                <p className="mt-0.5 text-lg font-semibold tabular-nums text-[#18181B]">{value}</p>
               </div>
             ))}
           </section>
@@ -460,20 +449,18 @@ export default function CompanyOnboardingTab() {
       </div>
 
 
-      <section className="rounded-xl border border-zinc-200 bg-white p-5 shadow-sm space-y-6">
+      <section className="space-y-5 rounded-[14px] border border-[#E9EAEE] bg-white p-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-zinc-100 pb-4">
           <div>
-            <h3 className="text-sm font-bold text-zinc-900">Leave and holiday foundations</h3>
-            <p className="mt-1 text-xs text-zinc-500">
-              Configure company leave allowances (Annual, Sick, Casual, etc.) and official holidays. Add new types, edit allowances, or delete policies.
-            </p>
+            <h2 id="leave-setup" className={cn(look.title, "scroll-mt-24")}>Leave types and holidays</h2>
+            <p className={cn(look.sub, "mt-0.5")}>How many days each person gets, and the days the company is closed.</p>
           </div>
           {canManageEmployees && (
           <button
             type="button"
             onClick={handleSeedDefaults}
             disabled={isSeedingDefaults}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-[#065F46] text-xs font-semibold transition shrink-0 shadow-2xs disabled:opacity-50"
+            className={look.btn}
             title="Restore or ensure default statutory leave types (Annual 22d, Sick 15d, Casual 7d, Emergency 5d)"
           >
             {isSeedingDefaults ? (
@@ -481,7 +468,7 @@ export default function CompanyOnboardingTab() {
             ) : (
               <RotateCcw className="w-3.5 h-3.5 text-emerald-700" />
             )}
-            <span>Ensure Default Leave Types</span>
+            <span>Add the usual leave types</span>
           </button>
           )}
         </div>
@@ -501,20 +488,17 @@ export default function CompanyOnboardingTab() {
                 "space-y-3 rounded-xl border p-4 transition",
                 editingLeaveTypeId
                   ? "border-emerald-300 bg-emerald-50/40 ring-1 ring-emerald-300"
-                  : "border-zinc-200 bg-zinc-50/80"
+                  : "border-[#E9EAEE] bg-[#FBFBFC]"
               )}
             >
               <fieldset disabled={!canManageEmployees} className="contents">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
                   <CalendarDays className="w-4 h-4 text-emerald-700" />
-                  <p className="text-xs font-bold text-zinc-900">
+                  <p className="text-sm font-medium text-[#18181B]">
                     {editingLeaveTypeId ? "Edit leave policy" : "Add leave type"}
                   </p>
                 </div>
-                <span className="text-[10px] font-semibold text-zinc-500">
-                  {leaveTypes.length} configured
-                </span>
               </div>
 
               {editingLeaveTypeId && (
@@ -531,7 +515,7 @@ export default function CompanyOnboardingTab() {
               )}
 
               <div className="grid gap-3 sm:grid-cols-[1.2fr_0.8fr]">
-                <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
+                <label className="space-y-1 text-[13px] font-medium text-[#27272A]">
                   Name (e.g. Annual, Sick, Casual)
                   <input
                     required
@@ -541,7 +525,7 @@ export default function CompanyOnboardingTab() {
                     placeholder="Annual leave"
                   />
                 </label>
-                <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
+                <label className="space-y-1 text-[13px] font-medium text-[#27272A]">
                   Days per year
                   <input
                     required
@@ -556,8 +540,8 @@ export default function CompanyOnboardingTab() {
                 </label>
               </div>
 
-              <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
-                Accrual / eligibility rule
+              <label className="space-y-1 text-[13px] font-medium text-[#27272A]">
+                Rule
                 <input
                   required
                   className={fieldClass}
@@ -571,7 +555,7 @@ export default function CompanyOnboardingTab() {
                 <button
                   type="submit"
                   disabled={foundationSaving === "leave"}
-                  className="inline-flex h-9 items-center gap-2 rounded-lg bg-zinc-900 px-3.5 text-xs font-bold text-white transition hover:bg-zinc-800 disabled:opacity-60"
+                  className={look.primary}
                 >
                   {foundationSaving === "leave" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -585,7 +569,7 @@ export default function CompanyOnboardingTab() {
                   <button
                     type="button"
                     onClick={cancelEditLeaveType}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 transition"
+                    className={look.btn}
                   >
                     Cancel
                   </button>
@@ -596,14 +580,14 @@ export default function CompanyOnboardingTab() {
 
             {/* List of Configured Leave Types */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-bold text-zinc-600 uppercase tracking-wider px-1">
-                <span>Configured Leave Types ({leaveTypes.length})</span>
-                <span className="text-[10px] text-zinc-400 font-normal">Actions: Edit · Delete</span>
+              <div className="px-1 text-[13px] font-medium text-[#52525B]">
+                <span>Leave types ({leaveTypes.length})</span>
+                
               </div>
 
               {leaveTypes.length === 0 ? (
                 <div className="p-6 text-center rounded-xl border border-dashed border-zinc-200 bg-zinc-50/50 space-y-2">
-                  <p className="text-xs text-zinc-500">No leave types configured yet.</p>
+                  <p className="text-[13px] text-[#63636B]">No leave types configured yet.</p>
                   {canManageEmployees && (
                   <button
                     type="button"
@@ -625,7 +609,7 @@ export default function CompanyOnboardingTab() {
                       <div
                         key={lt.id}
                         className={cn(
-                          "rounded-xl border p-3.5 transition flex items-start justify-between gap-3 shadow-2xs",
+                          "rounded-xl border p-3.5 transition flex items-start justify-between gap-3",
                           isEditing
                             ? "border-emerald-500 bg-emerald-50/60 ring-1 ring-emerald-500"
                             : "border-zinc-200 bg-white hover:border-zinc-300"
@@ -633,12 +617,12 @@ export default function CompanyOnboardingTab() {
                       >
                         <div className="space-y-1 min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-bold text-zinc-900">{lt.name}</span>
-                            <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-[#065F46] border border-emerald-200">
-                              {lt.maxDays} days / yr
+                            <span className="text-sm font-medium text-[#18181B]">{lt.name}</span>
+                            <span className="rounded-full bg-[#E3F4EE] px-2 py-px text-xs font-medium text-[#0A624C]">
+                              {lt.maxDays} days a year
                             </span>
                           </div>
-                          <p className="text-[11px] text-zinc-500 leading-snug">
+                          <p className="text-[13px] text-[#63636B] leading-snug">
                             {lt.accrualRule}
                           </p>
                         </div>
@@ -648,8 +632,8 @@ export default function CompanyOnboardingTab() {
                           <button
                             type="button"
                             onClick={() => startEditLeaveType(lt)}
-                            className="p-1.5 rounded-lg border border-zinc-200 hover:bg-zinc-100 text-zinc-600 transition"
-                            title="Edit policy"
+                            className="grid h-9 w-9 place-items-center rounded-[10px] border border-[#DFE1E6] hover:bg-zinc-100 text-zinc-600 transition"
+                            title="Edit policy" aria-label="Edit policy"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
@@ -659,8 +643,8 @@ export default function CompanyOnboardingTab() {
                             type="button"
                             onClick={() => deleteLeaveType(lt.id, lt.name)}
                             disabled={isDeleting}
-                            className="p-1.5 rounded-lg border border-zinc-200 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-zinc-400 transition disabled:opacity-50"
-                            title="Delete policy"
+                            className="grid h-9 w-9 place-items-center rounded-[10px] border border-[#DFE1E6] hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-[#52525B] transition disabled:opacity-50"
+                            title="Delete policy" aria-label="Delete policy"
                           >
                             {isDeleting ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -692,20 +676,17 @@ export default function CompanyOnboardingTab() {
                 "space-y-3 rounded-xl border p-4 transition",
                 editingHolidayId
                   ? "border-emerald-300 bg-emerald-50/40 ring-1 ring-emerald-300"
-                  : "border-zinc-200 bg-zinc-50/80"
+                  : "border-[#E9EAEE] bg-[#FBFBFC]"
               )}
             >
               <fieldset disabled={!canManageEmployees} className="contents">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
                   <Calendar className="w-4 h-4 text-emerald-700" />
-                  <p className="text-xs font-bold text-zinc-900">
+                  <p className="text-sm font-medium text-[#18181B]">
                     {editingHolidayId ? "Edit company holiday" : "Add company holiday"}
                   </p>
                 </div>
-                <span className="text-[10px] font-semibold text-zinc-500">
-                  {holidays.length} configured
-                </span>
               </div>
 
               {editingHolidayId && (
@@ -722,7 +703,7 @@ export default function CompanyOnboardingTab() {
               )}
 
               <div className="grid gap-3 sm:grid-cols-[1.2fr_0.8fr]">
-                <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
+                <label className="space-y-1 text-[13px] font-medium text-[#27272A]">
                   Holiday name
                   <input
                     required
@@ -732,7 +713,7 @@ export default function CompanyOnboardingTab() {
                     placeholder="Eid Al-Fitr / Independence Day"
                   />
                 </label>
-                <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
+                <label className="space-y-1 text-[13px] font-medium text-[#27272A]">
                   Date
                   <DateField
                     required
@@ -743,7 +724,7 @@ export default function CompanyOnboardingTab() {
                 </label>
               </div>
 
-              <label className="space-y-1 text-[11px] font-semibold text-zinc-600">
+              <label className="space-y-1 text-[13px] font-medium text-[#27272A]">
                 Description
                 <input
                   className={fieldClass}
@@ -757,7 +738,7 @@ export default function CompanyOnboardingTab() {
                 <button
                   type="submit"
                   disabled={foundationSaving === "holiday"}
-                  className="inline-flex h-9 items-center gap-2 rounded-lg bg-zinc-900 px-3.5 text-xs font-bold text-white transition hover:bg-zinc-800 disabled:opacity-60"
+                  className={look.primary}
                 >
                   {foundationSaving === "holiday" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -771,7 +752,7 @@ export default function CompanyOnboardingTab() {
                   <button
                     type="button"
                     onClick={cancelEditHoliday}
-                    className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-xs font-semibold text-zinc-700 hover:bg-zinc-100 transition"
+                    className={look.btn}
                   >
                     Cancel
                   </button>
@@ -782,14 +763,14 @@ export default function CompanyOnboardingTab() {
 
             {/* List of Configured Holidays */}
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-[11px] font-bold text-zinc-600 uppercase tracking-wider px-1">
-                <span>Configured Holidays ({holidays.length})</span>
-                <span className="text-[10px] text-zinc-400 font-normal">Actions: Edit · Delete</span>
+              <div className="px-1 text-[13px] font-medium text-[#52525B]">
+                <span>Holidays ({holidays.length})</span>
+                
               </div>
 
               {holidays.length === 0 ? (
                 <div className="p-6 text-center rounded-xl border border-dashed border-zinc-200 bg-zinc-50/50 space-y-2">
-                  <p className="text-xs text-zinc-500">No company holidays scheduled yet.</p>
+                  <p className="text-[13px] text-[#63636B]">No company holidays scheduled yet.</p>
                 </div>
               ) : (
                 <div className="space-y-2 max-h-[460px] overflow-y-auto pr-1">
@@ -809,29 +790,29 @@ export default function CompanyOnboardingTab() {
                       <div
                         key={h.id}
                         className={cn(
-                          "rounded-xl border p-3 transition flex items-center justify-between gap-3 shadow-2xs",
+                          "rounded-xl border p-3 transition flex items-center justify-between gap-3",
                           isEditing
                             ? "border-emerald-500 bg-emerald-50/60 ring-1 ring-emerald-500"
                             : "border-zinc-200 bg-white hover:border-zinc-300"
                         )}
                       >
                         <div className="space-y-0.5 min-w-0 flex-1">
-                          <p className="text-xs font-bold text-zinc-900 truncate">{h.name}</p>
-                          <p className="text-[10px] text-zinc-500 truncate">
+                          <p className="text-sm font-medium text-[#18181B] truncate">{h.name}</p>
+                          <p className="text-[13px] text-[#63636B] truncate">
                             {h.description || "Public Holiday"}
                           </p>
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded-md bg-zinc-100 text-zinc-800 border border-zinc-200">
+                          <span className="whitespace-nowrap text-[13px] text-[#52525B]">
                             {formattedDate}
                           </span>
                           {canManageEmployees && (
                           <button
                             type="button"
                             onClick={() => startEditHoliday(h)}
-                            className="p-1.5 rounded-lg border border-zinc-200 hover:bg-zinc-100 text-zinc-600 transition"
-                            title="Edit holiday"
+                            className="grid h-9 w-9 place-items-center rounded-[10px] border border-[#DFE1E6] hover:bg-zinc-100 text-zinc-600 transition"
+                            title="Edit holiday" aria-label="Edit holiday"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
@@ -841,8 +822,8 @@ export default function CompanyOnboardingTab() {
                             type="button"
                             onClick={() => deleteHoliday(h.id, h.name)}
                             disabled={isDeleting}
-                            className="p-1.5 rounded-lg border border-zinc-200 hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-zinc-400 transition disabled:opacity-50"
-                            title="Delete holiday"
+                            className="grid h-9 w-9 place-items-center rounded-[10px] border border-[#DFE1E6] hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-[#52525B] transition disabled:opacity-50"
+                            title="Delete holiday" aria-label="Delete holiday"
                           >
                             {isDeleting ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />

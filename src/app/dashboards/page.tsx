@@ -3,7 +3,7 @@
 import React, { useState, useEffect, Suspense } from "react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
-import { Count, Dot, IconChip, Kpi, look, Ring, Spark, Split, tab, tabRow, TrendChart } from "@/components/ui/Look";
+import { AgeRing, Count, Dot, Empty, IconChip, Initials, Kpi, look, Meter, Ring, Spark, Split, Status, tab, tabRow, TrendChart } from "@/components/ui/Look";
 import PageHeader from "@/components/layout/PageHeader";
 import ProgressRing from "@/components/ui/ProgressRing";
 import MiniBarChart from "@/components/ui/MiniBarChart";
@@ -45,6 +45,7 @@ import {
   FileText,
   ExternalLink,
   Star,
+  BookOpen,
 } from "lucide-react";
 import { useRole } from "@/contexts/RoleContext";
 
@@ -153,6 +154,10 @@ function DashboardsContent() {
   const hrm = stats?.hrm || {};
   const feedback = stats?.feedback || {};
   const projects = stats?.projects || {};
+
+  const busiest = Math.max(0, ...(technicians.leaderboard || []).map((t: any) => t.activeJobsCount || 0));
+  const departments = (Object.entries(hrm.deptCounts || {}) as Array<[string, number]>).sort((a, b) => b[1] - a[1]);
+  const allProjects = (projects.activeProjects || 0) + (projects.completedProjects || 0);
 
   const servedSections: string[] = stats?.sections || (canViewStats ? ["overview","workshops","technicians","finance","inventory","hrm","feedback","projects"] : []);
   const allTabs: { id: TabKey; label: string; count?: number | string; note?: string; alert?: boolean }[] = [
@@ -1212,131 +1217,77 @@ function DashboardsContent() {
       {/* TAB 2: TECHNICIANS & FIELD OPS                                             */}
       {/* ========================================================================= */}
       {activeTab === "technicians" && (
-        <div className="space-y-6">
-          {/* Technicians Top Stats Ribbon */}
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Total Field Technicians</span>
-              <span className="text-2xl font-black font-mono text-zinc-900">{technicians.total || 0}</span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Full-time HVAC specialists</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Available for Dispatch</span>
-              <span className="text-2xl font-black font-mono text-emerald-600">{technicians.available || 0}</span>
-              <span className="text-[11px] text-emerald-700 block mt-1">Ready for next assignment</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Currently On Job</span>
-              <span className="text-2xl font-black font-mono text-amber-600">{technicians.onJob || 0}</span>
-              <span className="text-[11px] text-amber-700 block mt-1">Service in execution</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Dispatch Proximity Map</span>
-              <Link
-                href="/dispatch"
-                className="inline-flex items-center gap-1 text-xs font-bold text-[#0D7A5F] hover:underline mt-2"
-              >
-                <span>Open Live Radar View</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
-            </div>
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <Kpi
+              label="Field technicians"
+              value={technicians.total || 0}
+              visual={<Split className="max-w-28" label="Ready and on a job" parts={[{ value: technicians.available || 0, tone: "green" }, { value: technicians.onJob || 0, tone: "amber" }]} />}
+              note="Full-time HVAC"
+            />
+            <Kpi label="Ready for dispatch" value={technicians.available || 0} visual={<Ring value={technicians.total ? ((technicians.available || 0) / technicians.total) * 100 : 0} size={44} label="Technicians ready" />} note="Can take the next job" />
+            <Kpi label="On a job now" value={technicians.onJob || 0} visual={<IconChip tone="amber"><Briefcase /></IconChip>} note="Service in progress" />
+            <Kpi label="Dispatch map" value="Live" visual={<IconChip tone="green"><MapPin /></IconChip>} note={<Link href="/dispatch" className={look.link}>Open live radar view</Link>} />
           </div>
 
-          {/* Technician Leaderboard Table */}
-          <div className="bg-white rounded-2xl border border-[#EDEDED] shadow-2xs overflow-hidden">
-            <div className="p-5 border-b border-[#EDEDED] flex items-center justify-between">
+          <div className={`${look.panel} overflow-hidden`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
               <div>
-                <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
-                  Technician Performance & Scorecard
-                </h3>
-                <p className="text-[11px] text-zinc-500">
-                  Individual completion counts, customer quality scores, Hisaab balances, and live attendance.
-                </p>
+                <h3 className={look.title}>Technician scorecard</h3>
+                <p className={look.sub}>Jobs, ratings, hisaab and attendance for each person</p>
               </div>
-              <Link
-                href="/dispatch"
-                className="text-xs font-bold text-[#0D7A5F] hover:underline flex items-center gap-1"
-              >
-                <span>Dispatch Screen →</span>
-              </Link>
+              <Link href="/dispatch" className={`inline-flex items-center gap-1 text-[13px] ${look.link}`}>Dispatch screen<ChevronRight className="h-4 w-4" aria-hidden /></Link>
             </div>
-
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[860px]">
                 <thead>
-                  <tr className="bg-[#F9FAFB] border-b border-[#EDEDED] text-[11px] font-semibold text-zinc-500 uppercase tracking-wider">
-                    <th className="py-3 px-4">Technician</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-center">Active Jobs</th>
-                    <th className="py-3 px-4 text-center">Completed</th>
-                    <th className="py-3 px-4 text-center">Customer Rating</th>
-                    <th className="py-3 px-4 text-right">Net Hisaab Balance</th>
-                    <th className="py-3 px-4 text-right">Attendance</th>
+                  <tr>
+                    <th className={look.th}>Technician</th>
+                    <th className={look.th}>Status</th>
+                    <th className={look.th}>Active jobs</th>
+                    <th className={look.th}>Completed</th>
+                    <th className={look.th}>Rating</th>
+                    <th className={`${look.th} text-right`}>Hisaab balance</th>
+                    <th className={look.th}>Attendance</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#EDEDED]">
+                <tbody>
                   {(technicians.leaderboard || []).map((t: any) => (
-                    <tr key={t.id} className="hover:bg-[#F9FAFB] transition">
-                      <td className="py-3 px-4 font-bold text-zinc-900">
-                        <div className="flex items-center gap-2">
-                          <div className="w-7 h-7 rounded-full bg-emerald-50 border border-emerald-200 text-[#0D7A5F] text-[10px] font-bold flex items-center justify-center shrink-0">
-                            {t.name.split(" ").map((n: string) => n[0]).join("").slice(0, 2)}
-                          </div>
-                          <div>
-                            <p className="leading-tight">{t.name}</p>
-                            <p className="text-[10px] text-zinc-500 font-mono font-normal">{t.phone}</p>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-4">
-                        <span
-                          className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded border ${
-                            t.currentStatus === "Available"
-                              ? "bg-emerald-50 text-emerald-800 border-emerald-200"
-                              : "bg-amber-50 text-amber-800 border-amber-200"
-                          }`}
-                        >
-                          {t.currentStatus}
+                    <tr key={t.id} className={look.row}>
+                      <td className={look.td}>
+                        <span className="flex items-center gap-3">
+                          <Initials name={t.name} />
+                          <span className="min-w-0">
+                            <span className="block font-medium text-[#18181B]">{t.name}</span>
+                            <span className="block text-[13px] text-[#63636B]">{t.phone}</span>
+                          </span>
                         </span>
                       </td>
-                      <td className="py-3 px-4 text-center font-mono font-bold text-zinc-900">
-                        {t.activeJobsCount}
+                      <td className={look.td}><Dot tone={t.currentStatus === "Available" ? "green" : /off/i.test(t.currentStatus || "") ? "grey" : "amber"} className="whitespace-nowrap">{t.currentStatus}</Dot></td>
+                      <td className={look.td}>
+                        <span className="flex items-center gap-2.5">
+                          <b className="w-5 font-semibold tabular-nums">{t.activeJobsCount}</b>
+                          <Meter className="!w-16" tone="blue" label="Share of the busiest technician's jobs" value={busiest ? ((t.activeJobsCount || 0) / busiest) * 100 : 0} />
+                        </span>
                       </td>
-                      <td className="py-3 px-4 text-center font-mono font-bold text-emerald-700">
-                        {t.completedJobsCount}
-                      </td>
-                      <td className="py-3 px-4 text-center">
+                      <td className={`${look.td} tabular-nums`}>{t.completedJobsCount}</td>
+                      <td className={look.td}>
                         {t.rating === null || t.rating === undefined ? (
-                          <span className="text-zinc-400 text-[11px]">No ratings yet</span>
+                          <span className="whitespace-nowrap text-[13px] text-[#63636B]">No ratings yet</span>
                         ) : (
-                          <span className="font-bold font-mono text-amber-600 bg-amber-50 px-2 py-0.5 rounded text-[11px]">
-                            {t.rating} ★
-                            {t.ratingCount > 0 && (
-                              <span className="font-normal text-amber-500"> ({t.ratingCount})</span>
-                            )}
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap font-medium tabular-nums">
+                            <Star className="h-3.5 w-3.5 fill-[#E59A1C] text-[#E59A1C]" aria-hidden />{t.rating}
+                            {t.ratingCount > 0 && <span className="text-[13px] font-normal text-[#63636B]">({t.ratingCount})</span>}
                           </span>
                         )}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono font-bold">
-                        <span className={t.netHisaabBalance > 0 ? "text-amber-700" : "text-zinc-700"}>
-                          {formatCurrency(t.netHisaabBalance)}
-                        </span>
-                      </td>
-                      <td className="py-3 px-4 text-right">
-                        {t.isPresentToday ? (
-                          <span className="text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded font-bold">
-                            ✓ Checked In
-                          </span>
-                        ) : (
-                          <span className="text-[10px] bg-zinc-100 text-zinc-500 px-2 py-0.5 rounded">
-                            Pending Scan
-                          </span>
-                        )}
-                      </td>
+                      <td className={`${look.td} whitespace-nowrap text-right tabular-nums ${t.netHisaabBalance > 0 ? "font-semibold text-[#8A5200]" : ""}`}>{formatCurrency(t.netHisaabBalance)}</td>
+                      <td className={look.td}><Dot tone={t.isPresentToday ? "green" : "grey"} className="whitespace-nowrap">{t.isPresentToday ? "Checked in" : "Pending scan"}</Dot></td>
                     </tr>
                   ))}
                 </tbody>
               </table>
+              {(technicians.leaderboard || []).length === 0 && !loading && <Empty icon={<Users />} title="No technicians yet">Add them in Users and Roles.</Empty>}
             </div>
           </div>
         </div>
@@ -1346,91 +1297,63 @@ function DashboardsContent() {
       {/* TAB 3: FINANCE & ACCOUNTS                                                  */}
       {/* ========================================================================= */}
       {activeTab === "finance" && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Total Invoiced (AR)</span>
-              <span className="text-2xl font-black font-mono text-zinc-900">{formatCurrency(finance.totalInvoiced || 0)}</span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Generated customer invoices</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Collections Received</span>
-              <span className="text-2xl font-black font-mono text-emerald-600">{formatCurrency(finance.totalPaid || 0)}</span>
-              <span className="text-[11px] text-emerald-700 block mt-1">Directly deposited to bank / cash</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Outstanding Receivables</span>
-              <span className="text-2xl font-black font-mono text-amber-600">{formatCurrency(finance.totalUnpaid || 0)}</span>
-              <span className="text-[11px] text-amber-700 block mt-1">Unpaid customer balances</span>
-            </div>
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Kpi label="Total invoiced" value={formatCurrency(finance.totalInvoiced || 0)} visual={<IconChip tone="blue"><FileText /></IconChip>} note="Customer invoices" />
+            <Kpi label="Collected" value={formatCurrency(finance.totalPaid || 0)} visual={<Ring value={finance.totalInvoiced ? ((finance.totalPaid || 0) / finance.totalInvoiced) * 100 : 0} size={44} label="Share of invoices collected" />} note="Straight to bank or cash" />
+            <Kpi label="Still to collect" value={formatCurrency(finance.totalUnpaid || 0)} visual={<IconChip tone="amber"><Clock /></IconChip>} note="Unpaid customer balances" />
           </div>
 
-          {/* AR Aging Buckets & Recent Postings */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Aging Buckets */}
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs space-y-4">
-              <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider pb-2 border-b border-[#EDEDED]">
-                Accounts Receivable Aging Analysis
-              </h3>
-              <div className="space-y-3 text-xs">
-                <div className="p-3 bg-emerald-50/60 rounded-xl border border-emerald-200 flex items-center justify-between">
-                  <div>
-                    <p className="font-bold text-emerald-950">Current (&lt; 30 Days)</p>
-                    <p className="text-[10px] text-emerald-800">Fresh invoices within normal terms</p>
-                  </div>
-                  <span className="text-base font-black font-mono text-emerald-700">
-                    {formatCurrency(finance.arUnder30 || 0)}
-                  </span>
-                </div>
-
-                <div className="p-3 bg-amber-50/60 rounded-xl border border-amber-200 flex items-center justify-between">
-                  <div>
-                    <p className="font-bold text-amber-950">30 – 60 Days Aging</p>
-                    <p className="text-[10px] text-amber-800">First follow-up reminder sent</p>
-                  </div>
-                  <span className="text-base font-black font-mono text-amber-700">
-                    {formatCurrency(finance.ar30to60 || 0)}
-                  </span>
-                </div>
-
-                <div className="p-3 bg-rose-50/60 rounded-xl border border-rose-200 flex items-center justify-between">
-                  <div>
-                    <p className="font-bold text-rose-950">60+ Days Overdue</p>
-                    <p className="text-[10px] text-rose-800">Escalated to collection team</p>
-                  </div>
-                  <span className="text-base font-black font-mono text-rose-700">
-                    {formatCurrency(finance.ar60Plus || 0)}
-                  </span>
-                </div>
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(0,4fr)]">
+            <div className={`${look.panel} px-5 py-4`}>
+              <h3 className={look.title}>Who owes, and how late</h3>
+              <p className={look.sub}>Money still to collect, by age</p>
+              <div className="flex justify-center py-5">
+                <AgeRing
+                  parts={[{ value: finance.arUnder30 || 0, tone: "green" }, { value: finance.ar30to60 || 0, tone: "amber" }, { value: finance.ar60Plus || 0, tone: "red" }]}
+                  label="Money to collect: under 30 days, 30 to 60 days, over 60 days"
+                >
+                  <b className="block text-base font-semibold tabular-nums text-[#18181B]">{formatCurrency(finance.totalUnpaid || 0)}</b>
+                  <span className="text-[13px] text-[#63636B]">to collect</span>
+                </AgeRing>
               </div>
-            </div>
-
-            {/* Recent Double-Entry Journal Entries */}
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs space-y-3">
-              <div className="flex items-center justify-between pb-2 border-b border-[#EDEDED]">
-                <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
-                  Recent Double-Entry Journal Postings
-                </h3>
-                <Link href="/accounts" className="text-xs font-bold text-[#0D7A5F] hover:underline">
-                  View Full General Ledger →
-                </Link>
-              </div>
-
-              <div className="divide-y divide-[#EDEDED] text-xs max-h-72 overflow-y-auto">
-                {(finance.recentJournals || []).map((j: any) => (
-                  <div key={j.id} className="py-2.5 flex items-center justify-between">
-                    <div>
-                      <p className="font-bold text-zinc-900">{j.memo}</p>
-                      <p className="text-[10px] text-zinc-500 font-mono">
-                        {formatDateTime(j.date)} • Ref: {j.refType}
-                      </p>
-                    </div>
-                    <span className="font-mono font-bold text-zinc-900">
-                      {formatCurrency(j.totalAmount)}
+              <div className="divide-y divide-[#F0F1F4]">
+                {([
+                  ["green", "Under 30 days", "Within normal terms", finance.arUnder30],
+                  ["amber", "30 to 60 days", "First reminder sent", finance.ar30to60],
+                  ["red", "Over 60 days", "With the collection team", finance.ar60Plus],
+                ] as const).map(([tone, name, note, amount]) => (
+                  <div key={name} className="flex items-center justify-between gap-3 py-2.5">
+                    <span>
+                      <Dot tone={tone}><span className="text-sm text-[#18181B]">{name}</span></Dot>
+                      <span className="block pl-[13px] text-[13px] text-[#63636B]">{note}</span>
                     </span>
+                    <b className="whitespace-nowrap text-sm font-semibold tabular-nums">{formatCurrency(amount || 0)}</b>
                   </div>
                 ))}
               </div>
+            </div>
+
+            <div className={`${look.panel} overflow-hidden`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
+              <h3 className={look.title}>Latest journal entries</h3>
+              <Link href="/accounts" className={`inline-flex items-center gap-1 text-[13px] ${look.link}`}>Full general ledger<ChevronRight className="h-4 w-4" aria-hidden /></Link>
+            </div>
+              {(finance.recentJournals || []).length === 0 ? (
+                <Empty icon={<BookOpen />} title="No entries for these dates">Each posting shows here with its amount.</Empty>
+              ) : (
+                <div className="max-h-[420px] overflow-y-auto">
+                  {(finance.recentJournals || []).map((j: any) => (
+                    <div key={j.id} className="flex items-center justify-between gap-4 border-t border-[#F0F1F4] px-5 py-3">
+                      <span className="min-w-0">
+                        <span className="block text-sm font-medium text-[#18181B]">{j.memo}</span>
+                        <span className="block text-[13px] text-[#63636B]">{formatDateTime(j.date)}, {j.refType}</span>
+                      </span>
+                      <b className="whitespace-nowrap text-sm font-semibold tabular-nums">{formatCurrency(j.totalAmount)}</b>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1440,80 +1363,56 @@ function DashboardsContent() {
       {/* TAB 4: INVENTORY & WAREHOUSE                                              */}
       {/* ========================================================================= */}
       {activeTab === "inventory" && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Total Stock Value</span>
-              <span className="text-2xl font-black font-mono text-[#0D7A5F]">
-                {formatCurrency(inventory.totalStockValuation || 0)}
-              </span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Warehouse inventory assets</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Active Catalog SKUs</span>
-              <span className="text-2xl font-black font-mono text-zinc-900">{inventory.totalSKUs || 0}</span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Parts & materials registered</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Low Stock Alerts</span>
-              <span className="text-2xl font-black font-mono text-rose-600">{inventory.lowStockCount || 0}</span>
-              <span className="text-[11px] text-rose-700 block mt-1">Below reorder threshold</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Field Material Requests</span>
-              <span className="text-2xl font-black font-mono text-amber-600">{inventory.pendingRequests || 0}</span>
-              <span className="text-[11px] text-amber-700 block mt-1">Awaiting storekeeper release</span>
-            </div>
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <Kpi label="Stock value" value={formatCurrency(inventory.totalStockValuation || 0)} note="Everything in the warehouse" />
+            <Kpi label="Catalog items" value={inventory.totalSKUs || 0} note="Parts and materials" />
+            <Kpi label="Low stock" value={inventory.lowStockCount || 0} tone={inventory.lowStockCount ? "amber" : undefined} visual={<Ring tone="amber" value={inventory.totalSKUs ? ((inventory.lowStockCount || 0) / inventory.totalSKUs) * 100 : 0} size={44} label="Items that need reorder" />} note={`of ${inventory.totalSKUs || 0} items need reorder`} />
+            <Kpi label="Field requests" value={inventory.pendingRequests || 0} visual={<IconChip tone="green"><Package /></IconChip>} note="Waiting for the storekeeper" />
           </div>
 
-          {/* Top Parts Inventory Table */}
-          <div className="bg-white rounded-2xl border border-[#EDEDED] shadow-2xs overflow-hidden">
-            <div className="p-5 border-b border-[#EDEDED] flex items-center justify-between">
-              <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
-                Fast-Moving Inventory & Critical Spare Parts
-              </h3>
-              <Link href="/inventory" className="text-xs font-bold text-[#0D7A5F] hover:underline">
-                Open Stock Manager →
-              </Link>
+          <div className={`${look.panel} overflow-hidden`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
+              <h3 className={look.title}>Fast-moving and critical parts</h3>
+              <Link href="/inventory" className={`inline-flex items-center gap-1 text-[13px] ${look.link}`}>Open stock manager<ChevronRight className="h-4 w-4" aria-hidden /></Link>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
+              <table className="w-full min-w-[760px]">
                 <thead>
-                  <tr className="bg-[#F9FAFB] border-b border-[#EDEDED] text-[11px] font-semibold text-zinc-500 uppercase tracking-wider">
-                    <th className="py-3 px-4">Item & SKU</th>
-                    <th className="py-3 px-4">Category</th>
-                    <th className="py-3 px-4 text-center">Available Stock</th>
-                    <th className="py-3 px-4 text-right">Unit Rate</th>
-                    <th className="py-3 px-4 text-right">Total Asset Value</th>
-                    <th className="py-3 px-4 text-right">Status</th>
+                  <tr>
+                    <th className={look.th}>Item</th>
+                    <th className={look.th}>Category</th>
+                    <th className={look.th}>In stock</th>
+                    <th className={`${look.th} text-right`}>Unit rate</th>
+                    <th className={`${look.th} text-right`}>Total value</th>
+                    <th className={look.th}>Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#EDEDED]">
-                  {(inventory.topItems || []).map((item: any) => (
-                    <tr key={item.id} className="hover:bg-[#F9FAFB] transition">
-                      <td className="py-3 px-4 font-bold text-zinc-900">
-                        {item.name}
-                        <span className="block text-[10px] text-zinc-500 font-mono font-normal">{item.sku}</span>
-                      </td>
-                      <td className="py-3 px-4 text-zinc-600">{item.category}</td>
-                      <td className="py-3 px-4 text-center font-mono font-bold">{item.currentStock}</td>
-                      <td className="py-3 px-4 text-right font-mono">{formatCurrency(item.unitPrice)}</td>
-                      <td className="py-3 px-4 text-right font-mono font-bold">{formatCurrency(item.value)}</td>
-                      <td className="py-3 px-4 text-right">
-                        {item.isLow ? (
-                          <span className="text-[10px] bg-rose-50 text-rose-800 border border-rose-200 px-2 py-0.5 rounded font-bold">
-                            ⚠️ Low Stock
+                <tbody>
+                  {(inventory.topItems || []).map((item: any) => {
+                    const out = !(item.currentStock > 0);
+                    return (
+                      <tr key={item.id} className={look.row}>
+                        <td className={look.td}>
+                          <span className="block font-medium text-[#18181B]">{item.name}</span>
+                          <span className="block text-[13px] text-[#63636B]">{item.sku}</span>
+                        </td>
+                        <td className={look.td}>{item.category}</td>
+                        <td className={look.td}>
+                          <span className="flex items-center gap-2.5">
+                            <b className="min-w-6 font-semibold tabular-nums">{item.currentStock}</b>
+                            <Meter className="!w-16" tone={out ? "red" : item.isLow ? "amber" : "green"} label="Stock against twice the reorder level" value={item.minLevel > 0 ? (item.currentStock / (item.minLevel * 2)) * 100 : out ? 0 : 100} />
                           </span>
-                        ) : (
-                          <span className="text-[10px] bg-emerald-50 text-emerald-800 border border-emerald-200 px-2 py-0.5 rounded font-bold">
-                            Adequate
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td className={`${look.td} whitespace-nowrap text-right tabular-nums`}>{formatCurrency(item.unitPrice)}</td>
+                        <td className={`${look.td} whitespace-nowrap text-right font-semibold tabular-nums`}>{formatCurrency(item.value)}</td>
+                        <td className={look.td}><Dot tone={out ? "red" : item.isLow ? "amber" : "green"} className="whitespace-nowrap">{out ? "Out of stock" : item.isLow ? "Low stock" : "Enough"}</Dot></td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
+              {(inventory.topItems || []).length === 0 && !loading && <Empty icon={<Package />} title="No parts yet">Parts show here once they are in the catalog.</Empty>}
             </div>
           </div>
         </div>
@@ -1523,44 +1422,42 @@ function DashboardsContent() {
       {/* TAB 5: HRM & WORKFORCE                                                    */}
       {/* ========================================================================= */}
       {activeTab === "hrm" && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Company Headcount</span>
-              <span className="text-2xl font-black font-mono text-zinc-900">{hrm.totalStaff || 0}</span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Across all branches</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Biometric Attendance %</span>
-              <span className="text-2xl font-black font-mono text-emerald-600">{hrm.attendancePct || 0}%</span>
-              <span className="text-[11px] text-emerald-700 block mt-1">Verified check-in today</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Pending Leave Requests</span>
-              <span className="text-2xl font-black font-mono text-amber-600">{hrm.pendingLeaves || 0}</span>
-              <span className="text-[11px] text-amber-700 block mt-1">Awaiting HR manager review</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Active Salary Advances</span>
-              <span className="text-2xl font-black font-mono text-zinc-900">
-                {hrm.totalAdvancesAmount == null ? "—" : formatCurrency(hrm.totalAdvancesAmount)}
-              </span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Disbursed employee loans</span>
-            </div>
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+            <Kpi label="People" value={hrm.totalStaff || 0} note="Across all branches" />
+            <Kpi label="Checked in today" value={`${hrm.attendancePct || 0}%`} visual={<Ring value={hrm.attendancePct || 0} size={44} label="Checked in today" />} note="Verified check-ins" />
+            <Kpi label="Leave requests" value={hrm.pendingLeaves || 0} visual={<IconChip tone="green"><Calendar /></IconChip>} note="Waiting for HR" />
+            <Kpi label="Salary advances" value={hrm.totalAdvancesAmount == null ? "\u2014" : formatCurrency(hrm.totalAdvancesAmount)} visual={<IconChip tone="amber"><CreditCard /></IconChip>} note="Given and not recovered" />
           </div>
 
-          <div className="bg-white rounded-2xl p-6 border border-[#EDEDED] shadow-2xs space-y-4">
-            <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider pb-2 border-b border-[#EDEDED]">
-              Departmental Headcount Distribution
-            </h3>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
-              {Object.entries(hrm.deptCounts || {}).map(([dept, count]: any) => (
-                <div key={dept} className="p-4 bg-[#F9FAFB] rounded-xl border border-[#EDEDED] space-y-1">
-                  <span className="text-zinc-500 font-medium block capitalize">{dept}</span>
-                  <span className="text-xl font-black font-mono text-zinc-900">{count}</span>
-                  <span className="text-[10px] text-zinc-400 block">Employees assigned</span>
+          <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,7fr)_minmax(0,5fr)]">
+            <div className={`${look.panel} px-5 py-4`}>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className={look.title}>People by department</h3>
+                <span className={look.sub}>{hrm.totalStaff || 0} people</span>
+              </div>
+              {departments.length === 0 ? (
+                <Empty icon={<Users />} title="No departments yet">Set a department on each employee.</Empty>
+              ) : (
+                <div className="mt-2 divide-y divide-[#F0F1F4]">
+                  {departments.map(([dept, count], i) => (
+                    <div key={dept} className="flex items-center gap-3 py-2.5 text-sm">
+                      <span className="w-28 shrink-0 break-words font-medium capitalize text-[#18181B]">{dept}</span>
+                      <Meter className="flex-1" tone={(["green", "blue", "amber", "red", "violet"] as const)[i % 5]} label={`${dept}, against the largest department`} value={(count / departments[0][1]) * 100} />
+                      <b className="w-8 text-right font-semibold tabular-nums">{count}</b>
+                    </div>
+                  ))}
                 </div>
-              ))}
+              )}
+            </div>
+            <div className={`${look.panel} px-5 py-4`}>
+              <h3 className={look.title}>Attendance now</h3>
+              <div className="flex justify-center py-6">
+                <Ring value={hrm.attendancePct || 0} size={144} stroke={14} label="Checked in today">
+                  <b className="block text-lg font-semibold tabular-nums text-[#18181B]">{hrm.presentToday || 0} / {hrm.totalStaff || 0}</b>
+                  <span className="text-[13px] text-[#63636B]">checked in</span>
+                </Ring>
+              </div>
             </div>
           </div>
         </div>
@@ -1631,67 +1528,48 @@ function DashboardsContent() {
       {/* TAB 7: COMMERCIAL PROJECTS & BOQ                                          */}
       {/* ========================================================================= */}
       {activeTab === "projects" && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Total Contract Portfolio</span>
-              <span className="text-2xl font-black font-mono text-[#0D7A5F]">
-                {projects.totalContractValue == null ? "—" : formatCurrency(projects.totalContractValue)}
-              </span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Multi-unit commercial HVAC projects</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Active Projects</span>
-              <span className="text-2xl font-black font-mono text-zinc-900">{projects.activeProjects || 0}</span>
-              <span className="text-[11px] text-zinc-500 block mt-1">Currently on site</span>
-            </div>
-            <div className="bg-white rounded-2xl p-5 border border-[#EDEDED] shadow-2xs">
-              <span className="text-xs text-zinc-500 font-semibold block mb-1">Completed Deliveries</span>
-              <span className="text-2xl font-black font-mono text-emerald-600">{projects.completedProjects || 0}</span>
-              <span className="text-[11px] text-emerald-700 block mt-1">Finalized & billed</span>
-            </div>
+        <div className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-3">
+            <Kpi label="Contract value" value={projects.totalContractValue == null ? "\u2014" : formatCurrency(projects.totalContractValue)} note="All commercial projects" />
+            <Kpi label="Active projects" value={projects.activeProjects || 0} visual={<IconChip tone="blue"><FolderKanban /></IconChip>} note="On site now" />
+            <Kpi label="Completed" value={projects.completedProjects || 0} visual={<Ring value={allProjects ? ((projects.completedProjects || 0) / allProjects) * 100 : 0} size={44} label="Completed, out of active and completed projects" />} note="Finalized and billed" />
           </div>
 
-          <div className="bg-white rounded-2xl border border-[#EDEDED] shadow-2xs overflow-hidden">
-            <div className="p-5 border-b border-[#EDEDED] flex items-center justify-between">
-              <h3 className="text-xs font-bold text-zinc-900 uppercase tracking-wider">
-                Commercial Contract Tracking & Progress
-              </h3>
-              <Link href="/projects" className="text-xs font-bold text-[#0D7A5F] hover:underline">
-                View All BOQ Contracts →
-              </Link>
+          <div className={`${look.panel} overflow-hidden`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-4">
+              <h3 className={look.title}>Contracts and progress</h3>
+              <Link href="/projects" className={`inline-flex items-center gap-1 text-[13px] ${look.link}`}>All BOQ contracts<ChevronRight className="h-4 w-4" aria-hidden /></Link>
             </div>
-            <div className="divide-y divide-[#EDEDED] text-xs">
-              {(projects.list || []).map((p: any) => (
-                <div key={p.id} className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#F9FAFB] transition">
-                  <div className="space-y-1">
-                    <p className="font-bold text-zinc-900 text-sm">{p.name}</p>
-                    <p className="text-[11px] text-zinc-500">Client: {p.customerName}</p>
-                  </div>
-
-                  <div className="flex items-center gap-6">
-                    <div>
-                      <span className="text-[10px] text-zinc-400 block uppercase">Contract</span>
-                      <span className="font-mono font-bold text-zinc-900">{p.contractValue == null ? "—" : formatCurrency(p.contractValue)}</span>
-                    </div>
-
-                    <div className="w-28 space-y-1">
-                      <div className="flex items-center justify-between text-[10px] font-bold text-zinc-600">
-                        <span>Progress</span>
-                        <span>{p.completionPct != null ? `${p.completionPct}%` : "—"}</span>
-                      </div>
-                      <div className="w-full h-1.5 bg-zinc-200 rounded-full overflow-hidden">
-                        <div
-                          style={{ width: `${p.completionPct != null ? `${p.completionPct}%` : "—"}` }}
-                          className="h-full bg-[#0D7A5F] rounded-full"
-                        />
-                      </div>
-                    </div>
-
-                    <StatusBadge status={p.status} />
-                  </div>
-                </div>
-              ))}
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[720px]">
+                <thead>
+                  <tr>
+                    <th className={look.th}>Project</th>
+                    <th className={`${look.th} text-right`}>Contract</th>
+                    <th className={look.th}>Progress</th>
+                    <th className={look.th}>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(projects.list || []).map((p: any) => (
+                    <tr key={p.id} className={look.row}>
+                      <td className={look.td}>
+                        <span className="block font-medium text-[#18181B]">{p.name}</span>
+                        <span className="block text-[13px] text-[#63636B]">{p.customerName}</span>
+                      </td>
+                      <td className={`${look.td} whitespace-nowrap text-right tabular-nums`}>{p.contractValue == null ? <span className="text-[#63636B]">{"\u2014"}</span> : formatCurrency(p.contractValue)}</td>
+                      <td className={look.td}>
+                        <span className="flex items-center gap-3">
+                          <Meter className="!w-40" label="Progress" value={p.completionPct || 0} />
+                          <span className="whitespace-nowrap text-[13px] text-[#52525B]">{p.completionPct == null ? "\u2014" : p.completionPct > 0 ? `${p.completionPct}%` : "Not started"}</span>
+                        </span>
+                      </td>
+                      <td className={look.td}><Status status={p.status} /></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {(projects.list || []).length === 0 && !loading && <Empty icon={<FolderKanban />} title="No projects yet">Projects show here with their contract and progress.</Empty>}
             </div>
           </div>
         </div>

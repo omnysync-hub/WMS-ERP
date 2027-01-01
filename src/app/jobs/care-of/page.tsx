@@ -27,7 +27,8 @@ import {
 import { useRole } from "@/contexts/RoleContext";
 import PageHeader from "@/components/layout/PageHeader";
 import SideDrawer from "@/components/ui/SideDrawer";
-import StatusBadge from "@/components/ui/StatusBadge";
+import RowMenu from "@/components/ui/RowMenu";
+import { Count, Empty, IconChip, Initials, Kpi, look, Meter, Ring, SearchBox, Status, tab, tabRow, Two } from "@/components/ui/Look";
 import { formatDateTime, formatCurrency, cn } from "@/lib/utils";
 
 interface CareOfPartyItem {
@@ -288,7 +289,7 @@ export default function CareOfSettingsPage() {
   const grandBalanceDue = Math.max(0, grandTotalInvoiced - grandTotalCollected);
 
   return (
-    <div className="space-y-5">
+    <div className="mx-auto max-w-7xl space-y-4 pb-16">
       {/* Toast Notification */}
       {successToast && (
         <div className="fixed top-5 right-5 z-50 flex items-center gap-2 bg-emerald-900 text-white px-4 py-2.5 rounded-xl shadow-lg border border-emerald-700 animate-in fade-in slide-in-from-top-2 text-xs font-medium">
@@ -297,500 +298,134 @@ export default function CareOfSettingsPage() {
         </div>
       )}
 
-      {/* Page Header */}
       <PageHeader
-        moduleName="Jobs Settings"
-        currentView="Care-Of Management"
-        primaryAction={{
-          label: "+ Add Care-Of Party",
-          onClick: openAddDrawer,
-        }}
+        clean
+        title="Care-Of Parties"
+        subtitle="Work done for other companies, and what they owe"
+        primaryAction={canCreateParty ? { label: "Add Care-Of Party", onClick: openAddDrawer } : undefined}
       />
 
-      {/* KPI Cards: High-Level Overview */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        <div className="bg-white rounded-xl border border-[#EDEDED] p-3.5 shadow-xs flex items-center justify-between">
-          <div>
-            <p className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider">
-              Care-Of Organizations
-            </p>
-            <p className="text-xl sm:text-2xl font-mono font-bold text-[#18181B] mt-1">
-              {parties.length}
-            </p>
-            <p className="text-[10px] text-[#A1A1AA] mt-0.5">
-              Saved 3rd-party partners
-            </p>
-          </div>
-          <div className="w-9 h-9 rounded-xl bg-purple-50 text-purple-700 flex items-center justify-center border border-purple-200 shrink-0">
-            <Building className="w-4 h-4" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#EDEDED] p-3.5 shadow-xs flex items-center justify-between">
-          <div>
-            <p className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider">
-              Subcontracted Work Orders
-            </p>
-            <p className="text-xl sm:text-2xl font-mono font-bold text-[#0D7A5F] mt-1">
-              {careOfJobs.length}
-            </p>
-            <p className="text-[10px] text-[#A1A1AA] mt-0.5">
-              Active affiliate orders
-            </p>
-          </div>
-          <div className="w-9 h-9 rounded-xl bg-emerald-50 text-[#0D7A5F] flex items-center justify-center border border-emerald-200 shrink-0">
-            <Briefcase className="w-4 h-4" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#EDEDED] p-3.5 shadow-xs flex items-center justify-between">
-          <div>
-            <p className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider">
-              Total Invoiced
-            </p>
-            <p className="text-lg sm:text-xl font-mono font-bold text-[#18181B] mt-1">
-              {formatCurrency(grandTotalInvoiced)}
-            </p>
-            <p className="text-[10px] text-emerald-700 font-medium mt-0.5">
-              {formatCurrency(grandTotalCollected)} collected
-            </p>
-          </div>
-          <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center border border-blue-200 shrink-0">
-            <Receipt className="w-4 h-4" />
-          </div>
-        </div>
-
-        <div className="bg-white rounded-xl border border-[#EDEDED] p-3.5 shadow-xs flex items-center justify-between">
-          <div>
-            <p className="text-[10px] font-bold text-[#71717A] uppercase tracking-wider">
-              Balance Due / Receivable
-            </p>
-            <p
-              className={cn(
-                "text-lg sm:text-xl font-mono font-bold mt-1",
-                grandBalanceDue > 0 ? "text-rose-700" : "text-[#18181B]"
-              )}
-            >
-              {formatCurrency(grandBalanceDue)}
-            </p>
-            <p className="text-[10px] text-[#71717A] mt-0.5">
-              Pending affiliate settlement
-            </p>
-          </div>
-          <div className="w-9 h-9 rounded-xl bg-rose-50 text-rose-700 flex items-center justify-center border border-rose-200 shrink-0">
-            <DollarSign className="w-4 h-4" />
-          </div>
-        </div>
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+        <Kpi label="Companies" value={parties.length} visual={<IconChip tone="blue"><Building /></IconChip>} note="Saved partners" />
+        <Kpi label="Their jobs" value={careOfJobs.length} visual={<IconChip tone="green"><Briefcase /></IconChip>} note="Work orders for them" />
+        <Kpi label="Invoiced" value={formatCurrency(grandTotalInvoiced)} visual={<Ring value={grandTotalInvoiced ? (grandTotalCollected / grandTotalInvoiced) * 100 : 0} size={44} label="Collected" className="max-sm:!hidden" />} note={`${formatCurrency(grandTotalCollected)} collected`} />
+        <Kpi label="They owe" value={formatCurrency(grandBalanceDue)} tone={grandBalanceDue > 0 ? "red" : undefined} note={grandBalanceDue > 0 ? "Still to settle" : "Nothing pending"} />
       </div>
 
-      {/* Main Container with Tabs */}
-      <div className="bg-white rounded-xl border border-[#EDEDED] shadow-xs overflow-hidden space-y-0">
-        {/* Navigation Tabs Bar */}
-        <div className="px-4 pt-3 border-b border-[#EDEDED] flex items-center justify-between flex-wrap gap-3">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setActiveTab("reporting")}
-              className={cn(
-                "pb-3 px-3 text-xs font-bold border-b-2 transition flex items-center gap-2 cursor-pointer",
-                activeTab === "reporting"
-                  ? "border-[#0D7A5F] text-[#0D7A5F]"
-                  : "border-transparent text-[#71717A] hover:text-[#18181B]"
-              )}
-            >
-              <Building className="w-3.5 h-3.5" />
-              <span>Care-Of Parties Reporting</span>
-              <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-normal">
-                {careOfGroups.length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setActiveTab("directory")}
-              className={cn(
-                "pb-3 px-3 text-xs font-bold border-b-2 transition flex items-center gap-2 cursor-pointer",
-                activeTab === "directory"
-                  ? "border-[#0D7A5F] text-[#0D7A5F]"
-                  : "border-transparent text-[#71717A] hover:text-[#18181B]"
-              )}
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span>Organizations Directory</span>
-              <span className="font-mono text-[10px] px-1.5 py-0.2 rounded-full bg-zinc-100 text-zinc-700 border border-zinc-200 font-normal">
-                {parties.length}
-              </span>
-            </button>
-          </div>
-
-          {/* Quick Search */}
-          <div className="pb-2.5 flex items-center gap-2">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#A1A1AA] absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder={
-                  activeTab === "reporting"
-                    ? "Filter affiliate work orders, tech, customer..."
-                    : "Search organizations, contact person, phone..."
-                }
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="pl-8 pr-3 py-1.5 bg-[#F4F4F5] border border-transparent focus:border-[#0D7A5F] focus:bg-white rounded-lg text-xs text-[#18181B] focus:outline-hidden w-64 sm:w-72 transition"
-              />
-            </div>
-            {activeTab === "directory" && canCreateParty && (
-              <button
-                type="button"
-                onClick={openAddDrawer}
-                className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A614B] text-white transition inline-flex items-center gap-1 cursor-pointer shrink-0"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Party</span>
-              </button>
-            )}
-          </div>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className={cn(tabRow, "min-w-0 flex-1")}>
+          {([["reporting", "Jobs", careOfJobs.length], ["directory", "Companies", parties.length]] as const).map(([id, label, count]) => (
+            <button key={id} type="button" aria-current={activeTab === id ? "page" : undefined} onClick={() => setActiveTab(id)} className={tab(activeTab === id)}>{label} <Count>{count}</Count></button>
+          ))}
         </div>
+        <SearchBox value={searchQuery} onChange={setSearchQuery} placeholder={activeTab === "reporting" ? "Job, technician, customer" : "Company, person, phone"} className="w-full sm:w-64" />
+      </div>
 
-        {/* ========================================================================= */}
-        {/* TAB 1: Care-Of Parties Reporting (Full Breakdown by Affiliate)            */}
-        {/* ========================================================================= */}
-        {activeTab === "reporting" && (
-          <div className="p-4 sm:p-5 space-y-4">
-            {loading ? (
-              <div className="py-16 text-center text-xs text-[#71717A]">
-                <div className="inline-flex items-center gap-2">
-                  <div className="w-4 h-4 border-2 border-[#0D7A5F] border-t-transparent rounded-full animate-spin" />
-                  <span>Loading Care-Of affiliate reporting...</span>
+      {loading ? (
+        <div role="status" className={cn(look.panel, "px-5 py-14 text-center text-sm text-[#63636B]")}>Loading care-of parties...</div>
+      ) : activeTab === "reporting" ? (
+        filteredGroups.length === 0 ? (
+          <div className={look.panel}>
+            <Empty icon={<Building />} title={searchQuery ? "No job matches" : "No care-of jobs yet"}>
+              {searchQuery ? "Try another job, technician or customer." : "Choose Care-Of when you make a new job and it shows here."}
+              {canCreateJob && !searchQuery && <Link href="/jobs/new" className={cn(look.primary, "mx-auto mt-4 !flex w-fit")}><Plus className="h-4 w-4" /> Create Subcontracted Job</Link>}
+            </Empty>
+          </div>
+        ) : (
+          filteredGroups.map((grp) => {
+            const owed = Math.max(0, grp.totalBilled - grp.totalCollected);
+            const done = grp.jobs.length > 0 ? Math.round((grp.doneCount / grp.jobs.length) * 100) : 0;
+            return (
+              <div key={grp.partyName} className={cn(look.panel, "overflow-hidden")}>
+                <div className="flex flex-wrap items-center justify-between gap-x-8 gap-y-3 px-5 py-4">
+                  <span className="flex min-w-0 items-center gap-3">
+                    <Initials name={grp.partyName} size={36} />
+                    <Two main={grp.partyName} sub={[grp.contactPerson, grp.phone].filter(Boolean).join(", ")} />
+                  </span>
+                  <span className="flex flex-wrap items-center gap-x-7 gap-y-2 text-[13px] text-[#52525B]">
+                    <span className="flex items-center gap-2.5"><Meter className="!w-20" label="Jobs done" value={done} />{grp.doneCount} of {grp.jobs.length} done</span>
+                    <span>Invoiced <b className="font-semibold tabular-nums text-[#18181B]">{formatCurrency(grp.totalBilled)}</b></span>
+                    <span>Collected <b className="font-semibold tabular-nums text-[#18181B]">{formatCurrency(grp.totalCollected)}</b></span>
+                    <span>Owes <b className={cn("font-semibold tabular-nums", owed > 0 ? "text-[#B01E42]" : "text-[#18181B]")}>{formatCurrency(owed)}</b></span>
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full min-w-[760px]">
+                    <thead>
+                      <tr>
+                        <th className={look.th}>Job</th>
+                        <th className={look.th}>Customer</th>
+                        <th className={look.th}>Technician</th>
+                        <th className={look.th}>Status</th>
+                        <th className={cn(look.th, "text-right")}>Invoiced</th>
+                        <th className={cn(look.th, "text-right")}>Collected</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {grp.jobs.map((j: any) => {
+                        let rowBilled = 0;
+                        if (j.financials?.netBilled !== undefined) {
+                          rowBilled = j.financials.netBilled;
+                        } else {
+                          let total = 0;
+                          for (const it of j.items || []) total += (it.quantityActual ?? it.quantityPlanned ?? 1) * (it.unitRate || 0);
+                          rowBilled = Math.max(0, total - (j.discountAmount || 0));
+                        }
+                        return (
+                          <tr key={j.id} className={look.row}>
+                            <td className={look.td}><Two main={<Link href={`/jobs/${j.id}`} className={look.link}>{j.jobNumber}</Link>} sub={j.manualJobNumber && `Their number ${j.manualJobNumber}`} /></td>
+                            <td className={look.td}><Two main={j.customer?.name} sub={j.customer?.addressText && <span className="block max-w-xs truncate">{j.customer.addressText}</span>} title={j.customer?.addressText || undefined} /></td>
+                            <td className={look.td}>{j.assignedTechnician?.name || <span className="text-[#63636B]">Unassigned</span>}</td>
+                            <td className={look.td}><Status status={j.status} /></td>
+                            <td className={cn(look.td, "whitespace-nowrap text-right tabular-nums")}>{formatCurrency(rowBilled)}</td>
+                            <td className={cn(look.td, "whitespace-nowrap text-right tabular-nums")}>{formatCurrency(j.financials?.collected ?? 0)}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               </div>
-            ) : filteredGroups.length === 0 ? (
-              <div className="py-16 text-center text-xs text-[#71717A] bg-[#FAFAFA] rounded-xl border border-dashed border-[#D4D4D8]">
-                <Building className="w-8 h-8 mx-auto text-[#A1A1AA] mb-2" />
-                <p className="font-semibold text-sm text-[#18181B]">
-                  {searchQuery
-                    ? "No matching Care-Of work orders found"
-                    : "No Care-Of party jobs recorded yet"}
-                </p>
-                <p className="text-xs text-[#A1A1AA] mt-1 max-w-sm mx-auto">
-                  When creating work orders with the Care-Of toggle enabled, they will be automatically aggregated and reported here.
-                </p>
-                {canCreateJob && (
-                <Link
-                  href="/jobs/new"
-                  className="mt-3.5 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A614B] text-white text-xs font-semibold transition"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Create Subcontracted Job</span>
-                </Link>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {filteredGroups.map((grp, gIdx) => {
-                  const balanceDue = Math.max(0, grp.totalBilled - grp.totalCollected);
-                  const completionPercent =
-                    grp.jobs.length > 0
-                      ? Math.round((grp.doneCount / grp.jobs.length) * 100)
-                      : 0;
-
-                  return (
-                    <div
-                      key={gIdx}
-                      className="bg-[#FAFAFA] border border-[#E4E4E7] rounded-xl overflow-hidden shadow-2xs"
-                    >
-                      {/* Affiliate Card Header */}
-                      <div className="p-4 bg-white border-b border-[#E4E4E7] flex flex-wrap items-center justify-between gap-3">
-                        <div>
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-sm text-[#18181B]">
-                              {grp.partyName}
-                            </span>
-                            {grp.contactPerson && (
-                              <span className="text-xs text-[#71717A] bg-[#F4F4F5] px-2 py-0.5 rounded-full border border-[#E4E4E7] inline-flex items-center gap-1">
-                                <User className="w-3 h-3 text-[#71717A]" />
-                                Contact: {grp.contactPerson}
-                              </span>
-                            )}
-                            {grp.phone && (
-                              <span className="text-xs text-[#71717A] bg-[#F4F4F5] px-2 py-0.5 rounded-full border border-[#E4E4E7] font-mono inline-flex items-center gap-1">
-                                <Phone className="w-3 h-3 text-[#71717A]" />
-                                {grp.phone}
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-[11px] text-[#71717A] mt-1">
-                            {grp.jobs.length} total work order{grp.jobs.length === 1 ? "" : "s"} • {grp.doneCount} completed ({completionPercent}%)
-                          </p>
-                        </div>
-
-                        {/* Financial Metrics Badges */}
-                        <div className="flex items-center gap-4 text-xs font-mono">
-                          <div>
-                            <span className="text-[10px] text-[#71717A] block">
-                              Total Invoiced:
-                            </span>
-                            <span className="font-bold text-[#18181B]">
-                              {formatCurrency(grp.totalBilled)}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] text-emerald-700 block">
-                              Collected:
-                            </span>
-                            <span className="font-bold text-emerald-700">
-                              {formatCurrency(grp.totalCollected)}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-[10px] text-rose-700 block">
-                              Balance Due:
-                            </span>
-                            <span
-                              className={cn(
-                                "font-bold",
-                                balanceDue > 0 ? "text-rose-700" : "text-[#71717A]"
-                              )}
-                            >
-                              {formatCurrency(balanceDue)}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Work Orders Table */}
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs border-collapse">
-                          <thead>
-                            <tr className="bg-[#F4F4F5] text-[#71717A] font-semibold border-b border-[#E4E4E7] text-[11px]">
-                              <th className="py-2.5 px-4">Job # & Ext Ref</th>
-                              <th className="py-2.5 px-4">Customer</th>
-                              <th className="py-2.5 px-4">Technician</th>
-                              <th className="py-2.5 px-4 text-center">Status</th>
-                              <th className="py-2.5 px-4 text-right">Invoiced</th>
-                              <th className="py-2.5 px-4 text-right">Collected</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-[#E4E4E7] bg-white">
-                            {grp.jobs.map((j: any) => {
-                              let rowBilled = 0;
-                              if (j.financials?.netBilled !== undefined) {
-                                rowBilled = j.financials.netBilled;
-                              } else {
-                                let total = 0;
-                                for (const it of j.items || []) {
-                                  total +=
-                                    (it.quantityActual ?? it.quantityPlanned ?? 1) *
-                                    (it.unitRate || 0);
-                                }
-                                rowBilled = Math.max(0, total - (j.discountAmount || 0));
-                              }
-                              const rowCollected = j.financials?.collected ?? 0;
-
-                              return (
-                                <tr
-                                  key={j.id}
-                                  className="hover:bg-[#FAFAFA] transition-colors"
-                                >
-                                  <td className="py-2.5 px-4 font-mono font-bold text-[#0D7A5F]">
-                                    <Link
-                                      href={`/jobs/${j.id}`}
-                                      className="hover:underline inline-flex items-center gap-1"
-                                    >
-                                      <span>{j.jobNumber}</span>
-                                    </Link>
-                                    {j.manualJobNumber && (
-                                      <span className="text-[10px] text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded ml-1.5 font-normal">
-                                        Ext: #{j.manualJobNumber}
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td className="py-2.5 px-4">
-                                    <span className="font-semibold text-[#18181B] block">
-                                      {j.customer?.name}
-                                    </span>
-                                    <span className="text-[10px] text-[#71717A] truncate block max-w-xs">
-                                      {j.customer?.addressText}
-                                    </span>
-                                  </td>
-                                  <td className="py-2.5 px-4 text-[#52525B]">
-                                    {j.assignedTechnician?.name || (
-                                      <span className="text-[#A1A1AA] italic">
-                                        Unassigned
-                                      </span>
-                                    )}
-                                  </td>
-                                  <td className="py-2.5 px-4 text-center">
-                                    <StatusBadge status={j.status} />
-                                  </td>
-                                  <td className="py-2.5 px-4 text-right font-mono font-bold text-[#18181B]">
-                                    {formatCurrency(rowBilled)}
-                                  </td>
-                                  <td className="py-2.5 px-4 text-right font-mono text-emerald-700 font-semibold">
-                                    {formatCurrency(rowCollected)}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* ========================================================================= */}
-        {/* TAB 2: Organizations Directory (Manage / Edit / Delete Saved Partners)   */}
-        {/* ========================================================================= */}
-        {activeTab === "directory" && (
-          <div>
+            );
+          })
+        )
+      ) : (
+        <div className={cn(look.panel, "overflow-hidden")}>
+          {filteredParties.length === 0 ? (
+            <Empty icon={<Building />} title={searchQuery ? "No company matches" : "No companies yet"}>
+              {searchQuery ? "Try another name, person or phone." : "Save the companies you work for, and they fill in by themselves on a new job."}
+              {!searchQuery && canCreateParty && <button type="button" onClick={openAddDrawer} className={cn(look.primary, "mx-auto mt-4 !flex")}><Plus className="h-4 w-4" /> Add First Care-Of Party</button>}
+            </Empty>
+          ) : (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-[#FAFAFA] border-b border-[#EDEDED] text-[#71717A] uppercase text-[10px] tracking-wider font-semibold select-none">
+              <table className="w-full min-w-[720px]">
+                <thead>
                   <tr>
-                    <th className="py-3 px-4">Care-Of Organization</th>
-                    <th className="py-3 px-4">Primary Contact Person</th>
-                    <th className="py-3 px-4">Phone / Mobile</th>
-                    <th className="py-3 px-4 text-center">Linked Jobs</th>
-                    <th className="py-3 px-4 text-right">Created Date</th>
-                    <th className="py-3 px-4 text-right">Actions</th>
+                    <th className={look.th}>Company</th>
+                    <th className={look.th}>Contact</th>
+                    <th className={look.th}>Jobs</th>
+                    <th className={look.th}>Added</th>
+                    <th className={look.th}><span className="sr-only">Actions</span></th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[#EDEDED]">
-                  {loading ? (
-                    <tr>
-                      <td colSpan={6} className="py-12 text-center text-[#71717A]">
-                        <div className="inline-flex items-center gap-2">
-                          <div className="w-4 h-4 border-2 border-[#0D7A5F] border-t-transparent rounded-full animate-spin" />
-                          <span>Loading Care-Of parties directory...</span>
-                        </div>
+                <tbody>
+                  {filteredParties.map((party) => (
+                    <tr key={party.id} className={look.row}>
+                      <td className={look.td}><span className="flex items-center gap-3"><Initials name={party.companyName} /><span className="font-medium text-[#18181B]">{party.companyName}</span></span></td>
+                      <td className={look.td}><Two main={party.personName || "No contact yet"} sub={party.phone} /></td>
+                      <td className={cn(look.td, "tabular-nums")}>{party.jobsCount}</td>
+                      <td className={cn(look.td, "whitespace-nowrap")}>{formatDateTime(party.createdAt)}</td>
+                      <td className={cn(look.td, "text-right")}>
+                        {canManageParties && <RowMenu label={`Actions for ${party.companyName}`} items={[{ label: "Edit company", onClick: () => openEditDrawer(party) }, { label: "Delete company", danger: true, onClick: () => setDeletingParty(party) }]} />}
                       </td>
                     </tr>
-                  ) : filteredParties.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-12 text-center text-[#71717A]">
-                        <Building className="w-8 h-8 text-[#D4D4D8] mx-auto mb-2" />
-                        <p className="font-semibold text-sm text-[#18181B]">
-                          {searchQuery
-                            ? "No matching Care-Of parties found"
-                            : "No Care-Of parties registered yet"}
-                        </p>
-                        <p className="text-xs text-[#A1A1AA] mt-1">
-                          {searchQuery
-                            ? "Try clearing your search query or check spelling."
-                            : "Add your subcontracted or 3rd-party organizations here to auto-fill them during job intake."}
-                        </p>
-                        {!searchQuery && canCreateParty && (
-                          <button
-                            type="button"
-                            onClick={openAddDrawer}
-                            className="mt-3 text-xs font-semibold px-3 py-1.5 rounded-lg bg-[#0D7A5F] hover:bg-[#0A614B] text-white transition inline-flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                            <span>Add First Care-Of Party</span>
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredParties.map((party) => (
-                      <tr
-                        key={party.id}
-                        className="hover:bg-[#F4F4F5]/60 transition-colors group"
-                      >
-                        <td className="py-3 px-4">
-                          <div className="flex items-center gap-2.5">
-                            <div className="w-7 h-7 rounded-lg bg-purple-50 text-purple-700 border border-purple-200 flex items-center justify-center shrink-0">
-                              <Building className="w-3.5 h-3.5" />
-                            </div>
-                            <div>
-                              <span className="font-semibold text-[#18181B] block group-hover:text-[#0D7A5F] transition-colors">
-                                {party.companyName}
-                              </span>
-                              <span className="text-[10px] text-[#A1A1AA] font-mono">
-                                ID: {party.id.slice(0, 8)}...
-                              </span>
-                            </div>
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-4">
-                          {party.personName ? (
-                            <div className="flex items-center gap-1.5 text-[#3F3F46]">
-                              <User className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
-                              <span className="font-medium">{party.personName}</span>
-                            </div>
-                          ) : (
-                            <span className="text-[#A1A1AA] italic text-[11px]">
-                              Not assigned
-                            </span>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-4">
-                          {party.phone ? (
-                            <div className="flex items-center gap-1.5 text-[#3F3F46] font-mono text-[11px]">
-                              <Phone className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
-                              <span>{party.phone}</span>
-                            </div>
-                          ) : (
-                            <span className="text-[#A1A1AA] italic text-[11px]">—</span>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-4 text-center">
-                          <span
-                            className={cn(
-                              "px-2 py-0.5 rounded-full font-mono font-bold text-[11px] inline-flex items-center gap-1",
-                              party.jobsCount > 0
-                                ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
-                                : "bg-zinc-100 text-zinc-500 border border-zinc-200"
-                            )}
-                          >
-                            <Briefcase className="w-3 h-3" />
-                            {party.jobsCount} {party.jobsCount === 1 ? "Job" : "Jobs"}
-                          </span>
-                        </td>
-
-                        <td className="py-3 px-4 text-right text-[11px] text-[#71717A] font-mono">
-                          {formatDateTime(party.createdAt)}
-                        </td>
-
-                        <td className="py-3 px-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            {canManageParties && (<>
-                            <button
-                              type="button"
-                              onClick={() => openEditDrawer(party)}
-                              className="p-1.5 rounded-md hover:bg-white text-[#52525B] hover:text-[#18181B] border border-transparent hover:border-[#EDEDED] transition shadow-2xs cursor-pointer"
-                              title="Edit organization"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setDeletingParty(party)}
-                              className="p-1.5 rounded-md hover:bg-rose-50 text-[#71717A] hover:text-rose-600 border border-transparent hover:border-rose-200 transition shadow-2xs cursor-pointer"
-                              title="Delete organization"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                            </>)}
-                          </div>
-                        </td>
-                      </tr>
-                    ))
-                  )}
+                  ))}
                 </tbody>
               </table>
             </div>
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       {/* Side Drawer: Add or Edit Care-Of Party */}
       <SideDrawer

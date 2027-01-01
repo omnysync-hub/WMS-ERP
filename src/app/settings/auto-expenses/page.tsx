@@ -1,8 +1,11 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import PageHeader from "@/components/layout/PageHeader";
-import { Wallet, CheckCircle2, Loader2 } from "lucide-react";
+import { Check, CheckCircle2, Coins, Fuel, Loader2, Utensils } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { look } from "@/components/ui/Look";
+import Switch from "@/components/ui/Switch";
 import { notify } from "@/lib/notify";
 import { useRole } from "@/contexts/RoleContext";
 import { pushSharedSettings } from "@/lib/sharedSettings";
@@ -12,27 +15,29 @@ import {
   type CommissionRates,
 } from "@/lib/services/CommissionCalculator";
 
-const COMMISSION_FIELDS: Array<{
-  key: keyof CommissionRates;
-  label: string;
-  hint?: string;
-}> = [
-  { key: "acFittingFlat", label: "AC fitting — flat commission (PKR)", hint: "Paid once per job at or above the AC fitting threshold. No commission below it." },
-  { key: "acFittingThreshold", label: "AC fitting threshold (number of ACs)" },
-  { key: "dismantlePerAc", label: "Dismantle commission (PKR per AC)" },
-  { key: "weldingPerAc", label: "Welding commission (PKR per AC)" },
-  { key: "outdoorStandPerAc", label: "Outdoor stand commission (PKR per AC)" },
-  { key: "customerBracketLabour", label: "Customer's own bracket, labour (PKR per piece)" },
-  { key: "applianceInstallFlat", label: "Washing machine / kitchen appliance installs — flat commission (PKR)", hint: "Paid once per job at or above the appliance threshold. No commission below it." },
-  { key: "applianceThreshold", label: "Appliance install threshold (number of installs)" },
-  { key: "copperPipePerFoot", label: "Copper pipe commission (PKR per foot)" },
-  { key: "copperPipeHighPerFoot", label: "Copper pipe — high rate (PKR per foot)", hint: "Replaces the standard per-foot rate for the whole job when its copper pipe exceeds the tier below." },
-  { key: "copperPipeTierFeet", label: "Copper pipe tier threshold (feet)" },
-  { key: "drainPipePerFoot", label: "Drain pipe commission (PKR per foot)" },
-  { key: "wallCuttingPerFoot", label: "Wall cutting commission (PKR per foot)", hint: "Applies when a wall-cutting line is added to the job." },
-  { key: "coreCutterEach", label: "Core cutter commission (PKR per hole)" },
-  { key: "inWarrantyComplaint", label: "In-warranty complaint commission (PKR)", hint: "Reference amount — claimed manually by the technician (category Commission), as complaints carry no warranty flag on the job." },
-  { key: "outWarrantyComplaint", label: "Out-of-warranty complaint commission (PKR)", hint: "Reference amount — claimed manually by the technician (category Commission)." },
+const COMMISSION_GROUPS: Array<{ title: string; note?: string; fields: Array<{ key: keyof CommissionRates; label: string; unit: string }> }> = [
+  { title: "AC work", note: "Fitting is paid once per job, from this many ACs up.", fields: [
+    { key: "acFittingFlat", label: "AC fitting", unit: "PKR per job" },
+    { key: "acFittingThreshold", label: "Fitting starts at", unit: "ACs" },
+    { key: "dismantlePerAc", label: "Dismantle", unit: "PKR per AC" },
+    { key: "weldingPerAc", label: "Welding", unit: "PKR per AC" },
+    { key: "outdoorStandPerAc", label: "Outdoor stand", unit: "PKR per AC" },
+    { key: "customerBracketLabour", label: "Customer’s own bracket", unit: "PKR per piece" },
+  ] },
+  { title: "Pipe and wall", note: "Over the limit, the high rate counts for the whole job. Wall cutting counts when it is on the job.", fields: [
+    { key: "copperPipePerFoot", label: "Copper pipe", unit: "PKR per foot" },
+    { key: "copperPipeHighPerFoot", label: "Copper pipe, high rate", unit: "PKR per foot" },
+    { key: "copperPipeTierFeet", label: "High rate is over", unit: "feet" },
+    { key: "drainPipePerFoot", label: "Drain pipe", unit: "PKR per foot" },
+    { key: "wallCuttingPerFoot", label: "Wall cutting", unit: "PKR per foot" },
+    { key: "coreCutterEach", label: "Core cutter", unit: "PKR per hole" },
+  ] },
+  { title: "Appliances and complaints", note: "Appliances are paid once per job, from this many up. Complaints are claimed by the technician.", fields: [
+    { key: "applianceInstallFlat", label: "Appliance install", unit: "PKR per job" },
+    { key: "applianceThreshold", label: "Install starts at", unit: "installs" },
+    { key: "inWarrantyComplaint", label: "Complaint in warranty", unit: "PKR" },
+    { key: "outWarrantyComplaint", label: "Complaint out of warranty", unit: "PKR" },
+  ] },
 ];
 
 const FOOD_KEY = "food_expense_per_day";
@@ -72,6 +77,7 @@ export default function AutoExpensesSettingsPage() {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const lastRate = useRef({ food: "", petrol: "" });
 
   useEffect(() => {
     (async () => {
@@ -165,203 +171,107 @@ export default function AutoExpensesSettingsPage() {
     }
   }
 
-  const inputCls =
-    "w-full bg-[#F4F4F5] p-2.5 rounded-lg border border-[#D4D4D8] text-sm focus:bg-white focus:ring-2 focus:ring-[#0D7A5F] focus:outline-none disabled:opacity-50";
+  const locked = loading || !!loadError;
+  // Off is an empty rate. The last number is kept so a switch turned off by
+  // mistake can be turned on again before leaving the page.
+  const flip = (value: string, set: (v: string) => void, key: "food" | "petrol", inputId: string) => (on: boolean) => {
+    setSaved(false);
+    if (on) {
+      if (lastRate.current[key]) set(lastRate.current[key]);
+      document.getElementById(inputId)?.focus();
+    } else {
+      lastRate.current[key] = value;
+      set("");
+    }
+  };
+  const numberField = (id: string, label: string, value: string, set: (v: string) => void, placeholder: string, step = "0.01") => (
+    <label className="block text-[13px] font-medium text-[#27272A]">
+      {label}
+      <input id={id} type="number" min="0" step={step} value={value} onChange={(e) => { set(e.target.value); setSaved(false); }} placeholder={placeholder} disabled={locked} className={cn(look.input, "mt-1.5 font-normal")} />
+    </label>
+  );
 
   if (!canWrite) {
     return (
-      <div className="space-y-6">
-        <PageHeader title="Auto Expenses (Food, Petrol & Commission)" />
-        <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-sm text-amber-900">
-          You do not have permission to change these settings (needs settings.accounting or jobs.manage).
-        </div>
+      <div className="space-y-5">
+        <PageHeader clean title="Food, Petrol & Commission" />
+        <div className="rounded-[14px] bg-[#FDF0D5] px-4 py-3 text-sm text-[#8A5200]">Your role cannot change these settings.</div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <PageHeader
-        title="Auto Expenses (Food, Petrol & Commission)"
-        subtitle="Rates for the food, petrol and commission expenses the system adds automatically for technicians."
+        clean
+        breadcrumbs={[{ label: "Settings", href: "/settings" }, { label: "Food, Petrol & Commission" }]}
+        title="Food, Petrol & Commission"
+        subtitle="Added for technicians by itself, as claims. The accountant still pays them."
+        actions={
+          <>
+            {saved && <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#0A624C]" role="status"><CheckCircle2 className="h-4 w-4" /> Saved</span>}
+            <button type="button" onClick={handleSave} disabled={loading || saving || !!loadError} className={look.primary}>
+              {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Check className="h-4 w-4" />} {saving ? "Saving…" : "Save"}
+            </button>
+          </>
+        }
       />
 
       {loadError && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-800 flex flex-wrap items-center justify-between gap-2" role="alert">
-          <span>Could not load the saved settings ({loadError}). The values below are defaults, NOT your saved policy — saving is disabled so they cannot overwrite it.</span>
-          <button type="button" onClick={() => window.location.reload()} className="rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-bold text-white">Retry</button>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[14px] bg-[#FCE4EA] px-4 py-3 text-sm text-[#B01E42]" role="alert">
+          <span>Could not load the saved settings ({loadError}). What you see below is not your saved choice, so saving is off.</span>
+          <button type="button" onClick={() => window.location.reload()} className={look.btn}>Retry</button>
         </div>
       )}
-      <div className="bg-white rounded-xl border border-[#E4E4E7] shadow-xs p-6 max-w-xl space-y-5">
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-lg bg-[#0D7A5F]/10 flex items-center justify-center shrink-0">
-            <Wallet className="w-5 h-5 text-[#0D7A5F]" />
+      <div className="grid items-start gap-4 md:grid-cols-2">
+        <section className={cn(look.panel, "space-y-4 p-5")}>
+          <div className="flex items-center justify-between gap-3">
+            <h2 className={cn(look.title, "flex items-center gap-2")}><Utensils className="h-[18px] w-[18px] text-[#0D7A5F]" /> Food</h2>
+            <Switch on={Number(food) > 0} onChange={flip(food, setFood, "food", "food-rate")} disabled={locked} label="Add food money" />
           </div>
           <div>
-            <h3 className="text-sm font-bold text-[#18181B]">Automatic technician expenses</h3>
-            <p className="text-xs text-[#71717A] mt-1 leading-relaxed">
-              These expenses are created as pending claims in the normal expense
-              clearance queue (split across the jobs the technician handled that
-              day) — the accountant still pays them as usual. Leave a rate empty
-              or 0 to switch that expense off.
-            </p>
+            {numberField("food-rate", "Per day (PKR)", food, setFood, "e.g. 500. Empty means off")}
+            <p className={cn(look.sub, "mt-1.5")}>For everyone present that day.</p>
           </div>
-        </div>
+          {numberField("food-max", "Most per day (PKR)", foodMax, setFoodMax, "Default 5,000")}
+        </section>
 
-        <div>
-          <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
-            Food expense per day (PKR)
-          </label>
-          <input
-            type="number"
-            min="0"
-            step="0.01"
-            value={food}
-            onChange={(e) => setFood(e.target.value)}
-            placeholder="e.g. 500 — blank / 0 = off"
-            disabled={loading || !!loadError}
-            className={inputCls}
-          />
-          <p className="text-[11px] text-[#71717A] mt-1.5 leading-relaxed">
-            Added automatically for every employee marked present that day
-            (attendance basis).
-          </p>
-        </div>
-
-        <div>
-          <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
-            Petrol rate per kilometre (PKR)
-          </label>
-          <input
-            type="number"
-            min="0"
-            step="0.01"
-            value={petrol}
-            onChange={(e) => setPetrol(e.target.value)}
-            placeholder="e.g. 15 — blank / 0 = off"
-            disabled={loading || !!loadError}
-            className={inputCls}
-          />
-          <p className="text-[11px] text-[#71717A] mt-1.5 leading-relaxed">
-            Kilometres come from the bike meter readings: ending reading −
-            starting reading for the day. Today&apos;s ending reading becomes
-            tomorrow&apos;s starting reading automatically.
-          </p>
-        </div>
-
-        <div className="border-t border-[#E4E4E7] pt-5 space-y-4">
+        <section className={cn(look.panel, "space-y-4 p-5")}>
+          <div className="flex items-center justify-between gap-3">
+            <h2 className={cn(look.title, "flex items-center gap-2")}><Fuel className="h-[18px] w-[18px] text-[#0D7A5F]" /> Petrol</h2>
+            <Switch on={Number(petrol) > 0} onChange={flip(petrol, setPetrol, "petrol", "petrol-rate")} disabled={locked} label="Add petrol money" />
+          </div>
           <div>
-            <h4 className="text-sm font-bold text-[#18181B]">Daily safety caps</h4>
-            <p className="text-[11px] text-[#71717A] mt-1 leading-relaxed">
-              A wrong meter reading must not create a huge petrol claim. Auto
-              petrol is capped at the kilometres and amount below per bike per
-              day, and auto food at the food cap per employee per day. Leave a
-              cap blank to use the built-in default shown in the field.
-            </p>
+            {numberField("petrol-rate", "Per kilometre (PKR)", petrol, setPetrol, "e.g. 15. Empty means off")}
+            <p className={cn(look.sub, "mt-1.5")}>From the bike readings: evening minus morning. The limits below stop a wrong reading making a huge claim.</p>
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
-                Max petrol km / day
-              </label>
-              <input
-                type="number"
-                min="0"
-                step="1"
-                value={petrolMaxKm}
-                onChange={(e) => setPetrolMaxKm(e.target.value)}
-                placeholder="Default 500"
-                disabled={loading}
-                className={inputCls}
-              />
-            </div>
-            <div>
-              <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
-                Max petrol amount / day (PKR)
-              </label>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={petrolMaxAmount}
-                onChange={(e) => setPetrolMaxAmount(e.target.value)}
-                placeholder="Default 10,000"
-                disabled={loading}
-                className={inputCls}
-              />
-            </div>
-            <div>
-              <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
-                Max food amount / day (PKR)
-              </label>
-              <input
-                type="number"
-                min="0"
-                step="0.01"
-                value={foodMax}
-                onChange={(e) => setFoodMax(e.target.value)}
-                placeholder="Default 5,000"
-                disabled={loading}
-                className={inputCls}
-              />
-            </div>
+          <div className="grid grid-cols-2 gap-3">
+            {numberField("petrol-km", "Most km per day", petrolMaxKm, setPetrolMaxKm, "Default 500", "1")}
+            {numberField("petrol-max", "Most PKR per day", petrolMaxAmount, setPetrolMaxAmount, "Default 10,000")}
           </div>
-        </div>
-
-        <div className="border-t border-[#E4E4E7] pt-5 space-y-4">
-          <div>
-            <h4 className="text-sm font-bold text-[#18181B]">Technician commission rates</h4>
-            <p className="text-[11px] text-[#71717A] mt-1 leading-relaxed">
-              From the Tech Commission List. When a job is completed, its
-              commission is calculated from the job&apos;s services and
-              quantities and added to the technician&apos;s expense list as a
-              pending Commission claim — the accountant pays it from the same
-              clearance queue. Threshold rules pay nothing below the
-              threshold.
-            </p>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            {COMMISSION_FIELDS.map((field) => (
-              <div key={field.key}>
-                <label className="text-[11px] font-bold text-[#18181B] block mb-1.5 uppercase tracking-wide">
-                  {field.label}
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  step="0.01"
-                  value={commission[field.key] ?? ""}
-                  onChange={(e) =>
-                    setCommission((prev) => ({ ...prev, [field.key]: e.target.value }))
-                  }
-                  disabled={loading || !!loadError}
-                  className={inputCls}
-                />
-                {field.hint && (
-                  <p className="text-[11px] text-[#71717A] mt-1.5 leading-relaxed">{field.hint}</p>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={handleSave}
-            disabled={loading || saving || !!loadError}
-            className="px-4 py-2 bg-[#0D7A5F] hover:bg-[#0A624C] disabled:bg-[#D4D4D8] text-white rounded-lg text-xs font-bold transition inline-flex items-center gap-1.5"
-          >
-            {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-            {saving ? "Saving…" : "Save rates"}
-          </button>
-          {saved && (
-            <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
-              <CheckCircle2 className="w-4 h-4" /> Saved
-            </span>
-          )}
-        </div>
+        </section>
       </div>
+
+      <section className={cn(look.panel, "p-5")}>
+        <h2 className={cn(look.title, "flex items-center gap-2")}><Coins className="h-[18px] w-[18px] text-[#0D7A5F]" /> Commission</h2>
+        <p className={cn(look.sub, "mt-0.5")}>Worked out when a job is finished. Put 0 to stop paying for one kind of work.</p>
+        <div className="mt-4 grid gap-x-8 gap-y-6 lg:grid-cols-3">
+          {COMMISSION_GROUPS.map((group) => (
+            <div key={group.title} className="min-w-0">
+              <h3 className="text-sm font-medium text-[#18181B]">{group.title}</h3>
+              <div className="mt-1 divide-y divide-[#F0F1F4]">
+                {group.fields.map((field) => (
+                  <label key={field.key} className="flex items-center justify-between gap-3 py-2 text-sm text-[#27272A]">
+                    <span className="min-w-0">{field.label}<span className="block text-[13px] text-[#63636B]">{field.unit}</span></span>
+                    <input type="number" min="0" step="0.01" value={commission[field.key] ?? ""} onChange={(e) => { setCommission((prev) => ({ ...prev, [field.key]: e.target.value })); setSaved(false); }} disabled={locked} className={cn(look.input, "!w-24 shrink-0 text-right tabular-nums")} />
+                  </label>
+                ))}
+              </div>
+              {group.note && <p className={cn(look.sub, "mt-1.5")}>{group.note}</p>}
+            </div>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }

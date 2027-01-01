@@ -1,5 +1,5 @@
 import React from "react";
-import { Check } from "lucide-react";
+import { Check, Search } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { formatStatusText } from "@/components/ui/StatusBadge";
 
@@ -98,6 +98,28 @@ export function Ring({ value, size = 50, stroke = 6, tone = "green", label, chil
   );
 }
 
+/** A ring cut into coloured parts, sized by their numbers. */
+export function AgeRing({ parts, size = 150, stroke = 15, label, children }: { parts: Array<{ value: number; tone: Tone }>; size?: number; stroke?: number; label: string; children?: React.ReactNode }) {
+  const r = (size - stroke) / 2;
+  const round = 2 * Math.PI * r;
+  const total = parts.reduce((n, p) => n + Math.max(0, p.value), 0);
+  let start = 0;
+  return (
+    <span className="relative inline-grid shrink-0 place-items-center" style={{ width: size, height: size }}>
+      <svg role="img" aria-label={label} width={size} height={size} className="-rotate-90">
+        <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="#ECEDF1" strokeWidth={stroke} />
+        {total > 0 && parts.filter((p) => p.value > 0).map((p, i) => {
+          const share = (p.value / total) * round;
+          const at = start;
+          start += share;
+          return <circle key={i} cx={size / 2} cy={size / 2} r={r} fill="none" stroke={FILL[p.tone]} strokeWidth={stroke} strokeDasharray={`${share} ${round - share}`} strokeDashoffset={-at} />;
+        })}
+      </svg>
+      {children && <span className="absolute text-center">{children}</span>}
+    </span>
+  );
+}
+
 export interface Step { label: string; state: "done" | "now" | "todo" }
 
 /** Steps on one line: ticks for done, a filled circle for now. */
@@ -156,6 +178,50 @@ export function TrendChart({ data }: { data: Array<{ name: string; revenue: numb
         </div>
       ))}
     </div>
+  );
+}
+
+/** A long number with its middle cut out. The full number shows on hover and is what screen readers say. */
+export function Ref({ children, className }: { children?: string | null; className?: string }) {
+  const full = children || "\u2014";
+  return (
+    <span title={full} className={cn("whitespace-nowrap font-medium text-[#18181B]", className)}>
+      {full.length > 20 ? <><span className="sr-only">{full}</span><span aria-hidden>{full.slice(0, 9)}{"\u2026"}{full.slice(-4)}</span></> : full}
+    </span>
+  );
+}
+
+/** Two lines in a table cell: the main words and a quieter note. */
+export function Two({ main, sub, title }: { main: React.ReactNode; sub?: React.ReactNode; title?: string }) {
+  return (
+    <span className="block min-w-0" title={title}>
+      <span className="block font-medium text-[#18181B]">{main}</span>
+      {sub && <span className="block text-[13px] text-[#63636B]">{sub}</span>}
+    </span>
+  );
+}
+
+/** A few numbers on one quiet line. */
+export function StatLine({ items }: { items: Array<{ key: string; label: string; value: React.ReactNode; hint?: string; alert?: boolean; onClick?: () => void }> }) {
+  return (
+    <div className="grid grid-cols-2 gap-px overflow-hidden rounded-[14px] border border-[#E9EAEE] bg-[#F0F1F4] md:auto-cols-fr md:grid-flow-col md:grid-cols-none">
+      {items.map((it) => (
+        <button key={it.key} type="button" title={it.hint} onClick={it.onClick} className="flex min-h-12 items-center justify-between gap-3 bg-white px-4 py-3 text-left transition hover:bg-[#FAFBFB] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#0D7A5F]">
+          <span className="text-[13px] text-[#52525B]">{it.label}</span>
+          <span className={cn("text-lg font-semibold tabular-nums", it.alert ? "text-[#B01E42]" : "text-[#18181B]")}>{it.value}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A search box with its icon. */
+export function SearchBox({ value, onChange, placeholder, className }: { value: string; onChange: (v: string) => void; placeholder: string; className?: string }) {
+  return (
+    <span className={cn("relative block min-w-0", className)}>
+      <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#71717A]" />
+      <input type="search" value={value} onChange={(e) => onChange(e.target.value)} placeholder={placeholder} aria-label={placeholder} className={cn(look.input, "!h-9 !pl-9")} />
+    </span>
   );
 }
 

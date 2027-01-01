@@ -14,21 +14,13 @@ import {
 } from "@/components/ui/form";
 import SearchableSelect from "@/components/ui/SearchableSelect";
 import {
-  Search,
-  Plus,
   Building2,
-  Phone,
-  Mail,
-  CreditCard,
-  CheckCircle2,
-  AlertCircle,
-  Ban,
-  ExternalLink,
-  Edit2,
   Landmark,
-  FileSpreadsheet,
+  Plus,
 } from "lucide-react";
 import { formatCurrency, cn } from "@/lib/utils";
+import RowMenu from "@/components/ui/RowMenu";
+import { Dot, Empty, Initials, look, SearchBox, Two } from "@/components/ui/Look";
 
 interface VendorsTabProps {
   vendors: any[];
@@ -241,202 +233,77 @@ export default function VendorsTab({
 
   return (
     <div className="space-y-4">
-      {/* Controls Bar */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white border border-[#EDEDED] p-3.5 rounded-xl shadow-2xs">
-        <div className="flex flex-wrap items-center gap-2.5 flex-1">
-          <div className="relative min-w-[240px] flex-1 max-w-sm">
-            <Search className="w-4 h-4 text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              placeholder="Search vendor name, code, NTN, contact..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-9 pr-3 py-1.5 bg-white border border-[#D4D4D8] rounded-lg text-xs text-[#18181B] placeholder-[#A1A1AA] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
-            />
-          </div>
-
-          <div className="w-48">
-            <SearchableSelect
-              value={selectedCategory}
-              onChange={(val) => setSelectedCategory(val)}
-              options={[
-                { value: "all", label: "All Categories" },
-                ...categories.map((c) => ({ value: c, label: c })),
-              ]}
-              placeholder="Category..."
-            />
-          </div>
-
-          <div className="w-40">
-            <SearchableSelect
-              value={selectedStatus}
-              onChange={(val) => setSelectedStatus(val)}
-              options={[
-                { value: "all", label: "All Statuses" },
-                { value: "Active", label: "Active" },
-                { value: "Blocked", label: "Blocked" },
-                { value: "Blacklisted", label: "Blacklisted" },
-              ]}
-              placeholder="Status..."
-            />
-          </div>
+      <div className="flex flex-wrap items-center gap-2.5">
+        <SearchBox value={search} onChange={setSearch} placeholder="Search vendor name, code, NTN, contact" className="min-w-[220px] flex-1" />
+        <div className="w-44">
+          <SearchableSelect
+            value={selectedCategory}
+            onChange={(val) => setSelectedCategory(val)}
+            options={[{ value: "all", label: "All categories" }, ...categories.map((c) => ({ value: c, label: c }))]}
+            placeholder="Category..."
+          />
         </div>
-
-        {canManageVendor && (
-          <button
-            onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 bg-[#0D7A5F] hover:bg-[#0B6851] text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Supplier / Vendor
-          </button>
-        )}
+        <div className="w-36">
+          <SearchableSelect
+            value={selectedStatus}
+            onChange={(val) => setSelectedStatus(val)}
+            options={[
+              { value: "all", label: "All statuses" },
+              { value: "Active", label: "Active" },
+              { value: "Blocked", label: "Blocked" },
+              { value: "Blacklisted", label: "Blacklisted" },
+            ]}
+            placeholder="Status..."
+          />
+        </div>
+        {canManageVendor && <button type="button" onClick={openCreateModal} className={look.primary}><Plus className="h-4 w-4" /> Add Supplier</button>}
       </div>
 
-      {/* Vendors Table */}
-      <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-sm">
-            <thead className="sticky top-0 z-10">
-              <tr className="border-b border-[#EDEDED] bg-[#F8FAFC] text-[#71717A] font-mono text-[11px] uppercase tracking-wider">
-                <th className="py-3 px-4">Vendor Code & Name</th>
-                <th className="py-3 px-3">Category</th>
-                <th className="py-3 px-3">Contact Person</th>
-                <th className="py-3 px-3">Tax & NTN / STRN</th>
-                <th className="py-3 px-3">Terms & Bank</th>
-                <th className="py-3 px-3 text-right">PO Spend</th>
-                <th className="py-3 px-3 text-right">Payable Balance</th>
-                <th className="py-3 px-3 text-center">Status</th>
-                <th className="py-3 px-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EDEDED] text-[#18181B] font-sans">
-              {filteredVendors.length === 0 ? (
+      <div className={cn(look.panel, "overflow-hidden")}>
+        {filteredVendors.length === 0 ? (
+          <Empty icon={<Building2 />} title={vendors.length ? "No supplier matches" : "No suppliers yet"}>{vendors.length ? "Try another word, category or status." : "Add the companies you buy from."}</Empty>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[980px]">
+              <thead>
                 <tr>
-                  <td colSpan={9} className="py-8 text-center text-[#71717A]">
-                    No vendors found matching the filter criteria.
-                  </td>
+                  <th className={look.th}>Supplier</th>
+                  <th className={look.th}>Contact</th>
+                  <th className={look.th}>Tax numbers</th>
+                  <th className={look.th}>Terms & bank</th>
+                  <th className={cn(look.th, "text-right")}>Spend</th>
+                  <th className={cn(look.th, "text-right")}>Owed</th>
+                  <th className={look.th}>Status</th>
+                  <th className={look.th}><span className="sr-only">Actions</span></th>
                 </tr>
-              ) : (
-                filteredVendors.map((v) => (
-                  <tr
-                    key={v.id}
-                    className="hover:bg-[#F8FAFC] transition-colors group"
-                  >
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center font-mono font-bold text-[10px] text-emerald-800 shrink-0">
-                          {v.vendorCode?.slice(-4) || "VND"}
-                        </div>
-                        <div>
-                          <div className="font-semibold text-[#18181B] group-hover:text-[#0D7A5F] transition-colors">
-                            {v.name}
-                          </div>
-                          <div className="text-[10px] font-mono text-[#A1A1AA]">
-                            {v.vendorCode || "NO-CODE"}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-
-                    <td className="py-3 px-3">
-                      <span className="inline-block px-2 py-0.5 rounded text-[10px] font-medium bg-zinc-100 text-[#71717A] border border-zinc-200">
-                        {v.category}
+              </thead>
+              <tbody>
+                {filteredVendors.map((v) => (
+                  <tr key={v.id} className={look.row}>
+                    <td className={look.td}>
+                      <span className="flex items-center gap-3">
+                        <Initials name={v.name} />
+                        <Two main={v.name} sub={[v.vendorCode || "No code", v.category].filter(Boolean).join(", ")} />
                       </span>
                     </td>
-
-                    <td className="py-3 px-3">
-                      <div className="font-medium text-[#18181B]">
-                        {v.contactPerson || "—"}
-                      </div>
-                      <div className="text-[10px] text-[#71717A] flex items-center gap-2">
-                        {v.phone && <span>{v.phone}</span>}
-                      </div>
-                    </td>
-
-                    <td className="py-3 px-3 font-mono text-[11px]">
-                      {v.ntnNumber ? (
-                        <div>
-                          <span className="text-[#71717A]">NTN:</span> {v.ntnNumber}
-                        </div>
-                      ) : (
-                        <span className="text-[#A1A1AA]">No NTN</span>
-                      )}
-                      {v.strnNumber && (
-                        <div className="text-[10px] text-[#71717A]">
-                          STRN: {v.strnNumber}
-                        </div>
-                      )}
-                    </td>
-
-                    <td className="py-3 px-3">
-                      <div className="font-semibold text-[#18181B]">
-                        {v.paymentTerms || "Net 30"}
-                      </div>
-                      <div className="text-[10px] text-[#71717A] truncate max-w-[140px]" title={v.bankName || "No Bank"}>
-                        {v.bankName || "No Bank Details"}
-                      </div>
-                    </td>
-
-                    <td className="py-3 px-3 text-right font-mono font-semibold text-[#18181B]">
-                      {formatCurrency(v.totalPoSpend || 0)}
-                    </td>
-
-                    <td className="py-3 px-3 text-right font-mono font-bold">
-                      <span
-                        className={
-                          (v.outstandingPayable || 0) > 0
-                            ? "text-amber-600"
-                            : "text-[#71717A]"
-                        }
-                      >
-                        {formatCurrency(v.outstandingPayable || 0)}
+                    <td className={cn(look.td, "whitespace-nowrap")}><Two main={v.contactPerson || "\u2014"} sub={v.phone} /></td>
+                    <td className={cn(look.td, "whitespace-nowrap")}><Two main={v.ntnNumber ? `NTN ${v.ntnNumber}` : "No NTN"} sub={v.strnNumber && `STRN ${v.strnNumber}`} /></td>
+                    <td className={look.td}><Two main={v.paymentTerms || "Net 30"} sub={v.bankName || "No bank details"} /></td>
+                    <td className={cn(look.td, "whitespace-nowrap text-right tabular-nums")}>{formatCurrency(v.totalPoSpend || 0)}</td>
+                    <td className={cn(look.td, "whitespace-nowrap text-right tabular-nums", (v.outstandingPayable || 0) > 0 && "font-semibold text-[#8A5200]")}>{formatCurrency(v.outstandingPayable || 0)}</td>
+                    <td className={look.td}><Dot tone={v.status === "Active" ? "green" : "red"}>{v.status}</Dot></td>
+                    <td className={look.td}>
+                      <span className="flex items-center justify-end gap-1.5">
+                        {onSelectVendorForPo && canCreatePo && v.status === "Active" && <button type="button" onClick={() => onSelectVendorForPo(v)} title="Issue Purchase Order" className={look.btn}>Issue PO</button>}
+                        {canManageVendor && <RowMenu label={`Actions for ${v.name}`} items={[{ label: "Edit supplier", onClick: () => openEditModal(v) }]} className="border border-[#DFE1E6]" />}
                       </span>
-                    </td>
-
-                    <td className="py-3 px-3 text-center">
-                      <span
-                        className={cn(
-                          "inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border",
-                          v.status === "Active"
-                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                            : v.status === "Blocked"
-                            ? "bg-amber-50 text-amber-700 border-amber-200"
-                            : "bg-rose-50 text-rose-700 border-rose-200"
-                        )}
-                      >
-                        {v.status}
-                      </span>
-                    </td>
-
-                    <td className="py-3 px-4 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        {canManageVendor && (
-                          <button
-                            onClick={() => openEditModal(v)}
-                            title="Edit Vendor Master"
-                            className="p-1 rounded text-[#71717A] hover:text-[#18181B] hover:bg-zinc-100 transition"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        {onSelectVendorForPo && canCreatePo && v.status === "Active" && (
-                          <button
-                            onClick={() => onSelectVendorForPo(v)}
-                            title="Issue Purchase Order"
-                            className="text-[10px] bg-zinc-100 hover:bg-[#0D7A5F] hover:text-white text-[#18181B] px-2 py-1 rounded transition font-medium border border-zinc-200"
-                          >
-                            + Issue PO
-                          </button>
-                        )}
-                      </div>
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Add / Edit Vendor SideDrawer */}

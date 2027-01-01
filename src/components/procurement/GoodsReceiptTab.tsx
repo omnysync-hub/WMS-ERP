@@ -36,6 +36,7 @@ import { printDocument } from "@/lib/printUtils";
 import { useRole } from "@/contexts/RoleContext";
 import { procurementActorHeaders } from "@/lib/procurementClient";
 import DateField from "@/components/ui/DateField";
+import { Dot, Empty, look, Meter, Ref, SearchBox, seg, segGroup, Two } from "@/components/ui/Look";
 
 interface GoodsReceiptTabProps {
   grns: any[];
@@ -363,427 +364,130 @@ export default function GoodsReceiptTab({
     );
   });
 
+  const day = (d: any) => new Date(d).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "Asia/Karachi" });
+
   return (
     <div className="space-y-4">
-      {/* Sub-View Switcher: Awaiting Delivery vs Completed GRNs */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 p-1 bg-[#F4F4F5] rounded-xl border border-[#EDEDED] w-fit">
-          <button
-            type="button"
-            onClick={() => {
-              setSubView("awaiting");
-              onClearQueueFilter?.();
-            }}
-            className={cn(
-              "flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer",
-              subView === "awaiting"
-                ? "bg-white text-[#0D7A5F] shadow-2xs font-bold"
-                : "text-[#71717A] hover:text-[#18181B]"
-            )}
-          >
-            <Truck className="w-3.5 h-3.5" />
-            <span>POs Awaiting Delivery</span>
-            <span
-              className={cn(
-                "text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold",
-                subView === "awaiting"
-                  ? "bg-[#0D7A5F] text-white"
-                  : "bg-[#E4E4E7] text-[#71717A]"
-              )}
-            >
-              {awaitingPos.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setSubView("grns");
-              onClearQueueFilter?.();
-            }}
-            className={cn(
-              "flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer",
-              subView === "grns"
-                ? "bg-white text-[#0D7A5F] shadow-2xs font-bold"
-                : "text-[#71717A] hover:text-[#18181B]"
-            )}
-          >
-            <Boxes className="w-3.5 h-3.5" />
-            <span>Logged Goods Receipts (GRNs)</span>
-            <span
-              className={cn(
-                "text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold",
-                subView === "grns"
-                  ? "bg-[#0D7A5F] text-white"
-                  : "bg-[#E4E4E7] text-[#71717A]"
-              )}
-            >
-              {grns.length}
-            </span>
-          </button>
+      <div className="flex flex-wrap items-center gap-2.5">
+        <div className={cn(segGroup, "mr-auto")}>
+          {([["awaiting", "Waiting for delivery", awaitingPos.length], ["grns", "Goods received", grns.length]] as const).map(([id, label, count]) => (
+            <button key={id} type="button" aria-pressed={subView === id} onClick={() => { setSubView(id); onClearQueueFilter?.(); }} className={seg(subView === id)}>{label} {count}</button>
+          ))}
         </div>
-
-        {subView === "awaiting" && (
-          <div className="text-xs text-[#71717A] flex items-center gap-2">
-            <span>
-              <strong>{awaitingPos.length}</strong> purchase order(s) dispatched to vendors awaiting warehouse delivery.
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* Controls Bar */}
-      <div className="sticky top-0 z-20 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-white border border-[#EDEDED] p-3.5 rounded-xl shadow-2xs">
-        <div className="flex items-center gap-2.5 flex-1">
-          <div className="relative min-w-[280px] max-w-md">
-            <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              placeholder={
-                subView === "awaiting"
-                  ? "Search PO #, supplier, line items, warehouse..."
-                  : "Search GRN #, PO #, supplier, warehouse..."
-              }
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full pl-9 pr-3 py-1.5 bg-white border border-[#D4D4D8] rounded-lg text-xs text-[#18181B] placeholder-[#A1A1AA] focus:outline-none focus:ring-1 focus:ring-[#0D7A5F]"
-            />
-          </div>
-        </div>
-
+        <SearchBox value={search} onChange={setSearch} placeholder={subView === "awaiting" ? "PO number, supplier, items" : "GRN, PO, supplier, warehouse"} className="w-full sm:w-64" />
         {canCreateGrn && (
-        <button
-          onClick={() => {
-            const firstPo = pos.find(
-              (p) =>
-                p.status === "sent_to_vendor" ||
-                p.status === "partially_received" ||
-                p.status === "approved"
-            );
-            if (firstPo) handlePoSelect(firstPo.id);
-            setShowCreateModal(true);
-            setFormError("");
-          }}
-          className="inline-flex items-center gap-1.5 bg-[#0D7A5F] hover:bg-[#0B6851] text-white px-3.5 py-1.5 rounded-lg text-xs font-semibold shadow-2xs transition shrink-0 cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          Receive Goods Note (GRN)
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              const firstPo = pos.find((p) => p.status === "sent_to_vendor" || p.status === "partially_received" || p.status === "approved");
+              if (firstPo) handlePoSelect(firstPo.id);
+              setShowCreateModal(true);
+              setFormError("");
+            }}
+            className={look.primary}
+          >
+            <PackageCheck className="h-4 w-4" /> Receive Goods
+          </button>
         )}
       </div>
 
-      {subView === "awaiting" ? (
-        /* Awaiting Delivery POs Table */
-        <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-sm">
-              <thead className="sticky top-0 z-10">
-                <tr className="border-b border-[#EDEDED] bg-[#F8FAFC] text-[#71717A] font-mono text-[11px] uppercase tracking-wider">
-                  <th className="py-3 px-4">Purchase Order & Date</th>
-                  <th className="py-3 px-3">Supplier Name</th>
-                  <th className="py-3 px-3">Expected Delivery</th>
-                  <th className="py-3 px-3">Warehouse Destination</th>
-                  <th className="py-3 px-3">Stock Fulfillment</th>
-                  <th className="py-3 px-3">Order Status</th>
-                  <th className="py-3 px-4 text-right">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#EDEDED] text-[#18181B]">
-                {filteredAwaitingPos.length === 0 ? (
+      <div className={cn(look.panel, "overflow-hidden")}>
+        {subView === "awaiting" ? (
+          filteredAwaitingPos.length === 0 ? (
+            <Empty icon={<Truck />} title={search ? "No order matches" : "No delivery is expected"}>{search ? "Try another number, supplier or item." : "Orders sent to a supplier show here until all goods arrive."}</Empty>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[900px]">
+                <thead>
                   <tr>
-                    <td colSpan={7} className="p-0">
-                      <ProcurementEmptyState
-                        title="No purchase orders awaiting delivery"
-                        description={
-                          search
-                            ? "No awaiting purchase orders matched your search query."
-                            : "All approved purchase orders have either been fully received into warehouse stock or none are currently dispatched."
-                        }
-                      />
-                    </td>
+                    <th className={look.th}>Order</th>
+                    <th className={look.th}>Supplier</th>
+                    <th className={look.th}>Going to</th>
+                    <th className={look.th}>Received</th>
+                    <th className={look.th}>Status</th>
+                    <th className={look.th}><span className="sr-only">Actions</span></th>
                   </tr>
-                ) : (
-                  filteredAwaitingPos.map((po) => {
+                </thead>
+                <tbody>
+                  {filteredAwaitingPos.map((po) => {
                     const items = po.items || [];
-                    const totalOrdered = items.reduce(
-                      (s: number, i: any) => s + (Number(i.quantity) || 0),
-                      0
-                    );
-                    const totalReceived = items.reduce(
-                      (s: number, i: any) => s + (Number(i.quantityReceived) || 0),
-                      0
-                    );
-                    const pendingUnits = Math.max(0, totalOrdered - totalReceived);
-                    const percentReceived =
-                      totalOrdered > 0
-                        ? Math.min(100, Math.round((totalReceived / totalOrdered) * 100))
-                        : 0;
-                    const pendingLines = items.filter(
-                      (it: any) =>
-                        (Number(it.quantity) || 0) > (Number(it.quantityReceived) || 0)
-                    ).length;
-                    const isOverdue =
-                      po.expectedDeliveryDate &&
-                      new Date(po.expectedDeliveryDate) < new Date() &&
-                      pendingUnits > 0;
-
+                    const ordered = items.reduce((s: number, i: any) => s + (Number(i.quantity) || 0), 0);
+                    const got = items.reduce((s: number, i: any) => s + (Number(i.quantityReceived) || 0), 0);
+                    const left = items.filter((i: any) => (Number(i.quantity) || 0) > (Number(i.quantityReceived) || 0)).length;
+                    const late = po.expectedDeliveryDate && new Date(po.expectedDeliveryDate) < new Date() && got < ordered;
                     return (
-                      <tr
-                        key={po.id}
-                        className="hover:bg-[#F8FAFC] transition-colors group cursor-pointer"
-                        onClick={() => setViewingPoDrawer(po)}
-                      >
-                        <td className="py-3 px-4">
-                          <div className="font-mono font-bold text-[#18181B] group-hover:text-[#0D7A5F] transition-colors flex items-center gap-1.5">
-                            {po.poNumber}
-                            {po.poType && po.poType !== "standard" && (
-                              <span className="text-[9px] px-1.5 py-0.2 rounded bg-purple-50 text-purple-700 border border-purple-200 font-mono uppercase">
-                                {po.poType}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[10px] text-[#A1A1AA] font-mono">
-                            {new Date(po.poDate || po.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })} •{" "}
-                            {items.length} line item(s)
-                          </div>
+                      <tr key={po.id} className={cn(look.row, "cursor-pointer")} onClick={() => setViewingPoDrawer(po)}>
+                        <td className={look.td}><Two main={<Ref>{po.poNumber}</Ref>} sub={`${day(po.poDate || po.createdAt)}, ${items.length} ${items.length === 1 ? "item" : "items"}${po.poType && po.poType !== "standard" ? `, ${po.poType}` : ""}`} /></td>
+                        <td className={look.td}><Two main={po.supplierName} sub={po.vendor?.phone || `Terms ${po.paymentTerms || "Net 30"}`} /></td>
+                        <td className={look.td}>
+                          <Two main={po.shippingAddress || "Central Warehouse"} sub={!po.expectedDeliveryDate ? "Standard lead time" : late ? <Dot tone="red">Late, was due {day(po.expectedDeliveryDate)}</Dot> : `Due ${day(po.expectedDeliveryDate)}`} />
                         </td>
-
-                        <td className="py-3 px-3">
-                          <div className="font-semibold text-[#18181B]">{po.supplierName}</div>
-                          {po.vendor?.phone ? (
-                            <div className="text-[10px] text-[#71717A] font-mono">
-                              {po.vendor.phone}
-                            </div>
-                          ) : (
-                            <div className="text-[10px] text-[#71717A] font-mono">
-                              Terms: {po.paymentTerms || "Net 30"}
-                            </div>
-                          )}
+                        <td className={look.td}>
+                          <span className="flex items-center gap-2.5" title={`${left} ${left === 1 ? "item" : "items"} still to come`}>
+                            <Meter className="!w-20" tone={got >= ordered ? "green" : "amber"} label="Received" value={ordered > 0 ? (got / ordered) * 100 : 0} />
+                            <span className="whitespace-nowrap text-[13px] text-[#52525B]">{got} of {ordered}</span>
+                          </span>
                         </td>
-
-                        <td className="py-3 px-3 font-mono text-[11px]">
-                          {po.expectedDeliveryDate ? (
-                            <div>
-                              <div className="text-[#18181B] font-medium">
-                                {new Date(po.expectedDeliveryDate).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
-                              </div>
-                              {isOverdue ? (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-bold text-rose-600 bg-rose-50 px-2 py-0.5 rounded-full border border-rose-200">
-                                  <AlertTriangle className="w-3 h-3 text-rose-600" /> Overdue
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-full border border-emerald-200">
-                                  <Clock className="w-3 h-3 text-emerald-600" /> On Schedule
-                                </span>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="text-[#A1A1AA] text-xs">Standard Lead Time</span>
-                          )}
-                        </td>
-
-                        <td className="py-3 px-3 text-[#71717A]">
-                          <div className="flex items-center gap-1.5">
-                            <Warehouse className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
-                            <span className="truncate max-w-[150px]">
-                              {po.shippingAddress || "Central Warehouse"}
-                            </span>
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-3">
-                          <div className="w-36">
-                            <div className="flex justify-between text-[10px] font-mono mb-1">
-                              <span className="text-[#71717A]">
-                                {totalReceived} / {totalOrdered} units
-                              </span>
-                              <span className="text-[#18181B] font-bold">
-                                {percentReceived}%
-                              </span>
-                            </div>
-                            <div className="w-full h-1.5 bg-[#F4F4F5] rounded-full overflow-hidden border border-[#EDEDED]">
-                              <div
-                                className={cn(
-                                  "h-full rounded-full transition-all duration-300",
-                                  percentReceived === 100
-                                    ? "bg-emerald-500"
-                                    : percentReceived > 0
-                                    ? "bg-amber-500"
-                                    : "bg-zinc-300"
-                                )}
-                                style={{ width: `${percentReceived}%` }}
-                              />
-                            </div>
-                            <span className="text-[10px] text-[#71717A] block mt-0.5">
-                              {pendingLines} item(s) pending
-                            </span>
-                          </div>
-                        </td>
-
-                        <td className="py-3 px-3">
-                          <ProcurementStatusBadge status={po.status} />
-                        </td>
-
-                        <td className="py-3 px-4 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setViewingPoDrawer(po);
-                              }}
-                              title="View Purchase Order Details"
-                              className="p-1.5 rounded-lg bg-white hover:bg-[#F4F4F5] text-[#71717A] hover:text-[#18181B] border border-[#D4D4D8] transition cursor-pointer"
-                            >
-                              <Eye className="w-3.5 h-3.5" />
-                            </button>
-                            {canCreateGrn && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleStartGrnForPo(po);
-                              }}
-                              title="Log Inward Goods Receipt Note"
-                              className="inline-flex items-center gap-1.5 bg-[#0D7A5F] hover:bg-[#0B6851] text-white px-3 py-1.5 rounded-lg text-xs font-bold shadow-2xs transition cursor-pointer"
-                            >
-                              <PackageCheck className="w-3.5 h-3.5" />
-                              Log GRN
-                            </button>
-                            )}
-                          </div>
+                        <td className={look.td}><Dot tone={po.status === "partially_received" ? "amber" : "blue"} className="whitespace-nowrap">{String(po.status || "").replace(/_/g, " ").replace(/^./, (c: string) => c.toUpperCase())}</Dot></td>
+                        <td className={look.td} onClick={(e) => e.stopPropagation()}>
+                          <span className="flex justify-end gap-2">
+                            <button type="button" onClick={() => setViewingPoDrawer(po)} title="View order" aria-label={`View ${po.poNumber}`} className={look.icon}><Eye className="h-4 w-4" /></button>
+                            {canCreateGrn && <button type="button" onClick={() => handleStartGrnForPo(po)} title="Log the goods that arrived" className={look.primary}>Receive</button>}
+                          </span>
                         </td>
                       </tr>
                     );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      ) : (
-        /* GRN Table (Logged Goods Receipts) */
-        <div className="bg-white border border-[#EDEDED] rounded-xl overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-sm">
-            <thead className="sticky top-0 z-10">
-              <tr className="border-b border-[#EDEDED] bg-[#F8FAFC] text-[#71717A] font-mono text-[11px] uppercase tracking-wider">
-                <th className="py-3 px-4">GRN Number & Date</th>
-                <th className="py-3 px-3">Purchase Order Ref</th>
-                <th className="py-3 px-3">Supplier Name</th>
-                <th className="py-3 px-3">Warehouse Location</th>
-                <th className="py-3 px-3">Delivery Challan</th>
-                <th className="py-3 px-3">Received Items</th>
-                <th className="py-3 px-3">Accounting GL Status</th>
-                <th className="py-3 px-4 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[#EDEDED] text-[#18181B]">
-              {filteredGrns.length === 0 ? (
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )
+        ) : filteredGrns.length === 0 ? (
+          <Empty icon={<Boxes />} title={search ? "No receipt matches" : "No goods received yet"}>{search ? "Try another number, supplier or warehouse." : "Receive goods against an order and the receipt shows here."}</Empty>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[960px]">
+              <thead>
                 <tr>
-                  <td colSpan={8} className="p-0">
-                    <ProcurementEmptyState
-                      title="No goods receipts yet"
-                      description="Receive materials against an issued purchase order."
-                    />
-                  </td>
+                  <th className={look.th}>Receipt</th>
+                  <th className={look.th}>Order</th>
+                  <th className={look.th}>Supplier</th>
+                  <th className={look.th}>Warehouse</th>
+                  <th className={look.th}>Challan</th>
+                  <th className={look.th}>Received</th>
+                  <th className={look.th}>Accounts</th>
+                  <th className={look.th}><span className="sr-only">Actions</span></th>
                 </tr>
-              ) : (
-                filteredGrns.map((grn) => {
-                  const itemsCount = grn.items?.length || 0;
-                  const totalQty = (grn.items || []).reduce(
-                    (s: number, i: any) => s + (i.quantityReceived || 0),
-                    0
-                  );
-
+              </thead>
+              <tbody>
+                {filteredGrns.map((grn) => {
+                  const lines = grn.items?.length || 0;
+                  const total = (grn.items || []).reduce((s: number, i: any) => s + (i.quantityReceived || 0), 0);
                   return (
-                    <tr
-                      key={grn.id}
-                      className="hover:bg-[#F8FAFC] transition-colors group cursor-pointer"
-                      onClick={() => setViewingGrn(grn)}
-                    >
-                      <td className="py-3 px-4">
-                        <div className="font-mono font-bold text-[#18181B] group-hover:text-[#0D7A5F] transition-colors">
-                          {grn.grnNumber}
-                        </div>
-                        <div className="text-[10px] text-[#A1A1AA] font-mono">
-                          {new Date(grn.receivedDate || grn.createdAt).toLocaleDateString("en-GB", { timeZone: "Asia/Karachi" })}
-                        </div>
+                    <tr key={grn.id} className={cn(look.row, "cursor-pointer")} onClick={() => setViewingGrn(grn)}>
+                      <td className={look.td}><Two main={<Ref>{grn.grnNumber}</Ref>} sub={day(grn.receivedDate || grn.createdAt)} /></td>
+                      <td className={look.td}><Ref>{grn.po?.poNumber || "Direct PO"}</Ref></td>
+                      <td className={look.td}>{grn.po?.supplierName || "\u2014"}</td>
+                      <td className={look.td}>{grn.warehouseLocation || "Central Warehouse"}</td>
+                      <td className={look.td}>{grn.deliveryChallan || "\u2014"}</td>
+                      <td className={cn(look.td, "whitespace-nowrap")}><Two main={`${total} units`} sub={`${lines} ${lines === 1 ? "item" : "items"}`} /></td>
+                      <td className={cn(look.td, "whitespace-nowrap")}>
+                        <Two main={grn.accountingJournalId ? <Dot tone="green">Posted to GL</Dot> : <Dot tone="grey">Posted to GL</Dot>} sub={grn.accountingJournalId && grnGlCodes.debit && grnGlCodes.credit ? `Dr ${grnGlCodes.debit} / Cr ${grnGlCodes.credit}` : undefined} />
                       </td>
-
-                      <td className="py-3 px-3 font-mono font-semibold text-[#0D7A5F]">
-                        {grn.po?.poNumber || "Direct PO"}
-                      </td>
-
-                      <td className="py-3 px-3 font-medium text-[#18181B]">
-                        {grn.po?.supplierName || "—"}
-                      </td>
-
-                      <td className="py-3 px-3 text-[#71717A]">
-                        <div className="flex items-center gap-1.5">
-                          <Warehouse className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
-                          <span className="truncate max-w-[140px]">
-                            {grn.warehouseLocation || "Central Warehouse"}
-                          </span>
-                        </div>
-                      </td>
-
-                      <td className="py-3 px-3 font-mono text-[11px] text-[#18181B]">
-                        {grn.deliveryChallan || "—"}
-                      </td>
-
-                      <td className="py-3 px-3 font-mono text-[#18181B]">
-                        {itemsCount} item(s) • <strong className="text-[#18181B]">{totalQty} units</strong>
-                      </td>
-
-                      <td className="py-3 px-3 text-[11px]">
-                        {grn.accountingJournalId ? (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-mono text-[10px] font-medium">
-                            <CheckCircle2 className="w-3 h-3 text-emerald-600" />{" "}
-                            {grnGlCodes.debit && grnGlCodes.credit
-                              ? `Dr ${grnGlCodes.debit} / Cr ${grnGlCodes.credit}`
-                              : "Posted to GL"}
-                          </span>
-                        ) : (
-                          <span className="text-[#71717A] font-mono text-[10px]">
-                            Posted to GL
-                          </span>
-                        )}
-                      </td>
-
-                      <td className="py-3 px-4 text-right">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setPrintableGrn(grn);
-                            }}
-                            title="Print Formal Goods Receipt Note / PDF Preview"
-                            className="p-1.5 rounded bg-white hover:bg-[#F4F4F5] text-[#71717A] hover:text-[#18181B] border border-[#D4D4D8] transition"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setViewingGrn(grn);
-                            }}
-                            title="View Details"
-                            className="p-1 rounded text-[#71717A] hover:text-[#18181B] hover:bg-[#F4F4F5]"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
-                        </div>
+                      <td className={look.td} onClick={(e) => e.stopPropagation()}>
+                        <span className="flex justify-end gap-2">
+                          <button type="button" onClick={() => setPrintableGrn(grn)} title="Print or preview PDF" aria-label={`Print ${grn.grnNumber}`} className={look.icon}><Printer className="h-4 w-4" /></button>
+                          <button type="button" onClick={() => setViewingGrn(grn)} title="View details" aria-label={`View ${grn.grnNumber}`} className={look.icon}><Eye className="h-4 w-4" /></button>
+                        </span>
                       </td>
                     </tr>
                   );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
-    )}
 
       {/* Receive Goods Note (GRN) Modal */}
       <SideDrawer
