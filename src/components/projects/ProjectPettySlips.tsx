@@ -86,7 +86,7 @@ export default function ProjectPettySlips({ projectId, stage, canAsk }: { projec
         </div>
       </div>
 
-      {!siteWorkStarted(stage) && <p className="px-5 pb-4 text-sm text-[#71717A]">{SITE_WORK_NOT_STARTED}</p>}
+      {!siteWorkStarted(stage) && (!slips || slips.length === 0) && <p className="px-5 pb-4 text-sm text-[#71717A]">{SITE_WORK_NOT_STARTED}</p>}
 
       {asking && (
         <form onSubmit={submit} className="px-5 pb-5 grid grid-cols-1 sm:grid-cols-[1fr_12rem_auto_auto] gap-3 items-end">

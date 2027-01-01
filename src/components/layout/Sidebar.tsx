@@ -761,7 +761,7 @@ export default function Sidebar({
         </div>
 
         {/* Navigation Sections */}
-        <div className="p-2 space-y-1 overflow-y-auto flex-1">
+        <div className="p-2 pb-4 space-y-1 overflow-y-auto flex-1 min-h-0">
           {/* ================================================================= */}
           {/* 1. DEDICATED DASHBOARDS SECTION                                    */}
           {/* ================================================================= */}
@@ -1443,7 +1443,7 @@ export default function Sidebar({
         </div>
           {/* Dedicated Expandable HRM & Workforce Accordion */}
           {hasHrmAccess && (
-            <div>
+            <div className="shrink-0 bg-[#18181B] border-t border-[#27272A]/60 px-2 pt-1">
               <div
                 onClick={() => {
                   if (isCollapsed) {
@@ -1520,7 +1520,7 @@ export default function Sidebar({
           {/* ================================================================= */}
           {/* Dedicated Expandable Settings Accordion */}
           {hasSettingsAccess && (
-            <div>
+            <div className="shrink-0 bg-[#18181B] px-2 pb-1">
               <div
                 onClick={() => {
                   if (isCollapsed) {

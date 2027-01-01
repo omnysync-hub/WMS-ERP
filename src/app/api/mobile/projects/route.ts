@@ -204,6 +204,15 @@ async function myProjects(employeeId: string) {
     select: { projectId: true },
   }).catch(() => [] as { projectId: string }[]);
   const directProjectIds = [...new Set(directTasks.map((t) => t.projectId))];
+  // Task-roster members (QA 2027-01-01 P3): a dispatched supervisor/team
+  // row must reach task_list/accept even without a team row.
+  const rosterTasks = await prisma.projectTaskAssignment.findMany({
+    where: { employeeId, task: { status: { not: "Cancelled" } } },
+    select: { task: { select: { projectId: true } } },
+  }).catch(() => [] as { task: { projectId: string } }[]);
+  for (const r of rosterTasks) {
+    if (!directProjectIds.includes(r.task.projectId)) directProjectIds.push(r.task.projectId);
+  }
   const projects = await db.project.findMany({
     where: {
       OR: [

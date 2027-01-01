@@ -1667,7 +1667,7 @@ export default function ProjectsWorkspace({ section = "overview" }: { section?: 
                           type="text"
                           value={boqSearch}
                           onChange={(e) => setBoqSearch(e.target.value)}
-                          placeholder="Search BOQ code, description..."
+                          placeholder="Search BOQ..."
                           className="w-full h-9 pl-9 pr-7 text-sm bg-white border border-[#D4D4D8] rounded-lg focus:outline-none focus:ring-2 focus:ring-[#0D7A5F] text-[#18181B]"
                         />
                         {boqSearch && (

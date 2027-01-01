@@ -345,6 +345,20 @@ export async function createGroupedTask(input: CreateGroupedTaskInput) {
   const project = await db.project.findUnique({ where: { id: projectId } });
   if (!project) throw new TaskError("Project not found.", 404);
 
+  // Validate dispatch roster before creating anything (QA 2027-01-01 P3),
+  // so a refused dispatch never leaves a half-created grouped task.
+  if (input.dispatch && Array.isArray(input.teamEmployeeIds)) {
+    const members = await db.projectTeamMember.findMany({
+      where: { projectId },
+      select: { employeeId: true },
+    });
+    const memberIds = new Set(members.map((m: any) => m.employeeId));
+    const outsiders = input.teamEmployeeIds.map(str).filter(Boolean).filter((id) => !memberIds.has(id));
+    if (outsiders.length) {
+      throw new TaskError("Only project team members can be dispatched this task — add them to the project team first (Team & Tasks).", 400, "NOT_TEAM_MEMBER");
+    }
+  }
+
   const task = await db.$transaction(async (tx: any) => {
     // Serialize grouping per project so two PMs cannot over-slice a line.
     await tx.$executeRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, `project-tasks:${projectId}`);
@@ -483,6 +497,18 @@ export async function dispatchTask(
   let teamIds: string[];
   if (Array.isArray(opts.teamEmployeeIds)) {
     teamIds = opts.teamEmployeeIds.map(str).filter(Boolean);
+    // QA 2027-01-01 P3: dispatching a non-team employee created a roster
+    // row the phone membership gate then 404'd. Only project team
+    // members can be dispatched (direct assignee self-heal below aside).
+    const members = await db.projectTeamMember.findMany({
+      where: { projectId: t.projectId },
+      select: { employeeId: true },
+    });
+    const memberIds = new Set(members.map((m: any) => m.employeeId));
+    const outsiders = teamIds.filter((id) => !memberIds.has(id));
+    if (outsiders.length) {
+      throw new TaskError("Only project team members can be dispatched this task — add them to the project team first (Team & Tasks).", 400, "NOT_TEAM_MEMBER");
+    }
   } else {
     const members = await db.projectTeamMember.findMany({
       where: { projectId: t.projectId },
